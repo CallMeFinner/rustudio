@@ -4169,7 +4169,7 @@ impl Renderer {
         let (sw0, sh0) = (sw0.max(1), sh0.max(1));
         let s_full_levels = mip_levels(sw0, sh0);
         let (surface_mips, s_levels) = if sp.len() == (sw0 * sh0 * 4) as usize {
-            (std::borrow::Cow::Owned(data_mip_chain(sw0, sh0, sp)), s_full_levels)
+            (std::borrow::Cow::Owned(rustudio_core::texture::data_mip_chain(sw0, sh0, sp)), s_full_levels)
         } else {
             let full_size: usize = (0..s_full_levels)
                 .map(|l| ((sw0 >> l).max(1) * (sh0 >> l).max(1) * 4) as usize)
@@ -5701,8 +5701,9 @@ impl Renderer {
         drop(r_scope);
         let r_scope = rustudio_core::bench::scope("r_per_frame_cull");
         // Per-frame items: moving, new and see-through parts.
-        let mut dyn_opaque: Vec<((usize, usize), InstanceRaw)> = Vec::new();
-        let mut dyn_cutout: Vec<((usize, usize), InstanceRaw)> = Vec::new();
+        // (with each instance's bounding radius: the sun cascades cull by it)
+        let mut dyn_opaque: Vec<((usize, usize), InstanceRaw, f32)> = Vec::new();
+        let mut dyn_cutout: Vec<((usize, usize), InstanceRaw, f32)> = Vec::new();
         let mut dyn_decal: Vec<((usize, usize), InstanceRaw)> = Vec::new();
         let mut blended: Vec<(f32, (usize, usize), InstanceRaw)> = Vec::new();
         // Decals / Textures on a solid (or invisible) host: part of the
@@ -5760,10 +5761,10 @@ impl Renderer {
                     b.add_sphere(d.xf.pos, rad);
                 };
                 match pass_of(d) {
-                    Some(Pass::Opaque) => dyn_opaque.push((draw_key(d), raw)),
+                    Some(Pass::Opaque) => dyn_opaque.push((draw_key(d), raw, rad)),
                     Some(Pass::Cutout) => {
                         see_bound(&mut see_bounds);
-                        dyn_cutout.push((draw_key(d), raw))
+                        dyn_cutout.push((draw_key(d), raw, rad))
                     }
                     Some(Pass::Decal) => {
                         see_bound(&mut see_bounds);
@@ -5967,6 +5968,28 @@ impl Renderer {
             // Casters: static opaque cells that can reach the cascade's box
             // (trimmed like the view), plus this frame's moving opaque parts.
             let sp = frustum(cascade.caster_view_proj());
+            // This frame's moving casters that can reach the cascade's box
+            // (a skinned mesh's vertices can leave its box: kept). Each box
+            // holds only part of the view, cascade 0 the nearest studs (in a
+            // crowded scene twice as many shadow draws as view draws). Cutout
+            // instances follow the opaque ones in instance_buf.
+            let moving = |list: &[((usize, usize), InstanceRaw, f32)], base: u32| {
+                let mut ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
+                for (i, (key, raw, rad)) in list.iter().enumerate() {
+                    let (centre, rad) = raw_sphere(raw, *rad);
+                    if !sphere_visible(&sp, centre, rad) && !self.meshes.get(key.0).is_some_and(|m| m.storage) {
+                        continue;
+                    }
+                    let at = base + i as u32;
+                    match ranges.last_mut() {
+                        Some(l) if l.0 == *key && l.2 == at => l.2 = at + 1,
+                        _ => ranges.push((*key, at, at + 1)),
+                    }
+                }
+                ranges
+            };
+            let moving_ranges = moving(&dyn_opaque, 0);
+            let moving_cutout_ranges = moving(&dyn_cutout, dyn_opaque.len() as u32);
             let mut shadow_ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
             let mut shadow_cutout_ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
             // Small casters are trimmed by their distance from the camera. At
@@ -6140,16 +6163,16 @@ impl Renderer {
                     }
                 }
                 pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-                for r in &opaque_runs {
+                for r in &moving_ranges {
                     cast(pass, r.0, r.1..r.2);
                 }
                 if ci > 0 && SunCache::on() && !shadow_cutout_ranges.is_empty() {
                     pass.set_vertex_buffer(1, self.static_buf.slice(..));
                     cast_cutout_list(pass, &shadow_cutout_ranges, Some(true));
                 }
-                if !cutout_runs.is_empty() {
+                if !moving_cutout_ranges.is_empty() {
                     pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-                    cast_cutout_list(pass, &cutout_runs, None);
+                    cast_cutout_list(pass, &moving_cutout_ranges, None);
                 }
                 terrain(pass, false);
             };
@@ -8409,34 +8432,12 @@ fn mip_levels(w: u32, h: u32) -> u32 {
     32 - w.max(h).leading_zeros()
 }
 
-/// An RGBA8 sRGB image followed by its mip levels (each half the size,
-/// 2×2 texels averaged in linear light; alpha averaged as is).
-/// PBR maps contain linear data; gamma-correct colour mips distort normals
-/// and roughness. Keep the channels in their encoded data space.
-fn data_mip_chain(mut w: u32, mut h: u32, rgba: &[u8]) -> Vec<u8> {
-    let mut out = rgba.to_vec();
-    let mut prev = rgba.to_vec();
-    while w > 1 || h > 1 {
-        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
-        let mut next = vec![0; (nw * nh * 4) as usize];
-        for y in 0..nh { for x in 0..nw { for c in 0..4 {
-            let mut sum = 0u16;
-            for (dx, dy) in [(0,0), (1,0), (0,1), (1,1)] {
-                sum += prev[(((y*2+dy).min(h-1)*w + (x*2+dx).min(w-1))*4) as usize + c] as u16;
-            }
-            next[((y*nw+x)*4) as usize+c] = ((sum+2)/4) as u8;
-        }}}
-        out.extend_from_slice(&next);
-        prev = next;
-        w = nw; h = nh;
-    }
-    out
-}
-
+/// PBR maps hold linear data: their mips average the stored values (a
+/// gamma-correct colour mip would distort normals and roughness).
 #[test]
 fn pbr_mips_preserve_linear_channels() {
     let px = [0,0,0,0, 255,255,255,255, 0,0,0,0, 255,255,255,255];
-    assert_eq!(&data_mip_chain(2,2,&px)[16..], &[128;4]);
+    assert_eq!(&rustudio_core::texture::data_mip_chain(2,2,&px)[16..], &[128;4]);
 }
 
 /// Cache key for the Atmosphere-baked `PrefilteredEnvTexture` mips of `sky_tex`.
