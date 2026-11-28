@@ -1134,6 +1134,7 @@ pub const PANEL_WINDOW_MAX_FAILS: u32 = 30;
 pub const ASSET_WORK_THREADS: usize = 4; // most asset worker threads (half the cores, at least one; estimated)
 pub const MESH_UPLOAD_BUDGET_BYTES: usize = 8 << 20; // parsed mesh bytes uploaded per frame before the rest wait a frame (estimated: an R15 body part is ~0.1 MB; Roblox's render thread allows 128 MiB / 500 ms per call, DFInt::RenderMeshBulkUpload*, but there it doesn't stall the frame's gameplay)
 pub const MESH_UPLOAD_BUDGET_MS: f32 = 3.0; // mesh upload time per frame before the rest wait a frame (estimated; textures keep their 6 ms, Roblox's FInt::RenderTextureProcessingBudgetMilliseconds is 4)
+pub const GPU_WORKER_EXIT_WAIT_S: f32 = 2.0; // most time an exit waits for worker threads still using the GPU device (light grid, pipelines, GUI mips) before going on anyway (estimated: a full light-grid build is ~0.1–0.5 s)
 
 // --------------------------------------------------- physical properties
 

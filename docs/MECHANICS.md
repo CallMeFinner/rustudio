@@ -350,6 +350,7 @@ now sit where Place A puts them (Attachment.WorldCFrame was missing).
 | Frame budgets (Play) | the viewport resolves changed parts' draws for at most 4 ms a frame, the rest the next frame (`DRAW_SYNC_BUDGET_MS`; a whole new scene at once); an Animator step parses new clips until 4 ms are spent, the other tracks load the next step with Length 0 meanwhile (`ANIM_LOAD_BUDGET_MS`) | Roblox loads clips asynchronously (Length 0 until loaded) and uploads textures under a 4 ms budget (`TextureManager2::processPendingImages`); the numbers are estimates |
 | Moves | a part's CFrame change is a transform write; the parts skinned to it or wearing garments fitted over it are posed again in the mesh slots they already use, not re-read. Physics / replication state (NetworkIsSleeping, Velocity, CanCollide, …) re-reads nothing | measured: a count of re-read reasons (every clothed R15 body part was re-read when a sibling moved) |
 | Sun shadow casters | moving parts are culled to each cascade's caster box | estimated (no visible change) |
+| GPU workers at exit | the player's exit refuses new GPU work on worker threads and waits at most 2 s (`GPU_WORKER_EXIT_WAIT_S`) for the ones running (light-grid uploads, pipeline builds, world-GUI mips) | measured: an exit crashed in the GPU driver under the light grid's `create_buffer` while exit tore the device down; the 2 s bound is estimated |
 
 ## Shapes and meshes on parts
 

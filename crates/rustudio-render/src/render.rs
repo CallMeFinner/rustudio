@@ -522,6 +522,7 @@ pub mod gpu_check {
                 probe: None,
             };
             r.render(&rs, [320, 180], &frame);
+            r.finish_frame(&rs);
         }
         // The env probe's faces and a ViewportFrame: drawn with the startup
         // pipelines into their own targets, so their sample counts must
@@ -546,6 +547,7 @@ pub mod gpu_check {
             probe: Some(probe),
         };
         r.render(&rs, [320, 180], &frame);
+        r.finish_frame(&rs);
         let (layer, part) = (Ref::new(), Ref::new());
         r.set_layer(part, Some(layer));
         r.set_item(part, vec![PartDraw { custom_mesh: None, ..scene.parts[0].draw }]);
@@ -567,6 +569,9 @@ pub mod gpu_check {
             drop(crate::world_gui::WorldGuiPass::new(&device, &queue, DISPLAY_FORMAT, samples));
             drop(crate::highlight::HighlightPass::new(&device, DISPLAY_FORMAT, DEPTH_FORMAT, samples, std::mem::size_of::<Vertex>() as u64));
         }
+        // (the render thread's commands, then the GPU; a validation error
+        // there is raised again here)
+        crate::render_thread::wait();
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
         drop(r);
         let err = crate::gpu_caps::block_on(scope.pop());
@@ -2879,6 +2884,9 @@ impl ViewportPipelines {
                 std::thread::Builder::new()
                     .name("rustudio-pipeline".into())
                     .spawn(move || {
+                        // (GPU objects drop before the hold: render_thread::quiesce)
+                        let Some(_gpu) = crate::render_thread::gpu_work() else { return };
+                        let (device, src, cache) = (device, src, cache);
                         let src = (std::sync::Arc::new(spec_source(&src.0, false, false, Some(mask))), src.1, src.2);
                         let pipes = [Some(wgpu::Face::Back), None].map(|cull| opaque_part_pipeline(&device, &src, cull));
                         cache.lock().unwrap_or_else(|e| e.into_inner()).insert(mask, Some(pipes));
@@ -2969,6 +2977,10 @@ pub struct Renderer {
     gui_n_lights: u32,
     postfx: crate::postfx::PostFx,
     last_postfx: crate::postfx::PostFxParams,
+    /// `render` recorded a frame whose post chain `finish_frame` hasn't yet,
+    /// and the encoder the world GUIs and effects recorded into for it.
+    post_due: bool,
+    post_encoder: Option<wgpu::CommandEncoder>,
     shadow: wgpu::RenderPipeline,
     shadow_cutout: wgpu::RenderPipeline,
     /// Each sun cascade's static casters, kept between redraws (SunCache).
@@ -3043,6 +3055,9 @@ pub struct Renderer {
     lightgrid_view: wgpu::TextureView,
     localgrid_tex: wgpu::Texture,
     localgrid_view: wgpu::TextureView,
+    /// Light grid copies taken since the last frame (lightgrid_gpu.rs),
+    /// recorded at the start of the next frame's encoder in arrival order.
+    grid_uploads: Vec<crate::lightgrid_gpu::GridUpload>,
     /// How much of each voxel parts fill, for local lights (lightocc.rs).
     lightocc_tex: wgpu::Texture,
     lightocc_view: wgpu::TextureView,
@@ -3834,6 +3849,8 @@ impl Renderer {
             last_view_proj: Mat4::IDENTITY,
             glass_layout,
             material_epoch: Instant::now(),
+            post_due: false,
+            post_encoder: None,
             shadow,
             shadow_cutout,
             sun_cache,
@@ -3877,6 +3894,7 @@ impl Renderer {
             lightgrid_view,
             localgrid_tex,
             localgrid_view,
+            grid_uploads: Vec::new(),
             lightocc_tex,
             lightocc_view,
             studs_view,
@@ -3945,6 +3963,8 @@ impl Renderer {
             let (g, t, gl, tr, reduced) = (r.globals_layout.clone(), r.tex_layout.clone(), r.glass_layout.clone(), r.terrain_layout.clone(), r.reduced);
             let (tx, rx) = std::sync::mpsc::channel();
             let spawned = std::thread::Builder::new().name("rustudio-pipelines".into()).spawn(move || {
+                let Some(_gpu) = crate::render_thread::gpu_work() else { return };
+                let (device, queue, g, t, gl, tr, tx) = (device, queue, g, t, gl, tr, tx);
                 let _ = tx.send(ViewportPipelines::new(&device, &queue, &g, &t, &gl, &tr, 1, reduced));
             });
             if spawned.is_ok() {
@@ -3957,6 +3977,8 @@ impl Renderer {
     /// The last frame as shown (RGBA8, top row first): width, height,
     /// pixels. Waits for the GPU; for tests.
     pub fn read_frame(&self, rs: &egui_wgpu::RenderState) -> Option<(u32, u32, Vec<u8>)> {
+        // (the frame's commands are submitted before the copy)
+        crate::render_thread::wait();
         let target = self.target.as_ref()?;
         let [w, h] = target.size;
         let row = (w * 4).div_ceil(256) * 256;
@@ -4049,6 +4071,7 @@ impl Renderer {
     }
 
     fn read_hdr_layer(&self, rs: &egui_wgpu::RenderState, texture: &wgpu::Texture, size: [u32; 2], layer: u32) -> Option<(u32,u32,Vec<u8>)> {
+        crate::render_thread::wait();
         let [w, h] = size;
         let row = (w * 8).div_ceil(256) * 256;
         let buf = rs.device.create_buffer(&wgpu::BufferDescriptor {
@@ -4979,76 +5002,12 @@ impl Renderer {
         }
     }
 
-    /// Uploads the light grid (lightgrid.rs: skylight and sun bytes, X, then Z, then Y).
-    pub fn set_lightgrid(&mut self, queue: &wgpu::Queue, data: &[u8]) {
-        let [nx, ny, nz] = crate::lightgrid::dims().map(|n| n as u32);
-        if data.len() != (2 * nx * ny * nz) as usize {
-            return;
+    /// Takes a light grid upload (lightgrid_gpu.rs): its copies are recorded
+    /// first thing in the next frame's encoder.
+    pub fn upload_lightgrid(&mut self, up: crate::lightgrid_gpu::GridUpload) {
+        if !up.is_empty() {
+            self.grid_uploads.push(up);
         }
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.lightgrid_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            data,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(2 * nx),
-                rows_per_image: Some(nz),
-            },
-            wgpu::Extent3d {
-                width: nx,
-                height: nz,
-                depth_or_array_layers: ny,
-            },
-        );
-    }
-
-    /// Uploads the voxels `lo..=hi` of the light grid from the whole grid's
-    /// bytes `data` (as `set_lightgrid` takes them).
-    pub fn set_lightgrid_region(&mut self, queue: &wgpu::Queue, data: &[u8], lo: [usize; 3], hi: [usize; 3]) {
-        let [nx, ny, nz] = crate::lightgrid::dims().map(|n| n as u32);
-        if data.len() != (2 * nx * ny * nz) as usize || (0..3).any(|k| lo[k] > hi[k]) {
-            return;
-        }
-        let size = [0, 1, 2].map(|k| (hi[k] - lo[k] + 1) as u32);
-        // (the texture is X, Z, Y: rows of X along Z, layers along Y)
-        let offset = 2 * ((lo[1] as u64 * nz as u64 + lo[2] as u64) * nx as u64 + lo[0] as u64);
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.lightgrid_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d { x: lo[0] as u32, y: lo[2] as u32, z: lo[1] as u32 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            data,
-            wgpu::TexelCopyBufferLayout { offset, bytes_per_row: Some(2 * nx), rows_per_image: Some(nz) },
-            wgpu::Extent3d { width: size[0], height: size[2], depth_or_array_layers: size[1] },
-        );
-    }
-
-    pub fn set_localgrid(&mut self, queue: &wgpu::Queue, data: &[u8]) {
-        let [nx, ny, nz] = crate::lightgrid::dims().map(|n| n as u32);
-        if data.len() != (nx * ny * nz * 4) as usize { return; }
-        queue.write_texture(wgpu::TexelCopyTextureInfo {
-            texture: &self.localgrid_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        }, data, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(nx * 4), rows_per_image: Some(nz) },
-        wgpu::Extent3d { width: nx, height: nz, depth_or_array_layers: ny });
-    }
-
-    /// Uploads part of the local light channel (lightgrid::LocalPatch).
-    pub fn set_localgrid_region(&mut self, queue: &wgpu::Queue, p: &crate::lightgrid::LocalPatch) {
-        let size = [0, 1, 2].map(|k| (p.hi[k] - p.lo[k] + 1) as u32);
-        if p.data.len() != (size[0] * size[1] * size[2] * 4) as usize { return; }
-        queue.write_texture(wgpu::TexelCopyTextureInfo {
-            texture: &self.localgrid_tex, mip_level: 0,
-            origin: wgpu::Origin3d { x: p.lo[0] as u32, y: p.lo[2] as u32, z: p.lo[1] as u32 },
-            aspect: wgpu::TextureAspect::All,
-        }, &p.data, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size[0] * 4), rows_per_image: Some(size[2]) },
-        wgpu::Extent3d { width: size[0], height: size[2], depth_or_array_layers: size[1] });
     }
 
     /// Uploads the parts' light occupancy (lightocc.rs: X, then Y, then Z).
@@ -5314,8 +5273,9 @@ impl Renderer {
     }
 
     /// World GUIs and effects enter the HDR scene before bloom, DoF and
-    /// colour correction (UILitFogFS / ParticleCustomFS). AlwaysOnTop and
-    /// screen GUIs are composed separately by egui.
+    /// colour correction (UILitFogFS / ParticleCustomFS), recorded for
+    /// `finish_frame`, which then draws the post chain once over them.
+    /// AlwaysOnTop and screen GUIs are composed separately by egui.
     pub fn draw_world_gui(
         &mut self,
         rs: &egui_wgpu::RenderState,
@@ -5324,7 +5284,7 @@ impl Renderer {
         fx: Option<&crate::world_gui::FxFrame>,
         tone_curve: Option<[f32; 5]>,
     ) {
-        let Some(t) = self.target.as_ref() else { return };
+        let Some(t) = self.target.as_ref().filter(|_| self.post_due) else { return };
         let slot = sample_slot(t.samples);
         for (i, other) in self.world_gui.iter_mut().enumerate() {
             if i != slot {
@@ -5342,9 +5302,31 @@ impl Renderer {
         // (effects light themselves from the frame's local lights)
         pass.lights = self.lights_buf.clone();
         pass.n_lights = self.gui_n_lights;
-        if pass.effects(rs, &t.hdr_view, t.size, &t.depth, batches, fx, tone_curve, self.gui_fog.0, self.gui_fog.1, self.gui_exposure) {
-            self.finish_again(rs);
+        let encoder = self
+            .post_encoder
+            .get_or_insert_with(|| rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport post") }));
+        pass.effects(rs, encoder, &t.hdr_view, t.size, &t.depth, batches, fx, tone_curve, self.gui_fog.0, self.gui_fog.1, self.gui_exposure);
+    }
+
+    /// Records the post chain of the frame `render` recorded (PostFx:
+    /// bloom, blur, sun rays, DoF, the display image), over the HDR image
+    /// as the world GUIs and effects left it, and hands it to the render
+    /// thread. Every `render` is followed by one, before anything draws on
+    /// the display image (highlights, adornments).
+    pub fn finish_frame(&mut self, rs: &egui_wgpu::RenderState) {
+        if !std::mem::take(&mut self.post_due) {
+            return;
         }
+        let mut encoder = self
+            .post_encoder
+            .take()
+            .unwrap_or_else(|| rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport post") }));
+        if let Some(target) = self.target.as_ref() {
+            // (its uniforms are written to the queue here, and land before
+            // the submit that carries these commands)
+            self.postfx.encode(&rs.device, &rs.queue, &mut encoder, &target.display_view, &self.last_postfx, true);
+        }
+        crate::render_thread::perform(&rs.queue, vec![encoder], None);
     }
 
     /// Highlights over the finished image (highlight.rs): each one's parts
@@ -5399,22 +5381,6 @@ impl Renderer {
         pass.draw(&rs.device, &rs.queue, &t.depth, &t.display_view, self.last_view_proj, list);
     }
 
-    /// Re-run post-processing after world GUIs and effects are drawn into HDR.
-    fn finish_again(&mut self, rs: &egui_wgpu::RenderState) {
-        let _b = rustudio_core::bench::scope("fx_post_again");
-        let Some(target) = self.target.as_ref() else { return };
-        let mut encoder = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("effects post") });
-        self.postfx.encode(
-            &rs.device,
-            &rs.queue,
-            &mut encoder,
-            &target.display_view,
-            &self.last_postfx,
-            false,
-        );
-        rs.queue.submit([encoder.finish()]);
-    }
-
     /// The last frame's fog (`Globals::fog`) and its linear colour, as
     /// shader.wgsl fog_rgb works it out (world GUIs are fogged the same).
     fn gui_fog(g: &Globals) -> ([f32; 4], [f32; 3]) {
@@ -5439,6 +5405,8 @@ impl Renderer {
         frame: &Frame,
     ) -> Option<egui::TextureId> {
         let svc_t0 = Instant::now();
+        // (the last frame's post chain, had nobody recorded it)
+        self.finish_frame(rs);
         self.pool.flush();
         let size = [size[0].clamp(1, 8192), size[1].clamp(1, 8192)];
         crate::gpu_timing::set_automatic(frame.quality.is_some());
@@ -5939,6 +5907,11 @@ impl Renderer {
             label: Some("viewport"),
         });
         crate::gpu_timing::begin(device, queue, &mut encoder);
+        // The light grid's new voxels (written off this thread), before
+        // anything samples the grid.
+        for up in self.grid_uploads.drain(..) {
+            up.encode(&mut encoder, &self.lightgrid_tex, &self.localgrid_tex);
+        }
         // Skinned parts' vertices for this frame, before anything draws them.
         self.skin.encode(&mut encoder);
         crate::gpu_timing::mark(&mut encoder, "gpu: skinning");
@@ -7051,24 +7024,15 @@ impl Renderer {
             }
         }
         crate::gpu_timing::mark(&mut encoder, "gpu: ssao");
-        self.postfx.encode(
-            device,
-            queue,
-            &mut encoder,
-            &target.display_view,
-            &self.last_postfx,
-            true,
-        );
+        // The post chain (PostFx) waits for the world GUIs and effects
+        // (`draw_world_gui`): `finish_frame` records it once, after them.
+        self.post_due = true;
         self.probe.flush(queue);
-        let r_scope = rustudio_core::bench::scope("r_finish");
-        let commands = encoder.finish();
-        drop(r_scope);
-        let r_scope = rustudio_core::bench::scope("r_submit");
-        queue.submit([commands]);
-        drop(r_scope);
-        if let Some(c) = self.clouds[cloud_slot].as_mut() {
-            c.after_submit();
-        }
+        // Prepare ends here: the render thread finishes (encodes) these
+        // passes while this thread goes on with the frame, and submits them
+        // with the post chain (RenderView::renderPerform, render_thread.rs).
+        let after = self.clouds[cloud_slot].as_mut().and_then(|c| c.after_submit());
+        crate::render_thread::finish(queue, vec![encoder], after);
         self.stats = stats;
         rustudio_core::bench::perf::end_frame(svc_t0.elapsed().as_secs_f64(), 0.0);
         draw_top::end_frame();

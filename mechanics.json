@@ -1016,6 +1016,13 @@
    "estimated": true
   },
   {
+   "name": "GPU worker exit wait",
+   "group": "performance",
+   "value": 2,
+   "unit": "s",
+   "estimated": true
+  },
+  {
    "name": "script frame budget",
    "group": "scripts",
    "value": 6,
