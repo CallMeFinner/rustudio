@@ -422,6 +422,7 @@ now sit where Place A puts them (Attachment.WorldCFrame was missing).
 | Selection | GuiService.SelectedObject gets a 2 px outline; arrow keys move it to NextSelectionUp/Down/Left/Right or the nearest Selectable button / TextBox that way; Enter activates it | Roblox docs; outline colour estimated |
 | While editing | clicking a GUI object in the view selects it in the Explorer, as Studio does | Roblox Studio |
 | AbsolutePosition / AbsoluteSize / AbsoluteRotation | where the object was drawn last frame (before that: from its UDim2s) | Roblox docs |
+| Clipped-away objects | an unturned object whose box, grown by `GUI_CULL_MARGIN` 64 px, lies wholly outside its clip (a ScrollingFrame's rows out of view) draws nothing of its own; its box, AbsoluteSize, TextBounds, input hits and children are still worked out | estimated: room for text overflow and shadows outside the box |
 | Cost | Place A's lobby (17 GUIs, several thousand objects) takes ~2.6 ms a frame | measured (`--bench`, load average ~10) |
 
 ## Device Simulator

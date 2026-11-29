@@ -2140,6 +2140,13 @@ impl Walk<'_, '_> {
             let c = color(d, r, "GroupColor3", [1.0, 1.0, 1.0]);
             me.tint = [me.tint[0] * c[0], me.tint[1] * c[1], me.tint[2] * c[2]];
         }
+        // Wholly outside its clip (and unturned): nothing of its own shows,
+        // so its own drawing is skipped; its box, hits, text bounds and
+        // children are still worked out (mech::GUI_CULL_MARGIN leaves room
+        // for what draws past the box: text overflow, shadows).
+        let culled = me.aff.is_id()
+            && !rect.expand(mech::GUI_CULL_MARGIN * me.scale).intersects(dn.clip)
+            && child_of_class(d, r, "UIStroke").is_none();
         // Studio's box under turned ancestors: its centre turned with them,
         // the size unturned; AbsoluteRotation is every Rotation summed.
         // (a negative size is reported, and places the box, as in Studio)
@@ -2167,7 +2174,9 @@ impl Walk<'_, '_> {
 
         let items_before = self.items.len();
         // UIBlur: what's behind, blurred, under the object's own background.
-        self.blur(r, rect, &me);
+        if !culled {
+            self.blur(r, rect, &me);
+        }
         // Background (buttons darken while hovered / pressed: AutoButtonColor).
         // (each corner's radius when set, else CornerRadius: Foundation's
         // StyleSheets set the four; drawn with one radius, the corners'
@@ -2196,7 +2205,9 @@ impl Walk<'_, '_> {
             corner = Some(8.0 * me.scale);
         }
         // UIShadow: the box's drop shadow, under its background.
-        self.shadow(r, rect, corner.unwrap_or(0.0), &me);
+        if !culled {
+            self.shadow(r, rect, corner.unwrap_or(0.0), &me);
+        }
         let gradient = child_of_class(d, r, "UIGradient");
         let is_button = doc::is_a(&class, "GuiButton");
         let mut bg_t = num(d, r, "BackgroundTransparency", 0.0);
@@ -2219,7 +2230,9 @@ impl Walk<'_, '_> {
         // dialog_*.png 9-sliced over the box (gui_fx.rs), not the colour.
         let chat_style = matches!(frame_style, 1 | 4 | 5);
         if chat_style {
-            self.chat_frame(frame_style, rect, &me);
+            if !culled {
+                self.chat_frame(frame_style, rect, &me);
+            }
             bg_t = 1.0;
         }
         // A ViewportFrame's background is inside its image (vf_render.rs).
@@ -2239,7 +2252,7 @@ impl Walk<'_, '_> {
         });
         let feather = 1.0 / self.ctx.pixels_per_point().max(1e-3);
         let has_corner = corner.is_some_and(|c| c >= 0.5);
-        if bg_t < 1.0 && rect.width() > 0.0 && rect.height() > 0.0 {
+        if !culled && bg_t < 1.0 && rect.width() > 0.0 && rect.height() > 0.0 {
             let a = (1.0 - bg_t) * me.alpha;
             let tint = me.tint;
             // When an opaque outer UIStroke borders the fill, extend the fill under the stroke's
@@ -2370,14 +2383,14 @@ impl Walk<'_, '_> {
             };
             self.push(Shape::Mesh(mesh.into()), &me);
         }
-        if matches!(class.as_str(), "ImageLabel" | "ImageButton") {
+        if !culled && matches!(class.as_str(), "ImageLabel" | "ImageButton") {
             self.image(r, rect, &me, gradient, corner);
         }
         // VideoFrame / VideoDisplay: the video's current frame (media domain).
-        if matches!(class.as_str(), "VideoFrame" | "VideoDisplay") {
+        if !culled && matches!(class.as_str(), "VideoFrame" | "VideoDisplay") {
             self.image(r, rect, &me, gradient, corner);
         }
-        if class == "ViewportFrame" {
+        if !culled && class == "ViewportFrame" {
             self.viewport_frame(r, rect, &me);
         }
         if text_class {
@@ -2388,7 +2401,12 @@ impl Walk<'_, '_> {
             // object's box (its Contextual UIStroke keeps its own colour,
             // or its own UIGradient's).
             let fill_grad = gradient.map(|g| GradLut::new(d, g, rect));
+            let drawn_before = self.items.len();
             let (tb, fits) = self.text(r, &class, text_rect, &me, stroke.filter(|_| stroke_on_text), fill_grad, rect);
+            // (laid out for its TextBounds, not drawn)
+            if culled {
+                self.items.truncate(drawn_before);
+            }
             gb.text = tb;
             gb.text_fits = fits;
         }
@@ -4078,6 +4096,38 @@ mod layout_tests {
             let (c, l) = (size(column), size(label));
             assert!((c[0] - 900.0).abs() < 0.5, "the column fills the row: {c:?}");
             assert!(l[0] > 150.0 && l[1] < 50.0, "one line as wide as its text: {l:?}");
+        });
+        out.textures_delta.clear();
+    }
+
+    /// A label scrolled far out of its ScrollingFrame draws nothing, yet is
+    /// laid out: its box (AbsolutePosition / AbsoluteSize) is where it is.
+    #[test]
+    fn fully_clipped_label_still_reports_its_box() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let holder = doc.dom.insert(root, InstanceBuilder::new("Frame"));
+        let scroll = doc.dom.insert(holder, InstanceBuilder::new("ScrollingFrame")
+            .with_property("Size", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 100)))
+            .with_property("CanvasSize", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 1000))));
+        let label = doc.dom.insert(scroll, InstanceBuilder::new("TextLabel")
+            .with_property("Text", "far down")
+            .with_property("Position", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 500)))
+            .with_property("Size", UDim2::new(UDim::new(0.0, 80), UDim::new(0.0, 20))));
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 600.0));
+        let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let ctx = ui.ctx();
+            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            walk.children(holder, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+            let b = walk.boxes.iter().find(|(k, _)| *k == label).expect("the label's box").1;
+            assert!((b.pos[1] - 500.0).abs() < 0.5 && (b.size[0] - 80.0).abs() < 0.5, "{b:?}");
+            assert!(walk.items.iter().all(|i| i.by != label), "drew the clipped label");
+            assert!(walk.items.iter().any(|i| i.by == scroll), "the frame itself draws");
         });
         out.textures_delta.clear();
     }
