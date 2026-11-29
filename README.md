@@ -49,7 +49,7 @@ and GUIs, without Wine.
 ## Install
 
 Download the latest build from the
-[releases page](https://github.com/rippelz/rustudio/releases):
+[releases page](https://github.com/rustudio-org/rustudio/releases):
 
 - **Linux (x86_64):** extract the archive and run `./install.sh`. It installs
   into `~/.local` and adds rustudio to your app launcher. Run it again from a
@@ -72,7 +72,7 @@ Downloaded copies check for updates on start (verified against the release's
 You need Rust 1.95 or newer and a GPU with Vulkan or OpenGL (Metal on macOS).
 
 ```sh
-git clone https://github.com/rippelz/rustudio
+git clone https://github.com/rustudio-org/rustudio
 cd rustudio
 cargo build --release
 ./target/release/rustudio --demo           # sample scene
