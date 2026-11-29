@@ -669,8 +669,30 @@ mod gpu_tests {
             ([-4.,-68.,-4.],[68.,4.,68.],true,2048,1749),
         ] {
             let range = GrassRange {start:0,ordinals:(0..allocated).collect(),allocated,near,lo:Vec3::from_array(lo),hi:Vec3::from_array(hi)};
-            assert_eq!(range.count(Vec3::new(16.,20.,-20.))/6,expected);
+            assert_eq!(range.count(Vec3::new(16.,20.,-20.))/3,expected);
         }
+        // Near grass batch must cull to 0 once distance >= GRASS_NEAR_RADIUS (64 studs).
+        let near_far = GrassRange {
+            start: 0,
+            ordinals: (0..2048).collect(),
+            allocated: 2048,
+            near: true,
+            lo: Vec3::new(-4.0, -4.0, -4.0),
+            hi: Vec3::new(68.0, 68.0, 68.0),
+        };
+        assert_eq!(near_far.count(Vec3::new(16.0, 20.0, -68.0)), 0);
+        assert_eq!(near_far.count(Vec3::new(16.0, 20.0, -150.0)), 0);
+        // Regular grass batch culls at GRASS_RADIUS * radius_scale.
+        let reg = GrassRange {
+            start: 0,
+            ordinals: (0..1664).collect(),
+            allocated: 1664,
+            near: false,
+            lo: Vec3::new(0.0, 0.0, 0.0),
+            hi: Vec3::new(64.0, 64.0, 64.0),
+        };
+        assert_eq!(reg.count_scaled(Vec3::new(32.0, 32.0, 64.0 + 150.0), 0.5), 0);
+        assert!(reg.count_scaled(Vec3::new(32.0, 32.0, 64.0 + 150.0), 1.0) > 0);
     }
 
     #[test]
@@ -689,8 +711,8 @@ mod gpu_tests {
                 let range = GrassRange { start: 0, ordinals: (0..allocated).collect(), allocated, near,
                     lo: Vec3::new(x-4.0, -4.0, z-4.0),
                     hi: Vec3::new(x+68.0, 68.0, z+68.0) };
-                // Rust uploads both sides; native submits one three-vertex triangle.
-                assert_eq!(range.count(Vec3::new(2.0,28.0,camera_z)), vertices*2);
+                // Single 3-vertex triangle per blade, matching native Studio 1:1.
+                assert_eq!(range.count(Vec3::new(2.0,28.0,camera_z)), vertices);
             }
         }
     }
@@ -716,7 +738,7 @@ mod gpu_tests {
                 renderer.set_terrain_grass_geometry(&device,key,geometry);
                 if let Some(chunk) = renderer.terrain_grass.get(&key) {
                     for (range, blades) in chunk.grass_ranges.iter().zip(positions) {
-                        let count = range.count(Vec3::new(16.,20.,-20.)) as usize / 6;
+                        let count = range.count(Vec3::new(16.,20.,-20.)) as usize / 3;
                         rows.push(serde_json::json!({"length":length,"key":key,"near":range.near,"lo":range.lo.to_array(),"hi":range.hi.to_array(),"allocated":range.allocated,"ordinals":range.ordinals,"selected_ordinals":range.ordinals[..count],"selected_triangles":blades[..count],"resident_triangles":blades}));
                     }
                 }
@@ -1410,13 +1432,26 @@ struct GrassRange {
     hi: Vec3,
 }
 impl GrassRange {
+    #[cfg(test)]
     fn count(&self, camera: Vec3) -> u32 {
+        self.count_scaled(camera, 1.0)
+    }
+
+    fn count_scaled(&self, camera: Vec3, radius_scale: f32) -> u32 {
         let distance = camera.distance(camera.clamp(self.lo, self.hi));
+        let cull = if self.near {
+            rustudio_core::mech::GRASS_NEAR_RADIUS
+        } else {
+            rustudio_core::mech::GRASS_RADIUS * radius_scale
+        };
+        if distance >= cull {
+            return 0;
+        }
         let cap = rustudio_core::mech::GRASS_RADIUS;
         let factor = (2.0 / (1.0 + distance.min(cap) / cap) - 1.0).clamp(0.0, 1.0);
-        let group = if self.near {3} else {1};
+        let group = if self.near { 3 } else { 1 };
         let limit = ((self.allocated / group) as f32 * factor).trunc() as usize * group;
-        (self.ordinals.partition_point(|&o| o < limit) * 6) as u32
+        (self.ordinals.partition_point(|&o| o < limit) * 3) as u32
     }
 }
 struct TerrainChunk {
@@ -2225,6 +2260,8 @@ struct ViewportPipelines {
     ssao_apply: wgpu::RenderPipeline,
     terrain: wgpu::RenderPipeline,
     terrain_low: Option<wgpu::RenderPipeline>,
+    grass: wgpu::RenderPipeline,
+    grass_low: Option<wgpu::RenderPipeline>,
     overlay: wgpu::RenderPipeline,
     see_pipes: SeePipes,
     see: SeeThrough,
@@ -2573,6 +2610,43 @@ impl ViewportPipelines {
         });
         let terrain = terrain_pipeline(&[]);
         let terrain_low = (samples == 1).then(|| terrain_pipeline(&[("TERRAIN_LOW", 1.0)]));
+        let grass_pipeline = |constants| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("grass"),
+            layout: Some(&terrain_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_grass"),
+                compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
+                buffers: &[Some(terrain_vertex_layout.clone())],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: T::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(C::Greater),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: ms,
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_grass"),
+                compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: crate::pipeline_cache::current(),
+        });
+        let grass = grass_pipeline(&[]);
+        let grass_low = (samples == 1).then(|| grass_pipeline(&[("TERRAIN_LOW", 1.0)]));
         let ssao_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ssao"),
             entries: &[
@@ -2694,6 +2768,8 @@ impl ViewportPipelines {
             ssao_apply,
             terrain,
             terrain_low,
+            grass,
+            grass_low,
             overlay,
             see_pipes,
             see,
@@ -2925,6 +3001,10 @@ pub struct Renderer {
     terrain_chunks: HashMap<[i32; 3], TerrainChunk>,
     /// Decoration grass blades by chunk (color and sun shadow passes).
     terrain_grass: HashMap<[i32; 3], TerrainChunk>,
+    /// Bumped when decoration grass chunks stream in/out (without invalidating
+    /// static_gen / caster_gen / SunCache / lshadow / EnvProbe).
+    grass_shadow_gen: u64,
+    last_grass_shadow_gen: u64,
     globals_buf: wgpu::Buffer,
     globals_bg: wgpu::BindGroup,
     /// The globals alone, for the shadow pass (its map can't be bound there).
@@ -3763,6 +3843,8 @@ impl Renderer {
             terrain_bg,
             terrain_chunks: HashMap::new(),
             terrain_grass: HashMap::new(),
+            grass_shadow_gen: 0,
+            last_grass_shadow_gen: 0,
             globals_buf,
             globals_bg,
             shadow_globals_bg,
@@ -4629,33 +4711,55 @@ impl Renderer {
     }
 
     /// Replaces one chunk's decoration grass (none = drop it).
+    /// Does not bump `static_gen` or `caster_gen`, so streaming grass chunks
+    /// during camera zoom/pan never invalidates SunCache, local-light shadow
+    /// atlases, or EnvProbe.
     pub fn set_terrain_grass(
         &mut self,
         device: &wgpu::Device,
         key: [i32; 3],
         verts: &[rustudio_core::terrain::TerrainVertex],
     ) {
-        let had = self.terrain_chunks.remove(&key);
-        self.set_terrain_chunk(device, key, verts);
-        match self.terrain_chunks.remove(&key) {
-            Some(mut c) => {
-                // |noise| <= 1; native default direction=.5, amplitude=1.0275.
-                let wind = verts.iter().map(|v| 0.2 * v.wind_local[2]).fold(0.0_f32, f32::max);
-                let pad = Vec3::new(wind, 0.0, wind);
-                c.lo -= pad;
-                c.hi += pad;
-                self.terrain_grass.insert(key, c);
-            }
-            None => {
-                self.terrain_grass.remove(&key);
-            }
+        self.grass_shadow_gen = self.grass_shadow_gen.wrapping_add(1);
+        if verts.is_empty() {
+            self.terrain_grass.remove(&key);
+            return;
         }
-        if let Some(h) = had {
-            self.terrain_chunks.insert(key, h);
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        let mut wind = 0.0_f32;
+        for v in verts {
+            let p = Vec3::from(v.pos);
+            lo = lo.min(p);
+            hi = hi.max(p);
+            wind = wind.max(0.2 * v.wind_local[2]);
         }
+        // |noise| <= 1; native default direction=.5, amplitude=1.0275.
+        let pad = Vec3::new(wind, 0.0, wind);
+        lo -= pad;
+        hi += pad;
+        let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("terrain grass"),
+            contents: bytemuck::cast_slice(verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        self.terrain_grass.insert(
+            key,
+            TerrainChunk {
+                grass_ranges: Vec::new(),
+                diagnostic_positions: if std::env::var_os("RUSTUDIO_CULL_EXPORT").is_some() {
+                    verts.iter().map(|v| v.pos).collect()
+                } else {
+                    Vec::new()
+                },
+                vbuf,
+                count: verts.len() as u32,
+                lo,
+                hi,
+            },
+        );
     }
 
-    pub fn set_terrain_grass_geometry(&mut self, device: &wgpu::Device, key: [i32;3], geometry: rustudio_core::terrain::GrassGeometry) {
+    pub fn set_terrain_grass_geometry(&mut self, device: &wgpu::Device, key: [i32; 3], geometry: rustudio_core::terrain::GrassGeometry) {
         let mut vertices = Vec::new();
         let mut ranges = Vec::new();
         for cell in geometry.cells {
@@ -4663,13 +4767,17 @@ impl Renderer {
             let mut ordinals = Vec::new();
             for (ordinal, first) in cell.batch.blades {
                 ordinals.push(ordinal);
-                vertices.extend_from_slice(&geometry.vertices[first..first+6]);
+                vertices.extend_from_slice(&geometry.vertices[first..first + 3]);
             }
-            ranges.push(GrassRange {start, ordinals, allocated:cell.batch.allocated, near:cell.near, lo:cell.lo, hi:cell.hi});
+            ranges.push(GrassRange { start, ordinals, allocated: cell.batch.allocated, near: cell.near, lo: cell.lo, hi: cell.hi });
         }
-        if ranges.is_empty() { vertices = geometry.vertices; }
+        if ranges.is_empty() {
+            vertices = geometry.vertices;
+        }
         self.set_terrain_grass(device, key, &vertices);
-        if let Some(chunk) = self.terrain_grass.get_mut(&key) {chunk.grass_ranges = ranges;}
+        if let Some(chunk) = self.terrain_grass.get_mut(&key) {
+            chunk.grass_ranges = ranges;
+        }
     }
 
     /// Triangles in the drawn terrain chunks.
@@ -5803,13 +5911,23 @@ impl Renderer {
         let scene_gen = self.caster_gen.wrapping_add(if diagnostic_back { 1u64 << 63 } else { 0 });
         static GRASS_SHADOWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let grass_shadows = *GRASS_SHADOWS.get_or_init(|| std::env::var_os("RUSTUDIO_NO_GRASS_SHADOW").is_none());
-        let sun_due = if frame.shadows {
+        let grass_radius_scale = if frame.quality.is_some_and(|p| p.grass() == 1) { 0.5 } else { 1.0 };
+        let mut sun_due = if frame.shadows {
             self.sun.upload(queue, &frame.sun_cascades);
-            self.sun.plan(&frame.sun_cascades, scene_gen, !opaque_runs.is_empty() || !cutout_runs.is_empty() || !self.terrain_grass.is_empty())
+            // Grass shadow casters pass wind=false (static), so grass chunks
+            // do not force continuous shadow redraws while idle.
+            self.sun.plan(&frame.sun_cascades, scene_gen, !opaque_runs.is_empty() || !cutout_runs.is_empty())
         } else {
             self.sun.forget();
             [false; crate::sun_shadow::CASCADES]
         };
+        if frame.shadows && grass_shadows && self.grass_shadow_gen != self.last_grass_shadow_gen {
+            self.last_grass_shadow_gen = self.grass_shadow_gen;
+            sun_due[0] = true;
+            if sun_due.len() > 1 {
+                sun_due[1] = true;
+            }
+        }
 
         let target = self.target.as_ref()?;
         let viewport = self.pipelines[sample_slot(samples)].as_ref()?;
@@ -5904,24 +6022,45 @@ impl Renderer {
                 }
             };
             let terrain = |pass: &mut wgpu::RenderPass, solid: bool| {
+                // Grass blades are sub-texel noise in far cascades 2 & 3.
+                if !solid && (!grass_shadows || ci > 1 || self.terrain_grass.is_empty()) {
+                    return;
+                }
+                if solid && self.terrain_chunks.is_empty() {
+                    return;
+                }
+                pass.set_pipeline(if solid && diagnostic_back { &self.terrain_shadow_back } else { &self.terrain_shadow });
                 let chunks: Box<dyn Iterator<Item = &TerrainChunk>> = if solid {
                     Box::new(self.terrain_chunks.values())
                 } else {
-                    Box::new(self.terrain_grass.values().filter(|_| grass_shadows))
+                    Box::new(self.terrain_grass.values())
                 };
                 for c in chunks {
-                    pass.set_pipeline(if solid && diagnostic_back { &self.terrain_shadow_back } else { &self.terrain_shadow });
-                    if box_visible(&sp, c.lo, c.hi) {
+                    if !box_visible(&sp, c.lo, c.hi) {
+                        continue;
+                    }
+                    if c.grass_ranges.is_empty() {
                         rustudio_core::bench::perf::draw(rustudio_core::bench::perf::SHADOW, 1, (c.count / 3) as u64);
                         draw_top::add(1 + ci as u8, usize::MAX, (c.count / 3) as u64, 1);
                         pass.set_vertex_buffer(0, c.vbuf.slice(..));
-                        if c.grass_ranges.is_empty() {
-                            pass.draw(0..c.count, 0..1);
-                        } else {
-                            for range in &c.grass_ranges {
-                                let camera = Vec3::new(frame.globals.cam_pos[0], frame.globals.cam_pos[1], frame.globals.cam_pos[2]);
-                                pass.draw(range.start..range.start + range.count(camera), 0..1);
+                        pass.draw(0..c.count, 0..1);
+                    } else {
+                        let mut bound = false;
+                        for range in &c.grass_ranges {
+                            if !box_visible(&sp, range.lo, range.hi) {
+                                continue;
                             }
+                            let count = range.count_scaled(cascade.centre, grass_radius_scale);
+                            if count == 0 {
+                                continue;
+                            }
+                            if !bound {
+                                pass.set_vertex_buffer(0, c.vbuf.slice(..));
+                                bound = true;
+                            }
+                            rustudio_core::bench::perf::draw(rustudio_core::bench::perf::SHADOW, 1, (count / 3) as u64);
+                            draw_top::add(1 + ci as u8, usize::MAX, (count / 3) as u64, 1);
+                            pass.draw(range.start..range.start + count, 0..1);
                         }
                     }
                 }
@@ -6603,28 +6742,80 @@ impl Renderer {
                 pass.set_pipeline(opaque_pipe(r.0, &raw[r.1 as usize..r.2 as usize]));
                 draw_scene_dynamic(&mut pass, r.0, r.1..r.2, &mut calls);
             }
-            // Terrain chunks in view.
-            if !self.terrain_chunks.is_empty() {
-                let terrain = if globals.perf[3] > 0.5 && globals.perf[0] < 1.5 {
-                    viewport.terrain_low.as_ref().unwrap_or(&viewport.terrain)
-                } else {
-                    &viewport.terrain
-                };
-                pass.set_pipeline(terrain);
+            // Terrain chunks and decoration grass in view.
+            if !self.terrain_chunks.is_empty() || !self.terrain_grass.is_empty() {
+                let use_low = globals.perf[3] > 0.5 && globals.perf[0] < 1.5;
                 pass.set_bind_group(1, &self.terrain_bg, &[]);
-                for c in self.terrain_chunks.values().chain(self.terrain_grass.values()) {
-                    if box_visible(&planes, c.lo, c.hi)
-                        && (frame.quality.is_none() || box_distance(cam, c.lo, c.hi) <= draw_distance)
-                        && !self.occlusion.is_occluded(c.lo, c.hi)
-                    {
-                        rustudio_core::bench::perf::draw(rustudio_core::bench::perf::SCENE, 1, (c.count / 3) as u64);
-                        draw_top::add(0, usize::MAX, (c.count / 3) as u64, 1);
-                        pass.set_vertex_buffer(0, c.vbuf.slice(..));
-                        if c.grass_ranges.is_empty() { pass.draw(0..c.count, 0..1); }
-                        else { for range in &c.grass_ranges {
-                            let camera = Vec3::new(frame.globals.cam_pos[0], frame.globals.cam_pos[1], frame.globals.cam_pos[2]);
-                            pass.draw(range.start..range.start + range.count(camera), 0..1);
-                        }}
+                if !self.terrain_chunks.is_empty() {
+                    let terrain = if use_low {
+                        viewport.terrain_low.as_ref().unwrap_or(&viewport.terrain)
+                    } else {
+                        &viewport.terrain
+                    };
+                    pass.set_pipeline(terrain);
+                    for c in self.terrain_chunks.values() {
+                        if box_visible(&planes, c.lo, c.hi)
+                            && (frame.quality.is_none() || box_distance(cam, c.lo, c.hi) <= draw_distance)
+                            && !self.occlusion.is_occluded(c.lo, c.hi)
+                        {
+                            rustudio_core::bench::perf::draw(rustudio_core::bench::perf::SCENE, 1, (c.count / 3) as u64);
+                            draw_top::add(0, usize::MAX, (c.count / 3) as u64, 1);
+                            pass.set_vertex_buffer(0, c.vbuf.slice(..));
+                            pass.draw(0..c.count, 0..1);
+                        }
+                    }
+                }
+                if !self.terrain_grass.is_empty() {
+                    let grass_pipe = if use_low {
+                        viewport.grass_low.as_ref().unwrap_or(&viewport.grass)
+                    } else {
+                        &viewport.grass
+                    };
+                    pass.set_pipeline(grass_pipe);
+                    let camera = Vec3::new(frame.globals.cam_pos[0], frame.globals.cam_pos[1], frame.globals.cam_pos[2]);
+                    let mut grass_order: Vec<(f32, &TerrainChunk)> = self
+                        .terrain_grass
+                        .values()
+                        .filter_map(|c| {
+                            if !box_visible(&planes, c.lo, c.hi) {
+                                return None;
+                            }
+                            let dist = box_distance(cam, c.lo, c.hi);
+                            if (frame.quality.is_some() && dist > draw_distance)
+                                || dist >= rustudio_core::mech::GRASS_RADIUS * grass_radius_scale
+                                || self.occlusion.is_occluded(c.lo, c.hi)
+                            {
+                                return None;
+                            }
+                            Some((dist, c))
+                        })
+                        .collect();
+                    grass_order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                    for (_, c) in grass_order {
+                        if c.grass_ranges.is_empty() {
+                            rustudio_core::bench::perf::draw(rustudio_core::bench::perf::SCENE, 1, (c.count / 3) as u64);
+                            draw_top::add(0, usize::MAX, (c.count / 3) as u64, 1);
+                            pass.set_vertex_buffer(0, c.vbuf.slice(..));
+                            pass.draw(0..c.count, 0..1);
+                        } else {
+                            let mut bound = false;
+                            for range in &c.grass_ranges {
+                                if !box_visible(&planes, range.lo, range.hi) {
+                                    continue;
+                                }
+                                let count = range.count_scaled(camera, grass_radius_scale);
+                                if count == 0 {
+                                    continue;
+                                }
+                                if !bound {
+                                    pass.set_vertex_buffer(0, c.vbuf.slice(..));
+                                    bound = true;
+                                }
+                                rustudio_core::bench::perf::draw(rustudio_core::bench::perf::SCENE, 1, (count / 3) as u64);
+                                draw_top::add(0, usize::MAX, (count / 3) as u64, 1);
+                                pass.draw(range.start..range.start + count, 0..1);
+                            }
+                        }
                     }
                 }
                 pass.set_bind_group(1, &self.textures[0], &[]);

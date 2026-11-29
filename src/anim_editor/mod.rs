@@ -11,6 +11,7 @@ pub mod ik;
 pub mod model;
 pub mod ops;
 pub mod playback;
+pub mod publish;
 pub mod reduction;
 pub mod rig;
 pub mod rig_viz;

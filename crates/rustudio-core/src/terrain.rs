@@ -1956,24 +1956,25 @@ pub fn grass_geometry_density(v: &Voxels, key: [i32; 3], length: f32, density: f
                 // Both batches use the same emitter; vertical
                 // height leaves regular tips above sloping terrain at full fade.
                 let encoded = grass_pack::emit(p.to_array(), base_axis.to_array(), tip_axis.to_array(), half_width, h);
-                // Each side receives light according to its actual blade plane.
+                // Emit one 3-vertex triangle per blade; the dedicated grass
+                // pipeline uses `cull_mode: None` and flips normals on back
+                // faces (matching native Studio's single-sided 3-vert blades).
                 let face = (side * 2.0).cross(tip - p).normalize();
-                let vert = |index: usize, corner: i8, flag: u8, sign: f32| {
+                let vert = |index: usize, corner: i8, flag: u8| {
                     let pos = glam::Vec3::from_array(encoded[index][..3].try_into().unwrap()) + origin;
                     TerrainVertex {
                     pos: pos.to_array(),
                     wind_local: [pos.x - (key[0] * 128) as f32, pos.z - (key[2] * 128) as f32, scale, encoded[index][3]],
-                    normal: [(face.x * sign * 127.0).round() as i8, (face.y * sign * 127.0).round() as i8, (face.z * sign * 127.0).round() as i8, corner],
+                    normal: [(face.x * 127.0).round() as i8, (face.y * 127.0).round() as i8, (face.z * 127.0).round() as i8, corner],
                     palette: [grass_top, grass_top, grass_top, flag],
                     axis: [8, 8, 8, u8::from(near)],
                     rand: [shade, shade, shade, 0],
                 }};
-                out.extend_from_slice(&[vert(0, 0, 1, 1.0), vert(1, 1, 1, 1.0), vert(2, 2, 2, 1.0)]);
-                out.extend_from_slice(&[vert(1, 0, 1, -1.0), vert(0, 1, 1, -1.0), vert(2, 2, 2, -1.0)]);
+                out.extend_from_slice(&[vert(0, 0, 1), vert(1, 1, 1), vert(2, 2, 2)]);
             }
             if count > 0 {
                 for &slot in &slots[count..] {
-                    fillers[usize::from(near)].push((domain, slot, out.len()-6));
+                    fillers[usize::from(near)].push((domain, slot, out.len() - 3));
                 }
             }
         }
@@ -2416,7 +2417,7 @@ mod tests {
             let n = (glam::Vec3::from(t[1].pos) - a).cross(glam::Vec3::from(t[2].pos) - a);
             (n.y / n.length() >= 0.7).then_some(n.length() * 0.5)
         }).sum();
-        let count = blades.len() / 6;
+        let count = blades.len() / 3;
         assert!(eligible_area > 0.0);
         let eligible = surface.chunks_exact(3).filter(|t| {
             let a = glam::Vec3::from(t[0].pos);
@@ -2426,15 +2427,15 @@ mod tests {
         // Four domains have Q14=16383: one fewer real blade in each batch.
         assert_eq!(eligible, 32);
         assert_eq!(count, eligible * (13 + 16) - 8);
-        let near_count = blades.chunks_exact(6).filter(|b| b[0].axis[3] == 1).count();
+        let near_count = blades.chunks_exact(3).filter(|b| b[0].axis[3] == 1).count();
         assert_eq!(near_count, eligible * 16 - 4);
         assert_eq!(count - near_count, eligible * 13 - 4);
-        for b in blades.chunks_exact(6) {
+        for b in blades.chunks_exact(3) {
             assert!(b.iter().all(|v| v.axis[3] == b[0].axis[3]));
         }
         let scale = 0.45 + 0.825 * 0.7;
         let mut roots = std::collections::HashSet::new();
-        for (blade, tall) in blades.chunks_exact(6).zip(taller.chunks_exact(6)) {
+        for (blade, tall) in blades.chunks_exact(3).zip(taller.chunks_exact(3)) {
             assert_eq!(blade[0].palette[3], 1);
             assert_eq!(blade[2].palette[3], 2);
             assert_eq!(blade[0].wind_local[3], 51.0 / 512.0);
@@ -2447,18 +2448,17 @@ mod tests {
                 .cross(glam::Vec3::from(blade[2].pos) - root).normalize();
             let normal = glam::Vec3::new(blade[0].normal[0] as f32, blade[0].normal[1] as f32, blade[0].normal[2] as f32) / 127.0;
             assert!(normal.dot(expected) > 0.99, "blade normal follows its face");
-            for axis in 0..3 { assert_eq!(blade[0].normal[axis], -blade[3].normal[axis]); }
             let height = blade[2].pos[1] - root.y;
             assert!((0.85 * 1.65 * scale * 40.0_f32.to_radians().cos() - 1e-5..=3.8 * scale + 1e-5).contains(&height));
             let width = glam::Vec3::from(blade[1].pos).distance(glam::Vec3::from(blade[0].pos));
             assert!((0.85 * 0.2 * scale - 2.0 * 3.0_f32.sqrt() / 512.0..=0.6 * scale + 2.0 * 3.0_f32.sqrt() / 512.0).contains(&width));
             assert!((tall[2].pos[1] - root.y - ((0.45 + 0.825 * 0.6999) / (0.45 + 0.825 * 0.7)) * height).abs() < 8.0 / 512.0);
         }
-        assert!(roots.len() > blades.len() / 12, "blades must not pile up at one root");
+        assert!(roots.len() > blades.len() / 6, "blades must not pile up at one root");
         if std::env::var_os("RUSTUDIO_GRASS_MEASURE").is_some() {
             for batch in 0..=1 {
                 let mut ranges = [[f32::INFINITY, f32::NEG_INFINITY]; 3];
-                for b in blades.chunks_exact(6).filter(|b| b[0].axis[3] == batch) {
+                for b in blades.chunks_exact(3).filter(|b| b[0].axis[3] == batch) {
                     let a = glam::Vec3::from(b[0].pos);
                     let c = glam::Vec3::from(b[1].pos);
                     let root = (a + c) * 0.5;
@@ -2488,7 +2488,7 @@ mod tests {
         let blades = grass_blades(&v, [0, 0, 0], 0.7);
         assert!(blades.iter().all(|v| v.pos.iter().all(|x| x.is_finite())));
         // Mixed weights shrink geometry, rather than rejecting the whole face.
-        assert!(blades.chunks_exact(6).any(|b|
+        assert!(blades.chunks_exact(3).any(|b|
             glam::Vec3::from(b[0].pos).distance(glam::Vec3::from(b[1].pos)) < 0.2 * (0.45+0.825*0.7)));
     }
 
@@ -3144,10 +3144,10 @@ fn grass_atomic_mixed_boundary_export() {
    }
   }
   let same=|r:&[TerrainVertex],n:&([[f32;3];3],bool)| (r[0].axis[3]!=0)==n.1 && (0..3).all(|v|(0..3).all(|a|(r[v].pos[a]-n.0[v][a]).abs()<=2.0/512.0));
-  for n in &native_blades { assert!(blades.chunks_exact(6).any(|r|same(r,n)),"{name}: native blade missing"); }
-  for r in blades.chunks_exact(6) { assert!(native_blades.iter().any(|n|same(r,n)),"{name}: Rust blade missing"); }
-  assert_eq!(blades.len()/6,match name {"slope"=>3388,"slope-plus"=>3384,_=>2920});
-  println!("atomic {name}: {} blades, stride {}",blades.len()/6,std::mem::size_of::<TerrainVertex>());
+  for n in &native_blades { assert!(blades.chunks_exact(3).any(|r|same(r,n)),"{name}: native blade missing"); }
+  for r in blades.chunks_exact(3) { assert!(native_blades.iter().any(|n|same(r,n)),"{name}: Rust blade missing"); }
+  assert_eq!(blades.len()/3,match name {"slope"=>3388,"slope-plus"=>3384,_=>2920});
+  println!("atomic {name}: {} blades, stride {}",blades.len()/3,std::mem::size_of::<TerrainVertex>());
  }
 }
 
@@ -3163,7 +3163,7 @@ fn grass_nondefault_generation_counts() {
         (1.0,1.0,32*(9+11)-8), (0.7,0.0,0),
         (0.7,0.25,32*(3+4)-4), (0.7,0.5,32*(6+8)-8),
     ] {
-        assert_eq!(grass_blades_density(&vox,[0,0,0],length,density).len()/6,expected,
+        assert_eq!(grass_blades_density(&vox,[0,0,0],length,density).len()/3,expected,
             "length {length} density {density}");
     }
 }
@@ -3177,24 +3177,24 @@ mod grass_ordinal_tests {
         for x in -1..=3 { for z in -1..=3 { vox.set([x,0,z],2,1.0); } }
         for length in [0.1, 0.7, 1.0] {
             let geometry = grass_geometry_density(&vox, [0,0,0], length, 1.0);
-            let mut covered = vec![false; geometry.vertices.len()/6];
+            let mut covered = vec![false; geometry.vertices.len()/3];
             for (near, batch) in geometry.batches.iter().enumerate() {
                 assert!(batch.allocated >= batch.blades.len());
                 assert!(batch.blades.windows(2).all(|p| p[0].0 < p[1].0));
                 for &(ordinal, first) in &batch.blades {
                     assert!(ordinal < batch.allocated);
-                    assert_eq!(first % 6, 0);
+                    assert_eq!(first % 3, 0);
                     assert_eq!(geometry.vertices[first].axis[3] as usize, near);
-                    assert!(!covered[first/6]);
-                    covered[first/6] = true;
+                    assert!(!covered[first/3]);
+                    covered[first/3] = true;
                 }
             }
-            let mut cell_covered = vec![false; geometry.vertices.len()/6];
+            let mut cell_covered = vec![false; geometry.vertices.len()/3];
             for cell in &geometry.cells {
                 assert!(cell.batch.blades.windows(2).all(|p|p[0].0 < p[1].0));
                 for &(ordinal, first) in &cell.batch.blades {
                     assert!(ordinal < cell.batch.allocated);
-                    cell_covered[first/6] = true;
+                    cell_covered[first/3] = true;
                     assert_eq!(geometry.vertices[first].axis[3] != 0, cell.near);
                 }
             }

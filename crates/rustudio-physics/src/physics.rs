@@ -801,6 +801,15 @@ fn vec(doc: &Document, r: Ref, name: &str) -> Vec3 {
         .unwrap_or(Vec3::ZERO)
 }
 
+fn rot_prop_alias(doc: &Document, r: Ref, primary: &str, legacy: &str) -> Quat {
+    match doc.prop(r, primary).or_else(|| doc.prop(r, legacy)) {
+        Some(Variant::CFrame(cf)) => {
+            Quat::from_mat3(&Xform::from_cframe(&cf).orthonormalized().rot).normalize()
+        }
+        _ => Quat::IDENTITY,
+    }
+}
+
 fn rot_prop(doc: &Document, r: Ref, name: &str) -> Quat {
     match doc.prop(r, name) {
         Some(Variant::CFrame(cf)) => {
@@ -904,8 +913,8 @@ fn read_mover(doc: &Document, ws: Ref, r: Ref) -> Option<Mover> {
             }
         }
         "BodyPosition" => Law::BodyPosition {
-            pos: vec(doc, r, "Position"),
-            max: vec(doc, r, "MaxForce").abs(),
+            pos: vec_alias("Position", "position"),
+            max: vec_alias("MaxForce", "maxForce").abs(),
             p: num(doc, r, "P", 10000.0),
             d: num(doc, r, "D", 1250.0),
         },
@@ -922,8 +931,8 @@ fn read_mover(doc: &Document, ws: Ref, r: Ref) -> Option<Mover> {
             }
         }
         "BodyGyro" => Law::BodyGyro {
-            rot: rot_prop(doc, r, "CFrame"),
-            max: vec(doc, r, "MaxTorque").abs(),
+            rot: rot_prop_alias(doc, r, "CFrame", "cframe"),
+            max: vec_alias("MaxTorque", "maxTorque").abs(),
             p: num(doc, r, "P", 3000.0),
             d: num(doc, r, "D", 500.0),
         },
@@ -944,8 +953,8 @@ fn read_mover(doc: &Document, ws: Ref, r: Ref) -> Option<Mover> {
             }
         }
         "BodyAngularVelocity" => Law::BodyAngularVelocity {
-            w: vec(doc, r, "AngularVelocity"),
-            max: vec(doc, r, "MaxTorque").abs(),
+            w: vec_alias("AngularVelocity", "angularvelocity"),
+            max: vec_alias("MaxTorque", "maxTorque").abs(),
             p: num(doc, r, "P", 1250.0),
         },
         "AngularVelocity" => Law::AngularVelocity {
@@ -1082,12 +1091,31 @@ impl rp::EventHandler for Collector {
     fn handle_soft_body_tear_event(&self, _: &rp::SoftBodySet, _: &rp::SoftBodyTearEvent) {}
 }
 
+#[derive(Clone, Copy)]
+struct BuoyPart {
+    shape: Shape,
+    size: Vec3,
+    volume: f32,
+    active: bool,
+}
+
+impl BuoyPart {
+    const NONE: Self = Self {
+        shape: Shape::Block,
+        size: Vec3::ZERO,
+        volume: 0.0,
+        active: false,
+    };
+}
+
 struct PartBody {
     /// The dynamic assembly this part rides on (None = fixed collider).
     asm: Option<u32>,
     collider: rp::ColliderHandle,
     /// The part's pose relative to its assembly's body.
     local: rp::Pose,
+    /// Cached geometry/volume for terrain water buoyancy (no `&Document` on worker thread).
+    buoy: BuoyPart,
 }
 
 struct Assembly {
@@ -1373,8 +1401,10 @@ pub struct Physics {
     terrain: Option<Ref>,
     terrain_colliders: Vec<rp::ColliderHandle>,
     terrain_tris: usize,
-    /// The terrain's voxels, kept for water (Humanoid swimming).
+    /// The terrain's voxels, kept for water (buoyancy & Humanoid swimming).
     voxels: Option<terrain::Voxels>,
+    /// World-space bounds of `voxels` for fast buoyancy broadphase rejection.
+    terrain_bounds: Option<(Vec3, Vec3)>,
     /// PhysicsService collision groups (shared with the session's runtimes)
     /// and the version last applied to the colliders.
     pub groups: rustudio_core::collision_groups::Shared,
@@ -1588,6 +1618,7 @@ impl Physics {
             terrain_colliders: Vec::new(),
             terrain_tris: 0,
             voxels: None,
+            terrain_bounds: None,
             groups: rustudio_core::collision_groups::shared(),
             groups_seen: 0,
             char_group: rustudio_core::collision_groups::DEFAULT.to_string(),
@@ -1709,6 +1740,7 @@ impl Physics {
             terrain_colliders: Vec::new(),
             terrain_tris: 0,
             voxels: None,
+            terrain_bounds: None,
             groups,
             groups_seen: 0,
             char_group: rustudio_core::collision_groups::DEFAULT.to_string(),
@@ -2124,6 +2156,7 @@ impl Physics {
                         asm: None,
                         collider: c,
                         local: rp::Pose::IDENTITY,
+                        buoy: BuoyPart::NONE,
                     },
                 );
             }
@@ -2211,11 +2244,26 @@ impl Physics {
             // The part's mass, centre and inertia as Lua reads them
             // (part_mass: shape, size and density), whatever it collides as;
             // a Massless part that isn't the assembly's root adds none.
-            let mp = if sig.massless && *r != root {
-                rp::MassProperties::default()
+            let (mp, buoy) = if sig.massless && *r != root {
+                (rp::MassProperties::default(), BuoyPart::NONE)
             } else {
                 let pm = part_mass(doc, *r);
-                if crate::solver::kind() != crate::solver::SolverKind::Rapier {
+                let rho = phys_props(doc, *r).density;
+                let vol = if rho > 1e-6 { pm.mass / rho } else { 0.0 };
+                let sh = match sig.kind {
+                    1 => Shape::Ball,
+                    2 => Shape::Cylinder,
+                    3 => Shape::Wedge,
+                    4 => Shape::CornerWedge,
+                    _ => Shape::Block,
+                };
+                let buoy = BuoyPart {
+                    shape: sh,
+                    size: sig.size,
+                    volume: vol,
+                    active: vol > 0.0,
+                };
+                let mp = if crate::solver::kind() != crate::solver::SolverKind::Rapier {
                     // Studio's own record (STEP §5b [L2]): the full tensor (a wedge's
                     // products of inertia), in the collider frame = the part's turned by
                     // `offset` (a cylinder's runs along Y in rapier, X in Roblox).
@@ -2233,7 +2281,8 @@ impl Physics {
                     }
                 } else {
                     rp::MassProperties::new(offset.inverse() * rv(pm.com), pm.mass, rv(pm.inertia))
-                }
+                };
+                (mp, buoy)
             };
             let b = b.mass_properties(mp).collision_groups(self.part_groups(doc, *r));
             let c = self
@@ -2252,6 +2301,7 @@ impl Physics {
                     asm: Some(id),
                     collider: c,
                     local,
+                    buoy,
                 },
             );
         }
@@ -2547,6 +2597,9 @@ impl Physics {
                     | "Enabled"
                     | "CollisionGroup"
                     | "CollisionGroupId"
+                    | "Material"
+                    | "CustomPhysicalProperties"
+                    | "Massless"
             )
         };
         // Movers to re-read, attachments that moved between parts, terrain.
@@ -2707,10 +2760,15 @@ impl Physics {
                 .and_then(|_| terrain::Voxels::from_dom(&doc.dom))
                 .and_then(|result| result.map_err(|e| eprintln!("physics: terrain not loaded: {e}")).ok())
         };
-        // Same solid voxels as the colliders were made from: keep them.
+        // Same solid voxels as the colliders were made from: keep them,
+        // but wake bodies in the terrain bounds if water voxels changed.
         if terrain == self.terrain
             && self.voxels.as_ref().zip(voxels.as_ref()).is_some_and(|(old, new)| new.same_solid(old))
         {
+            self.terrain_bounds = voxels.as_ref().and_then(|v| v.world_bounds()).map(|(lo, hi)| (Vec3::from(lo), Vec3::from(hi)));
+            if let (Some((lo, hi)), Some(sv)) = (self.terrain_bounds, self.studio.as_mut()) {
+                sv.region_changed(lo, hi);
+            }
             self.voxels = voxels;
             return;
         }
@@ -2732,6 +2790,7 @@ impl Physics {
         }
         self.terrain_tris = 0;
         self.voxels = None;
+        self.terrain_bounds = None;
         self.terrain = terrain;
         let (Some(t), Some(voxels)) = (terrain, voxels) else { return };
         if voxels.count() == 0 {
@@ -2741,6 +2800,7 @@ impl Physics {
         let (pos, idx) = terrain::collision_mesh(&terrain::build_solid_meshes(&voxels));
         drop(mesh_scope);
         let _col = rustudio_core::bench::scope("pt_colliders");
+        self.terrain_bounds = voxels.world_bounds().map(|(lo, hi)| (Vec3::from(lo), Vec3::from(hi)));
         self.voxels = Some(voxels);
         // Bucket triangles by the cell holding their centroid.
         let cell = mech::TERRAIN_COLLIDER_CELL.max(terrain::VOXEL);
@@ -3373,6 +3433,216 @@ impl Physics {
                 b.add_force(rv(f), wake);
                 b.add_torque(rv(t), wake);
                 self.pushed_last.insert(body, (f, t));
+                self.pushed.insert(body);
+            }
+        }
+    }
+
+    /// Terrain water buoyancy and fluid drag for every dynamic assembly.
+    /// Runs without `&Document` (safe on the worker thread) using each part's
+    /// cached `BuoyPart` geometry/volume, matching Roblox's `WATER_DENSITY = 1.0`.
+    fn apply_buoyancy(&mut self, h: f32) {
+        let (Some(voxels), Some((t_lo, t_hi))) = (&self.voxels, self.terrain_bounds) else {
+            return;
+        };
+        if self.asms.is_empty() || self.gravity.abs() < 1e-6 {
+            return;
+        }
+        let g = self.gravity;
+        let rho_w = mech::WATER_DENSITY;
+        // StudioSolver adaptive level 4 steps at 4 * h (60 Hz); cap drag over
+        // dt_max so light/thin floating parts stay unconditionally stable.
+        let dt_max = (if self.studio.is_some() { 4.0 * h } else { h }).max(1.0 / 60.0);
+        // Viscous linear drag (1/s at neutral buoyancy) + quadratic form drag.
+        const WATER_DRAG_LIN: f32 = 3.0;
+        const WATER_DRAG_QUAD: f32 = 0.25;
+
+        let mut pushes: Vec<(rp::RigidBodyHandle, Vec3, Vec3)> = Vec::new();
+        for asm in self.asms.values() {
+            let Some(b) = self.world.bodies.get(asm.body) else { continue };
+            if !b.is_dynamic() || b.is_sleeping() {
+                continue;
+            }
+            let g_scale = b.gravity_scale();
+            if g_scale == 0.0 {
+                continue;
+            }
+            let Some(st) = BodyState::of(b) else { continue };
+            let body_pose = *b.position();
+            let mut f_buoy = Vec3::ZERO;
+            let mut t_buoy = Vec3::ZERO;
+            let mut f_drag = Vec3::ZERO;
+            let mut t_drag = Vec3::ZERO;
+            let mut any_sub = false;
+
+            for &part_ref in &asm.parts {
+                let Some(pb) = self.parts.get(&part_ref) else { continue };
+                if !pb.buoy.active || pb.buoy.volume <= 0.0 {
+                    continue;
+                }
+                let p_xf = xform(&(body_pose * pb.local));
+                let half = pb.buoy.size * 0.5;
+                let rot = p_xf.rot;
+                let ext = Vec3::new(
+                    rot.x_axis.x.abs() * half.x + rot.y_axis.x.abs() * half.y + rot.z_axis.x.abs() * half.z,
+                    rot.x_axis.y.abs() * half.x + rot.y_axis.y.abs() * half.y + rot.z_axis.y.abs() * half.z,
+                    rot.x_axis.z.abs() * half.x + rot.y_axis.z.abs() * half.y + rot.z_axis.z.abs() * half.z,
+                );
+                let lo = p_xf.pos - ext;
+                let hi = p_xf.pos + ext;
+                if hi.x < t_lo.x || lo.x > t_hi.x || hi.y < t_lo.y || lo.y > t_hi.y || hi.z < t_lo.z || lo.z > t_hi.z {
+                    continue;
+                }
+
+                // Subdivide the part's local box into ~2-stud sub-cells (capped
+                // so huge parts stay fast while keeping smooth waterline & torque).
+                let mut nx = (pb.buoy.size.x / 2.0).ceil().clamp(1.0, 8.0) as usize;
+                let mut ny = (pb.buoy.size.y / 2.0).ceil().clamp(1.0, 8.0) as usize;
+                let mut nz = (pb.buoy.size.z / 2.0).ceil().clamp(1.0, 8.0) as usize;
+                while nx * ny * nz > 128 {
+                    if nx >= ny && nx >= nz && nx > 1 {
+                        nx -= 1;
+                    } else if nz >= ny && nz > 1 {
+                        nz -= 1;
+                    } else if ny > 1 {
+                        ny -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                let shape_inside = |u: f32, v: f32, w: f32| -> bool {
+                    match pb.buoy.shape {
+                        Shape::Block => true,
+                        Shape::Ball => (2.0 * u) * (2.0 * u) + (2.0 * v) * (2.0 * v) + (2.0 * w) * (2.0 * w) <= 1.0,
+                        Shape::Cylinder => (2.0 * v) * (2.0 * v) + (2.0 * w) * (2.0 * w) <= 1.0,
+                        Shape::Wedge => v <= w,
+                        Shape::CornerWedge => v <= u && v <= -w,
+                    }
+                };
+                let mut inside_count = 0usize;
+                if matches!(pb.buoy.shape, Shape::Block) {
+                    inside_count = nx * ny * nz;
+                } else {
+                    for iy in 0..ny {
+                        let v = (iy as f32 + 0.5) / ny as f32 - 0.5;
+                        for iz in 0..nz {
+                            let w = (iz as f32 + 0.5) / nz as f32 - 0.5;
+                            for ix in 0..nx {
+                                let u = (ix as f32 + 0.5) / nx as f32 - 0.5;
+                                if shape_inside(u, v, w) {
+                                    inside_count += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                let fallback_center = inside_count == 0;
+                let cell_vol = if fallback_center {
+                    pb.buoy.volume
+                } else {
+                    pb.buoy.volume / inside_count as f32
+                };
+                let dx = pb.buoy.size.x / nx as f32;
+                let dy = pb.buoy.size.y / ny as f32;
+                let dz = pb.buoy.size.z / nz as f32;
+                let cell_half_h = if fallback_center {
+                    ext.y
+                } else {
+                    0.5 * (rot.x_axis.y.abs() * dx + rot.y_axis.y.abs() * dy + rot.z_axis.y.abs() * dz)
+                };
+                let cell_area = (dx * dy + dy * dz + dz * dx) / 3.0;
+
+                let mut sample_cell = |p_w: Vec3, vol: f32, half_h: f32, area: f32| {
+                    let vx = (p_w.x / terrain::VOXEL).floor() as i32;
+                    let vz = (p_w.z / terrain::VOXEL).floor() as i32;
+                    let y0 = p_w.y - half_h;
+                    let y1 = p_w.y + half_h;
+                    let vy0 = (y0 / terrain::VOXEL).floor() as i32;
+                    let vy1 = (y1 / terrain::VOXEL).floor() as i32;
+                    let mut sub_h = 0.0f32;
+                    for vy in vy0..=vy1 {
+                        let occ = voxels.water(vx, vy, vz);
+                        if occ > 0.0 {
+                            let w_lo = vy as f32 * terrain::VOXEL;
+                            let w_hi = if voxels.water(vx, vy + 1, vz) > 0.0 {
+                                (vy + 1) as f32 * terrain::VOXEL
+                            } else {
+                                w_lo + occ * terrain::VOXEL
+                            };
+                            sub_h += (y1.min(w_hi) - y0.max(w_lo)).max(0.0);
+                        }
+                    }
+                    if sub_h <= 0.0 {
+                        return;
+                    }
+                    let sub_frac = if half_h > 1e-5 { (sub_h / (2.0 * half_h)).clamp(0.0, 1.0) } else { 1.0 };
+                    let v_sub = vol * sub_frac;
+                    if v_sub <= 0.0 {
+                        return;
+                    }
+                    any_sub = true;
+                    let r = p_w - st.com;
+                    let fb = Vec3::Y * (rho_w * v_sub * g * g_scale);
+                    f_buoy += fb;
+                    t_buoy += r.cross(fb);
+
+                    let v_pt = st.v + st.w.cross(r);
+                    let speed = v_pt.length();
+                    if speed > 1e-4 {
+                        let fd = -v_pt * (rho_w * (WATER_DRAG_LIN * v_sub + WATER_DRAG_QUAD * area * sub_frac * speed));
+                        f_drag += fd;
+                        t_drag += r.cross(fd);
+                    }
+                };
+
+                if fallback_center {
+                    sample_cell(p_xf.pos, cell_vol, cell_half_h, (pb.buoy.size.x * pb.buoy.size.y + pb.buoy.size.y * pb.buoy.size.z + pb.buoy.size.z * pb.buoy.size.x) / 3.0);
+                } else {
+                    for iy in 0..ny {
+                        let v = (iy as f32 + 0.5) / ny as f32 - 0.5;
+                        for iz in 0..nz {
+                            let w = (iz as f32 + 0.5) / nz as f32 - 0.5;
+                            for ix in 0..nx {
+                                let u = (ix as f32 + 0.5) / nx as f32 - 0.5;
+                                if !shape_inside(u, v, w) {
+                                    continue;
+                                }
+                                let p_w = p_xf.pos + rot * Vec3::new(u * pb.buoy.size.x, v * pb.buoy.size.y, w * pb.buoy.size.z);
+                                sample_cell(p_w, cell_vol, cell_half_h, cell_area);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !any_sub {
+                continue;
+            }
+            // Clamp explicit drag force/torque against momentum over dt_max so
+            // thin planks or fast splashes cannot reverse velocity or oscillate.
+            let p_lin = st.mass * st.v.length();
+            let max_f_drag = 0.85 * p_lin / dt_max;
+            let f_drag_len = f_drag.length();
+            if f_drag_len > max_f_drag && f_drag_len > 1e-6 {
+                f_drag *= max_f_drag / f_drag_len;
+            }
+            let l_ang = (st.inertia * st.w).length();
+            let max_t_drag = 0.85 * l_ang / dt_max;
+            let t_drag_len = t_drag.length();
+            if t_drag_len > max_t_drag && t_drag_len > 1e-6 {
+                t_drag *= max_t_drag / t_drag_len;
+            }
+            let f_total = f_buoy + f_drag;
+            let t_total = t_buoy + t_drag;
+            if f_total.is_finite() && t_total.is_finite() {
+                pushes.push((asm.body, f_total, t_total));
+            }
+        }
+
+        for (body, f, t) in pushes {
+            if let Some(b) = self.world.bodies.get_mut(body) {
+                b.add_force(rv(f), false);
+                b.add_torque(rv(t), false);
                 self.pushed.insert(body);
             }
         }
@@ -4125,6 +4395,7 @@ impl Physics {
                 self.humanoid_forces(h);
             }
             self.link_forces(h);
+            self.apply_buoyancy(h);
             let wsc = rustudio_core::bench::scope("ph_world_step");
             self.world_step();
             drop(wsc);
@@ -4203,6 +4474,7 @@ impl Physics {
                 self.apply_ropes(doc, h);
                 self.apply_springs(doc, h);
             }
+            self.apply_buoyancy(h);
             let wsc = rustudio_core::bench::scope("ph_world_step");
             self.world_step();
             drop(wsc);
@@ -6818,6 +7090,182 @@ mod tests {
             .with_property("Attachment0", a0).with_property("Attachment1", a1));
         let p = Physics::new(&mut doc);
         assert_eq!(p.counts().0, 1, "one assembly");
+    }
+
+    #[test]
+    fn water_buoyancy_floats_wood_and_sinks_metal() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        // Wood (density 0.35): 4x4x4 cube dropped at water surface y = 20 -> equilibrium center ~ 20 + (0.5 - 0.35)*4 = 20.6
+        let wood = doc.dom.insert(
+            ws,
+            part("WoodBlock", Vec3::new(8.0, 20.0, 8.0), false)
+                .with_property("Size", Vector3::new(4.0, 4.0, 4.0))
+                .with_property("Material", rbx_dom_weak::types::Enum::from_u32(512)), // Enum.Material.Wood = 512
+        );
+        // Metal (density 7.85): 4x4x4 cube dropped at water surface y = 20 -> sinks to bottom
+        let metal = doc.dom.insert(
+            ws,
+            part("MetalBlock", Vec3::new(20.0, 20.0, 8.0), false)
+                .with_property("Size", Vector3::new(4.0, 4.0, 4.0))
+                .with_property("Material", rbx_dom_weak::types::Enum::from_u32(1088)), // Enum.Material.Metal = 1088
+        );
+        let mut p = Physics::new(&mut doc);
+        let mut v = terrain::Voxels::empty();
+        for x in 0..8 {
+            for y in 0..5 {
+                for z in 0..8 {
+                    v.set([x, y, z], terrain::WATER, 1.0);
+                }
+            }
+        }
+        p.terrain_bounds = v.world_bounds().map(|(lo, hi)| (Vec3::from(lo), Vec3::from(hi)));
+        p.voxels = Some(v);
+
+        for _ in 0..240 {
+            p.sync(&mut doc);
+            p.step(&mut doc, 1.0 / 60.0);
+        }
+        let wood_y = xform_of(&doc, wood).unwrap().pos.y;
+        let metal_y = xform_of(&doc, metal).unwrap().pos.y;
+        assert!(
+            (wood_y - 20.6).abs() < 0.35,
+            "wood cube should float near y=20.6 (35% submerged in y<=20 water), got {wood_y}"
+        );
+        assert!(
+            metal_y < 5.0,
+            "metal cube should sink through water, got {metal_y}"
+        );
+    }
+
+    #[test]
+    fn water_buoyancy_multipart_boat_rights_itself() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        // Wide wooden hull (12x2x6) + massless tall sail above it, tilted 15° roll.
+        let q = Quat::from_rotation_z(0.25);
+        let m = Mat3::from_quat(q);
+        let orient = rbx_dom_weak::types::Matrix3::new(
+            Vector3::new(m.x_axis.x, m.x_axis.y, m.x_axis.z),
+            Vector3::new(m.y_axis.x, m.y_axis.y, m.y_axis.z),
+            Vector3::new(m.z_axis.x, m.z_axis.y, m.z_axis.z),
+        );
+        let hull = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Hull")
+                .with_property("Anchored", false)
+                .with_property("Size", Vector3::new(12.0, 2.0, 6.0))
+                .with_property("Material", rbx_dom_weak::types::Enum::from_u32(512)) // Wood
+                .with_property("CFrame", CFrame::new(Vector3::new(16.0, 20.0, 16.0), orient)),
+        );
+        let sail_pos = Vec3::new(16.0, 20.0, 16.0) + q * Vec3::new(0.0, 6.0, 0.0);
+        let sail = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Sail")
+                .with_property("Anchored", false)
+                .with_property("Massless", true)
+                .with_property("Size", Vector3::new(1.0, 10.0, 6.0))
+                .with_property("CFrame", CFrame::new(Vector3::new(sail_pos.x, sail_pos.y, sail_pos.z), orient)),
+        );
+        doc.dom.insert(
+            hull,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0", hull)
+                .with_property("Part1", sail),
+        );
+
+        let mut p = Physics::new(&mut doc);
+        let mut v = terrain::Voxels::empty();
+        for x in 0..10 {
+            for y in 0..5 {
+                for z in 0..10 {
+                    v.set([x, y, z], terrain::WATER, 1.0);
+                }
+            }
+        }
+        p.terrain_bounds = v.world_bounds().map(|(lo, hi)| (Vec3::from(lo), Vec3::from(hi)));
+        p.voxels = Some(v);
+
+        for _ in 0..300 {
+            p.sync(&mut doc);
+            p.step(&mut doc, 1.0 / 60.0);
+        }
+        let xf = xform_of(&doc, hull).unwrap();
+        let up_y = xf.rot.y_axis.y;
+        assert!(
+            xf.pos.y > 19.5 && xf.pos.y < 21.0,
+            "hull should float near waterline y=20, got {}",
+            xf.pos.y
+        );
+        assert!(
+            up_y > 0.99,
+            "hull should right itself upright in water (up.y ~ 1.0), got {up_y}"
+        );
+    }
+
+    #[test]
+    fn pirate_island_ship_floats() {
+        let Some(home) = std::env::var_os("HOME") else { return };
+        let path = std::path::PathBuf::from(home).join(".cache/rustudio/templates/264719325/v53.rbxl");
+        if !path.exists() {
+            return;
+        }
+        let mut doc = Document::open(&path).expect("open Pirate Island template");
+        let ws = doc.workspace().unwrap();
+        let cutter = *doc
+            .dom
+            .get_by_ref(ws)
+            .unwrap()
+            .children()
+            .iter()
+            .find(|&&c| doc.dom.get_by_ref(c).is_some_and(|i| i.name == "Cutter"))
+            .expect("Cutter model");
+        // Weld and unanchor all parts of Cutter, mirroring qShipManager's startup,
+        // including its BodyPosition (P=0, D=0) and BodyGyro (lowercase cframe/maxTorque).
+        let parts: Vec<Ref> = doc
+            .dom
+            .descendants_of(cutter)
+            .filter(|i| doc::is_a(&i.class, "BasePart"))
+            .map(|i| i.referent())
+            .collect();
+        let main = parts[0];
+        let main_cf = match doc.prop(main, "CFrame") {
+            Some(Variant::CFrame(cf)) => cf,
+            _ => CFrame::identity(),
+        };
+        for &pr in &parts {
+            if pr != main {
+                doc.dom.insert(
+                    main,
+                    InstanceBuilder::new("WeldConstraint")
+                        .with_property("Part0", main)
+                        .with_property("Part1", pr),
+                );
+            }
+            doc.set_prop_live(pr, ustr("Anchored"), Variant::Bool(false));
+        }
+        doc.dom.insert(
+            main,
+            InstanceBuilder::new("BodyGyro")
+                .with_property("P", 1000.0f32)
+                .with_property("D", 100.0f32)
+                .with_property("cframe", main_cf)
+                .with_property("maxTorque", Vector3::new(1e7, 0.0, 1e7)),
+        );
+        let mut p = Physics::new(&mut doc);
+        let p0 = xform_of(&doc, main).unwrap();
+        for _ in 1..=300 {
+            p.sync(&mut doc);
+            p.step(&mut doc, 1.0 / 60.0);
+        }
+        let xf = xform_of(&doc, main).unwrap();
+        assert!(
+            (xf.pos.y - p0.pos.y).abs() < 6.0 && xf.rot.y_axis.y > 0.95,
+            "Pirate Island Cutter sank or capsized! y0={:.2} y1={:.2} up.y={:.4}",
+            p0.pos.y, xf.pos.y, xf.rot.y_axis.y
+        );
     }
 }
 

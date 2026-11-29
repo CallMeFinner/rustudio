@@ -128,7 +128,7 @@ pub fn local_asset_path(id: u64) -> Option<PathBuf> {
 /// when Roblox's copy can't be had (`fetch_cached`): such a folder may hold
 /// stand-ins of another size, and a smaller image drawn in place of a sprite
 /// sheet puts every ImageRect frame in the wrong cell.
-fn local_store_path(id: u64) -> Option<PathBuf> {
+pub fn local_store_path(id: u64) -> Option<PathBuf> {
     if let Some(dir) = local_assets_dir() {
         for ext in [
             "",
@@ -155,6 +155,49 @@ fn local_store_path(id: u64) -> Option<PathBuf> {
     None
 }
 
+/// Entry from rbxasset's upload ledger (`~/.local/share/rbxasset/ledger.json`).
+pub fn upload_ledger_path(id: u64) -> Option<PathBuf> {
+    let ledger = std::env::var("RUSTUDIO_ASSET_LEDGER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| crate::paths::data().join("rbxasset/ledger.json"));
+    static LEDGER: Mutex<Option<(PathBuf, std::time::SystemTime, HashMap<u64, PathBuf>)>> = Mutex::new(None);
+    path_map(&LEDGER, &ledger, id)
+}
+
+/// Entry from rustudio's local `asset-sources.json` (`~/.local/share/rustudio/asset-sources.json`).
+pub fn asset_source_path(id: u64) -> Option<PathBuf> {
+    let sources = std::env::var("RUSTUDIO_ASSET_SOURCES")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| crate::paths::data().join("rustudio/asset-sources.json"));
+    static SOURCES: Mutex<Option<(PathBuf, std::time::SystemTime, HashMap<u64, PathBuf>)>> = Mutex::new(None);
+    path_map(&SOURCES, &sources, id)
+}
+
+/// Local-only asset source (`RUSTUDIO_LOCAL_ASSETS` or `asset-sources.json`),
+/// excluding the `rbxasset` upload ledger so uploaded Roblox assets can be
+/// fetched as Roblox's converted `.rbxm` first.
+pub fn local_only_asset_path(id: u64) -> Option<PathBuf> {
+    local_store_path(id).or_else(|| asset_source_path(id))
+}
+
+/// Non-blocking lookup of already-local or on-disk cached asset bytes.
+pub fn cached_bytes(id: &str, doc_dir: Option<&std::path::Path>) -> Option<Vec<u8>> {
+    if let Some(b) = generated(id) {
+        return Some((*b).clone());
+    }
+    if let Some(a) = asset_ref(id) {
+        if let Some(b) = local_asset(a.id) {
+            return Some(b.to_vec());
+        }
+        if let Ok(b) = std::fs::read(cache_path(a)) {
+            return Some(b);
+        }
+        return None;
+    }
+    let p = resolve(id, doc_dir)?;
+    std::fs::read(p).ok()
+}
+
 /// An upload's source file on this machine: rbxasset's upload ledger
 /// (`path` per entry), else rustudio's own `asset-sources.json`
 /// (`{"<asset id>": "<file>"}`, ~/.local/share/rustudio/) for uploads whose
@@ -163,30 +206,20 @@ fn local_store_path(id: u64) -> Option<PathBuf> {
 /// a collaborator's session (a live Team Create join), so the place's own
 /// InsertService:LoadAsset packs can only come from disk.
 fn ledger_path(id: u64) -> Option<PathBuf> {
-    let data = crate::paths::data();
-    let ledger = std::env::var("RUSTUDIO_ASSET_LEDGER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| data.join("rbxasset/ledger.json"));
-    let sources = std::env::var("RUSTUDIO_ASSET_SOURCES")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| data.join("rustudio/asset-sources.json"));
-    static LEDGER: Mutex<Option<(std::time::SystemTime, HashMap<u64, PathBuf>)>> = Mutex::new(None);
-    static SOURCES: Mutex<Option<(std::time::SystemTime, HashMap<u64, PathBuf>)>> = Mutex::new(None);
-    path_map(&LEDGER, &ledger, id)
-        .or_else(|| path_map(&SOURCES, &sources, id))
+    upload_ledger_path(id).or_else(|| asset_source_path(id))
 }
 
-/// One id → file map from a JSON file, reloaded when the file changes. Takes
-/// either the ledger's shape (objects with `assetId` + `path`) or plain
+/// One id → file map from a JSON file, reloaded when the file or path changes.
+/// Takes either the ledger's shape (objects with `assetId` + `path`) or plain
 /// `"id": "path"` pairs. Only files that exist count.
 fn path_map(
-    cache: &Mutex<Option<(std::time::SystemTime, HashMap<u64, PathBuf>)>>,
+    cache: &Mutex<Option<(PathBuf, std::time::SystemTime, HashMap<u64, PathBuf>)>>,
     file: &std::path::Path,
     id: u64,
 ) -> Option<PathBuf> {
     let mtime = std::fs::metadata(file).and_then(|m| m.modified()).ok()?;
     let mut guard = cache.lock().ok()?;
-    if guard.as_ref().is_none_or(|(t, _)| *t != mtime) {
+    if guard.as_ref().is_none_or(|(p, t, _)| p != file || *t != mtime) {
         let json: serde_json::Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
         let mut map = HashMap::new();
         if let Some(obj) = json.as_object() {
@@ -206,9 +239,9 @@ fn path_map(
                 }
             }
         }
-        *guard = Some((mtime, map));
+        *guard = Some((file.to_path_buf(), mtime, map));
     }
-    guard.as_ref()?.1.get(&id).filter(|p| p.is_file()).cloned()
+    guard.as_ref()?.2.get(&id).filter(|p| p.is_file()).cloned()
 }
 
 /// Content made while the program runs (meshes and textures from imported

@@ -15,6 +15,8 @@ mod content;
 mod decal;
 #[path = "assets_cloud_gates.rs"]
 mod gates;
+#[path = "assets_cloud_create.rs"]
+mod create;
 pub const LUA_METHODS: &[(&str, &str)] = &[
     ("CheckUploadCaptureStatusAsync","CaptureService"),
     ("GetBundleDetailsAsync","AssetService"),
@@ -275,6 +277,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     web::install(lua)?;
     capture::install(lua)?;
     gates::install(lua)?;
+    create::install(lua)?;
     scene::install(lua)?;
     decal::install(lua)?;
     content::install(lua)?;

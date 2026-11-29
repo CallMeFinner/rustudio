@@ -2049,8 +2049,15 @@ struct TerrainOut {
     @location(5) @interpolate(flat) palette: vec4<u32>,
     @location(6) @interpolate(flat) axis: vec4<u32>,
     @location(7) @interpolate(flat) rnd: vec4<u32>,
-    @location(8) @interpolate(perspective, centroid) grass_direct: vec3<f32>,
-    @location(9) @interpolate(perspective, centroid) grass_view: vec4<f32>,
+};
+
+struct GrassOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) @interpolate(perspective, centroid) world: vec3<f32>,
+    @location(1) @interpolate(perspective, centroid) normal: vec3<f32>,
+    @location(2) @interpolate(flat) palette_x: u32,
+    @location(3) @interpolate(perspective, centroid) grass_direct: vec3<f32>,
+    @location(4) @interpolate(perspective, centroid) grass_view: vec4<f32>,
 };
 
 // Per palette entry (material × 3 + face), four vec4s:
@@ -2156,13 +2163,32 @@ fn grass_position_from(v: TerrainIn, wind: bool, eye: vec3<f32>) -> vec3<f32> {
 @vertex
 fn vs_terrain(v: TerrainIn) -> TerrainOut {
     var o: TerrainOut;
-    let p = terrain_position(v);
+    let p = v.pos;
     o.clip = g.view_proj * vec4<f32>(p, 1.0);
     o.world = p;
     o.normal = v.normal.xyz;
-    // These varyings are read only for grass blades. Ordinary terrain
-    // needs none of the grass lighting work.
-    if (!TERRAIN_LOW && v.palette.w > 0u) {
+    let corner = u32(round(v.normal.w * 127.0));
+    o.bary = vec3<f32>(f32(corner == 0u), f32(corner == 1u), f32(corner == 2u));
+    o.uv01 = vec4<f32>(
+        terrain_uv(v.pos, v.palette.x, v.axis.x, v.rnd.x),
+        terrain_uv(v.pos, v.palette.y, v.axis.y, v.rnd.y),
+    );
+    o.uv2 = terrain_uv(v.pos, v.palette.z, v.axis.z, v.rnd.z);
+    o.palette = v.palette;
+    o.axis = v.axis;
+    o.rnd = v.rnd;
+    return o;
+}
+
+@vertex
+fn vs_grass(v: TerrainIn) -> GrassOut {
+    var o: GrassOut;
+    let p = grass_position(v, true);
+    o.clip = g.view_proj * vec4<f32>(p, 1.0);
+    o.world = p;
+    o.normal = v.normal.xyz;
+    o.palette_x = v.palette.x;
+    if (!TERRAIN_LOW) {
         // Grass frame data.x = 2.2 + 1.7 * Lamp0Dir.y. Lamp0Dir points
         // away from the sun; our sun_dir points toward it.
         // Actual capture draw248 cb2[3]=(1.2,.6) on the tint path.
@@ -2180,17 +2206,71 @@ fn vs_terrain(v: TerrainIn) -> TerrainOut {
             dot(grass_v, -grass_l) * grass_fade * grass_ao,
             pow(clamp(grass_h.y, 0.0, 1.0), 8.0) * grass_fade * grass_ao);
     }
-    let corner = u32(round(v.normal.w * 127.0));
-    o.bary = vec3<f32>(f32(corner == 0u), f32(corner == 1u), f32(corner == 2u));
-    o.uv01 = vec4<f32>(
-        terrain_uv(v.pos, v.palette.x, v.axis.x, v.rnd.x),
-        terrain_uv(v.pos, v.palette.y, v.axis.y, v.rnd.y),
-    );
-    o.uv2 = terrain_uv(v.pos, v.palette.z, v.axis.z, v.rnd.z);
-    o.palette = v.palette;
-    o.axis = v.axis;
-    o.rnd = v.rnd;
     return o;
+}
+
+fn grass_blade_albedo(pal: u32) -> vec3<f32> {
+    let rc = tp.p[pal * 4u + 2u];
+    if (rc.w > 0.5) {
+        let mean = tp.p[pal * 4u + 3u];
+        let blade_base = select(vec3<f32>(194.0, 196.0, 188.0) / 255.0, mean.rgb, mean.w > 0.5);
+        return blade_base * rc.rgb;
+    }
+    let y = ycocg(GRASS_BLADE_COLOR);
+    let yc = vec3<f32>(y.x * rc.x, rc.y * y.y - rc.z * y.z, rc.z * y.y + rc.y * y.z);
+    return vec3<f32>(yc.x - yc.z + yc.y, yc.x + yc.z, yc.x - yc.z - yc.y);
+}
+
+@fragment
+fn fs_grass(in: GrassOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+    if (TERRAIN_CAPTURE_ID) {
+        return vec4<f32>(0.0, 1.0, 0.0, 1.0);
+    }
+    if (g.perf.z > 0.5) { return vec4<f32>(0.02, 0.03, 0.02, 1.0); }
+    let albedo = grass_blade_albedo(in.palette_x);
+    let cheap = TERRAIN_LOW || (g.perf.w > 0.5 && g.perf.x < 1.5);
+    if (cheap) {
+        let n_raw = normalize(in.normal);
+        let n0 = select(-n_raw, n_raw, front_facing);
+        let grid = light_grid_channels(in.world, n0);
+        let direct = max(dot(n0, normalize(g.sun_dir.xyz)), 0.0);
+        var shadow = grid.y;
+        if (g.bloom.z > 0.5 && direct > 0.0) {
+            let visibility = sun_shadow_map(in.world);
+            shadow = select(shadow, visibility, visibility >= 0.0);
+        }
+        let sun = g.sun_color.rgb * g.sun_dir.w * direct * shadow;
+        let light = g.ambient.rgb + g.outdoor.rgb * grid.x * sky_gain()
+            + local_grid_light(in.world, n0) + sun * sun_cover();
+        var c = albedo * albedo * light;
+        if (g.fog.z > 0.5) {
+            c = mix(c, fog_rgb_at(in.world), fog_amount(length(in.world - g.cam_pos.xyz)));
+        }
+        return vec4<f32>(c, 1.0);
+    }
+    // SHQ grass variants 3/7: single light_grid + single sun_shadow, no terrain
+    // texture fetches, height blend, tangent frame, BRDF LUT, or local lights.
+    let grid_n = vec3<f32>(0.0, 1.0, 0.0);
+    let sv = light_grid(in.world, grid_n);
+    let grass_shadow = select(1.0, sun_shadow(in.world, grid_n), g.env_spec.z > 0.5);
+    var grass_indoor = vec3<f32>(0.0);
+    var grass_sky = vec3<f32>(0.0);
+    for (var i = 0u; i < 6u; i += 1u) {
+        grass_indoor += g.env_indoor[i].rgb / 6.0;
+        grass_sky += g.env[i].rgb / 6.0;
+    }
+    let grass_ambient = g.ambient.rgb + grass_indoor;
+    let grass_outdoor = g.outdoor.rgb + grass_sky - grass_indoor;
+    var grass_c = albedo * albedo * (grass_ambient + grass_outdoor * sv + in.grass_direct * grass_shadow);
+    if (g.env_spec.z > 0.5) {
+        let transmission = clamp(in.grass_view.z * pow(in.grass_view.x, 3.0), 0.0, 1.0);
+        let highlight = pow(clamp(in.grass_view.y, 0.0, 1.0), 12.0) * in.grass_view.w;
+        grass_c += (albedo * albedo * transmission + vec3<f32>(highlight * sun_cover())) * g.sun_color.rgb * g.sun_dir.w * grass_shadow;
+    }
+    if (g.fog.z > 0.5) {
+        grass_c = mix(grass_c, fog_rgb_at(in.world), fog_amount(length(in.world - g.cam_pos.xyz)));
+    }
+    return vec4<f32>(grass_c, 1.0);
 }
 
 fn ycocg(c: vec3<f32>) -> vec3<f32> {
@@ -2209,7 +2289,7 @@ struct TerrainSample {
     glow: f32,
 };
 
-fn terrain_sample(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, pal: u32, blade: bool, cheap: bool) -> TerrainSample {
+fn terrain_sample(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, pal: u32, cheap: bool) -> TerrainSample {
     var s: TerrainSample;
     let a = tp.p[pal * 4u];
     let layer = i32(a.w);
@@ -2220,11 +2300,7 @@ fn terrain_sample(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, pal: u32, blade: 
     var t = vec4<f32>(tp.p[pal * 4u + 3u].rgb, 0.5);
     var su = vec4<f32>(0.5, 0.5, 1.0, 0.0);
     var aux = vec2<f32>(0.0);
-    if (blade) {
-        t = vec4<f32>(GRASS_BLADE_COLOR, 0.5);
-        aux.y = 1.0;
-    }
-    if (layer >= 0 && !blade) {
+    if (layer >= 0) {
         // Studio's terrain arrays are 512² (a 1024² pack drops its top
         // level), which is level 1 of the 1024² layer: never finer than that
         // (magnified, Studio filters its 512² level).
@@ -2248,15 +2324,7 @@ fn terrain_sample(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, pal: u32, blade: 
     // mask rides in the emission texture's green channel).
     var y = ycocg(t.rgb);
     if (rc.w > 0.5) {
-        // Captured cb3 = square(base blade RGB * MaterialColor).
-        // The modern blade base is recovered from the bound palette upload.
-        // The blade base is the grass layer's mean albedo: built-in 2022
-        // Grass's captured bytes, or a loaded MaterialService override's
-        // ColorMap mean (row 3 .w = 1, viewport sync_terrain_params).
-        let mean = tp.p[pal * 4u + 3u];
-        let blade_base = select(vec3<f32>(194.0, 196.0, 188.0) / 255.0, mean.rgb, mean.w > 0.5);
-        let tint_base = select(t.rgb, blade_base, blade);
-        let ty = ycocg(tint_base * mix(vec3<f32>(1.0), rc.rgb, aux.y));
+        let ty = ycocg(t.rgb * mix(vec3<f32>(1.0), rc.rgb, aux.y));
         s.ycocg = ty;
         s.height = t.a;
         s.nxy = su.rg;
@@ -2281,11 +2349,12 @@ fn fs_terrain(in: TerrainOut) -> @location(0) vec4<f32> {
     // Opt-in capture: same animated geometry, rasterizer and depth writes.
     // Red = exposed terrain, green = decoration blade. No lighting inference.
     if (TERRAIN_CAPTURE_ID) {
-        return select(vec4<f32>(1.0, 0.0, 0.0, 1.0), vec4<f32>(0.0, 1.0, 0.0, 1.0), in.palette.w > 0u);
+        return vec4<f32>(1.0, 0.0, 0.0, 1.0);
     }
     // RUSTUDIO_PROBE_FLAT (see part_shade).
     if (g.perf.z > 0.5) { return vec4<f32>(0.02, 0.03, 0.02, 1.0); }
     let n0 = normalize(in.normal);
+    // Keep derivatives in uniform control flow before the single-sample branch.
     let d0x = dpdx(in.uv01.xy);
     let d0y = dpdy(in.uv01.xy);
     let d1x = dpdx(in.uv01.zw);
@@ -2293,13 +2362,27 @@ fn fs_terrain(in: TerrainOut) -> @location(0) vec4<f32> {
     let d2x = dpdx(in.uv2);
     let d2y = dpdy(in.uv2);
     let cheap = TERRAIN_LOW || (g.perf.w > 0.5 && g.perf.x < 1.5);
-    let s0 = terrain_sample(in.uv01.xy, d0x, d0y, in.palette.x, in.palette.w > 0u, cheap);
-    let s1 = terrain_sample(in.uv01.zw, d1x, d1y, in.palette.y, in.palette.w > 0u, cheap);
-    let s2 = terrain_sample(in.uv2, d2x, d2y, in.palette.z, in.palette.w > 0u, cheap);
+    let a0 = tp.p[in.palette.x * 4u];
+    let same_mat = in.palette.x == in.palette.y && in.palette.y == in.palette.z
+        && in.axis.x == in.axis.y && in.axis.y == in.axis.z;
+    let far = clamp(sqrt(max(dot(d0x, d0x), dot(d0y, d0y))) * 7.0, 0.0, 1.0);
+    let single_sample = same_mat && (
+        (in.rnd.x == in.rnd.y && in.rnd.y == in.rnd.z)
+        || (a0.y == 0.0 && a0.z == 0.0)
+        || i32(a0.w) < 0
+        || far >= 1.0
+    );
+    let s0 = terrain_sample(in.uv01.xy, d0x, d0y, in.palette.x, cheap);
+    var s1 = s0;
+    var s2 = s0;
+    if (!single_sample) {
+        s1 = terrain_sample(in.uv01.zw, d1x, d1y, in.palette.y, cheap);
+        s2 = terrain_sample(in.uv2, d2x, d2y, in.palette.z, cheap);
+    }
     // The low terrain variant blends authored albedo using the triangulated
     // weights, and lights the geometric normal with the same grids as parts.
     if (cheap) {
-        let yc = s0.ycocg * in.bary.x + s1.ycocg * in.bary.y + s2.ycocg * in.bary.z;
+        let yc = select(s0.ycocg * in.bary.x + s1.ycocg * in.bary.y + s2.ycocg * in.bary.z, s0.ycocg, single_sample);
         let albedo = vec3<f32>(yc.x - yc.z + yc.y, yc.x + yc.z, yc.x - yc.z - yc.y);
         let grid = light_grid_channels(in.world, n0);
         let direct = max(dot(n0, normalize(g.sun_dir.xyz)), 0.0);
@@ -2321,57 +2404,65 @@ fn fs_terrain(in: TerrainOut) -> @location(0) vec4<f32> {
     // barycentric; the highest wins over a softness of bary · sharpness; back
     // to plain barycentrics as the texture gets small on screen.
     let b0 = tp.p[in.palette.x * 4u + 1u];
-    let b1 = tp.p[in.palette.y * 4u + 1u];
-    let b2 = tp.p[in.palette.z * 4u + 1u];
-    let h = in.bary * vec3<f32>(
-        clamp(s0.height * b0.x + b0.y, 0.0, 1.0),
-        clamp(s1.height * b1.x + b1.y, 0.0, 1.0),
-        clamp(s2.height * b2.x + b2.y, 0.0, 1.0),
-    );
-    let soft = max(dot(in.bary, vec3<f32>(b0.z, b1.z, b2.z)), 1e-4);
-    var w = clamp((h - vec3<f32>(max(h.y, h.z), max(h.x, h.z), max(h.x, h.y)) + 0.5 * soft) / soft,
-        vec3<f32>(0.0), vec3<f32>(1.0));
-    w = w / max(w.x + w.y + w.z, 1e-4);
-    let far = clamp(sqrt(max(dot(d0x, d0x), dot(d0y, d0y))) * 7.0, 0.0, 1.0);
-    w = mix(w, in.bary, far);
+    var w = in.bary;
+    var yc = s0.ycocg;
+    var nxy = s0.nxy;
+    var rough_tex = s0.rough;
+    var glow_tex = s0.glow;
+    var glow_k = b0.w;
+    var metal = s0.metal;
+    var edge = f32(in.axis.x > 7u);
+    if (!single_sample) {
+        let b1 = tp.p[in.palette.y * 4u + 1u];
+        let b2 = tp.p[in.palette.z * 4u + 1u];
+        let h = in.bary * vec3<f32>(
+            clamp(s0.height * b0.x + b0.y, 0.0, 1.0),
+            clamp(s1.height * b1.x + b1.y, 0.0, 1.0),
+            clamp(s2.height * b2.x + b2.y, 0.0, 1.0),
+        );
+        let soft = max(dot(in.bary, vec3<f32>(b0.z, b1.z, b2.z)), 1e-4);
+        w = clamp((h - vec3<f32>(max(h.y, h.z), max(h.x, h.z), max(h.x, h.y)) + 0.5 * soft) / soft,
+            vec3<f32>(0.0), vec3<f32>(1.0));
+        w = w / max(w.x + w.y + w.z, 1e-4);
+        w = mix(w, in.bary, far);
+        yc = s0.ycocg * w.x + s1.ycocg * w.y + s2.ycocg * w.z;
+        nxy = s0.nxy * w.x + s1.nxy * w.y + s2.nxy * w.z;
+        rough_tex = s0.rough * w.x + s1.rough * w.y + s2.rough * w.z;
+        glow_tex = s0.glow * w.x + s1.glow * w.y + s2.glow * w.z;
+        glow_k = dot(in.bary, vec3<f32>(b0.w, b1.w, b2.w));
+        metal = dot(vec3<f32>(s0.metal, s1.metal, s2.metal), w);
+        edge = dot(vec3<f32>(vec3<u32>(in.axis.x, in.axis.y, in.axis.z) > vec3<u32>(7u)), w);
+    }
     // Albedo: the corners' YCoCg texels blended, then R = Y − Cg + Co,
     // G = Y + Cg, B = Y − Cg − Co, unclamped (squared below).
-    let yc = s0.ycocg * w.x + s1.ycocg * w.y + s2.ycocg * w.z;
     var albedo = vec3<f32>(yc.x - yc.z + yc.y, yc.x + yc.z, yc.x - yc.z - yc.y);
     // Normal (FS HQ): the corners' normal texels blended, the bump
     // strengthened by 1/|w| (blending flattens it), in Studio's fixed frame:
     // tangent (N.z, 0, −N.x) and bitangent (0, 1, 0) for corners on axes
     // 0–7 (the XZ plane), (−N.y, N.x, 0) and (0, −N.z, N.y) for axes 8–17
     // (up and down), blended by the weights.
-    let nt = (s0.nxy * w.x + s1.nxy * w.y + s2.nxy * w.z) * 2.0 - vec2<f32>(1.0);
+    let nt = nxy * 2.0 - vec2<f32>(1.0);
     let nz = sqrt(clamp(1.0 - dot(nt, nt), 0.0, 1.0));
-    let nb = normalize((vec3<f32>(nt, nz) - vec3<f32>(0.0, 0.0, 1.0)) * inverseSqrt(max(dot(w, w), 1e-4)) + vec3<f32>(0.0, 0.0, 1.0));
-    let edge = dot(vec3<f32>(vec3<u32>(in.axis.x, in.axis.y, in.axis.z) > vec3<u32>(7u)), w);
+    let w_gain = select(inverseSqrt(max(dot(w, w), 1e-4)), 1.0, single_sample);
+    let nb = normalize((vec3<f32>(nt, nz) - vec3<f32>(0.0, 0.0, 1.0)) * w_gain + vec3<f32>(0.0, 0.0, 1.0));
     let tan = mix(vec3<f32>(n0.z, 0.0, -n0.x), vec3<f32>(-n0.y, n0.x, 0.0), edge);
     let bit = mix(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, -n0.z, n0.y), edge);
-    var n = normalize(tan * nb.x + bit * nb.y + n0 * nb.z);
-    if (in.palette.w > 0u) {
-        // Flat blade colour still follows Terrain.MaterialColors via recolor.
-        n = n0;
-    }
-    let rough = 0.089 + 0.911 * (s0.rough * w.x + s1.rough * w.y + s2.rough * w.z);
+    let n = normalize(tan * nb.x + bit * nb.y + n0 * nb.z);
+    let rough = 0.089 + 0.911 * rough_tex;
     // Emission (FS HQ: Σ bary × the material's emissive strength (tint
     // white), × the blended mask).
-    let glow_k = dot(in.bary, vec3<f32>(b0.w, b1.w, b2.w));
-    let glow = vec3<f32>(glow_k * (s0.glow * w.x + s1.glow * w.y + s2.glow * w.z));
+    let glow = vec3<f32>(glow_k * glow_tex);
     let base = albedo * albedo;
 
     let l = normalize(g.sun_dir.xyz);
     let ndl = max(dot(n, l), 0.0);
     // Bound terrain FS event271 _1136: world - Lamp0Dir * bits981668463
-    // before both cascade selection and matrix lookup. Grass FS4403 has no bias.
+    // before both cascade selection and matrix lookup.
     let shadow = select(1.0, sun_visibility_at(in.world, n0,
         in.world + g.sun_dir.xyz * bitcast<f32>(981668463u)) * sun_cover(), ndl > 0.0);
     // The light grid's skylight (SmoothCluster FS HQ: LightGridSkylight .x
     // scales SkyAmbient and the sky's share of the ambient cube).
-    // Captured Grass VS samples at world + (0,6,0), independent of blade normal.
-    let grid_n = select(n0, vec3<f32>(0.0, 1.0, 0.0), in.palette.w > 0u);
-    let sv = light_grid(in.world, grid_n);
+    let sv = light_grid(in.world, n0);
     // FS HQ blends dielectric F0 with the squared albedo by metalness.
     // Apply the environment BRDF (PrecomputedBRDF at roughness,
     // N·V), the sun's Schlick Fresnel at L·H; both take their share from the
@@ -2381,7 +2472,6 @@ fn fs_terrain(in: TerrainOut) -> @location(0) vec4<f32> {
     let fade = clamp(1.0 - length(g.cam_pos.xyz - in.world) * ENV_SPEC_FADE, 0.0, 1.0);
     let sS = select(0.0, g.sky_grad[1].w * fade, g.env_spec.z > 0.5);
     let ab = brdf_ab(rough, nv);
-    let metal = dot(vec3<f32>(s0.metal, s1.metal, s2.metal), w);
     let f0 = mix(vec3<f32>(0.04), base, metal);
     let fe = (f0 * ab.x + ab.y) / max(ab.x + ab.y, 1e-4);
     let hv = normalize(v + l);
@@ -2398,32 +2488,6 @@ fn fs_terrain(in: TerrainOut) -> @location(0) vec4<f32> {
         light += g.lamp1.rgb * max(-dot(n, l), 0.0);
     }
     light += local_lights(in.world, select(n, n0, g.sun_color.w > 0.5));
-    if (in.palette.w > 0u) {
-        // SHQ grass variants 3/7 add transmitted sunlight and a narrow
-        // highlight. All angular terms and root attenuation are VS outputs.
-        let grass_shadow = select(1.0, sun_shadow(in.world, grid_n), g.env_spec.z > 0.5);
-        // Actual bound FS reads CB0[13/14], including the averaged IBL
-        // fallback, rather than NoIBL rows 32/33. Native sky cube is
-        // stored minus indoor; g.env holds the absolute outdoor cube.
-        var grass_indoor = vec3<f32>(0.0);
-        var grass_sky = vec3<f32>(0.0);
-        for (var i = 0u; i < 6u; i += 1u) {
-            grass_indoor += g.env_indoor[i].rgb / 6.0;
-            grass_sky += g.env[i].rgb / 6.0;
-        }
-        let grass_ambient = g.ambient.rgb + grass_indoor;
-        let grass_outdoor = g.outdoor.rgb + grass_sky - grass_indoor;
-        var grass_c = albedo * albedo * (grass_ambient + grass_outdoor * sv + in.grass_direct * grass_shadow);
-        if (g.env_spec.z > 0.5) {
-            let transmission = clamp(in.grass_view.z * pow(in.grass_view.x, 3.0), 0.0, 1.0);
-            let highlight = pow(clamp(in.grass_view.y, 0.0, 1.0), 12.0) * in.grass_view.w;
-            grass_c += (albedo * albedo * transmission + vec3<f32>(highlight * sun_cover())) * g.sun_color.rgb * g.sun_dir.w * grass_shadow;
-        }
-        if (g.fog.z > 0.5) {
-            grass_c = mix(grass_c, fog_rgb_at(in.world), fog_amount(length(in.world - g.cam_pos.xyz)));
-        }
-        return vec4<f32>(grass_c, 1.0);
-    }
     var c = base * light;
     // Sun highlight: GGX (a = roughness⁴), and the prefiltered environment
     // along the reflection at mip roughness × 5.

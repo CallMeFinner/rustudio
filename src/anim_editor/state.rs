@@ -674,6 +674,37 @@ pub struct ReduceKeyframesState {
     pub has_moved: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum PublishStatus {
+    #[default]
+    Editing,
+    Uploading,
+    Succeeded {
+        asset_id: u64,
+        revision_id: Option<u64>,
+        copied: bool,
+    },
+    Failed(String),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PublishToRobloxState {
+    pub title: String,
+    pub description: String,
+    pub creator_index: usize,
+    pub creators: Vec<crate::anim_editor::publish::PublishCreator>,
+    pub loading_creators: bool,
+    pub overwrite_mode: bool,
+    pub existing_asset_id_text: String,
+    pub existing_animations: Vec<crate::anim_editor::publish::ExistingAnimation>,
+    pub loading_existing: bool,
+    pub existing_error: Option<String>,
+    pub existing_filter: String,
+    pub existing_loaded_for: Option<Option<u64>>,
+    pub signed_in: bool,
+    pub status: PublishStatus,
+}
+
 #[derive(Debug, Clone, Default)]
 pub enum ActiveDialog {
     #[default]
@@ -726,6 +757,7 @@ pub enum ActiveDialog {
         asset_id_text: String,
         error: Option<String>,
     },
+    PublishToRoblox(PublishToRobloxState),
     InProgress {
         text: String,
         cancellable: bool,

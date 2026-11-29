@@ -63,13 +63,18 @@ pub(crate) fn expanded_key(st: &ExplorerState) -> u64 {
 
 /// Drag payload: the instances being dragged.
 #[derive(Clone)]
-struct DragRefs(Vec<Ref>);
+pub struct DragRefs(pub Vec<Ref>);
 
 /// An Explorer drag of instances is under way (also on the frame it is let
 /// go; egui drops the payload on Escape). Plugin widgets hear it as a
 /// PluginDrag* drag (plugin_host/widgets_ui.rs `explorer_drag_widget`).
 pub fn explorer_drag_active(ctx: &egui::Context) -> bool {
     egui::DragAndDrop::has_payload_of_type::<DragRefs>(ctx)
+}
+
+/// The instances currently being dragged from Explorer, if any.
+pub fn explorer_drag_refs(ctx: &egui::Context) -> Option<Vec<Ref>> {
+    egui::DragAndDrop::payload::<DragRefs>(ctx).map(|p| p.0.clone())
 }
 
 /// Where a drop lands relative to the row under the pointer.
@@ -326,8 +331,10 @@ impl Editor {
             let rest = ui.available_rect_before_wrap();
             if rest.height() > 4.0 {
                 let resp = ui.allocate_rect(rest, Sense::click());
-                if let Some(p) = resp.dnd_release_payload::<DragRefs>() {
-                    actions.push(RowAction::Reparent(p.0.clone(), self.game.doc.default_parent()));
+                if egui::DragAndDrop::has_payload_of_type::<DragRefs>(ui.ctx()) {
+                    if let Some(p) = resp.dnd_release_payload::<DragRefs>() {
+                        actions.push(RowAction::Reparent(p.0.clone(), self.game.doc.default_parent()));
+                    }
                 }
                 if resp.clicked() {
                     actions.push(RowAction::ClearSelection);
@@ -596,15 +603,12 @@ impl Editor {
             }
         }
         if resp.drag_started() {
-            // Several selected objects drag together (Studio). An unselected
-            // row becomes the selection as its drag starts: Studio selects the
-            // pressed row, and a drop on a plugin widget carries no instances
-            // (Data "", MimeType "roblox/selection"), so plugins read Selection
-            // (checks/plugins/ref/captures/xdrag.txt S1, S5, S7).
+            // Several selected objects drag together (Studio). Keep the current
+            // selection intact when dragging an unselected row so the user can
+            // drop it onto a Properties Ref field (e.g. RopeConstraint.Attachment1)
+            // without switching Properties away; plugin widgets sync Selection on
+            // hover/drop (plugin_host/widgets_ui.rs).
             let refs = if selected { self.game.doc.selection.clone() } else { vec![r] };
-            if !selected && !ui.input(|i| i.modifiers.command || i.modifiers.shift) {
-                actions.push(RowAction::Click(r, false, false));
-            }
             resp.dnd_set_drag_payload(DragRefs(refs));
         }
         // A Toolbox card dropped on this row: inserted into it.
@@ -619,14 +623,16 @@ impl Editor {
                 self.toolbox_insert(p.0, crate::toolbox::insert::Target::Parent(r));
             }
         }
-        if let Some(p) = resp.dnd_release_payload::<DragRefs>() {
-            let target = match drop.unwrap_or(Drop::Into) {
-                Drop::Into => r,
-                // Above / below: beside this row, in its parent (Studio then
-                // orders siblings by ExplorerOrder and name).
-                Drop::Above | Drop::Below => parent,
-            };
-            actions.push(RowAction::Reparent(p.0.clone(), target));
+        if egui::DragAndDrop::has_payload_of_type::<DragRefs>(ui.ctx()) {
+            if let Some(p) = resp.dnd_release_payload::<DragRefs>() {
+                let target = match drop.unwrap_or(Drop::Into) {
+                    Drop::Into => r,
+                    // Above / below: beside this row, in its parent (Studio then
+                    // orders siblings by ExplorerOrder and name).
+                    Drop::Above | Drop::Below => parent,
+                };
+                actions.push(RowAction::Reparent(p.0.clone(), target));
+            }
         }
         let script = matches!(class.as_str(), "Script" | "LocalScript" | "ModuleScript");
         let can_paste = self.clipboard.is_some();
@@ -711,8 +717,17 @@ impl Editor {
             ui.separator();
             item(ui, "Convert to Package", false);
             ui.menu_button("Save / Export", |ui| {
+                if item(ui, "Save to Roblox…", true) {
+                    actions.push(RowAction::SaveSelectionToRoblox);
+                    ui.close();
+                }
                 if item(ui, "Save to File…", true) {
                     actions.push(RowAction::SaveSelection);
+                    ui.close();
+                }
+                ui.separator();
+                if item(ui, "Publish as Plugin…", true) {
+                    actions.push(RowAction::PublishAsPlugin);
                     ui.close();
                 }
             });
@@ -836,7 +851,9 @@ impl Editor {
                 self.game.doc.selection = vec![parent];
                 self.insert_from_file();
             }
+            RowAction::SaveSelectionToRoblox => self.save_selection_to_roblox(),
             RowAction::SaveSelection => self.save_selection(),
+            RowAction::PublishAsPlugin => self.publish_as_plugin(),
             RowAction::GroupFolder => {
                 let sel = self.game.doc.selection.clone();
                 if let Some(f) = self.game.doc.group_as(&sel, "Folder") {
@@ -871,7 +888,9 @@ enum RowAction {
     InsertDialog(Ref, Pos2),
     ImportModel(Ref),
     GroupFolder,
+    SaveSelectionToRoblox,
     SaveSelection,
+    PublishAsPlugin,
     Action(&'static str),
     SelectChildren(Ref),
     OpenScript(Ref),

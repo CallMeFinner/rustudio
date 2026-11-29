@@ -1522,11 +1522,60 @@ impl Editor {
             Variant::Tags(_) | Variant::Attributes(_) => {}
             Variant::Ref(cur) => {
                 let picking_this = self.props.ref_pick.as_ref().is_some_and(|pk| pk.prop == name);
-                if picking_this {
+                let expected = expected_ref_class(class, name);
+                let dragging_any = egui::DragAndDrop::has_any_payload(p.ui.ctx());
+                let mut dnd_valid: Option<bool> = None;
+                if !ro {
+                    if let Some(payload) = resp.dnd_hover_payload::<crate::explorer::DragRefs>() {
+                        let valid = payload.0.len() == 1
+                            && self.ref_value_accepts(name, sel, &expected, payload.0[0]);
+                        dnd_valid = Some(valid);
+                        if valid {
+                            p.ui.painter().rect_filled(v, 2.0, Color32::from_rgb(26, 56, 118));
+                            p.ui.painter().rect_stroke(
+                                v,
+                                2.0,
+                                egui::Stroke::new(1.0, Color32::from_rgb(90, 155, 255)),
+                                egui::StrokeKind::Inside,
+                            );
+                            p.ui.ctx().set_cursor_icon(egui::CursorIcon::Copy);
+                        } else {
+                            p.ui.painter().rect_stroke(
+                                v,
+                                2.0,
+                                egui::Stroke::new(1.0, Color32::from_rgb(160, 70, 70)),
+                                egui::StrokeKind::Inside,
+                            );
+                            p.ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+                        }
+                        if let Some(dropped) = resp.dnd_release_payload::<crate::explorer::DragRefs>() {
+                            if dropped.0.len() == 1
+                                && self.ref_value_accepts(name, sel, &expected, dropped.0[0])
+                            {
+                                self.props.ref_pick = None;
+                                edits.push(Edit::Prop(name.to_string(), Variant::Ref(dropped.0[0])));
+                            } else if dropped.0.len() != 1 {
+                                self.warn(format!("{name} expects a single {expected}"));
+                            } else {
+                                let got = self
+                                    .game
+                                    .doc
+                                    .class_of(dropped.0[0])
+                                    .unwrap_or_else(|| ustr("Instance"));
+                                if name == "Parent" && doc::is_a(&got, &expected) {
+                                    self.warn("Cannot parent an instance to itself or its descendant");
+                                } else {
+                                    self.warn(format!("{name} expects {expected} (got {got})"));
+                                }
+                            }
+                        }
+                    }
+                }
+                if picking_this && dnd_valid.is_none() {
                     p.ui.painter().rect_filled(v, 2.0, Color32::from_rgb(26, 56, 118));
                     p.ui.painter().rect_stroke(v, 2.0, egui::Stroke::new(1.0, Color32::from_rgb(90, 155, 255)), egui::StrokeKind::Inside);
                 }
-                let can_clear = !ro && name != "Parent" && (mixed || cur.is_some());
+                let can_clear = !ro && !dragging_any && name != "Parent" && (mixed || cur.is_some());
                 let (label_v, clear_clicked) = if can_clear && v.width() > 36.0 {
                     let btn_r = Rect::from_min_max(
                         Pos2::new(v.max.x - 18.0, v.min.y + 1.0),
@@ -1552,7 +1601,6 @@ impl Editor {
                     }
                     edits.push(Edit::Prop(name.to_string(), Variant::Ref(Ref::none())));
                 } else {
-                    let expected = expected_ref_class(class, name);
                     let label = if picking_this {
                         format!("Pick {expected}…")
                     } else if mixed {
@@ -1560,7 +1608,7 @@ impl Editor {
                     } else {
                         value_text(&self.game.doc, &value)
                     };
-                    let text_col = if picking_this {
+                    let text_col = if picking_this || dnd_valid == Some(true) {
                         Color32::from_rgb(180, 215, 255)
                     } else {
                         color
@@ -2044,24 +2092,17 @@ impl Editor {
         }
     }
 
+    /// Whether `candidate` can be assigned to `prop` on `targets` expecting `expected_class`.
+    pub fn ref_value_accepts(&self, prop: &str, targets: &[Ref], expected_class: &str, candidate: Ref) -> bool {
+        ref_value_accepts_in_doc(&self.game.doc, prop, targets, expected_class, candidate)
+    }
+
     /// Whether `candidate` can be assigned to the currently active `Variant::Ref` picker.
     pub fn ref_pick_accepts(&self, candidate: Ref) -> bool {
         let Some(pick) = self.props.ref_pick.as_ref() else {
             return false;
         };
-        let Some(class) = self.game.doc.class_of(candidate) else {
-            return false;
-        };
-        if !doc::is_a(&class, &pick.expected_class) {
-            return false;
-        }
-        if pick.prop == "Parent" {
-            // Reject reparenting an instance into itself or any of its descendants.
-            if pick.targets.iter().any(|&t| t == candidate || self.game.doc.is_ancestor(t, candidate)) {
-                return false;
-            }
-        }
-        true
+        self.ref_value_accepts(&pick.prop, &pick.targets, &pick.expected_class, candidate)
     }
 
     /// Completes the active `Variant::Ref` picker with `picked`, keeping selection intact.
@@ -2101,7 +2142,9 @@ impl Editor {
                     if target.is_some()
                         && !sel.iter().any(|&t| t == target || self.game.doc.is_ancestor(t, target))
                     {
-                        self.game.doc.reparent(sel, target);
+                        if self.game.doc.reparent(sel, target) > 0 {
+                            self.explorer.expanded.insert(target);
+                        }
                     }
                 }
                 Edit::Prop(name, v) if name == "Name" => {
@@ -2152,6 +2195,13 @@ impl Editor {
                         })
                         .collect();
                     self.game.doc.set_props("Set Enabled", changes, None);
+                }
+                // Changing CollisionFidelity on a MeshPart also recomputes its
+                // stored CSGPHS v8 PhysicalConfigData + Unscaled* mass/inertia
+                // properties when mesh bytes are locally available (or Box).
+                Edit::Prop(name, Variant::Enum(e)) if name == "CollisionFidelity" => {
+                    let changes = collision_fidelity_prop_changes(&self.game.doc, sel, e);
+                    self.game.doc.set_props("Set CollisionFidelity", changes, None);
                 }
                 // Ticking CustomPhysicalProperties starts from Plastic's values
                 // (density 0.7, friction 0.3, elasticity 0.5, weights 1).
@@ -2784,6 +2834,72 @@ fn parse_like(old: &Variant, raw: &str) -> Option<Variant> {
     })
 }
 
+fn ref_value_accepts_in_doc(
+    doc: &doc::Document,
+    prop: &str,
+    targets: &[Ref],
+    expected_class: &str,
+    candidate: Ref,
+) -> bool {
+    let Some(class) = doc.class_of(candidate) else {
+        return false;
+    };
+    if !doc::is_a(&class, expected_class) {
+        return false;
+    }
+    if prop == "Parent" {
+        // Reject reparenting an instance into itself or any of its descendants.
+        if targets.iter().any(|&t| t == candidate || doc.is_ancestor(t, candidate)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn collision_fidelity_prop_changes(
+    doc: &doc::Document,
+    sel: &[Ref],
+    e: Enum,
+) -> Vec<(Ref, rbx_dom_weak::Ustr, Variant)> {
+    let doc_dir = doc.path.as_deref().and_then(|p| p.parent());
+    let fid = e.to_u32();
+    let mut changes = Vec::new();
+    for &r in sel {
+        let Some(c) = doc.class_of(r) else {
+            continue;
+        };
+        if !has_prop(&c, "CollisionFidelity") {
+            continue;
+        }
+        changes.push((r, ustr("CollisionFidelity"), Variant::Enum(e)));
+        if !doc::is_a(&c, "MeshPart") {
+            continue;
+        }
+        let size = match doc.prop(r, "InitialSize").or_else(|| doc.prop(r, "Size")) {
+            Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
+            _ => Vec3::ONE,
+        };
+        let cfg = if fid == rustudio_physics::physics_mesh::FIDELITY_BOX {
+            Some(rustudio_physics::physics_mesh::build_box_physical_config(size))
+        } else {
+            let mesh_id = doc::content_string(doc.prop(r, "MeshId"))
+                .filter(|s| !s.is_empty())
+                .or_else(|| doc::content_string(doc.prop(r, "MeshContent")).filter(|s| !s.is_empty()));
+            mesh_id
+                .as_deref()
+                .and_then(|id| rustudio_core::assets::cached_bytes(id, doc_dir))
+                .and_then(|bytes| rustudio_core::mesh::parse(&bytes).ok())
+                .map(|m| rustudio_physics::physics_mesh::build_physical_config(&m.positions, size, fid))
+        };
+        if let Some(cfg) = cfg {
+            for (k, v) in cfg.dom_properties() {
+                changes.push((r, k, v));
+            }
+        }
+    }
+    changes
+}
+
 #[cfg(test)]
 mod tests {
     /// Attachment Axis / SecondaryAxis edits turn the frame the same way the
@@ -3025,5 +3141,87 @@ mod tests {
             assert_eq!(super::expected_ref_class("Beam", "Attachment0"), "Attachment");
             assert_eq!(super::expected_ref_class("Model", "PrimaryPart"), "BasePart");
         }
+    }
+
+    #[test]
+    fn ref_value_accepts_checks_class_and_parent_cycles() {
+        use rbx_dom_weak::InstanceBuilder;
+        let mut doc = rustudio_core::doc::Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let part = doc.dom.insert(ws, InstanceBuilder::new("Part").with_name("P"));
+        let att = doc.dom.insert(part, InstanceBuilder::new("Attachment").with_name("A"));
+        let rope = doc.dom.insert(part, InstanceBuilder::new("RopeConstraint").with_name("R"));
+        let folder = doc.dom.insert(ws, InstanceBuilder::new("Folder").with_name("F"));
+
+        // Attachment1 accepts Attachment, rejects Part/Folder.
+        assert!(super::ref_value_accepts_in_doc(&doc, "Attachment1", &[rope], "Attachment", att));
+        assert!(!super::ref_value_accepts_in_doc(&doc, "Attachment1", &[rope], "Attachment", part));
+        assert!(!super::ref_value_accepts_in_doc(&doc, "Attachment1", &[rope], "Attachment", folder));
+
+        // Parent rejects self and descendants, accepts unrelated Folder.
+        assert!(!super::ref_value_accepts_in_doc(&doc, "Parent", &[part], "Instance", part));
+        assert!(!super::ref_value_accepts_in_doc(&doc, "Parent", &[part], "Instance", att));
+        assert!(super::ref_value_accepts_in_doc(&doc, "Parent", &[part], "Instance", folder));
+    }
+
+    #[test]
+    fn collision_fidelity_updates_physical_config_data() {
+        use rbx_dom_weak::types::{Enum, Variant, Vector3};
+        use rbx_dom_weak::InstanceBuilder;
+        use rustudio_physics::physics_mesh::{
+            self, Geometry, FIDELITY_BOX, FIDELITY_DEFAULT, FIDELITY_HULL, FIDELITY_PRECISE,
+        };
+
+        let mut doc = rustudio_core::doc::Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let mesh_id = "rbxtemp://test-prop-fidelity-lprism";
+        rustudio_core::assets::register_generated(
+            mesh_id,
+            rustudio_physics::collision::l_prism_obj().into_bytes(),
+        );
+        let mp = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_name("L")
+                .with_property("MeshId", Variant::ContentId(mesh_id.into()))
+                .with_property("InitialSize", Variant::Vector3(Vector3::new(8.0, 8.0, 8.0)))
+                .with_property("Size", Variant::Vector3(Vector3::new(8.0, 8.0, 8.0))),
+        );
+
+        for fid in [FIDELITY_BOX, FIDELITY_HULL, FIDELITY_DEFAULT, FIDELITY_PRECISE] {
+            let changes = super::collision_fidelity_prop_changes(&doc, &[mp], Enum::from_u32(fid));
+            let map: std::collections::HashMap<_, _> =
+                changes.into_iter().map(|(_, k, v)| (k.as_str().to_string(), v)).collect();
+            assert_eq!(map.get("CollisionFidelity"), Some(&Variant::Enum(Enum::from_u32(fid))));
+            let Some(Variant::SharedString(ss)) = map.get("PhysicalConfigData") else {
+                panic!("missing PhysicalConfigData for fid={fid}");
+            };
+            let decoded = physics_mesh::decode(ss.data()).expect("decode PhysicalConfigData");
+            if fid == FIDELITY_BOX {
+                assert!(matches!(decoded, Geometry::Block));
+            } else {
+                let Geometry::Pieces(p) = decoded else { panic!("expected Pieces for fid={fid}") };
+                assert_eq!(p.fidelity, fid);
+                assert!(!p.hulls.is_empty());
+            }
+            assert!(matches!(map.get("UnscaledVolume"), Some(Variant::Float32(v)) if *v > 0.0));
+            assert!(matches!(map.get("UnscaledCofm"), Some(Variant::Vector3(_))));
+            assert!(matches!(map.get("UnscaledVolInertiaDiags"), Some(Variant::Vector3(_))));
+            assert!(matches!(map.get("UnscaledVolInertiaOffDiags"), Some(Variant::Vector3(_))));
+        }
+
+        // Uncached remote mesh: Box still succeeds; Hull skips PhysicalConfigData gracefully.
+        let uncached = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_name("Uncached")
+                .with_property("MeshId", Variant::ContentId("rbxassetid://999999999991".into()))
+                .with_property("InitialSize", Variant::Vector3(Vector3::new(2.0, 2.0, 2.0))),
+        );
+        let changes_box = super::collision_fidelity_prop_changes(&doc, &[uncached], Enum::from_u32(FIDELITY_BOX));
+        assert!(changes_box.iter().any(|(_, k, _)| k.as_str() == "PhysicalConfigData"));
+        let changes_hull = super::collision_fidelity_prop_changes(&doc, &[uncached], Enum::from_u32(FIDELITY_HULL));
+        assert_eq!(changes_hull.len(), 1);
+        assert_eq!(changes_hull[0].1.as_str(), "CollisionFidelity");
     }
 }

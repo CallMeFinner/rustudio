@@ -252,6 +252,8 @@ pub struct Editor {
     /// Places stored on Roblox: File > Open from Roblox, Save to Roblox.
     pub cloud: crate::cloud_ui::CloudUi,
     pub(crate) account_destination: Option<crate::account_ui::Picker>,
+    /// Explorer > Save / Export > Save to Roblox… dialog (Model / Animation).
+    pub save_to_roblox: Option<crate::save_to_roblox::SaveToRobloxDialog>,
     /// Scripts to open (or focus) as editor tabs at the end of the frame.
     pub open_script: Vec<Ref>,
     /// Script tabs a plugin closed (ScriptDocument:CloseAsync).
@@ -480,6 +482,7 @@ impl RustudioApp {
             chars: Default::default(),
             cloud: crate::cloud_ui::CloudUi::new(),
             account_destination: None,
+            save_to_roblox: None,
             open_script: Vec::new(),
             close_script: Vec::new(),
             document_tabs_reset: false,
@@ -803,6 +806,28 @@ impl Editor {
         self.plugin_shortcut_keys(ctx);
         // Dialogs plugins opened (src/plugin_host/prompts.rs).
         crate::plugin_host::prompts::ui(ctx, &self.game.doc);
+        // Explorer > Save / Export > Save to Roblox… dialog.
+        if let Some(dlg) = self.save_to_roblox.as_mut() {
+            match dlg.show(ctx, egui::Id::new("explorer_save_to_roblox")) {
+                crate::save_to_roblox::DialogEvent::Closed => {
+                    self.save_to_roblox = None;
+                }
+                crate::save_to_roblox::DialogEvent::Published { kind, asset_id, .. } => {
+                    self.push_log(
+                        Level::Info,
+                        format!(
+                            "Saved {} to Roblox: rbxassetid://{asset_id}",
+                            kind.label().to_ascii_lowercase()
+                        ),
+                    );
+                }
+                crate::save_to_roblox::DialogEvent::Failed(err) => {
+                    self.error(format!("Save to Roblox failed: {err}"));
+                }
+                crate::save_to_roblox::DialogEvent::Open
+                | crate::save_to_roblox::DialogEvent::Submitted => {}
+            }
+        }
     }
     pub fn warn(&mut self, t: impl Into<String>) {
         self.push_log(Level::Warn, t)
@@ -1143,6 +1168,31 @@ impl Editor {
         use crate::file_dialog::{Kind, Purpose};
         let d = rfd::AsyncFileDialog::new().add_filter("Roblox model", &["rbxm", "rbxmx"]).set_file_name("model.rbxm");
         self.dialogs.start(Purpose::SaveSelection(self.game.doc.selection.clone()), d, Kind::SaveFile);
+    }
+
+    pub fn save_selection_to_roblox(&mut self) {
+        let sel = self.game.doc.selection.clone();
+        if sel.is_empty() {
+            self.warn("Select something to save to Roblox");
+            return;
+        }
+        let kind = crate::save_to_roblox::infer_kind(&self.game.doc, &sel);
+        let default_title = sel
+            .first()
+            .and_then(|&r| self.game.doc.dom.get_by_ref(r))
+            .map(|i| i.name.clone())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| kind.label().to_string());
+        match self.game.doc.encode(&sel, false) {
+            Ok(bytes) => {
+                self.save_to_roblox = Some(crate::save_to_roblox::SaveToRobloxDialog::open(
+                    kind,
+                    default_title,
+                    bytes,
+                ));
+            }
+            Err(e) => self.error(format!("Save to Roblox: could not encode selection: {e}")),
+        }
     }
 
     pub fn select(&mut self, refs: Vec<Ref>) {

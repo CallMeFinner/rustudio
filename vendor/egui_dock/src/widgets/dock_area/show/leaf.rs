@@ -1413,6 +1413,9 @@ impl<Tab> DockArea<'_, Tab> {
             active,
             ..
         } = leaf;
+        if !tabs.is_empty() && active.0 >= tabs.len() {
+            active.0 = tabs.len() - 1;
+        }
         if !collapsed && let Some(tab) = tabs.get_mut(active.0) {
             if *viewport != body_rect {
                 *viewport = body_rect;

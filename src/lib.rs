@@ -68,6 +68,7 @@ pub mod project_export;
 pub mod project_ui;
 pub mod project_sync;
 pub mod properties;
+pub mod save_to_roblox;
 pub mod script_editor;
 pub mod selftest;
 pub mod terrain_editor;

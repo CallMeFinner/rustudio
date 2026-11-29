@@ -353,6 +353,7 @@ pub const SWIM_FLOAT_SPEED_R6: f32 = 0.446; // the same for R6 (Studio: 0.446 ev
 pub const SWIM_SURFACE_GAP: f32 = 0.19; // the float fades to 0 at the water's surface − this (root centre, studs) …
 pub const SWIM_SURFACE_FADE: f32 = 0.27; // … over this depth (Studio R15 in an 8-deep pool: 1.63 at 7.21, 1.28 at 7.60, 0.26 at 7.77, round 23 movement_probe water; was a step at the capsule centre + 1.5, which stopped at 7.19)
 pub const SWIM_ENTER_WATER: f32 = 0.5; // water occupancy at the root that starts Swimming
+pub const WATER_DENSITY: f32 = 1.0; // Terrain Water density (Wood 0.35 / Plastic 0.7 float, Concrete 2.4 / Metal 7.85 sink)
 pub const ROOT_PART_FALLBACK_R15: &str = "UpperTorso"; // Humanoid RootPart / Torso getter Studio: R15 (RigType [] ≠ 0) slot (HumanoidRootPart, index 15 of the R15 name table Studio), else (index 1, "UpperTorso" .rdata Studio)
 pub const ROOT_PART_FALLBACK_R6: &str = "Torso"; // same getter, R6: slot (HumanoidRootPart, index 0 of table Studio), else (index 6, "Torso" .rdata Studio)
 pub const ATTRIBUTE_NAME_MAX: usize = 100; // Instance:SetAttribute name check Studio: at most 0x64 bytes, [A-Za-z0-9_./-] only, not empty

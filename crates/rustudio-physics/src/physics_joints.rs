@@ -945,7 +945,7 @@ impl Physics {
             },
             // [J3] slot 78: BodyThrust Studio, BodyAngularVelocity Studio, BodyPosition Studio
             "BodyGyro" => SClass::BodyGyro {
-                cframe: Mat3::from_quat(rot_prop(doc, r, "CFrame")),
+                cframe: Mat3::from_quat(rot_prop_alias(doc, r, "CFrame", "cframe")),
                 max_torque: vec3_of(doc.prop(r, "MaxTorque").or_else(|| doc.prop(r, "maxTorque"))).unwrap_or(Vec3::new(400000.0, 400000.0, 400000.0)),
                 p: n("P", 3000.0),
                 d: n("D", 500.0),

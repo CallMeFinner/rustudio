@@ -555,4 +555,55 @@ mod tests {
         assert_eq!(saved.wrap_text, Some(false));
         assert_eq!(saved.show_core_gui, Some(false));
     }
+
+    #[test]
+    fn saved_dock_clamps_active_when_script_tab_dropped() {
+        let mut dock = default_dock();
+        let script_tab = Tab::Script(rbx_dom_weak::types::Ref::new());
+        let vp_loc = dock.find_tab(&Tab::Viewport).expect("viewport");
+        dock.set_focused_node_and_surface(vp_loc.node_path());
+        dock.push_to_focused_leaf(script_tab);
+        let script_loc = dock.find_tab(&script_tab).expect("script tab");
+        let _ = dock.set_active_tab(script_loc);
+
+        // Saving drops Tab::Script(_), leaving only Tab::Viewport: active must clamp to 0.
+        let saved = saved_dock(&dock);
+        let restored = Layout {
+            version: VERSION,
+            dock: Some(saved),
+            ..Default::default()
+        }
+        .dock()
+        .expect("restored dock");
+        let vp = restored.find_tab(&Tab::Viewport).expect("viewport");
+        match &restored[vp.surface][vp.node] {
+            egui_dock::Node::Leaf(leaf) => {
+                assert_eq!(leaf.tabs, vec![Tab::Viewport]);
+                assert_eq!(leaf.active, egui_dock::TabIndex(0));
+            }
+            other => panic!("expected leaf node, got {other:?}"),
+        }
+
+        // Already-corrupted layout.json (active=1 with only 1 tab) also repairs on load.
+        let mut corrupt_saved = saved_dock(&dock);
+        let svp = corrupt_saved.find_tab(&SavedTab::Viewport).unwrap();
+        if let egui_dock::Node::Leaf(leaf) = &mut corrupt_saved[svp.surface][svp.node] {
+            leaf.active = egui_dock::TabIndex(1);
+        }
+        let repaired = Layout {
+            version: VERSION,
+            dock: Some(corrupt_saved),
+            ..Default::default()
+        }
+        .dock()
+        .expect("repaired dock");
+        let vp = repaired.find_tab(&Tab::Viewport).expect("viewport");
+        match &repaired[vp.surface][vp.node] {
+            egui_dock::Node::Leaf(leaf) => {
+                assert_eq!(leaf.tabs, vec![Tab::Viewport]);
+                assert_eq!(leaf.active, egui_dock::TabIndex(0));
+            }
+            other => panic!("expected leaf node, got {other:?}"),
+        }
+    }
 }

@@ -415,27 +415,36 @@ pub fn create_partial_with(
         // Encode once here so a value without a wire form drops only itself.
         let value=match prepare_value(prop.ty,value) {Ok(v)=>v,Err(e)=>{skipped.push((name.clone(),e));continue;}};
         if let Err(e)=encode_value(&mut Vec::new(),schema,prop.ty,&value,false) {skipped.push((name.clone(),format!("{class}.{name}: {e}")));continue;}
-        encoded.push((pi as u8,prop.ty,value));
+        let canonical = name.as_str() == prop.name.as_str();
+        encoded.push((pi as u8, canonical, prop.ty, value));
     }
     // Each group goes in ascending schema index, as the server's own
     // NewObject items do. The CloudEdit server drops the session ("Error
-    // while receiving data", 0x104) on a property whose index is below the
-    // one before it: rustudio sent Name first, so a SurfaceAppearance with
-    // AlphaMode / EmissiveStrength / ColorMapContent (all below Name) and a
-    // LocalScript with Disabled / RunContext reset Place A's session (verified
-    // live on a test place, 2026-11-20: Name alone is accepted, Name + any of them
-    // resets).
-    encoded.sort_by_key(|(pi,_,_)| *pi);
+    // while receiving data", 0x104) on a property whose index is below or
+    // equal to the one before it: rustudio sent Name first, so a
+    // SurfaceAppearance with AlphaMode / EmissiveStrength / ColorMapContent
+    // (all below Name) and a LocalScript with Disabled / RunContext reset
+    // Place A's session (verified live on a test place, 2026-11-20: Name alone
+    // is accepted, Name + any of them resets). Duplicate indices from writing
+    // both a canonical wire property and its alias (e.g. MeshContent + MeshId)
+    // also reset the session, so deduplicate by schema index keeping the
+    // canonical wire property over its alias.
+    encoded.sort_by_key(|(pi, canonical, _, _)| (*pi, !*canonical));
+    encoded.dedup_by_key(|(pi, _, _, _)| *pi);
     // Protected source is serialized in NewObject's early group.
-    for &(pi,ty,ref value) in encoded.iter().filter(|(_,ty,_)| *ty==0x06) {
+    for &(pi, _, ty, ref value) in encoded.iter().filter(|(_, _, ty, _)| *ty == 0x06) {
         out.push(pi);encode_value(&mut out,schema,ty,value,true)?;
     }
     out.push(0xff);
-    for &(pi,ty,ref value) in encoded.iter().filter(|(_,ty,_)| *ty!=0x06) {
+    for &(pi, _, ty, ref value) in encoded.iter().filter(|(_, _, ty, _)| *ty != 0x06) {
         out.push(pi);encode_value(&mut out,schema,ty,value,false)?;
     }
     out.push(0xff);
-    for (_,_,value) in encoded.iter().filter(|(_,ty,_)| *ty==0x06).chain(encoded.iter().filter(|(_,ty,_)| *ty!=0x06)) {
+    for (_, _, _, value) in encoded
+        .iter()
+        .filter(|(_, _, ty, _)| *ty == 0x06)
+        .chain(encoded.iter().filter(|(_, _, ty, _)| *ty != 0x06))
+    {
         append_shared(&mut out,value,sent);
     }
     put_reference(&mut out, parent);
@@ -501,6 +510,7 @@ mod tests {
             ("Decal", "TextureContent", 0x3d, V::Content(t::Content::default())),
             ("PointLight", "Color", 0x13, V::Color3(t::Color3::new(1.0, 0.5, 0.25))),
             ("TerrainRegion", "ExtentsMin", 0x19, V::Vector3int16(t::Vector3int16::new(-4, 8, 300))),
+            ("MeshPart", "PhysicalConfigData", 0x2e, V::SharedString(t::SharedString::new(b"CSGPHS\x08\x00test".to_vec()))),
         ];
         for (class, name, ty, value) in cases {
             let schema = Schema {
@@ -1329,5 +1339,81 @@ mod tests {
                 "type {bad_ty:#x} should be rejected"
             );
         }
+    }
+
+    /// CreateMeshPartAsync writes both MeshId and MeshContent onto a MeshPart;
+    /// wire_name maps MeshId -> MeshContent, so NewObject must deduplicate by
+    /// schema index and keep the canonical wire property (MeshContent) over
+    /// its alias (MeshId) regardless of input order, avoiding a 0x104 reset.
+    #[test]
+    fn create_deduplicates_alias_and_canonical_wire_property() {
+        let prop = |name: &str, ty| SchemaProp { name: name.into(), ty };
+        let schema = Schema {
+            classes: vec![SchemaClass {
+                name: "MeshPart".into(),
+                props: vec![
+                    prop("MeshContent", 0x3d),
+                    prop("Name", 0x31),
+                    prop("PhysicalConfigData", 0x2e),
+                ],
+                events: vec![],
+            }],
+            global_props: vec![(0, 0), (0, 1), (0, 2)],
+            ..Default::default()
+        };
+        let blob = b"CSGPHS\x08\x00baked-hull".to_vec();
+        let phys = crate::model::typed_value(&rbx_types::Variant::SharedString(
+            rbx_types::SharedString::new(blob.clone()),
+        ))
+        .expect("SharedString must encode for Team Create");
+
+        for props in [
+            vec![
+                ("Name".to_string(), PropValue::String("PartA".into())),
+                ("MeshId".to_string(), PropValue::String("rbxassetid://111".into())),
+                ("MeshContent".to_string(), PropValue::String("rbxassetid://222".into())),
+                ("PhysicalConfigData".to_string(), phys.clone()),
+            ],
+            vec![
+                ("MeshContent".to_string(), PropValue::String("rbxassetid://222".into())),
+                ("MeshId".to_string(), PropValue::String("rbxassetid://111".into())),
+                ("Name".to_string(), PropValue::String("PartA".into())),
+                ("PhysicalConfigData".to_string(), phys.clone()),
+            ],
+        ] {
+            let frame = create(&schema, 7, "MeshPart", 1, &props).unwrap();
+            let mut dec = Decoder::new();
+            dec.schema = Some(schema.clone());
+            let ops = dec.decode_frame(frame[0], &frame[1..]);
+            assert!(dec.errors.is_empty(), "{:?}", dec.errors);
+            let RepOp::NewInstance { props: got, .. } = &ops[0] else { panic!() };
+            let names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(names, ["MeshContent", "Name", "PhysicalConfigData"]);
+            assert_eq!(got[0].1, PropValue::String("rbxassetid://222".into()));
+
+            let mut model = crate::model::LiveModel::new();
+            model.apply(RepOp::NewInstance { id: 1, class: "DataModel".into(), parent: None, props: vec![] });
+            for op in ops {
+                model.apply(op);
+            }
+            let inst = model.dom().get_by_ref(model.reference(7).unwrap()).unwrap();
+            assert_eq!(
+                inst.properties.get(&"PhysicalConfigData".into()),
+                Some(&rbx_types::Variant::SharedString(rbx_types::SharedString::new(blob.clone())))
+            );
+        }
+
+        // Alias alone (no canonical MeshContent present) still encodes as MeshContent.
+        let alias_only = vec![
+            ("Name".to_string(), PropValue::String("PartB".into())),
+            ("MeshId".to_string(), PropValue::String("rbxassetid://333".into())),
+        ];
+        let frame = create(&schema, 8, "MeshPart", 1, &alias_only).unwrap();
+        let mut dec = Decoder::new();
+        dec.schema = Some(schema);
+        let ops = dec.decode_frame(frame[0], &frame[1..]);
+        assert!(dec.errors.is_empty(), "{:?}", dec.errors);
+        let RepOp::NewInstance { props: got, .. } = &ops[0] else { panic!() };
+        assert_eq!(got[0], ("MeshContent".into(), PropValue::String("rbxassetid://333".into())));
     }
 }

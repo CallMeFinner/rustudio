@@ -1165,12 +1165,25 @@ impl Editor {
                 let _took = slot.gui.input(&ctx, &resp, rect);
             }
             XGui::Over(p) => {
+                // Plugins read Selection:Get() during PluginDrag* (no instance list in the event).
+                if let Some(refs) = crate::explorer::explorer_drag_refs(&ctx) {
+                    if doc.selection != refs {
+                        doc.selection = refs;
+                    }
+                }
                 // (egui hovers only the dragged row: the GUI hears the pointer as given)
                 slot.gui.pointer_override = Some(p);
                 let _took = slot.gui.input(&ctx, &resp, rect);
                 slot.gui.pointer_override = None;
             }
-            XGui::Drop(p) => slot.gui.drop_release(p, rect),
+            XGui::Drop(p) => {
+                if let Some(refs) = crate::explorer::explorer_drag_refs(&ctx) {
+                    if doc.selection != refs {
+                        doc.selection = refs;
+                    }
+                }
+                slot.gui.drop_release(p, rect);
+            }
             XGui::Skip => {}
         }
         let typing = slot.gui.keyboard(&ctx, doc);

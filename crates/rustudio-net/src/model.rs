@@ -585,8 +585,8 @@ pub fn default_instance_name(class: &str) -> &str {
 
 /// The wire value for an editor value whose wire form isn't one of the plain
 /// `PropValue`s: the inverse of [`typed_variant`] (plus Content, BrickColor,
-/// OptionalCFrame and Tags), so these edits reach a Team Create server. The
-/// writer picks the bytes' framing from the server's schema type.
+/// OptionalCFrame, Tags and SharedString), so these edits reach a Team Create
+/// server. The writer picks the bytes' framing from the server's schema type.
 pub fn typed_value(v: &Variant) -> Option<PropValue> {
     let mut b = Vec::new();
     let mut f = |x: f32| b.extend_from_slice(&x.to_le_bytes());
@@ -737,6 +737,7 @@ pub fn typed_value(v: &Variant) -> Option<PropValue> {
         },
         Variant::ContentId(c) => Some(PropValue::String(c.as_str().to_string())),
         Variant::Tags(t) => Some(PropValue::SharedString(t.encode())),
+        Variant::SharedString(s) => Some(PropValue::SharedString(s.data().to_vec())),
         _ => None,
     }
 }

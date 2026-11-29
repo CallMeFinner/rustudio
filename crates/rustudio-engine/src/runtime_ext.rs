@@ -3503,60 +3503,100 @@ pub fn sound_ev(lua: &Lua, r: Ref, cmd: SoundCmd, events: bool) -> mlua::Result<
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum LoadedAssetBytes {
+    Model(Vec<u8>),
+    Fbx(Vec<u8>),
+}
+
+/// Resolves bytes for `InsertService:LoadAsset(id)`.
+///
+/// Local-only sources (`RUSTUDIO_LOCAL_ASSETS` / `asset-sources.json`) may
+/// supply an `.fbx` directly. Uploaded assets recorded in `rbxasset/ledger.json`
+/// skip `.fbx` / `.png` source files first so Roblox's converted `.rbxm` (with
+/// real `rbxassetid://<meshId>` sub-meshes) is fetched when signed in, falling
+/// back to the ledger's `.fbx` only when offline or refused by Roblox.
+fn resolve_load_asset_bytes<F>(
+    id: u64,
+    local_only: Option<&[u8]>,
+    ledger: Option<&[u8]>,
+    cache_file: Option<&[u8]>,
+    mut fetch_remote: F,
+) -> Result<LoadedAssetBytes, String>
+where
+    F: FnMut() -> Result<Vec<u8>, String>,
+{
+    let is_model = |b: &[u8]| b.starts_with(b"<roblox") || b.starts_with(b"<?xml");
+    if let Some(b) = local_only {
+        if rustudio_core::fbx::is_fbx(b) {
+            return Ok(LoadedAssetBytes::Fbx(b.to_vec()));
+        }
+        if is_model(b) {
+            return Ok(LoadedAssetBytes::Model(b.to_vec()));
+        }
+    }
+    if let Some(b) = ledger.filter(|b| is_model(b)) {
+        return Ok(LoadedAssetBytes::Model(b.to_vec()));
+    }
+    if let Some(b) = cache_file.filter(|b| is_model(b)) {
+        return Ok(LoadedAssetBytes::Model(b.to_vec()));
+    }
+    let why = match fetch_remote() {
+        Ok(b) if is_model(&b) => return Ok(LoadedAssetBytes::Model(b)),
+        Ok(_) => "Roblox's copy isn't a model".to_string(),
+        Err(e) => e,
+    };
+    if let Some(b) = ledger.filter(|b| rustudio_core::fbx::is_fbx(b)) {
+        return Ok(LoadedAssetBytes::Fbx(b.to_vec()));
+    }
+    Err(format!(
+        "Asset {id} isn't available: not in the local asset store, upload ledger or cache, and Roblox refused it to this session ({why})"
+    ))
+}
+
 /// InsertService:LoadAsset: a Model holding the asset's instances, from the
 /// local asset store (the offline Studio's ~/.local/share/rustudio/assets) or the asset cache.
 fn load_asset(lua: &Lua, id: u64) -> mlua::Result<Ref> {
-    let path = rustudio_core::assets::local_asset_path(id);
-    if let Some(bytes) = path
-        .as_ref()
-        .and_then(|p| std::fs::read(p).ok())
-        .filter(|b| rustudio_core::fbx::is_fbx(b))
-    {
-        return load_fbx(lua, id, &bytes);
-    }
+    let local_only = rustudio_core::assets::local_only_asset_path(id)
+        .and_then(|p| std::fs::read(p).ok());
+    let ledger = rustudio_core::assets::upload_ledger_path(id)
+        .and_then(|p| std::fs::read(p).ok());
+    let cache_file = std::fs::read(
+        rustudio_core::assets::cache_dir().join(format!("assets/{id}_vlatest.bin")),
+    )
+    .ok();
     // Signed in, a model not on disk is downloaded (LoadAsset yields in
     // Roblox; here it waits for the download), once per id per run.
-    // A session check still running at Play start is waited for (a server
-    // script's LoadAsset in its first frame), then the model is downloaded
-    // with the session; Roblox's refusal is kept for the message.
     static FAILED: std::sync::Mutex<Option<HashMap<u64, String>>> = std::sync::Mutex::new(None);
-    let mut why = String::from("signed out");
-    let mut fetched = || -> Option<Vec<u8>> {
+    let mut fetched = || -> Result<Vec<u8>, String> {
         if !rustudio_core::assets::wait_for_session(std::time::Duration::from_secs(20)) {
-            return None;
+            return Err("signed out".into());
         }
-        let mut f = FAILED.lock().ok()?;
+        let mut f = FAILED.lock().map_err(|_| "lock poisoned".to_string())?;
         let map = f.get_or_insert_with(Default::default);
         if let Some(e) = map.get(&id) {
-            why = e.clone();
-            return None;
+            return Err(e.clone());
         }
         match rustudio_core::assets::remote_cached(id) {
-            Ok(b) => Some((*b).clone()),
+            Ok(b) => Ok((*b).clone()),
             Err(e) => {
-                why = e.clone();
-                map.insert(id, e);
-                None
+                map.insert(id, e.clone());
+                Err(e)
             }
         }
     };
-    // The local store / upload ledger may hold an upload's *source* (a
-    // decal's .png): only a model counts, else Roblox's own asset (for a
-    // decal, the Model holding its Decal) is fetched.
-    let is_model = |b: &Vec<u8>| b.starts_with(b"<roblox") || b.starts_with(b"<?xml");
-    let bytes = path
-        .and_then(|p| std::fs::read(p).ok())
-        .filter(is_model)
-        .or_else(|| std::fs::read(rustudio_core::assets::cache_dir().join(format!("assets/{id}_vlatest.bin"))).ok().filter(is_model))
-        .or_else(|| crate::runtime::outside_budget(lua, &mut fetched))
-        .filter(|b| {
-            let ok = is_model(b);
-            if !ok {
-                why = "Roblox's copy isn't a model".into();
-            }
-            ok
-        })
-        .ok_or_else(|| rt_err(format!("Asset {id} isn't available: not in the local asset store, upload ledger or cache, and Roblox refused it to this session ({why})")))?;
+    let loaded = resolve_load_asset_bytes(
+        id,
+        local_only.as_deref(),
+        ledger.as_deref(),
+        cache_file.as_deref(),
+        || crate::runtime::outside_budget(lua, &mut fetched),
+    )
+    .map_err(rt_err)?;
+    let bytes = match loaded {
+        LoadedAssetBytes::Fbx(b) => return load_fbx(lua, id, &b),
+        LoadedAssetBytes::Model(b) => b,
+    };
     let mut tmp = Document::decode(&bytes)
         .map_err(|e| rt_err(format!("Asset {id} couldn't be read: {e}")))?;
     let mut w = world(lua)?;
@@ -6787,14 +6827,21 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                     None => return Err(rt_err("CreateMeshPartAsync: mesh id expected")),
                 },
             };
+            // Parse the mesh bytes once (for bounds, skinning, and CSGPHS v8 collision config).
+            let parsed_mesh = rustudio_core::assets::generated(&content)
+                .map(|b| (*b).clone())
+                .or_else(|| {
+                    rustudio_core::assets::asset_ref(&content)
+                        .and_then(|a| rustudio_core::assets::local_asset_path(a.id))
+                        .and_then(|p| std::fs::read(p).ok())
+                })
+                // Else any content (place-local files, cache, download):
+                // Studio's call yields until the mesh is in.
+                .or_else(|| rustudio_core::assets::content_blocking(&content).ok().map(|b| b.to_vec()))
+                .and_then(|b| rustudio_core::mesh::parse(&b).ok());
             let size = editable_size.unwrap_or_else(|| {
-                rustudio_core::assets::asset_ref(&content)
-                    .and_then(|a| rustudio_core::assets::local_asset_path(a.id))
-                    .and_then(|p| std::fs::read(p).ok())
-                    // Else any content (place-local files, cache, download):
-                    // Studio's call yields until the mesh is in.
-                    .or_else(|| rustudio_core::assets::content_blocking(&content).ok().map(|b| b.to_vec()))
-                    .and_then(|b| rustudio_core::mesh::parse(&b).ok())
+                parsed_mesh
+                    .as_ref()
                     .map(|m| (m.max - m.min).max(Vec3::splat(0.05)))
                     .unwrap_or(Vec3::ONE)
             });
@@ -6808,12 +6855,29 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 Some(c) => (Some(c.value), opt_ud::<LEnumItem>(&arg(args, 3)).map(|e| e.value)),
                 None => (fidelity("CollisionFidelity"), fidelity("RenderFidelity")),
             };
+            let coll_fid = collision.unwrap_or(rustudio_physics::physics_mesh::FIDELITY_DEFAULT);
+            let physical_config = if coll_fid == rustudio_physics::physics_mesh::FIDELITY_BOX {
+                Some(rustudio_physics::physics_mesh::build_box_physical_config(size))
+            } else {
+                parsed_mesh
+                    .as_ref()
+                    .map(|m| rustudio_physics::physics_mesh::build_physical_config(&m.positions, size, coll_fid))
+            };
+            let skinned = match &editable_src {
+                Some(c) => super::editable::content_skinned(c),
+                None => parsed_mesh.as_ref().is_some_and(|m| m.skin.is_some()),
+            };
+            let mesh_content = editable_src
+                .clone()
+                .unwrap_or_else(|| rbx_dom_weak::types::Content::from_uri(content.clone()));
             let r = create_any(lua, "MeshPart")?;
             {
                 let mut w = world(lua)?;
                 if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
                     i.properties
                         .insert(ustr("MeshId"), Variant::ContentId(content.clone().into()));
+                    i.properties
+                        .insert(ustr("MeshContent"), Variant::Content(mesh_content));
                     i.properties.insert(
                         ustr("Size"),
                         Variant::Vector3(Vector3::new(size.x, size.y, size.z)),
@@ -6826,15 +6890,6 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                         ustr("InitialSize"),
                         Variant::Vector3(Vector3::new(size.x, size.y, size.z)),
                     );
-                    let skinned = match &editable_src {
-                        Some(c) => super::editable::content_skinned(c),
-                        None => rustudio_core::assets::asset_ref(&content)
-                            .and_then(|a| rustudio_core::assets::local_asset_path(a.id))
-                            .and_then(|p| std::fs::read(p).ok())
-                            .or_else(|| rustudio_core::assets::content_blocking(&content).ok().map(|b| b.to_vec()))
-                            .and_then(|b| rustudio_core::mesh::parse(&b).ok())
-                            .is_some_and(|m| m.skin.is_some()),
-                    };
                     i.properties.insert(ustr("HasSkinnedMesh"), Variant::Bool(skinned));
                     if let Some(c) = collision {
                         i.properties.insert(
@@ -6847,6 +6902,11 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                             ustr("RenderFidelity"),
                             Variant::Enum(rbx_dom_weak::types::Enum::from_u32(c)),
                         );
+                    }
+                    if let Some(cfg) = &physical_config {
+                        for (k, v) in cfg.dom_properties() {
+                            i.properties.insert(k, v);
+                        }
                     }
                 }
             }
@@ -8665,6 +8725,167 @@ end
         let w = rt.leave();
         assert!(w.output.iter().any(|(_, t)| t.contains("OK")), "output: {:?}", w.output);
         assert_eq!(w.output.len(), 1, "unexpected output/errors: {:?}", w.output);
+    }
+
+    #[test]
+    fn resolve_load_asset_bytes_prefers_remote_model_over_ledger_fbx() {
+        let fbx = b"Kaydara FBX Binary  \0\x1a\0";
+        let rbxm = b"<roblox!\x89\xff\x0d\x0a\x1a\x0a";
+        let png = b"\x89PNG\r\n\x1a\n";
+
+        // 1. Uploaded FBX in ledger + remote converted .rbxm -> returns Model (not synthetic rbxtemp FBX).
+        let mut remote_calls = 0;
+        let got = resolve_load_asset_bytes(101, None, Some(fbx), None, || {
+            remote_calls += 1;
+            Ok(rbxm.to_vec())
+        })
+        .unwrap();
+        assert_eq!(got, LoadedAssetBytes::Model(rbxm.to_vec()));
+        assert_eq!(remote_calls, 1);
+
+        // 2. Uploaded FBX in ledger + cached .rbxm -> returns cached Model without calling remote.
+        let mut remote_calls = 0;
+        let got = resolve_load_asset_bytes(102, None, Some(fbx), Some(rbxm), || {
+            remote_calls += 1;
+            Err("should not fetch".into())
+        })
+        .unwrap();
+        assert_eq!(got, LoadedAssetBytes::Model(rbxm.to_vec()));
+        assert_eq!(remote_calls, 0);
+
+        // 3. Uploaded FBX in ledger + offline/refused -> falls back to ledger FBX.
+        let got = resolve_load_asset_bytes(103, None, Some(fbx), None, || Err("signed out".into()))
+            .unwrap();
+        assert_eq!(got, LoadedAssetBytes::Fbx(fbx.to_vec()));
+
+        // 4. Local-only FBX (RUSTUDIO_LOCAL_ASSETS / asset-sources.json) -> uses FBX directly.
+        let mut remote_calls = 0;
+        let got = resolve_load_asset_bytes(104, Some(fbx), None, None, || {
+            remote_calls += 1;
+            Ok(rbxm.to_vec())
+        })
+        .unwrap();
+        assert_eq!(got, LoadedAssetBytes::Fbx(fbx.to_vec()));
+        assert_eq!(remote_calls, 0);
+
+        // 5. Ledger PNG skips PNG and fetches converted Model; offline errors cleanly.
+        let got = resolve_load_asset_bytes(105, None, Some(png), None, || Ok(rbxm.to_vec()))
+            .unwrap();
+        assert_eq!(got, LoadedAssetBytes::Model(rbxm.to_vec()));
+        assert!(resolve_load_asset_bytes(106, None, Some(png), None, || Err("signed out".into())).is_err());
+    }
+
+    #[test]
+    fn create_mesh_part_async_writes_mesh_content_and_physical_config_data() {
+        use rustudio_physics::physics_mesh::{
+            self, Geometry, FIDELITY_BOX, FIDELITY_DEFAULT, FIDELITY_HULL, FIDELITY_PRECISE,
+        };
+
+        let mesh_id = "rbxtemp://test-create-meshpart-lprism";
+        rustudio_core::assets::register_generated(
+            mesh_id,
+            rustudio_physics::collision::l_prism_obj().into_bytes(),
+        );
+
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let src = format!(
+            r#"
+            local AS = game:GetService("AssetService")
+            local c = Content.fromUri("{mesh_id}")
+            local fids = {{
+                {{ "Box", Enum.CollisionFidelity.Box }},
+                {{ "Hull", Enum.CollisionFidelity.Hull }},
+                {{ "Default", Enum.CollisionFidelity.Default }},
+                {{ "Precise", Enum.CollisionFidelity.PreciseConvexDecomposition }},
+            }}
+            for _, entry in fids do
+                local mp = AS:CreateMeshPartAsync(c, {{ CollisionFidelity = entry[2] }})
+                mp.Name = "MP_" .. entry[1]
+                mp.Parent = workspace
+                assert(mp.MeshId == "{mesh_id}", mp.MeshId)
+                assert(mp.MeshContent.Uri == "{mesh_id}", tostring(mp.MeshContent.Uri))
+            end
+            local dst = Instance.new("MeshPart")
+            dst.Name = "MP_Applied"
+            dst.Parent = workspace
+            dst:ApplyMesh(workspace.MP_Default)
+            print("OK")
+            "#
+        );
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script")
+                .with_name("T")
+                .with_property("Source", src),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Edit));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        for _ in 0..10 {
+            rt.step(1.0 / 60.0);
+        }
+        let w = rt.leave();
+        assert!(w.output.iter().any(|(_, t)| t.contains("OK")), "output: {:?}", w.output);
+
+        let ws = w.d().workspace().unwrap();
+        for (name, expected_fid) in [
+            ("MP_Box", FIDELITY_BOX),
+            ("MP_Hull", FIDELITY_HULL),
+            ("MP_Default", FIDELITY_DEFAULT),
+            ("MP_Precise", FIDELITY_PRECISE),
+            ("MP_Applied", FIDELITY_DEFAULT),
+        ] {
+            let r = w
+                .d()
+                .find_named(ws, name)
+                .unwrap_or_else(|| panic!("missing {name}"));
+            let inst = w.d().dom.get_by_ref(r).unwrap();
+            assert_eq!(
+                inst.properties.get(&ustr("MeshId")),
+                Some(&Variant::ContentId(mesh_id.into())),
+                "{name} MeshId"
+            );
+            assert_eq!(
+                inst.properties.get(&ustr("MeshContent")),
+                Some(&Variant::Content(rbx_dom_weak::types::Content::from_uri(mesh_id))),
+                "{name} MeshContent"
+            );
+            let Some(Variant::SharedString(ss)) = inst.properties.get(&ustr("PhysicalConfigData")) else {
+                panic!("{name} missing PhysicalConfigData");
+            };
+            let decoded = physics_mesh::decode(ss.data()).expect("decode CSGPHS v8");
+            if expected_fid == FIDELITY_BOX {
+                assert!(matches!(decoded, Geometry::Block), "{name} should encode Block");
+            } else {
+                let Geometry::Pieces(p) = decoded else {
+                    panic!("{name} expected Pieces");
+                };
+                assert_eq!(p.fidelity, expected_fid, "{name} fidelity");
+                if expected_fid == FIDELITY_HULL {
+                    assert_eq!(p.hulls.len(), 1);
+                } else {
+                    assert!(p.hulls.len() >= 2, "{name} expected >= 2 hulls, got {}", p.hulls.len());
+                }
+            }
+            assert!(matches!(
+                inst.properties.get(&ustr("UnscaledVolume")),
+                Some(Variant::Float32(v)) if *v > 0.0
+            ));
+            assert!(matches!(
+                inst.properties.get(&ustr("UnscaledCofm")),
+                Some(Variant::Vector3(_))
+            ));
+            assert!(matches!(
+                inst.properties.get(&ustr("UnscaledVolInertiaDiags")),
+                Some(Variant::Vector3(_))
+            ));
+            assert!(matches!(
+                inst.properties.get(&ustr("UnscaledVolInertiaOffDiags")),
+                Some(Variant::Vector3(_))
+            ));
+        }
     }
 }
 

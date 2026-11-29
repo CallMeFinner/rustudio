@@ -2026,10 +2026,12 @@ impl Game {
     }
 
     /// Terrain.Decoration grass on the Grass-topped chunks near the camera:
-    /// one chunk's blades made per frame, far ones dropped (round 21).
-    fn sync_terrain_grass(&mut self) {
+    /// nearest chunks built with a per-frame budget interactively (all chunks
+    /// synchronously in deterministic fixed-dt / capture mode), far ones dropped.
+    /// Returns `true` if more pending chunks remain for the next frame.
+    fn sync_terrain_grass(&mut self) -> bool {
         let Some((_, terrain, voxels)) = self.terrain_drawn.as_ref() else {
-            return;
+            return false;
         };
         let terrain = *terrain;
         let detail = self.quality_profile().map_or_else(
@@ -2050,7 +2052,7 @@ impl Game {
             .and_then(|s| s.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0);
         let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref())
         else {
-            return;
+            return false;
         };
         let device = rs.device.clone();
         let density = density * radius_scale;
@@ -2061,39 +2063,50 @@ impl Game {
             self.terrain_grass_density = density;
             self.terrain_grass_length = length;
             if !on {
-                return;
+                return false;
             }
         }
         let chunk = rustudio_core::terrain::VOXEL * 32.0;
-        let near = |k: &[i32; 3], r: f32| {
+        let dist_to = |k: &[i32; 3]| {
             let lo = Vec3::new(k[0] as f32, k[1] as f32, k[2] as f32) * chunk;
-            let d = (self.cam.pos - self.cam.pos.clamp(lo, lo + Vec3::splat(chunk))).length();
-            d <= r
+            (self.cam.pos - self.cam.pos.clamp(lo, lo + Vec3::splat(chunk))).length()
         };
         let far: Vec<[i32; 3]> = self
             .terrain_grass_built
             .iter()
-            .filter(|k| !near(k, mech::GRASS_EVICTION_RADIUS * radius_scale))
+            .filter(|k| dist_to(k) > mech::GRASS_EVICTION_RADIUS * radius_scale)
             .copied()
             .collect();
         for k in far {
             self.terrain_grass_built.remove(&k);
             renderer.set_terrain_grass(&device, k, &[]);
         }
-        let mut pending: Vec<_> = self
+        let max_r = mech::GRASS_RADIUS * radius_scale;
+        let mut pending: Vec<(f32, [i32; 3])> = self
             .terrain_grass_chunks
             .iter()
-            .filter(|k| !self.terrain_grass_built.contains(*k) && near(k, mech::GRASS_RADIUS * radius_scale))
-            .copied()
+            .filter_map(|k| {
+                if self.terrain_grass_built.contains(k) {
+                    return None;
+                }
+                let d = dist_to(k);
+                (d <= max_r).then_some((d, *k))
+            })
             .collect();
-        // Complete the visible working set before drawing this camera. Building
-        // one chunk per frame leaves holes after a teleport or a length edit.
-        pending.sort_unstable();
-        for k in pending {
+        if pending.is_empty() {
+            return false;
+        }
+        // Build nearest chunks first so foreground grass appears immediately.
+        pending.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let sync_all = self.fixed_dt.is_some() || std::env::var_os("RUSTUDIO_GRASS_SYNC").is_some();
+        let budget = if sync_all { pending.len() } else { 2 };
+        let remaining = pending.len() > budget;
+        for (_, k) in pending.into_iter().take(budget) {
             let blades = rustudio_core::terrain::grass_geometry_density(voxels, k, length, density);
             renderer.set_terrain_grass_geometry(&device, k, blades);
             self.terrain_grass_built.insert(k);
         }
+        remaining
     }
 
     /// The terrain shader's per-material parameters (textures, tiling,
@@ -2201,7 +2214,10 @@ impl Game {
             self.sync_terrain();
         }
         self.sync_terrain_params();
-        self.sync_terrain_grass();
+        let grass_more = self.sync_terrain_grass();
+        if grass_more {
+            ctx.request_repaint();
+        }
         // Decoration sways in Edit mode too, even when input is idle.
         if !self.terrain_grass_built.is_empty() && (rustudio_core::rustudio_settings::performance_choice("idle") == 0 || self.is_playing()) {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
