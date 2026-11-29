@@ -261,6 +261,8 @@ pub struct World {
     /// Since the last touch turned the keyboard flip off on this device,
     /// MouseEnabled / KeyboardEnabled change silently.
     pub kbm_quiet: bool,
+    /// Last `input.gui_layout_gen` checked by `ext::fire_layout_changes`.
+    pub layout_gen_seen: u64,
     /// GUI instances with live connections or waiters.
     pub gui_listening: rustc_hash::FxHashSet<Ref>,
     pub layout_listening: rustc_hash::FxHashSet<Ref>,
@@ -284,6 +286,12 @@ pub struct World {
     /// ones or freed any (`Runtime::gc_step` works faster then).
     pub orphans_seen: usize,
     pub gc_busy: bool,
+    /// The last collector pass stopped at its time budget (mech::GC_PASS_MS)
+    /// with candidates left: the next pass is due at once.
+    pub gc_cut: bool,
+    /// Persistent sweep queue so multi-pass collection visits every orphan
+    /// once per sweep without livelocking on a prefix of held orphans.
+    gc_queue: Vec<Ref>,
     /// Unparented targets kept alive by Instance `Variant::Ref` properties
     /// (e.g. `VRInventorySelector.SelectionImageObject = selectorImage`).
     // Indexed by owner so collecting an unrelated instance takes one lookup.
@@ -785,6 +793,7 @@ impl World {
             orientation_due: false,
             kbm_seen: None,
             kbm_quiet: false,
+            layout_gen_seen: 0,
             gui_listening: Default::default(),
             layout_listening: Default::default(),
             listen_new: Default::default(),
@@ -797,6 +806,8 @@ impl World {
             read_layout: Default::default(),
             orphans_seen: 0,
             gc_busy: true,
+            gc_cut: false,
+            gc_queue: Vec::new(),
             prop_ref_edges: HashMap::new(),
             prop_ref_counts: HashMap::new(),
             core_scripts: Default::default(),
@@ -3975,7 +3986,9 @@ fn newindex_routed(
         "Name" => {
             let s = match &value {
                 Value::String(s) => s.to_str()?.to_string(),
+                // Studio converts a number, as for any string property.
                 Value::Number(n) => n.to_string(),
+                Value::Integer(n) => n.to_string(),
                 _ => return Err(bad_assign("Name", "string", &value)),
             };
             let pname = Value::String(lua.create_string("Name")?);
@@ -7485,25 +7498,41 @@ impl Runtime {
         }
         for r in c.fresh.drain(..) {
             if w.d().dom.get_by_ref(r).is_some_and(|i| i.parent().is_none()) {
-                w.orphans.insert(r);
+                if w.orphans.insert(r) && !w.gc_queue.is_empty() {
+                    w.gc_queue.push(r);
+                }
             }
         }
         // Many new unparented instances since the last pass: garbage is
         // being made, so the Luau collector is stepped at the fast rate
         // (`gc_step`). A trickle (a GUI script swapping a few labels) isn't.
         let arrived = w.orphans.len().saturating_sub(w.orphans_seen) >= mech::GC_BUSY_ORPHANS;
+        w.gc_cut = false;
         if w.orphans.is_empty() {
+            w.gc_queue.clear();
             w.orphans_seen = 0;
             w.gc_busy = false;
             return Vec::new();
         }
+        if w.gc_queue.is_empty() {
+            let World { gc_queue, orphans, .. } = &mut *w;
+            gc_queue.extend(orphans.iter().copied());
+        }
         let root = w.d().dom.root_ref();
-        let candidates: Vec<Ref> = w.orphans.iter().copied().collect();
         let mut looked = 0usize;
         let mut freed: Vec<Ref> = Vec::new();
         let mut subtree = Vec::new();
-        for r in candidates {
+        let started = Instant::now();
+        let limit = Duration::from_secs_f64(mech::GC_PASS_MS / 1000.0);
+        let deterministic = rbx_dom_weak::deterministic();
+        while let Some(r) = w.gc_queue.pop() {
             if looked >= budget {
+                w.gc_queue.push(r);
+                break;
+            }
+            if looked > 0 && !deterministic && started.elapsed() >= limit {
+                w.gc_queue.push(r);
+                w.gc_cut = true;
                 break;
             }
             let d = w.d();
@@ -7588,7 +7617,9 @@ impl Runtime {
                 w.input.sound_len.remove(x);
                 w.input.sound_playing.remove(x);
                 w.input.sound_paused.remove(x);
-                w.input.gui_layout.remove(x);
+                if w.input.gui_layout.remove(x).is_some() && w.input.gui_layout_gen != 0 {
+                    w.input.gui_layout_gen = w.input.gui_layout_gen.wrapping_add(1).max(1);
+                }
             }
             freed.extend_from_slice(&subtree);
         }
@@ -10748,6 +10779,33 @@ mod weld_offset_tests {
     }
 
     #[test]
+    fn collection_service_get_all_tags_tracks_add_remove_and_destroy() {
+        let out = run(
+            |_| {},
+            r#"
+            local CS = game:GetService("CollectionService")
+            local a = Instance.new("Part")
+            local b = Instance.new("Part")
+            a.Parent = workspace
+            b.Parent = workspace
+            CS:AddTag(a, "Beta")
+            CS:AddTag(a, "Alpha")
+            CS:AddTag(b, "Beta")
+            local t1 = table.concat(CS:GetAllTags(), ",")
+            CS:RemoveTag(a, "Alpha")
+            local t2 = table.concat(CS:GetAllTags(), ",")
+            a:Destroy()
+            local t3 = table.concat(CS:GetAllTags(), ",")
+            b:Destroy()
+            local t4 = table.concat(CS:GetAllTags(), ",")
+            print("TAGS", t1, "|", t2, "|", t3, "|", t4)
+            "#,
+        );
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+        assert_eq!(line(&out, "TAGS"), "Alpha,Beta | Beta | Beta |", "{out:?}");
+    }
+
+    #[test]
     fn require_module_error_prints_stack_trace() {
         let out = run(
             |d| {
@@ -10964,6 +11022,49 @@ mod weld_offset_tests {
         let out = rt.leave().output;
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert_eq!(line(&out, "OK"), "", "{out:?}");
+    }
+
+    /// A destroyed map is freed over several collector passes: each pass
+    /// stops at mech::GC_PASS_MS and the next one goes on, until every piece
+    /// is gone.
+    #[test]
+    fn collector_passes_stop_at_their_time_budget_and_go_on() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.lua
+            .load(
+                r#"
+                for m = 1, 2000 do
+                    local model = Instance.new("Model")
+                    for p = 1, 25 do
+                        Instance.new("Part").Parent = model
+                    end
+                    model.Parent = workspace
+                    model:Destroy()
+                end
+                "#,
+            )
+            .exec()
+            .unwrap();
+        rt.lua.gc_collect().unwrap();
+        rt.lua.gc_collect().unwrap();
+        let cut = |rt: &Runtime| rt.world_mut().unwrap().gc_cut;
+        let started = Instant::now();
+        let first = rt.collect(&|_| false, mech::GC_BUDGET).len();
+        let first_ms = started.elapsed().as_secs_f64() * 1000.0;
+        // 2000 models of 25 parts, each model and its parts.
+        let total = 2000 * 26;
+        assert!(cut(&rt), "a {total}-instance pass ran {first_ms:.1} ms uncut");
+        assert!(first < total, "{first} instances freed in one pass");
+        let mut freed = first;
+        let mut passes = 1;
+        while cut(&rt) {
+            freed += rt.collect(&|_| false, mech::GC_BUDGET).len();
+            passes += 1;
+            assert!(passes < 10_000, "the passes never finish");
+        }
+        assert_eq!(freed, total, "after {passes} passes");
     }
 
     #[test]

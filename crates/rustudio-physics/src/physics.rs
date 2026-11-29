@@ -148,6 +148,13 @@ pub fn part_mass(d: &Document, r: Ref) -> PMass {
     if accessory_handle_on_character(d, r) {
         return PMass { mass: 0.0, com: Vec3::ZERO, inertia: Vec3::ZERO };
     }
+    own_mass(d, r)
+}
+
+/// A part's mass from its shape, size and density, whatever it is part of
+/// (`part_mass` without a character's weightless accessory Handles).
+fn own_mass(d: &Document, r: Ref) -> PMass {
+    let class = d.class_of(r).map(|c| c.to_string()).unwrap_or_default();
     let s = part_size(d, r).unwrap_or(Vec3::ONE).max(Vec3::splat(0.05));
     let rho = phys_props(d, r).density;
     // A part's volume comes from its physics geometry when that
@@ -321,6 +328,23 @@ struct Sig {
     /// body is fixed) and Massless.
     mass: f32,
     massless: bool,
+}
+
+/// Lightweight pose + size read for `follow_client`: avoids `part_sig`'s
+/// MeshId String allocation and shape/collision reads when only CFrame and Size
+/// are compared.
+fn part_pose_size(doc: &Document, r: Ref, cframe_key: rbx_dom_weak::Ustr, size_key: rbx_dom_weak::Ustr) -> Option<(Xform, Vec3)> {
+    let inst = doc.dom.get_by_ref(r)?;
+    let xf = match inst.properties.get(&cframe_key) {
+        Some(Variant::CFrame(c)) => Xform::from_cframe(c).orthonormalized(),
+        _ => xform_of(doc, r)?,
+    };
+    let size = match inst.properties.get(&size_key) {
+        Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
+        _ => vec3_of(doc.prop(r, "Size")).unwrap_or(Vec3::new(4.0, 1.2, 2.0)),
+    }
+    .max(Vec3::splat(0.05));
+    Some((xf, size))
 }
 
 fn part_sig(doc: &Document, r: Ref) -> Option<(Xform, Sig)> {
@@ -2234,6 +2258,13 @@ impl Physics {
         let inv = root_pose.inverse();
         // A one-part body's mass record for the Studio solver (STEP §5 [L2]).
         let mut studio_mass: Option<crate::solver::mass::PartMass> = None;
+        // An assembly whose parts all weigh nothing still falls: Roblox
+        // ignores Massless for an assembly's root, and a body of no mass
+        // never moves here (a dead avatar's head, Massless under Avatar
+        // Settings' collision, stood in the air with its accessories, whose
+        // Handles weigh nothing on a character; test
+        // `a_weightless_head_with_its_hat_still_falls`).
+        let weightless = group.iter().all(|r| (info[r].1.massless && *r != root) || part_mass(doc, *r).mass <= 0.0);
         for r in group {
             let (xf, sig) = &info[r];
             let local = inv * pose(xf);
@@ -2244,10 +2275,11 @@ impl Physics {
             // The part's mass, centre and inertia as Lua reads them
             // (part_mass: shape, size and density), whatever it collides as;
             // a Massless part that isn't the assembly's root adds none.
+            let own_root = weightless && *r == root;
             let (mp, buoy) = if sig.massless && *r != root {
                 (rp::MassProperties::default(), BuoyPart::NONE)
             } else {
-                let pm = part_mass(doc, *r);
+                let pm = if own_root { own_mass(doc, *r) } else { part_mass(doc, *r) };
                 let rho = phys_props(doc, *r).density;
                 let vol = if rho > 1e-6 { pm.mass / rho } else { 0.0 };
                 let sh = match sig.kind {
@@ -2268,7 +2300,7 @@ impl Physics {
                     // products of inertia), in the collider frame = the part's turned by
                     // `offset` (a cylinder's runs along Y in rapier, X in Roblox).
                     // (Only under the Studio solver, which leaves rapier's path as it was.)
-                    match studio_part_mass(doc, *r) {
+                    match (!own_root).then(|| studio_part_mass(doc, *r)).flatten() {
                         Some(sm) => {
                             let o = glam::Mat3::from_quat(crate::solver::body::q(offset.rotation));
                             let ic = o.transpose() * sm.inertia() * o;
@@ -2373,27 +2405,16 @@ impl Physics {
         let mut trees: Vec<Ref> = Vec::new();
         let mut collide: Vec<Ref> = Vec::new();
         let mut all = false;
-        let changed: Vec<Ref> = match client.marks_for(doc::Reader::ClientPhysics) {
-            doc::Marks::All => {
-                all = true;
-                c2s.keys().copied().collect()
-            }
-            doc::Marks::Some(marks) => marks
-                .into_iter()
-                .filter_map(|m| match m {
-                    doc::Mark::Prop(c, name) if name == cframe || name == size => Some(c),
-                    doc::Mark::Prop(c, name) if name == can_collide => {
-                        collide.push(c);
-                        None
-                    }
-                    doc::Mark::Tree(c) => {
-                        trees.push(c);
-                        None
-                    }
-                    _ => None,
-                })
-                .collect(),
-        };
+        let mut changed: Vec<Ref> = Vec::new();
+        if !client.visit_marks_for(doc::Reader::ClientPhysics, |m| match *m {
+            doc::Mark::Prop(c, name) if name == cframe || name == size => changed.push(c),
+            doc::Mark::Prop(c, name) if name == can_collide => collide.push(c),
+            doc::Mark::Tree(c) => trees.push(c),
+            _ => {}
+        }) {
+            all = true;
+            changed.extend(c2s.keys().copied());
+        }
         // RUSTUDIO_SOLVER=studio: replicated parts the client took out of its Workspace
         // (physics_client_link.rs).
         if self.studio.is_some() && !client_link::off() && (all || !trees.is_empty()) {
@@ -2433,7 +2454,7 @@ impl Physics {
                         && pb.local.rotation.w.abs() > 1.0 - 1e-6
                 });
                 if is_root && seen.insert(c) {
-                    if let (Some((cx, _)), Some((sx, _))) = (part_sig(client, c), part_sig(server, s)) {
+                    if let (Some((cx, _)), Some((sx, _))) = (part_pose_size(client, c, cframe, size), part_pose_size(server, s, cframe, size)) {
                         let near = |a: Vec3, b: Vec3| (a - b).abs().max_element() < 1e-3;
                         if !(near(cx.pos, sx.pos) && cx.rot.abs_diff_eq(sx.rot, 1e-4)) {
                             self.teleport(s, &cx);
@@ -2459,23 +2480,23 @@ impl Physics {
             if !seen.insert(c) {
                 continue;
             }
-            let (Some((cx, csig)), Some((sx, ssig))) = (part_sig(client, c), part_sig(server, s)) else {
+            let (Some((cx, csize)), Some((sx, ssize))) = (part_pose_size(client, c, cframe, size), part_pose_size(server, s, cframe, size)) else {
                 continue;
             };
             let near = |a: Vec3, b: Vec3| (a - b).abs().max_element() < 1e-3;
-            let same = near(cx.pos, sx.pos) && cx.rot.abs_diff_eq(sx.rot, 1e-4) && near(csig.size, ssig.size);
+            let same = near(cx.pos, sx.pos) && cx.rot.abs_diff_eq(sx.rot, 1e-4) && near(csize, ssize);
             // The size the collider has now.
-            let had = override_size.unwrap_or(ssig.size);
+            let had = override_size.unwrap_or(ssize);
             if !same {
-                self.client_over.insert(s, (cx, csig.size));
-                if near(had, csig.size) {
+                self.client_over.insert(s, (cx, csize));
+                if near(had, csize) {
                     self.set_followed(s, true);
                     self.teleport(s, &cx);
                 } else {
                     resized.insert(s);
                 }
             } else if self.client_over.remove(&s).is_some() {
-                if near(had, ssig.size) {
+                if near(had, ssize) {
                     self.set_followed(s, false);
                     self.teleport(s, &sx);
                 } else {
@@ -7313,6 +7334,28 @@ mod tests {
             "Pirate Island Cutter sank or capsized! y0={:.2} y1={:.2} up.y={:.4}",
             p0.pos.y, xf.pos.y, xf.rot.y_axis.y
         );
+    }
+
+    /// A dead avatar's Head (Massless, as Avatar Settings' collision leaves body parts)
+    /// with a hat welded on (an accessory's Handle weighs nothing on a
+    /// character) is an assembly with no weight: it still falls, carried by
+    /// its root's own mass, as Roblox ignores Massless for a root. It stood
+    /// in the air before (mass 0).
+    #[test]
+    fn a_weightless_head_with_its_hat_still_falls() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let model = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Character"));
+        doc.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let head = doc.dom.insert(model, part("Head", Vec3::new(0.0, 20.0, 0.0), false).with_property("Massless", true));
+        let hat = doc.dom.insert(model, InstanceBuilder::new("Accessory").with_name("Hat"));
+        let handle = doc.dom.insert(hat, part("Handle", Vec3::new(0.0, 21.5, 0.0), false).with_property("Size", Vector3::new(3.0, 1.0, 3.0)));
+        doc.dom.insert(handle, InstanceBuilder::new("WeldConstraint").with_property("Part0", Variant::Ref(head)).with_property("Part1", Variant::Ref(handle)));
+        assert_eq!(part_mass(&doc, handle).mass, 0.0);
+        let mut p = Physics::new(&mut doc);
+        run(&mut p, &mut doc, 30);
+        let y = xform_of(&doc, head).unwrap().pos.y;
+        assert!(y < 18.0, "the head and its hat fell from 20 to {y}");
     }
 }
 

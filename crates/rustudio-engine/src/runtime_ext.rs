@@ -119,6 +119,8 @@ pub struct Inputs {
     /// The gamepad slot the simulated device's own pad (or the Controller
     /// Emulator) holds: Gamepad1 unless a real pad had it first.
     pub virtual_pad: Option<u8>,
+    /// Incremented whenever the main thread installs a fresh `gui_layout`.
+    pub gui_layout_gen: u64,
 }
 
 /// Deprecated camelCase spellings (still used by old models) → current name.
@@ -1076,70 +1078,83 @@ impl TagCache {
     }
 }
 
-pub(super) fn tagged(lua: &Lua, tag: &str) -> mlua::Result<Vec<Ref>> {
+fn ensure_tag_cache(lua: &Lua) {
     if lua.app_data_ref::<TagCache>().is_none() {
         lua.set_app_data(TagCache::default());
     }
-    let mut w = world(lua)?;
-    let d = w.dm();
-    let marks = d.marks_for(doc::Reader::Tags);
+}
+
+fn sync_tag_cache<'a>(lua: &'a Lua, d: &mut Document) -> mlua::Result<mlua::AppDataRefMut<'a, TagCache>> {
     let mut c = lua
         .app_data_mut::<TagCache>()
         .ok_or_else(|| rt_err("tag cache missing"))?;
     let key = ustr("Tags");
     let root = d.dom.root_ref();
-    let in_dm = |x: Ref| x == root || d.is_ancestor(root, x);
-    let marks = if c.doc_id != d.id || !c.valid { doc::Marks::All } else { marks };
-    match marks {
-        doc::Marks::All => {
-            c.by_tag.clear();
-            c.of.clear();
-            for i in d.dom.descendants() {
-                let t = tags_in(i.properties.get(&key));
-                if !t.is_empty() {
-                    c.set(i.referent(), t);
+    let in_dm = |d: &Document, x: Ref| x == root || d.is_ancestor(root, x);
+    let need_all = c.doc_id != d.id || !c.valid;
+    let mut tree_marks: Vec<Ref> = Vec::new();
+    let mut prop_marks: Vec<Ref> = Vec::new();
+    let incremental = if need_all {
+        d.discard_marks_for(doc::Reader::Tags);
+        false
+    } else {
+        d.visit_marks_for(doc::Reader::Tags, |mk| match *mk {
+            doc::Mark::Tree(r) => tree_marks.push(r),
+            doc::Mark::Prop(r, n) if n == key => prop_marks.push(r),
+            _ => {}
+        })
+    };
+    if !incremental {
+        c.by_tag.clear();
+        c.of.clear();
+        for i in d.dom.descendants() {
+            let t = tags_in(i.properties.get(&key));
+            if !t.is_empty() {
+                c.set(i.referent(), t);
+            }
+        }
+        c.doc_id = d.id;
+        c.valid = true;
+    } else {
+        for r in tree_marks {
+            let inside = in_dm(d, r);
+            for x in d.subtree(r) {
+                if inside {
+                    let t = d
+                        .dom
+                        .get_by_ref(x)
+                        .map(|i| tags_in(i.properties.get(&key)))
+                        .unwrap_or_default();
+                    if !t.is_empty() || c.of.contains_key(&x) {
+                        c.set(x, t);
+                    }
+                } else if c.of.contains_key(&x) {
+                    c.set(x, Vec::new());
                 }
             }
-            c.doc_id = d.id;
-            c.valid = true;
         }
-        doc::Marks::Some(m) => {
-            for mk in m {
-                match mk {
-                    doc::Mark::Tree(r) => {
-                        let inside = in_dm(r);
-                        for x in d.subtree(r) {
-                            if inside {
-                                let t = d
-                                    .dom
-                                    .get_by_ref(x)
-                                    .map(|i| tags_in(i.properties.get(&key)))
-                                    .unwrap_or_default();
-                                if !t.is_empty() || c.of.contains_key(&x) {
-                                    c.set(x, t);
-                                }
-                            } else if c.of.contains_key(&x) {
-                                c.set(x, Vec::new());
-                            }
-                        }
-                    }
-                    doc::Mark::Prop(r, n) if n.as_str() == "Tags" => {
-                        if in_dm(r) {
-                            let t = d
-                                .dom
-                                .get_by_ref(r)
-                                .map(|i| tags_in(i.properties.get(&key)))
-                                .unwrap_or_default();
-                            c.set(r, t);
-                        } else if c.of.contains_key(&r) {
-                            c.set(r, Vec::new());
-                        }
-                    }
-                    _ => {}
-                }
+        for r in prop_marks {
+            if in_dm(d, r) {
+                let t = d
+                    .dom
+                    .get_by_ref(r)
+                    .map(|i| tags_in(i.properties.get(&key)))
+                    .unwrap_or_default();
+                c.set(r, t);
+            } else if c.of.contains_key(&r) {
+                c.set(r, Vec::new());
             }
         }
     }
+    Ok(c)
+}
+
+pub(super) fn tagged(lua: &Lua, tag: &str) -> mlua::Result<Vec<Ref>> {
+    ensure_tag_cache(lua);
+    let mut w = world(lua)?;
+    let d = w.dm();
+    let root = d.dom.root_ref();
+    let mut c = sync_tag_cache(lua, d)?;
     let c = &mut *c;
     Ok(match c.by_tag.get_mut(tag) {
         Some(e) => {
@@ -1147,7 +1162,7 @@ pub(super) fn tagged(lua: &Lua, tag: &str) -> mlua::Result<Vec<Ref>> {
             let (list, set, _) = e;
             let of = &mut c.of;
             list.retain(|r| {
-                let keep = set.contains(r) && d.dom.get_by_ref(*r).is_some() && in_dm(*r);
+                let keep = set.contains(r) && d.dom.get_by_ref(*r).is_some() && (*r == root || d.is_ancestor(root, *r));
                 if !keep && set.remove(r) {
                     of.remove(r);
                 }
@@ -1158,6 +1173,35 @@ pub(super) fn tagged(lua: &Lua, tag: &str) -> mlua::Result<Vec<Ref>> {
         }
         None => Vec::new(),
     })
+}
+
+pub(super) fn all_tags(lua: &Lua) -> mlua::Result<Vec<String>> {
+    ensure_tag_cache(lua);
+    let mut w = world(lua)?;
+    let d = w.dm();
+    let root = d.dom.root_ref();
+    let mut c = sync_tag_cache(lua, d)?;
+    let c = &mut *c;
+    let of = &mut c.of;
+    let mut out: Vec<String> = Vec::new();
+    c.by_tag.retain(|tag, (list, set, dirty)| {
+        list.retain(|r| {
+            let keep = set.contains(r) && d.dom.get_by_ref(*r).is_some() && (*r == root || d.is_ancestor(root, *r));
+            if !keep && set.remove(r) {
+                of.remove(r);
+            }
+            keep
+        });
+        *dirty = false;
+        if !list.is_empty() {
+            out.push(tag.clone());
+            true
+        } else {
+            false
+        }
+    });
+    out.sort();
+    Ok(out)
 }
 
 type TerrainQuery = (Ref, std::sync::Arc<rustudio_core::terrain::Voxels>, Option<([f32; 3], [f32; 3])>);
@@ -4654,7 +4698,22 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
             // Every box scaled from the screen may have moved.
             all = true;
         }
-        let marks = w.dm().marks_for(doc::Reader::Layout);
+        let mut layout_marks = Vec::new();
+        let need_marks = !all && !(w.gui_listening.is_empty() && w.layout_listening.is_empty());
+        let props = layout_props();
+        let ok = w.dm().visit_marks_for(doc::Reader::Layout, |m| {
+            if !need_marks {
+                return;
+            }
+            match *m {
+                doc::Mark::Tree(_) => layout_marks.push(m.clone()),
+                doc::Mark::Prop(_, name) if props.contains(&name) => layout_marks.push(m.clone()),
+                _ => {}
+            }
+        });
+        if !ok {
+            all = true;
+        }
         // The delivered drawing covers the journal up to this pass. Later
         // script reads still detect any mutations that happen after it.
         w.abs_scan = w.d().journal_end();
@@ -4663,14 +4722,20 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         w.read_layout.clear();
         w.abs_all = false;
         let mut roots = rustc_hash::FxHashSet::default();
-        match marks {
-            doc::Marks::All => all = true,
-            doc::Marks::Some(marks) if !all && !(w.gui_listening.is_empty() && w.layout_listening.is_empty()) => {
-                mark_layout_roots(w.d(), &marks, &mut roots);
-            }
-            doc::Marks::Some(_) => {}
+        if !all && !layout_marks.is_empty() {
+            mark_layout_roots(w.d(), &layout_marks, &mut roots);
+        }
+        // When the player tracks `gui_layout_gen` (>0), an idle frame with no
+        // new drawn layout, no layout-relevant marks, and no new listeners has
+        // nothing to check. Tests that insert into `gui_layout` directly leave
+        // `gui_layout_gen == 0` and always run the full pass.
+        let layout_updated = w.input.gui_layout_gen == 0 || w.input.gui_layout_gen != w.layout_gen_seen;
+        w.layout_gen_seen = w.input.gui_layout_gen;
+        if !all && !layout_updated && roots.is_empty() && w.listen_new.is_empty() {
+            return Ok(());
         }
 
+        let listen_new = std::mem::take(&mut w.listen_new);
         let mut boxes = Vec::new();
         let mut laid = std::mem::take(&mut w.abs_laid);
         for &r in &w.gui_listening {
@@ -4681,13 +4746,13 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 }
             } else {
                 let was_laid = laid.remove(&r);
-                if all || was_laid || w.listen_new.contains(&r) || layout_ancestor_dirty(w.d(), &roots, r) {
+                if all || was_laid || listen_new.contains(&r) || layout_ancestor_dirty(w.d(), &roots, r) {
                     boxes.push((r, None));
                 }
             }
         }
-        w.listen_new.clear();
         w.abs_laid = laid;
+        let mut changed_boxes: rustc_hash::FxHashSet<Ref> = Default::default();
         for (r, drawn) in boxes {
             // A seeded zero box waits until it is inside a LayerCollector.
             if w.abs_seen.get(&r).is_some_and(|b| b.size == [0.0; 2] && b.pos == [0.0; 2])
@@ -4697,6 +4762,9 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
             }
             let now = drawn.unwrap_or_else(|| abs_now(&mut w, r));
             if let Some(old) = w.abs_seen.insert(r, now) {
+                if old != now {
+                    changed_boxes.insert(r);
+                }
                 if old.pos != now.pos {
                     fires.push((r, "AbsolutePosition"));
                 }
@@ -4706,6 +4774,8 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 if old.rot != now.rot {
                     fires.push((r, "AbsoluteRotation"));
                 }
+            } else {
+                changed_boxes.insert(r);
             }
         }
 
@@ -4713,8 +4783,33 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         // Changed / GetPropertyChangedSignal when CanvasSize, AutomaticCanvasSize,
         // or the frame's own box changes either derived size (DeveloperFramework's
         // Grid / MaterialGrid resizes its wrapper from AbsoluteCanvasSize).
+        // Skip ScrollingFrames untouched by this frame's layout/journal changes.
         let scroll_frames: Vec<Ref> = w.gui_listening.iter().copied()
-            .filter(|r| w.d().class_of(*r).as_deref() == Some("ScrollingFrame"))
+            .filter(|r| {
+                if w.d().class_of(*r).as_deref() != Some("ScrollingFrame") {
+                    return false;
+                }
+                if all
+                    || w.input.gui_layout_gen == 0
+                    || listen_new.contains(r)
+                    || !w.scroll_seen.contains_key(r)
+                    || changed_boxes.contains(r)
+                    || roots.contains(r)
+                    || layout_ancestor_dirty(w.d(), &roots, *r)
+                    || (layout_updated
+                        && w.input.gui_layout.get(r).is_some_and(|b| {
+                            w.scroll_seen.get(r).is_none_or(|&(c, win)| {
+                                b.canvas.is_some_and(|bc| bc != c)
+                                    || b.window.is_some_and(|bw| bw != win)
+                            })
+                        }))
+                {
+                    return true;
+                }
+                let d = w.d();
+                roots.iter().any(|x| d.is_ancestor(*r, *x))
+                    || changed_boxes.iter().any(|x| d.is_ancestor(*r, *x))
+            })
             .collect();
         for r in scroll_frames {
             if w.scroll_seen.get(&r).is_some_and(|&(c, win)| c == [0.0; 2] && win == [0.0; 2])
@@ -4732,7 +4827,6 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 }
             }
         }
-
         let layouts: Vec<Ref> = w.layout_listening.iter().copied().filter(|r| {
             let (parent, children) = layout_parent_and_children(w.d(), *r);
             all || roots.contains(r) || w.layout_content.get(r)
@@ -6624,22 +6718,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             one(Value::Table(list(lua, found)?))
         }
         "GetAllTags" => {
-            let mut all: Vec<String> = {
-                let w = world(lua)?;
-                let d = w.d();
-                d.dom
-                    .descendants()
-                    .filter_map(|i| match i.properties.get(&ustr("Tags")) {
-                        Some(Variant::Tags(t)) => {
-                            Some(t.iter().map(|s| s.to_string()).collect::<Vec<_>>())
-                        }
-                        _ => None,
-                    })
-                    .flatten()
-                    .collect()
-            };
-            all.sort();
-            all.dedup();
+            let all = all_tags(lua)?;
             one(Value::Table(lua.create_sequence_from(all)?))
         }
         "GetInstanceAddedSignal" | "GetInstanceRemovedSignal" => {

@@ -444,6 +444,8 @@ pub struct PlaySession {
     /// When the instance collector last ran (`collect_garbage`), and parts the
     /// engine itself took out of the tree (fallen) for it to free.
     gc_at: f64,
+    /// The last pass stopped at mech::GC_PASS_MS with candidates left.
+    gc_more: bool,
     engine_orphans: Vec<Ref>,
     /// RUSTUDIO_MEMSTATS: when the last line was printed, and frames since.
     memstats_at: f64,
@@ -522,6 +524,7 @@ impl PlaySession {
             virtual_pad: Default::default(),
             pad_inputs: Vec::new(),
             gc_at: 0.0,
+            gc_more: false,
             engine_orphans: Vec::new(),
             memstats_at: 0.0,
             memstats_frames: 0,
@@ -1709,7 +1712,8 @@ impl Game {
         let Some(s) = self.play.as_mut() else { return };
         s.memstats_frames += 1;
         s.memstats_worst = s.memstats_worst.max(dt);
-        let pass = s.time - s.gc_at >= rustudio_core::mech::GC_INTERVAL;
+        // (A pass that stopped at its time budget goes on the next frame.)
+        let pass = s.time - s.gc_at >= rustudio_core::mech::GC_INTERVAL || s.gc_more;
         {
             let _sc = rustudio_core::bench::scope("p9_gc_step");
             for side in [Side::Server, Side::Client] {
@@ -1726,7 +1730,7 @@ impl Game {
         let model = s.character.as_ref().map(|c| c.model).unwrap_or_else(Ref::none);
         let due = rustudio_engine::runtime::memstats_on() && s.time - s.memstats_at >= 5.0;
         let _sc = rustudio_core::bench::scope("p9_collect");
-        let (server_freed, srv) = self
+        let (server_freed, srv, server_cut) = self
             .with_side(Side::Server, |rt, _, map| {
                 for r in &fallen {
                     rt.note_orphan(*r);
@@ -1737,18 +1741,21 @@ impl Game {
                     &|r| r == player || r == model || map.s2c.contains_key(&r) || plugin_pins.contains(&r),
                     rustudio_core::mech::GC_BUDGET,
                 );
-                (freed.len(), if due { rt.mem_stats() } else { String::new() })
+                let cut = rt.world_mut().is_some_and(|w| w.gc_cut);
+                (freed.len(), if due { rt.mem_stats() } else { String::new() }, cut)
             })
             .unwrap_or_default();
-        let (client_freed, cli) = self
+        let (client_freed, cli, client_cut) = self
             .with_side(Side::Client, |rt, _, map| {
                 let plugin_pins = host.plugin_pins(&rt.lua);
                 let freed = rt.collect(&|r| map.c2s.contains_key(&r) || plugin_pins.contains(&r), rustudio_core::mech::GC_BUDGET);
                 map.forget_collected_client(&freed);
-                (freed.len(), if due { rt.mem_stats() } else { String::new() })
+                let cut = rt.world_mut().is_some_and(|w| w.gc_cut);
+                (freed.len(), if due { rt.mem_stats() } else { String::new() }, cut)
             })
             .unwrap_or_default();
         let Some(s) = self.play.as_mut() else { return };
+        s.gc_more = server_cut || client_cut;
         if !due {
             return;
         }
@@ -4059,6 +4066,7 @@ impl Game {
                         // plugin_host/widgets_ui.rs lays them out)
                         let old = std::mem::replace(&mut w.input.gui_layout, gui_layout);
                         host.keep_play_layout(&old, &mut w.input.gui_layout);
+                        w.input.gui_layout_gen = w.input.gui_layout_gen.wrapping_add(1).max(1);
                     }
                     w.input.menu_open = menu_open;
                     w.input.virtual_pad = virtual_pad;
@@ -5053,6 +5061,65 @@ mod client_start_order_tests {
         for _ in 0..n {
             game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
         }
+    }
+
+    /// StyleSheet matches are reused for the StyleLink roots a change didn't
+    /// touch: a new tagged frame, a rename onto a `#Name` selector, a tag
+    /// taken off and a destroyed frame each restyle their own root, and the
+    /// other root keeps its styled values.
+    #[test]
+    fn stylesheet_restyles_the_roots_a_change_touches() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Play, &mut (), false, None);
+        tick(&mut game, 10);
+        let client = |game: &mut Game, src: &str| {
+            let err = game.run_luau(Side::Client, src);
+            assert_eq!(err, None, "{src}");
+        };
+        client(&mut game, r##"
+            local pg = game:GetService("Players").LocalPlayer:FindFirstChildOfClass("PlayerGui")
+            local sheet = Instance.new("StyleSheet")
+            sheet.Parent = game:GetService("ReplicatedStorage")
+            local big = Instance.new("StyleRule") big.Selector = ".big" big.Parent = sheet
+            big:SetProperty("BackgroundTransparency", 0.5)
+            local named = Instance.new("StyleRule") named.Selector = "#Named" named.Parent = sheet
+            named:SetProperty("BackgroundTransparency", 0.25)
+            local function screen(name)
+                local g = Instance.new("ScreenGui") g.Name = name g.Parent = pg
+                local link = Instance.new("StyleLink") link.StyleSheet = sheet link.Parent = g
+                local f = Instance.new("Frame") f:AddTag("big") f.Parent = g
+                return g, f
+            end
+            local a, fa = screen("A")
+            local b, fb = screen("B")
+            _G.st = { a = a, b = b, fa = fa, fb = fb }
+        "##);
+        tick(&mut game, 3);
+        client(&mut game, "local s = _G.st assert(s.fa.BackgroundTransparency == 0.5 and s.fb.BackgroundTransparency == 0.5)");
+        client(&mut game, r#"
+            local s = _G.st
+            s.new = Instance.new("Frame") s.new:AddTag("big") s.new.Parent = s.a
+            s.plain = Instance.new("Frame") s.plain.Parent = s.b
+        "#);
+        tick(&mut game, 3);
+        client(&mut game, r#"
+            local s = _G.st
+            assert(s.new.BackgroundTransparency == 0.5, "new tagged frame: " .. s.new.BackgroundTransparency)
+            assert(s.plain.BackgroundTransparency == 0, "plain frame: " .. s.plain.BackgroundTransparency)
+            s.plain.Name = "Named"
+            s.fa:RemoveTag("big")
+        "#);
+        tick(&mut game, 3);
+        client(&mut game, r#"
+            local s = _G.st
+            assert(s.plain.BackgroundTransparency == 0.25, "renamed frame: " .. s.plain.BackgroundTransparency)
+            assert(s.fa.BackgroundTransparency == 0, "untagged frame: " .. s.fa.BackgroundTransparency)
+            assert(s.fb.BackgroundTransparency == 0.5 and s.new.BackgroundTransparency == 0.5)
+            s.new:Destroy()
+            s.fa:AddTag("big")
+        "#);
+        tick(&mut game, 3);
+        client(&mut game, "local s = _G.st assert(s.fa.BackgroundTransparency == 0.5 and s.fb.BackgroundTransparency == 0.5)");
     }
 
     /// A Play on a phone (or Current device) with a client logger of
