@@ -243,6 +243,7 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
             | "RbxAnalyticsService"
             | "SessionService"
             | "ExperienceService"
+            | "AppUpdateService"
             | "PolicyService"
             | "SafetyService"
             | "PermissionsService"
