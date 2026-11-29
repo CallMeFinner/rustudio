@@ -37,6 +37,14 @@ thread_local! {
     /// by asset id; None: the bytes didn't decode.
     static DECODES: std::cell::RefCell<rustudio_core::asset_work::Jobs<Option<rbx_dom_weak::WeakDom>>> =
         std::cell::RefCell::new(Default::default());
+    /// Non-KeyframeSequence clips (CurveAnimation) already decoded on a worker
+    /// by `anim_tracks`, handed straight to `__rs_anim_asset` without a second decode.
+    static STASHED_DOMS: std::cell::RefCell<HashMap<u64, rbx_dom_weak::WeakDom>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+pub(super) fn stash_decoded_dom(id: u64, dom: rbx_dom_weak::WeakDom) {
+    STASHED_DOMS.with(|m| m.borrow_mut().insert(id, dom));
 }
 
 #[path = "anim_ik.rs"]
@@ -471,7 +479,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             let _s = rustudio_core::bench::scope("anim_asset_decode");
             let id = id as u64;
             let key = id.to_string();
-            let decoded = if rustudio_core::assets::sync_decode() || rbx_dom_weak::deterministic() {
+            let stashed = STASHED_DOMS.with(|m| m.borrow_mut().remove(&id));
+            let decoded = if let Some(dom) = stashed {
+                Some(Some(dom))
+            } else if rustudio_core::assets::sync_decode() || rbx_dom_weak::deterministic() {
                 None
             } else {
                 let taken = DECODES.with(|j| {
