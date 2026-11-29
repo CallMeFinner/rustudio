@@ -848,6 +848,7 @@ impl Editor {
         crate::project_config::set_active(None);
         self.document_tabs_reset = true;
         self.ui.insert_popup = None;
+        self.props.number_seq_editor = None;
         self.last_selection.clear();
         self.marquee_base.clear();
         self.ui.dock_moves.clear();
@@ -1658,11 +1659,13 @@ impl Editor {
             check(sc(Modifiers::COMMAND, Key::Num2), "tool_move");
             check(sc(Modifiers::COMMAND, Key::Num3), "tool_scale");
             check(sc(Modifiers::COMMAND, Key::Num4), "tool_rotate");
-            check(sc(Modifiers::NONE, Key::Delete), "delete");
-            // A Mac keyboard's delete key is Backspace (Studio for Mac
-            // deletes with it too).
-            if cfg!(target_os = "macos") {
-                check(sc(Modifiers::NONE, Key::Backspace), "delete");
+            if self.props.number_seq_editor.is_none() {
+                check(sc(Modifiers::NONE, Key::Delete), "delete");
+                // A Mac keyboard's delete key is Backspace (Studio for Mac
+                // deletes with it too).
+                if cfg!(target_os = "macos") {
+                    check(sc(Modifiers::NONE, Key::Backspace), "delete");
+                }
             }
             check(sc(Modifiers::NONE, Key::F2), "rename");
             check(sc(Modifiers::NONE, Key::F), "focus");
@@ -2845,6 +2848,7 @@ impl RustudioApp {
             s.tick(&ctx, &self.dock, &self.panels, &self.ed);
         }
         let ed = &mut self.ed;
+        ed.number_sequence_editor_ui(&ctx);
         ed.insert_popup_ui(&ctx);
         ed.about_ui(&ctx);
         ed.plugins_ui(&ctx);

@@ -4667,6 +4667,107 @@ impl Physics {
         Some((y as f32) * terrain::VOXEL)
     }
 
+    /// Studio's point-under-water test: returns the water surface Y for `p`'s
+    /// voxel column if `p` is submerged (handling full water voxels, partial
+    /// surface voxels, shoreline water, solid-below-water, and water-above-air).
+    pub fn is_point_underwater(&self, p: Vec3) -> Option<f32> {
+        let v = self.voxels.as_ref()?;
+        let vp = p / terrain::VOXEL;
+        let vx = vp.x.floor() as i32;
+        let vy = vp.y.floor() as i32;
+        let vz = vp.z.floor() as i32;
+        let (m0, _) = v.get(vx, vy, vz);
+        let (m1, _) = v.get(vx, vy + 1, vz);
+        let w0 = v.water(vx, vy, vz);
+        let w1 = v.water(vx, vy + 1, vz);
+        if w0 > 0.0 {
+            if m1 != 0 || w1 > 0.0 {
+                return Some((vy + 1) as f32 * terrain::VOXEL);
+            }
+            let top_v = vy as f32 + w0;
+            if vp.y < top_v {
+                return Some(top_v * terrain::VOXEL);
+            }
+        } else if w1 > 0.0 {
+            if m0 != 0 {
+                return Some((vy + 2) as f32 * terrain::VOXEL);
+            }
+            let bot_v = (vy + 1) as f32 - w1;
+            if vp.y > bot_v {
+                return Some((vy + 1) as f32 * terrain::VOXEL);
+            }
+        }
+        None
+    }
+
+    /// Humanoid water sensors: returns `(in_water, submerged)`.
+    /// - `submerged`: voxel directly above the torso center (`vy + 1`) has water
+    ///   (blocks Swimming → Jumping while deep underwater).
+    /// - `in_water`: torso world AABB center or any of its 8 corners is under
+    ///   water, OR `submerged` is true (events 16 / 17).
+    pub fn humanoid_water_state(&self, torso_pos: Vec3, torso_rot: Mat3, torso_size: Vec3) -> (bool, bool) {
+        let Some(v) = self.voxels.as_ref() else { return (false, false) };
+        let vp = torso_pos / terrain::VOXEL;
+        let (vx, vy, vz) = (vp.x.floor() as i32, vp.y.floor() as i32, vp.z.floor() as i32);
+        let submerged = v.water(vx, vy + 1, vz) > 0.0;
+        if submerged {
+            return (true, true);
+        }
+        if self.is_point_underwater(torso_pos).is_some() {
+            return (true, false);
+        }
+        let half = torso_size.max(Vec3::splat(0.05)) * 0.5;
+        let ext = Vec3::new(
+            torso_rot.x_axis.x.abs() * half.x + torso_rot.y_axis.x.abs() * half.y + torso_rot.z_axis.x.abs() * half.z,
+            torso_rot.x_axis.y.abs() * half.x + torso_rot.y_axis.y.abs() * half.y + torso_rot.z_axis.y.abs() * half.z,
+            torso_rot.x_axis.z.abs() * half.x + torso_rot.y_axis.z.abs() * half.y + torso_rot.z_axis.z.abs() * half.z,
+        );
+        for sx in [-1.0f32, 1.0] {
+            for sy in [-1.0f32, 1.0] {
+                for sz in [-1.0f32, 1.0] {
+                    let corner = torso_pos + Vec3::new(sx * ext.x, sy * ext.y, sz * ext.z);
+                    if self.is_point_underwater(corner).is_some() {
+                        return (true, false);
+                    }
+                }
+            }
+        }
+        (false, false)
+    }
+
+    /// Fraction [0, 1] of an octant's vertical span `[p_w.y - half_h, p_w.y + half_h]`
+    /// that is submerged in terrain water.
+    pub(super) fn octant_water_submerge(&self, p_w: Vec3, half_h: f32) -> f32 {
+        let Some(v) = self.voxels.as_ref() else { return 0.0 };
+        let vx = (p_w.x / terrain::VOXEL).floor() as i32;
+        let vz = (p_w.z / terrain::VOXEL).floor() as i32;
+        let y0 = p_w.y - half_h;
+        let y1 = p_w.y + half_h;
+        let vy0 = (y0 / terrain::VOXEL).floor() as i32;
+        let vy1 = (y1 / terrain::VOXEL).floor() as i32;
+        let mut sub_h = 0.0f32;
+        for vy in vy0..=vy1 {
+            let w = v.water(vx, vy, vz);
+            if w > 0.0 {
+                let w_lo = vy as f32 * terrain::VOXEL;
+                let (m_above, _) = v.get(vx, vy + 1, vz);
+                let w_hi = if m_above != 0 || v.water(vx, vy + 1, vz) > 0.0 {
+                    (vy + 1) as f32 * terrain::VOXEL
+                } else {
+                    w_lo + w * terrain::VOXEL
+                };
+                sub_h += (y1.min(w_hi) - y0.max(w_lo)).max(0.0);
+            }
+        }
+        if half_h > 1e-5 {
+            (sub_h / (2.0 * half_h)).clamp(0.0, 1.0)
+        } else if sub_h > 0.0 {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
     /// Classic FindLadder (Studio): upward horizontal samples,
     /// a hit followed by a gap, then another hit or a sufficiently high first rung.
     #[cfg(test)]
@@ -6120,7 +6221,7 @@ mod tests {
                 accel_scale: 1.0,
                 ceiling: false,
             };
-            let ctl = hum_body::HumCtl { hum: hum.clone(), step, floor_part: floor.and_then(|f| f.1), hrp: root, last: Default::default(), level: 1, swim: None };
+            let ctl = hum_body::HumCtl { hum: hum.clone(), step, floor_part: floor.and_then(|f| f.1), hrp: root, last: Default::default(), level: 1 };
             p.set_humanoid_ctl(model, Some(ctl));
             p.sync(&mut doc);
             p.step(&mut doc, DT);
@@ -7356,6 +7457,307 @@ mod tests {
         run(&mut p, &mut doc, 30);
         let y = xform_of(&doc, head).unwrap().pos.y;
         assert!(y < 18.0, "the head and its hat fell from 20 to {y}");
+    }
+
+    #[test]
+    fn water_underwater_and_humanoid_water_state() {
+        let mut doc = Document::new_place();
+        let mut p = Physics::new(&mut doc);
+        let mut v = terrain::Voxels::empty();
+        // Water pool: x,z in 0..8 (0..32 studs), y in 0..5 (0..20 studs) full, y=5 partial 0.5 (20..22 studs).
+        for x in 0..8 {
+            for z in 0..8 {
+                for y in 0..5 {
+                    v.set([x, y, z], terrain::WATER, 1.0);
+                }
+                v.set([x, 5, z], terrain::WATER, 0.5);
+            }
+        }
+        p.voxels = Some(v);
+        p.terrain_bounds = Some((Vec3::ZERO, Vec3::new(32.0, 24.0, 32.0)));
+
+        // Water top is at y = 22.0.
+        assert!(p.is_point_underwater(Vec3::new(16.0, 21.5, 16.0)).is_some());
+        assert!(p.is_point_underwater(Vec3::new(16.0, 22.2, 16.0)).is_none());
+
+        let torso_size = Vec3::new(2.0, 2.0, 1.0);
+        // High above surface: neither in_water nor submerged.
+        assert_eq!(p.humanoid_water_state(Vec3::new(16.0, 25.0, 16.0), Mat3::IDENTITY, torso_size), (false, false));
+        // Torso straddling surface (y=21.8, voxel vy=5, vy+1=6 is Air): in_water=true, submerged=false (surface jump allowed!).
+        assert_eq!(p.humanoid_water_state(Vec3::new(16.0, 21.8, 16.0), Mat3::IDENTITY, torso_size), (true, false));
+        // Deep underwater (y=12.0, voxel vy=3, vy+1=4 is Water): in_water=true, submerged=true (jump swims up!).
+        assert_eq!(p.humanoid_water_state(Vec3::new(16.0, 12.0, 16.0), Mat3::IDENTITY, torso_size), (true, true));
+    }
+
+    #[test]
+    fn humanoid_r15_swimming_buoyancy_speed_and_surface_match_studio() {
+        use crate::humanoid::{FrameIn, Humanoid, StepIn};
+        use rustudio_core::body::State;
+
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let model = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Swimmer"));
+        let start_y = 12.0f32;
+        let at = |x: f32, y: f32, z: f32| CFrame::new(Vector3::new(x, y, z), CFrame::identity().orientation);
+        let mk = |name: &str, pos: Vec3, sz: [f32; 3]| {
+            InstanceBuilder::new("Part")
+                .with_name(name)
+                .with_property("Anchored", false)
+                .with_property("CanCollide", true)
+                .with_property("Size", Vector3::new(sz[0], sz[1], sz[2]))
+                .with_property("CFrame", at(pos.x, pos.y, pos.z))
+        };
+        let root_pos = Vec3::new(32.0, start_y, 32.0);
+        let root = doc.dom.insert(model, mk("HumanoidRootPart", root_pos, [2.0, 2.0, 1.0]));
+        let offsets: &[(&str, [f32; 3])] = &[
+            ("Head", [0.0, 1.79, 0.0]),
+            ("UpperTorso", [0.0, 0.35, 0.0]),
+            ("LowerTorso", [0.0, -0.70, 0.0]),
+            ("LeftUpperArm", [-1.47, 0.40, 0.0]),
+            ("RightUpperArm", [1.47, 0.40, 0.0]),
+            ("LeftLowerArm", [-1.47, -0.60, 0.0]),
+            ("RightLowerArm", [1.47, -0.60, 0.0]),
+            ("LeftHand", [-1.47, -1.30, 0.0]),
+            ("RightHand", [1.47, -1.30, 0.0]),
+            ("LeftUpperLeg", [-0.50, -1.45, 0.0]),
+            ("RightUpperLeg", [0.50, -1.45, 0.0]),
+            ("LeftLowerLeg", [-0.50, -2.55, 0.0]),
+            ("RightLowerLeg", [0.50, -2.55, 0.0]),
+            ("LeftFoot", [-0.50, -3.04, 0.0]),
+            ("RightFoot", [0.50, -3.04, 0.0]),
+        ];
+        let mut parts_list = vec![(root, Xform { pos: root_pos, rot: Mat3::IDENTITY })];
+        for &(name, off) in offsets {
+            let sz = mech::R15_DEFAULT_PART_SIZES.iter().find(|(n, _)| *n == name).unwrap().1;
+            let pos = root_pos + Vec3::from(off);
+            let r = doc.dom.insert(model, mk(name, pos, sz));
+            parts_list.push((r, Xform { pos, rot: Mat3::IDENTITY }));
+        }
+
+        let mut p = Physics::new(&mut doc);
+        p.skip.extend(parts_list.iter().map(|(r, _)| *r));
+        p.reconcile(&doc);
+        let mut v = terrain::Voxels::empty();
+        for x in 0..16 {
+            for z in 0..16 {
+                for y in 0..6 {
+                    v.set([x, y, z], terrain::WATER, 1.0);
+                }
+            }
+        }
+        p.voxels = Some(v);
+        p.terrain_bounds = Some((Vec3::ZERO, Vec3::new(64.0, 24.0, 64.0)));
+        p.add_humanoid(&doc, model, root, &parts_list);
+
+        let mut hum = Humanoid::default();
+        let dt = 1.0 / 60.0;
+        let run_frames = |p: &mut Physics, doc: &mut Document, hum: &mut Humanoid, n: usize, move_dir: Vec3, jump: bool| {
+            for _ in 0..n {
+                let (xf, vel, ang) = p.humanoid_root(model).unwrap();
+                let (in_water, submerged) = p.humanoid_water_state(xf.pos, xf.rot, Vec3::new(2.0, 2.0, 1.0));
+                let inp = FrameIn {
+                    dt,
+                    move_dir,
+                    move_mag: move_dir.length().min(1.0),
+                    walk_speed: 16.0,
+                    auto_rotate: true,
+                    camera_relative: None,
+                    jump,
+                    jump_velocity: 50.0,
+                    sit: false,
+                    has_seat: false,
+                    platform_stand: false,
+                    dead: false,
+                    anchored: false,
+                    floor: None,
+                    full_hip: 3.19,
+                    cos_max_slope: 89f32.to_radians().cos(),
+                    ladder: false,
+                    in_water,
+                    submerged,
+                    scale: 1.0,
+                    root_rot: xf.rot,
+                    root_pos: xf.pos,
+                    root_v: vel,
+                    root_w: ang,
+                    torso_up: Some(xf.rot.y_axis),
+                };
+                hum.frame(&inp);
+                let step = StepIn {
+                    floor: None,
+                    full_hip: 3.19,
+                    cos_max_slope: inp.cos_max_slope,
+                    ladder: false,
+                    jump_velocity: 50.0,
+                    accel_scale: 1.0,
+                    ceiling: false,
+                };
+                p.set_humanoid_ctl(model, Some(hum_body::HumCtl { hum: hum.clone(), step, floor_part: None, hrp: root, last: Default::default(), level: 1 }));
+                p.step(doc, dt);
+                *hum = p.humanoid_ctl(model).unwrap().hum.clone();
+            }
+        };
+
+        // 1. Swim forward (-Z) while submerged: check horizontal speed (~11.12), upward float (~1.63), and flat pitch.
+        run_frames(&mut p, &mut doc, &mut hum, 45, Vec3::NEG_Z, false);
+        let (xf, vel, _) = p.humanoid_root(model).unwrap();
+        assert_eq!(hum.state, State::Swimming);
+        assert!(
+            (-vel.z - 11.12).abs() < 0.8,
+            "R15 swim forward speed should match Studio (~11.12): got {:.3} (vel={vel:?})",
+            -vel.z
+        );
+        assert!(
+            vel.y > 1.1 && vel.y < 2.2,
+            "R15 submerged float rate while swimming forward should match Studio (~1.63): got {:.3}",
+            vel.y
+        );
+        assert!(
+            xf.rot.y_axis.z < -0.9 && xf.rot.z_axis.y > 0.9,
+            "swimming forward should pitch head along -Z and back along +Y: up={:?} back={:?}",
+            xf.rot.y_axis, xf.rot.z_axis
+        );
+
+        // 2. Float to surface and tread water idle: settles stably at water_top (~24.0) and stands upright.
+        run_frames(&mut p, &mut doc, &mut hum, 240, Vec3::ZERO, false);
+        let (xf, vel, _) = p.humanoid_root(model).unwrap();
+        assert_eq!(hum.state, State::Swimming);
+        assert!(
+            xf.pos.y > 23.0 && xf.pos.y < 24.2,
+            "treading water should settle near surface (24.0): y={:.3}",
+            xf.pos.y
+        );
+        assert!(vel.y.abs() < 0.5, "surface equilibrium should not jitter: vy={:.3}", vel.y);
+        assert!(xf.rot.y_axis.y > 0.95, "treading water should stand upright: up={:?}", xf.rot.y_axis);
+
+        // 3. Dive diagonally down, then hold Space to ascend back toward surface.
+        let dive = Vec3::new(0.0, -1.0, -1.0).normalize();
+        run_frames(&mut p, &mut doc, &mut hum, 90, dive, false);
+        let (xf_dive, _, _) = p.humanoid_root(model).unwrap();
+        assert!(xf_dive.pos.y < 18.0, "diving should descend deep underwater: y={:.3}", xf_dive.pos.y);
+        assert!(xf_dive.rot.y_axis.y < -0.5, "diving should pitch head downward: up={:?}", xf_dive.rot.y_axis);
+
+        run_frames(&mut p, &mut doc, &mut hum, 45, Vec3::ZERO, true);
+        let (xf_up, _, _) = p.humanoid_root(model).unwrap();
+        assert!(
+            xf_up.pos.y > xf_dive.pos.y + 4.0,
+            "holding Jump underwater should ascend cleanly: {:.3} -> {:.3}",
+            xf_dive.pos.y, xf_up.pos.y
+        );
+    }
+
+    #[test]
+    fn humanoid_r6_swimming_speed_and_buoyancy_match_studio() {
+        use crate::humanoid::{FrameIn, Humanoid, StepIn};
+        use rustudio_core::body::State;
+
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let model = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("SwimmerR6"));
+        let root_pos = Vec3::new(32.0, 12.0, 32.0);
+        let at = |pos: Vec3| CFrame::new(Vector3::new(pos.x, pos.y, pos.z), CFrame::identity().orientation);
+        let mk = |name: &str, pos: Vec3, sz: [f32; 3], collide: bool| {
+            InstanceBuilder::new("Part")
+                .with_name(name)
+                .with_property("Anchored", false)
+                .with_property("CanCollide", collide)
+                .with_property("Size", Vector3::new(sz[0], sz[1], sz[2]))
+                .with_property("CFrame", at(pos))
+        };
+        // Default R6: HRP has CanCollide=false; Torso, Head, and 4 limbs collide in Swimming.
+        let r6_parts: &[(&str, [f32; 3], [f32; 3], bool)] = &[
+            ("HumanoidRootPart", [0.0, 0.0, 0.0], [2.0, 2.0, 1.0], false),
+            ("Torso", [0.0, 0.0, 0.0], [2.0, 2.0, 1.0], true),
+            ("Head", [0.0, 1.5, 0.0], [2.0, 1.0, 1.0], true),
+            ("Left Arm", [-1.5, 0.0, 0.0], [1.0, 2.0, 1.0], true),
+            ("Right Arm", [1.5, 0.0, 0.0], [1.0, 2.0, 1.0], true),
+            ("Left Leg", [-0.5, -2.0, 0.0], [1.0, 2.0, 1.0], true),
+            ("Right Leg", [0.5, -2.0, 0.0], [1.0, 2.0, 1.0], true),
+        ];
+        let mut parts_list = Vec::new();
+        let mut root = Ref::none();
+        for &(name, off, sz, collide) in r6_parts {
+            let pos = root_pos + Vec3::from(off);
+            let r = doc.dom.insert(model, mk(name, pos, sz, collide));
+            if name == "HumanoidRootPart" {
+                root = r;
+            }
+            parts_list.push((r, Xform { pos, rot: Mat3::IDENTITY }));
+        }
+
+        let mut p = Physics::new(&mut doc);
+        p.skip.extend(parts_list.iter().map(|(r, _)| *r));
+        p.reconcile(&doc);
+        let mut v = terrain::Voxels::empty();
+        for x in 0..16 {
+            for z in 0..16 {
+                for y in 0..6 {
+                    v.set([x, y, z], terrain::WATER, 1.0);
+                }
+            }
+        }
+        p.voxels = Some(v);
+        p.terrain_bounds = Some((Vec3::ZERO, Vec3::new(64.0, 24.0, 64.0)));
+        p.add_humanoid(&doc, model, root, &parts_list);
+
+        let mut hum = Humanoid::default();
+        let dt = 1.0 / 60.0;
+        for _ in 0..45 {
+            let (xf, vel, ang) = p.humanoid_root(model).unwrap();
+            let (in_water, submerged) = p.humanoid_water_state(xf.pos, xf.rot, Vec3::new(2.0, 2.0, 1.0));
+            let inp = FrameIn {
+                dt,
+                move_dir: Vec3::NEG_Z,
+                move_mag: 1.0,
+                walk_speed: 16.0,
+                auto_rotate: true,
+                camera_relative: None,
+                jump: false,
+                jump_velocity: 50.0,
+                sit: false,
+                has_seat: false,
+                platform_stand: false,
+                dead: false,
+                anchored: false,
+                floor: None,
+                full_hip: 3.0,
+                cos_max_slope: 89f32.to_radians().cos(),
+                ladder: false,
+                in_water,
+                submerged,
+                scale: 1.0,
+                root_rot: xf.rot,
+                root_pos: xf.pos,
+                root_v: vel,
+                root_w: ang,
+                torso_up: Some(xf.rot.y_axis),
+            };
+            hum.frame(&inp);
+            let step = StepIn {
+                floor: None,
+                full_hip: 3.0,
+                cos_max_slope: inp.cos_max_slope,
+                ladder: false,
+                jump_velocity: 50.0,
+                accel_scale: 1.0,
+                ceiling: false,
+            };
+            p.set_humanoid_ctl(model, Some(hum_body::HumCtl { hum: hum.clone(), step, floor_part: None, hrp: root, last: Default::default(), level: 1 }));
+            p.step(&mut doc, dt);
+            hum = p.humanoid_ctl(model).unwrap().hum.clone();
+        }
+        let (_, vel, _) = p.humanoid_root(model).unwrap();
+        assert_eq!(hum.state, State::Swimming);
+        assert!(
+            (-vel.z - 13.26).abs() < 0.8,
+            "R6 swim forward speed should match Studio (~13.26): got {:.3} (vel={vel:?})",
+            -vel.z
+        );
+        assert!(
+            vel.y > 0.25 && vel.y < 0.75,
+            "R6 submerged float rate while swimming forward should match Studio (~0.45): got {:.3}",
+            vel.y
+        );
     }
 }
 

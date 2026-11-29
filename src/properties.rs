@@ -67,6 +67,8 @@ pub struct PropertiesState {
     pub ribbon_brick: Option<crate::color_editors::BrickPopup>,
     /// Studio's Select Color dialog, when open.
     pub color_dialog: Option<crate::color_editors::ColorDialog>,
+    /// Floating Roblox Studio-style NumberSequence curve editor, when open.
+    pub number_seq_editor: Option<crate::number_sequence_editor::NumberSequenceEditor>,
     /// The dialog's 16 custom colours (kept for the session, as Qt does).
     pub custom_colors: [Option<[u8; 3]>; 16],
     /// A slider being dragged: the property and the values before.
@@ -501,8 +503,11 @@ impl Painter<'_> {
 
 impl Editor {
     pub(crate) fn properties_interacting(&self) -> bool {
-        self.props.editing.is_some() || self.props.slider_drag.is_some()
-            || self.props.brick_popup.is_some() || self.props.color_dialog.is_some()
+        self.props.editing.is_some()
+            || self.props.slider_drag.is_some()
+            || self.props.brick_popup.is_some()
+            || self.props.color_dialog.is_some()
+            || self.props.number_seq_editor.is_some()
     }
 
     pub fn properties_ui(&mut self, ui: &mut egui::Ui) {
@@ -1358,6 +1363,50 @@ impl Editor {
                     }
                 }
             }
+            // NumberSequence property: inline single/two-number text input plus
+            // right-aligned `...` button opening the curve editor.
+            Variant::NumberSequence(_) => {
+                let shown = if mixed { String::new() } else { value_text(&self.game.doc, &value) };
+                let has_btn = !ro && v.width() > 36.0;
+                let (text_v, btn_clicked) = if has_btn {
+                    let btn_r = Rect::from_min_max(
+                        Pos2::new(v.max.x - 20.0, v.min.y + 1.0),
+                        Pos2::new(v.max.x - 1.0, v.max.y - 1.0),
+                    );
+                    let btn_resp = p.ui.interact(btn_r, egui::Id::new(("number_seq_editor_btn", name)), Sense::click());
+                    let bg = if btn_resp.hovered() {
+                        Color32::from_rgb(66, 70, 82)
+                    } else {
+                        Color32::from_rgb(48, 51, 60)
+                    };
+                    p.ui.painter().rect_filled(btn_r, 2.0, bg);
+                    p.ui.painter().text(
+                        btn_r.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "...",
+                        FontId::proportional(FONT),
+                        TEXT,
+                    );
+                    let clicked = btn_resp.on_hover_text("Open NumberSequence Editor").clicked();
+                    (Rect::from_min_max(v.min, Pos2::new(btn_r.min.x - 2.0, v.max.y)), clicked)
+                } else {
+                    (v, false)
+                };
+                if btn_clicked {
+                    self.open_number_sequence_editor(sel, name);
+                }
+                let on_btn = has_btn && resp.interact_pointer_pos().is_some_and(|q| q.x >= text_v.max.x);
+                if let Some(t) = self.text_cell(p, name, text_v, &shown, ro, clicked_value && !btn_clicked && !on_btn && !ro) {
+                    if let Some(Variant::NumberSequence(mut ns)) = parse_like(&value, &t) {
+                        let bounds = crate::number_sequence_editor::NumberSequenceBounds::for_property(class, name);
+                        for kp in &mut ns.keypoints {
+                            kp.value = bounds.clamp_value(kp.value);
+                            kp.envelope = bounds.clamp_envelope(kp.value, kp.envelope);
+                        }
+                        edits.push(Edit::Prop(name.to_string(), Variant::NumberSequence(ns)));
+                    }
+                }
+            }
             // Studio FontPropertyItem: family picker, opening to Weight and Style.
             Variant::Font(f) => {
                 let f = f.clone();
@@ -1663,7 +1712,6 @@ impl Editor {
                             | Variant::Vector3int16(_)
                             | Variant::ContentId(_)
                             | Variant::Content(_)
-                            | Variant::NumberSequence(_)
                     );
                 let editing = self.props.editing.as_ref().is_some_and(|(k, _)| k == name);
                 if !editing && matches!(other, Variant::String(_)) {
@@ -1921,6 +1969,135 @@ impl Editor {
     pub fn open_color_dialog(&mut self, prop: &str, rgb: [u8; 3]) {
         let originals = self.game.doc.selection.iter().filter_map(|r| self.game.doc.prop(*r, prop).map(|v| (*r, v))).collect();
         self.props.color_dialog = Some(crate::color_editors::ColorDialog::new(prop, originals, rgb, self.game.frame_no));
+    }
+
+    /// Opens the floating `NumberSequence` curve editor for `prop` across all
+    /// selected instances that define that property.
+    pub fn open_number_sequence_editor(&mut self, sel: &[Ref], prop: &str) {
+        let targets: Vec<Ref> = sel
+            .iter()
+            .copied()
+            .filter(|&r| self.game.doc.class_of(r).is_some_and(|c| has_prop(&c, prop)))
+            .collect();
+        let Some(&first) = targets.first() else {
+            return;
+        };
+        let class_name = self.game.doc.class_of(first).map(|c| c.to_string()).unwrap_or_default();
+        let instance_name = self
+            .game
+            .doc
+            .dom
+            .get_by_ref(first)
+            .map(|i| i.name.clone())
+            .unwrap_or_default();
+        let fallback = NumberSequence {
+            keypoints: vec![
+                NumberSequenceKeypoint::new(0.0, 0.0, 0.0),
+                NumberSequenceKeypoint::new(1.0, 0.0, 0.0),
+            ],
+        };
+        let default_seq = match doc::class_default(&class_name, prop) {
+            Some(Variant::NumberSequence(s)) => s,
+            _ => fallback,
+        };
+        let current = match self.prop_value(first, &class_name, prop) {
+            Some(Variant::NumberSequence(s)) => s,
+            _ => default_seq.clone(),
+        };
+        self.props.number_seq_editor = Some(crate::number_sequence_editor::NumberSequenceEditor::new(
+            targets,
+            class_name,
+            instance_name,
+            prop.to_string(),
+            &current,
+            default_seq,
+            self.game.doc.journal_end(),
+            self.game.frame_no,
+        ));
+    }
+
+    /// Draws the floating `NumberSequence` curve editor window when open,
+    /// syncing external Undo/Redo changes and committing live/discrete edits.
+    pub fn number_sequence_editor_ui(&mut self, ctx: &egui::Context) {
+        use crate::number_sequence_editor::EditorAction;
+        let Some(mut ed) = self.props.number_seq_editor.take() else {
+            return;
+        };
+        ed.targets.retain(|r| self.game.doc.dom.get_by_ref(*r).is_some());
+        let Some(&primary) = ed.targets.first() else {
+            return;
+        };
+        if let Some(inst) = self.game.doc.dom.get_by_ref(primary) {
+            if inst.class.as_str() != ed.class_name {
+                ed.class_name = inst.class.to_string();
+                ed.set_instance_name(inst.name.clone());
+            } else if inst.name != ed.instance_name {
+                ed.set_instance_name(inst.name.clone());
+            }
+        }
+        let cur_journal = self.game.doc.journal_end();
+        if cur_journal != ed.last_journal && !ed.is_dragging() {
+            if let Some(Variant::NumberSequence(seq)) = self.prop_value(primary, &ed.class_name, &ed.prop) {
+                ed.sync_from_external(&seq);
+            }
+            ed.last_journal = cur_journal;
+        }
+
+        let prop_ustr = ustr(&ed.prop);
+        let targets_snapshot = ed.targets.clone();
+        let doc_ref = &self.game.doc;
+        let out = ed.ui(ctx, self.game.frame_no, || {
+            targets_snapshot
+                .iter()
+                .filter_map(|&r| {
+                    let inst = doc_ref.dom.get_by_ref(r)?;
+                    Some((r, inst.properties.get(&prop_ustr).cloned()))
+                })
+                .collect()
+        });
+
+        match out.action {
+            EditorAction::None => {}
+            EditorAction::Live(seq) => {
+                let val = Variant::NumberSequence(seq);
+                for &r in &ed.targets {
+                    self.game.doc.set_prop_live(r, prop_ustr, val.clone());
+                }
+                ed.last_journal = self.game.doc.journal_end();
+            }
+            EditorAction::CommitDrag { originals, sequence } => {
+                let val = Variant::NumberSequence(sequence);
+                let mut changes = Vec::with_capacity(originals.len());
+                for (r, old) in originals {
+                    if self.game.doc.dom.get_by_ref(r).is_some() {
+                        self.game.doc.set_prop_live(r, prop_ustr, val.clone());
+                        changes.push((r, prop_ustr, old, val.clone()));
+                    }
+                }
+                if !changes.is_empty() {
+                    self.game.doc.record_props(&format!("Set {}", ed.prop), changes);
+                }
+                ed.last_journal = self.game.doc.journal_end();
+            }
+            EditorAction::CommitDiscrete(seq) => {
+                let val = Variant::NumberSequence(seq);
+                let changes: Vec<_> = ed
+                    .targets
+                    .iter()
+                    .copied()
+                    .filter(|&r| self.game.doc.dom.get_by_ref(r).is_some())
+                    .map(|r| (r, prop_ustr, val.clone()))
+                    .collect();
+                if !changes.is_empty() {
+                    self.game.doc.set_props(&format!("Set {}", ed.prop), changes, None);
+                }
+                ed.last_journal = self.game.doc.journal_end();
+            }
+        }
+
+        if out.open {
+            self.props.number_seq_editor = Some(ed);
+        }
     }
 
     /// The BrickColor popup and the Select Color dialog, when open.
@@ -2587,6 +2764,14 @@ fn variant_eq(a: &Variant, b: &Variant) -> bool {
             (x.min.x - y.min.x).abs() < EPS && (x.min.y - y.min.y).abs() < EPS && (x.max.x - y.max.x).abs() < EPS && (x.max.y - y.max.y).abs() < EPS
         }
         (Variant::NumberRange(x), Variant::NumberRange(y)) => (x.min - y.min).abs() < EPS && (x.max - y.max).abs() < EPS,
+        (Variant::NumberSequence(x), Variant::NumberSequence(y)) => {
+            x.keypoints.len() == y.keypoints.len()
+                && x.keypoints.iter().zip(y.keypoints.iter()).all(|(a, b)| {
+                    (a.time - b.time).abs() < EPS
+                        && (a.value - b.value).abs() < EPS
+                        && (a.envelope - b.envelope).abs() < EPS
+                })
+        }
         (Variant::Color3(x), Variant::Color3(y)) => (x.r - y.r).abs() < 0.002 && (x.g - y.g).abs() < 0.002 && (x.b - y.b).abs() < 0.002,
         (Variant::Color3uint8(x), Variant::Color3uint8(y)) => x == y,
         (Variant::Color3(x), Variant::Color3uint8(y)) | (Variant::Color3uint8(y), Variant::Color3(x)) => {
@@ -2804,7 +2989,7 @@ fn parse_like(old: &Variant, raw: &str) -> Option<Variant> {
             let nums: Vec<f32> = t
                 .split(|c: char| c == ',' || c.is_whitespace())
                 .filter(|x| !x.is_empty())
-                .map(|x| x.parse::<f32>().ok())
+                .map(|x| x.parse::<f32>().ok().filter(|v| v.is_finite()))
                 .collect::<Option<_>>()?;
             match nums.len() {
                 1 => Variant::NumberSequence(NumberSequence {
@@ -3223,5 +3408,46 @@ mod tests {
         let changes_hull = super::collision_fidelity_prop_changes(&doc, &[uncached], Enum::from_u32(FIDELITY_HULL));
         assert_eq!(changes_hull.len(), 1);
         assert_eq!(changes_hull[0].1.as_str(), "CollisionFidelity");
+    }
+
+    #[test]
+    fn number_sequence_variant_eq_formatting_and_parsing() {
+        use rbx_dom_weak::types::{NumberSequence, NumberSequenceKeypoint, Variant};
+        let doc = rustudio_core::doc::Document::new_place();
+        let seq = |kps: &[(f32, f32, f32)]| {
+            Variant::NumberSequence(NumberSequence {
+                keypoints: kps.iter().map(|&(t, v, e)| NumberSequenceKeypoint::new(t, v, e)).collect(),
+            })
+        };
+
+        // Epsilon comparison in variant_eq.
+        let a = seq(&[(0.0, 1.0, 0.2), (1.0, 2.0, 0.0)]);
+        let b = seq(&[(0.0, 1.0 + 1e-6, 0.2 - 1e-6), (1.0, 2.0 + 1e-6, 0.0)]);
+        let diff_val = seq(&[(0.0, 1.01, 0.2), (1.0, 2.0, 0.0)]);
+        let diff_env = seq(&[(0.0, 1.0, 0.25), (1.0, 2.0, 0.0)]);
+        let diff_len = seq(&[(0.0, 1.0, 0.2), (0.5, 1.5, 0.0), (1.0, 2.0, 0.0)]);
+        assert!(super::variant_eq(&a, &b));
+        assert!(!super::variant_eq(&a, &diff_val));
+        assert!(!super::variant_eq(&a, &diff_env));
+        assert!(!super::variant_eq(&a, &diff_len));
+
+        // Formatting: constant 2-point zero-envelope -> number; envelope or ramp or 3+ -> "<NumberSequence>".
+        assert_eq!(super::value_text(&doc, &seq(&[(0.0, 0.25, 0.0), (1.0, 0.25, 0.0)])), "0.25");
+        assert_eq!(super::value_text(&doc, &seq(&[(0.0, 0.25, 0.1), (1.0, 0.25, 0.0)])), "<NumberSequence>");
+        assert_eq!(super::value_text(&doc, &seq(&[(0.0, 0.0, 0.0), (1.0, 1.0, 0.0)])), "<NumberSequence>");
+        assert_eq!(
+            super::value_text(&doc, &seq(&[(0.0, 1.0, 0.0), (0.5, 1.0, 0.0), (1.0, 1.0, 0.0)])),
+            "<NumberSequence>"
+        );
+
+        // Parsing: 1 number -> constant; 2 numbers -> linear ramp; invalid / NaN / 3+ -> None.
+        let ns_old = seq(&[]);
+        assert_eq!(super::parse_like(&ns_old, "2.5"), Some(seq(&[(0.0, 2.5, 0.0), (1.0, 2.5, 0.0)])));
+        assert_eq!(super::parse_like(&ns_old, "0, 1"), Some(seq(&[(0.0, 0.0, 0.0), (1.0, 1.0, 0.0)])));
+        assert_eq!(super::parse_like(&ns_old, "0.2 0.8"), Some(seq(&[(0.0, 0.2, 0.0), (1.0, 0.8, 0.0)])));
+        assert_eq!(super::parse_like(&ns_old, "1, 2, 3"), None);
+        assert_eq!(super::parse_like(&ns_old, "NaN"), None);
+        assert_eq!(super::parse_like(&ns_old, "inf"), None);
+        assert_eq!(super::parse_like(&ns_old, "<NumberSequence>"), None);
     }
 }

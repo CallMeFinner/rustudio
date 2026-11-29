@@ -390,8 +390,23 @@ fn edits(ev: &Event) -> bool {
 /// click...), which keeps the rest of the frame's events. Each Enter
 /// becomes one edit: the break and its indentation together. Returns
 /// whether `text` changed.
+#[cfg(test)]
 pub fn handle_keys(ctx: &egui::Context, id: egui::Id, text: &mut String, cfg: &Cfg) -> bool {
-    if cfg.rule == Rule::Off && !cfg.spaces {
+    handle_keys_with_pairs(ctx, id, text, cfg, &super::pairs::Cfg::disabled())
+}
+
+/// Like [`handle_keys`], also integrating auto-closing brackets/quotes,
+/// selection wrapping, overtype skipping, and pair-aware backspace from
+/// [`super::pairs`] in strict event order, recording undo points for
+/// structural edits so `Ctrl+Z` restores cleanly.
+pub fn handle_keys_with_pairs(
+    ctx: &egui::Context,
+    id: egui::Id,
+    text: &mut String,
+    cfg: &Cfg,
+    pairs_cfg: &super::pairs::Cfg,
+) -> bool {
+    if cfg.rule == Rule::Off && !cfg.spaces && !pairs_cfg.any_enabled() {
         return false;
     }
     let Some(mut state) = egui::TextEdit::load_state(ctx, id) else { return false };
@@ -399,6 +414,19 @@ pub fn handle_keys(ctx: &egui::Context, id: egui::Id, text: &mut String, cfg: &C
     let mut primary = byte_of(text, range.primary.index.0);
     let mut secondary = byte_of(text, range.secondary.index.0);
     let mut changed = false;
+    let mut cursor_dirty = false;
+
+    let push_undo = |state: &mut egui::text_edit::TextEditState, snap: &str, sec: usize, pri: usize| {
+        let r = if pri == sec {
+            CCursorRange::one(CCursor::new(char_of(snap, pri)))
+        } else {
+            CCursorRange::two(CCursor::new(char_of(snap, sec)), CCursor::new(char_of(snap, pri)))
+        };
+        let mut undoer = state.undoer();
+        undoer.add_undo(&(r, snap.to_owned()));
+        state.set_undoer(undoer);
+    };
+
     ctx.input_mut(|i| {
         let mut keep = Vec::with_capacity(i.events.len());
         let mut done = false;
@@ -411,14 +439,60 @@ pub fn handle_keys(ctx: &egui::Context, id: egui::Id, text: &mut String, cfg: &C
                 Event::Key { key: Key::Enter, modifiers: m, .. }
                     if cfg.rule != Rule::Off && !m.ctrl && !m.command && !m.alt && !m.mac_cmd =>
                 {
+                    push_undo(&mut state, text, secondary, primary);
                     primary = enter(text, secondary, primary, cfg);
+                    secondary = primary;
+                    changed = true;
+                    cursor_dirty = true;
+                }
+                Event::Key { key: Key::Backspace, modifiers: m, .. }
+                    if pairs_cfg.auto_delete && !m.ctrl && !m.command && !m.alt && !m.mac_cmd =>
+                {
+                    let snap = text.clone();
+                    let (snap_sec, snap_pri) = (secondary, primary);
+                    if let Some(res) = super::pairs::on_backspace(text, secondary, primary, pairs_cfg) {
+                        if res.modified {
+                            push_undo(&mut state, &snap, snap_sec, snap_pri);
+                            changed = true;
+                        }
+                        primary = res.primary;
+                        secondary = res.secondary;
+                        cursor_dirty = true;
+                    } else {
+                        done = true;
+                        keep.push(ev);
+                        continue;
+                    }
                 }
                 // egui ignores these too (Enter is the key event).
                 Event::Text(t) if t == "\n" || t == "\r" => keep.push(ev),
-                Event::Text(t) if !t.is_empty() && cfg.rule != Rule::Off => {
-                    let (a, b) = (secondary.min(primary), secondary.max(primary));
-                    text.replace_range(a..b, t);
-                    primary = after_typing(text, a + t.len(), t, cfg);
+                Event::Text(t) if !t.is_empty() => {
+                    if pairs_cfg.any_enabled() {
+                        let snap = text.clone();
+                        let (snap_sec, snap_pri) = (secondary, primary);
+                        if let Some(res) = super::pairs::on_text(text, secondary, primary, t, pairs_cfg) {
+                            if res.modified {
+                                push_undo(&mut state, &snap, snap_sec, snap_pri);
+                                changed = true;
+                            }
+                            primary = res.primary;
+                            secondary = res.secondary;
+                            cursor_dirty = true;
+                            continue;
+                        }
+                    }
+                    if cfg.rule != Rule::Off {
+                        let (a, b) = (secondary.min(primary), secondary.max(primary));
+                        text.replace_range(a..b, t);
+                        primary = after_typing(text, a + t.len(), t, cfg);
+                        secondary = primary;
+                        changed = true;
+                        cursor_dirty = true;
+                    } else {
+                        done = true;
+                        keep.push(ev);
+                        continue;
+                    }
                 }
                 Event::Key { key: Key::Tab, modifiers: m, .. } if cfg.spaces && m.is_none() && primary == secondary => {
                     let ls = line_start(text, primary);
@@ -426,6 +500,9 @@ pub fn handle_keys(ctx: &egui::Context, id: egui::Id, text: &mut String, cfg: &C
                     let pad = " ".repeat(cfg.width - col % cfg.width);
                     text.insert_str(primary, &pad);
                     primary += pad.len();
+                    secondary = primary;
+                    changed = true;
+                    cursor_dirty = true;
                 }
                 _ => {
                     done = true;
@@ -433,14 +510,19 @@ pub fn handle_keys(ctx: &egui::Context, id: egui::Id, text: &mut String, cfg: &C
                     continue;
                 }
             }
-            secondary = primary;
-            changed = true;
         }
         i.events = keep;
     });
-    if changed {
-        let c = CCursor::new(char_of(text, primary));
-        state.cursor.set_char_range(Some(CCursorRange::one(c)));
+    if cursor_dirty {
+        let new_range = if primary == secondary {
+            CCursorRange::one(CCursor::new(char_of(text, primary)))
+        } else {
+            CCursorRange::two(
+                CCursor::new(char_of(text, secondary)),
+                CCursor::new(char_of(text, primary)),
+            )
+        };
+        state.cursor.set_char_range(Some(new_range));
         state.store(ctx, id);
     }
     changed

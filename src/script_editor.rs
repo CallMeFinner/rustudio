@@ -11,7 +11,9 @@ use rbx_dom_weak::types::{Ref, Variant};
 
 use crate::app::Editor;
 
+mod autocomplete;
 mod indent;
+mod pairs;
 use crate::icons;
 use rustudio_engine::runtime;
 use rustudio_engine::theme;
@@ -247,6 +249,7 @@ pub struct ScriptBuf {
     plugin_diags: Vec<(i64, String)>,
     plugin_checked: Option<String>,
     completions: Vec<(String, String)>,
+    autocomplete: autocomplete::State,
 }
 
 #[derive(Default)]
@@ -291,6 +294,7 @@ impl Editor {
             plugin_diags: Vec::new(),
             plugin_checked: None,
             completions: Vec::new(),
+            autocomplete: autocomplete::State::default(),
         });
         let editor_id = egui::Id::new(("script_text", r));
         let goto = self.scripts.goto.get(&r).copied();
@@ -299,6 +303,7 @@ impl Editor {
         if (!focused || follow_live_source) && buf.text != source {
             buf.text = source.clone();
             buf.checked = None;
+            buf.autocomplete.dismiss();
         }
         // Compile check once typing pauses.
         if buf.checked.as_deref() != Some(buf.text.as_str())
@@ -352,41 +357,51 @@ impl Editor {
         for (line, msg) in &buf.plugin_diags {
             ui.label(RichText::new(format!("⚠ line {line}: {msg}")).small().color(theme::ERROR));
         }
-        // Plugins' autocomplete items for the word at the cursor: a click
-        // puts the item in place of the word.
-        let mut accept: Option<String> = None;
-        if !buf.completions.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                for (label, insert) in buf.completions.iter().take(12) {
-                    if ui.small_button(label).clicked() {
-                        accept = Some(insert.clone());
-                    }
-                }
-            });
-        }
         ui.separator();
 
         // Studio Settings > Script Editor > Font (size), Background Color,
-        // Text Wrapping.
+        // Text Wrapping, Auto-Indent, Auto-Close Pairs, and Autocomplete.
         let font = FontId::monospace(crate::studio_settings::font_px("Studio", "Font"));
         let row_h = ui.fonts_mut(|f| f.row_height(&font));
         let wrap = crate::studio_settings::flag("Studio", "Text Wrapping", false);
         let bg = crate::studio_settings::script_colors().background;
+        let indent_cfg = indent::Cfg::from_settings();
+        let pairs_cfg = pairs::Cfg::from_settings();
+        let ac_cfg = autocomplete::Cfg::from_settings();
+        let ac_colors = autocomplete::ThemeColors::from_settings();
         ui.painter().rect_filled(ui.available_rect_before_wrap(), 0.0, bg);
         let error_line = buf.error.as_ref().map(|e| e.0);
         let mut changed = false;
-        // Studio's auto-indent: Enter (and typing `end`/`else`/`}`...) run
-        // ahead of egui, which would put a bare "\n" (script_editor/indent.rs).
+
+        // Autocomplete shortcuts (Ctrl+Space, Up/Down, Tab/Enter accept, Esc)
+        // run first so they take precedence over indent/pairs/egui.
+        let ac_action = if focused {
+            autocomplete::handle_keys(ui.ctx(), editor_id, &mut buf.text, &mut buf.autocomplete, &ac_cfg)
+        } else {
+            autocomplete::KeyAction::None
+        };
+        if ac_action == autocomplete::KeyAction::Accepted {
+            changed = true;
+            buf.edited = Instant::now();
+            buf.completions.clear();
+        }
+
+        // Studio's auto-indent & auto-closing pairs run ahead of egui in
+        // strict event order (script_editor/indent.rs, script_editor/pairs.rs).
         let indented = focused
-            && indent::handle_keys(ui.ctx(), editor_id, &mut buf.text, &indent::Cfg::from_settings());
+            && indent::handle_keys_with_pairs(ui.ctx(), editor_id, &mut buf.text, &indent_cfg, &pairs_cfg);
         if indented {
             changed = true;
             buf.edited = Instant::now();
         }
+
+        let mut caret_rect: Option<egui::Rect> = None;
+        let mut scroll_clip: Option<egui::Rect> = None;
         egui::ScrollArea::both()
             .auto_shrink([false, false])
             .id_salt(("script_scroll", r))
             .show(ui, |ui| {
+                scroll_clip = Some(ui.clip_rect());
                 ui.horizontal_top(|ui| {
                     // Line numbers.
                     let lines = buf.text.split('\n').count().max(1);
@@ -438,10 +453,11 @@ impl Editor {
                         .layouter(&mut layouter)
                         .show(ui);
                     let resp = out.response.response;
-                    if indented {
-                        // (egui only follows the cursor for its own edits)
-                        if let Some(c) = out.cursor_range {
-                            let at = out.galley.pos_from_cursor(c.primary).translate(out.galley_pos.to_vec2());
+                    if let Some(c) = out.cursor_range {
+                        let at = out.galley.pos_from_cursor(c.primary).translate(out.galley_pos.to_vec2());
+                        caret_rect = Some(at);
+                        if indented || ac_action == autocomplete::KeyAction::Accepted {
+                            // (egui only follows the cursor for its own edits)
                             ui.scroll_to_rect(at, None);
                         }
                     }
@@ -459,6 +475,7 @@ impl Editor {
         // (Studio's 1-based line, character), and selections they set.
         let mut state = egui::TextEdit::load_state(ui.ctx(), editor_id);
         let mut word_end: Option<usize> = None;
+        let mut cursor_byte: Option<usize> = None;
         if let Some(st) = state.as_mut() {
             if let Some(cr) = st.cursor.char_range() {
                 let (a, b) = (cr.primary.index.0, cr.secondary.index.0);
@@ -467,6 +484,7 @@ impl Editor {
                 crate::plugin_host::script_docs::set_selection(r, (pa.0, pa.1, pb.0, pb.1), true);
                 if a == b {
                     word_end = Some(a);
+                    cursor_byte = Some(buf.text.char_indices().nth(a).map_or(buf.text.len(), |(i, _)| i));
                 }
             }
         }
@@ -484,33 +502,28 @@ impl Editor {
             st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(b), egui::text::CCursor::new(a))));
             st.store(ui.ctx(), editor_id);
         }
-        if let (Some(insert), Some(end)) = (accept, word_end) {
-            let chars: Vec<char> = buf.text.chars().collect();
-            let mut start = end;
-            while start > 0 && (chars[start - 1].is_alphanumeric() || chars[start - 1] == '_') {
-                start -= 1;
-            }
-            buf.text = chars[..start].iter().chain(insert.chars().collect::<Vec<_>>().iter()).chain(chars[end..].iter()).collect();
-            buf.completions.clear();
-            changed = true;
-        }
-        if changed {
+
+        let manual_trigger = ac_action == autocomplete::KeyAction::ManualTrigger;
+        if changed || manual_trigger {
             let text = buf.text.clone();
-            // ScriptEditorService's TextDocumentDidChange for the person's typing.
-            if let Some(c) = crate::plugin_host::script_docs::diff(&source, &text) {
-                crate::plugin_host::script_docs::changed(r, vec![c]);
+            if changed {
+                // ScriptEditorService's TextDocumentDidChange for the person's typing.
+                if let Some(c) = crate::plugin_host::script_docs::diff(&source, &text) {
+                    crate::plugin_host::script_docs::changed(r, vec![c]);
+                }
+                self.game.doc.set_props(
+                    "Edit script",
+                    vec![(r, rbx_dom_weak::ustr("Source"), Variant::String(text.clone()))],
+                    Some(format!("source:{r:?}")),
+                );
             }
             // Plugins' autocomplete for the word being typed.
             let pos = word_end.map(|i| crate::plugin_host::script_docs::pos_of(&text, i));
-            self.game.doc.set_props(
-                "Edit script",
-                vec![(r, rbx_dom_weak::ustr("Source"), Variant::String(text.clone()))],
-                Some(format!("source:{r:?}")),
-            );
-            let typing_word = word_end.is_some_and(|i| {
-                let c: Vec<char> = text.chars().collect();
-                i > 0 && (c[i - 1].is_alphanumeric() || c[i - 1] == '_' || c[i - 1] == '.' || c[i - 1] == ':')
-            });
+            let typing_word = manual_trigger
+                || word_end.is_some_and(|i| {
+                    let c: Vec<char> = text.chars().collect();
+                    i > 0 && (c[i - 1].is_alphanumeric() || c[i - 1] == '_' || c[i - 1] == '.' || c[i - 1] == ':')
+                });
             let items = match (pos, typing_word) {
                 (Some((line, ch)), true) => self
                     .plugins
@@ -529,6 +542,106 @@ impl Editor {
                 b.completions = items;
             }
         }
+
+        // Update built-in + plugin autocomplete state.
+        if let Some(b) = self.scripts.bufs.get_mut(&r) {
+            if manual_trigger {
+                if let Some(at) = cursor_byte {
+                    b.autocomplete.refresh(
+                        &b.text,
+                        at,
+                        Some(&self.game.doc.dom),
+                        Some(r),
+                        &b.completions,
+                        &ac_cfg,
+                        true,
+                    );
+                } else {
+                    b.autocomplete.dismiss();
+                }
+            } else if changed {
+                if ac_action == autocomplete::KeyAction::Accepted
+                    || !ac_cfg.enabled
+                    || (!ac_cfg.on_type && !b.autocomplete.open)
+                {
+                    b.autocomplete.dismiss();
+                } else if let Some(at) = cursor_byte {
+                    b.autocomplete.refresh(
+                        &b.text,
+                        at,
+                        Some(&self.game.doc.dom),
+                        Some(r),
+                        &b.completions,
+                        &ac_cfg,
+                        false,
+                    );
+                } else {
+                    b.autocomplete.dismiss();
+                }
+            } else if b.autocomplete.open && cursor_byte != b.autocomplete.last_cursor {
+                b.autocomplete.dismiss();
+            }
+
+            // Paint inline ghost-text preview clipped to the editor viewport.
+            if ac_cfg.enabled && b.autocomplete.open {
+                if let (Some(rect), Some(clip)) = (caret_rect, scroll_clip) {
+                    autocomplete::paint_inline_ghost(
+                        &ui.painter().with_clip_rect(clip),
+                        &b.text,
+                        rect,
+                        &b.autocomplete,
+                        &font,
+                        &ac_colors,
+                    );
+                }
+            }
+
+            // Render floating completion popup anchored at the caret.
+            let clicked = if ac_cfg.enabled {
+                autocomplete::show_popup(ui.ctx(), editor_id, caret_rect, &mut b.autocomplete, &font, &ac_colors)
+            } else {
+                None
+            };
+
+            if let Some(idx) = clicked {
+                let before = b.text.clone();
+                if autocomplete::accept_index(
+                    ui.ctx(),
+                    editor_id,
+                    &mut b.text,
+                    &mut b.autocomplete,
+                    idx,
+                    autocomplete::AcceptKey::Click,
+                    &ac_cfg,
+                ) {
+                    b.completions.clear();
+                    b.edited = Instant::now();
+                    let after = b.text.clone();
+                    ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+                    ui.ctx().request_repaint();
+                    if let Some(c) = crate::plugin_host::script_docs::diff(&before, &after) {
+                        crate::plugin_host::script_docs::changed(r, vec![c]);
+                    }
+                    self.game.doc.set_props(
+                        "Edit script",
+                        vec![(r, rbx_dom_weak::ustr("Source"), Variant::String(after))],
+                        Some(format!("source:{r:?}")),
+                    );
+                }
+            } else if b.autocomplete.open {
+                let now_focused = ui.ctx().memory(|m| m.has_focus(editor_id));
+                if !now_focused {
+                    let pointer_in_popup = b.autocomplete.popup_rect.is_some_and(|pr| {
+                        ui.ctx()
+                            .input(|i| i.pointer.interact_pos().is_some_and(|p| pr.contains(p)))
+                    });
+                    if !pointer_in_popup {
+                        b.autocomplete.dismiss();
+                    }
+                }
+            }
+        }
+
         if buf_needs_repaint(self.scripts.bufs.get(&r)) {
             ui.ctx().request_repaint_after(Duration::from_millis(300));
         }
