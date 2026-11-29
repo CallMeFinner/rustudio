@@ -268,6 +268,21 @@ pub(super) fn get_global_flag(lua: &Lua, method: &str, flag: &str) -> mlua::Resu
 }
 
 pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlua::Result<MultiValue> {
+    // RunService:setThrottleFramerateEnabled / getThrottleFramerateEnabled:
+    // CoreScripts throttle the frame rate while their page isn't focused;
+    // the host paces frames by the flag (runtime::THROTTLE_FRAMERATE).
+    match (owner, name) {
+        ("RunService", "setThrottleFramerateEnabled") => {
+            let on = matches!(arg(args, 1), Value::Boolean(true));
+            crate::runtime::THROTTLE_FRAMERATE.store(on, std::sync::atomic::Ordering::Relaxed);
+            return Ok(MultiValue::new());
+        }
+        ("RunService", "getThrottleFramerateEnabled") => {
+            let on = crate::runtime::THROTTLE_FRAMERATE.load(std::sync::atomic::Ordering::Relaxed);
+            return Ok(MultiValue::from_iter([Value::Boolean(on)]));
+        }
+        _ => {}
+    }
     if matches!(
         owner,
         "MessageBusService"

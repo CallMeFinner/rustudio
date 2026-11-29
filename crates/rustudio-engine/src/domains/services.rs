@@ -67,6 +67,8 @@ pub const METHODS: &[(&str, &str)] = &[
     ("GetCoreScriptVersion", "RunService"),
     ("SetRobloxGuiFocused", "RunService"),
     ("GetRobloxGuiFocused", "RunService"),
+    ("setThrottleFramerateEnabled", "RunService"),
+    ("getThrottleFramerateEnabled", "RunService"),
     // IXPService
     ("ClearCreatorLayers", "IXPService"),
     ("ClearUserLayers", "IXPService"),
@@ -911,7 +913,8 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         | ("UserInputService", "GetPlatform")
         | ("GuiService", "GetNotificationTypeList")
         | ("StarterGui", "RegisterSetCore" | "RegisterGetCore")
-        | ("RunService", "GetRobloxVersion" | "GetCoreScriptVersion" | "SetRobloxGuiFocused" | "GetRobloxGuiFocused")
+        | ("RunService", "GetRobloxVersion" | "GetCoreScriptVersion" | "SetRobloxGuiFocused" | "GetRobloxGuiFocused"
+            | "setThrottleFramerateEnabled" | "getThrottleFramerateEnabled")
         | ("MessageBusService" | "MessageBusConnection" | "LocalStorageService"
             | "IXPService" | "MemStorageService" | "MemStorageConnection"
             | "RbxAnalyticsService" | "SessionService" | "ExperienceService" | "AppUpdateService"

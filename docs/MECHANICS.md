@@ -347,6 +347,7 @@ now sit where Place A puts them (Attachment.WorldCFrame was missing).
 | Script budget | each side resumes waiting scripts for at most 6 ms per frame; the rest resume next frame; a single resume over 3 s errors with the script and line | estimated |
 | Replication | physics movement is copied without Changed events (as in Roblox); property ops are de-duplicated per frame; removals walk only the removed subtree | Roblox docs (Changed doesn't fire for physics); rest estimated |
 | Self-test perf check | opens og.rbxl (or RUSTUDIO_PERF_PLACE), Play for 10 s after a 3 s warm-up, records average and 1% low; passes at ≥ 60 fps average | person's request |
+| Throttled frame rate | while a CoreScript has `RunService:setThrottleFramerateEnabled(true)` (a CoreScript page out of focus), the player draws at most `APP_THROTTLE_FPS` 30 frames a second | estimated: the RobloxPlayer 0.747 binary names an `Is30FpsThrottleEnabled` setting |
 
 ## Shapes and meshes on parts
 

@@ -4886,6 +4886,11 @@ fn get_service(lua: &Lua, class: &str, create: bool) -> mlua::Result<Option<Ref>
     Ok(Some(r))
 }
 
+/// RunService:setThrottleFramerateEnabled: a CoreScript asked for a lower
+/// frame rate (its page lost focus); the host paces frames at
+/// `mech::APP_THROTTLE_FPS` while it is set.
+pub static THROTTLE_FRAMERATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// A model's pivot: its PrimaryPart, else the centre of its parts.
 /// When this process started (os.clock's origin, as in Studio).
 /// RUSTUDIO_GAME_CLOCK: virtual script time spent this frame (os.clock calls), and what
@@ -10451,6 +10456,27 @@ mod weld_offset_tests {
         assert_eq!(line(&out, "KIDS"), "2", "{out:?}");
         assert_eq!(line(&out, "HEAD"), "15093053680", "{out:?}");
         assert_eq!(line(&out, "TORSO"), "48474356", "{out:?}");
+    }
+
+    /// RunService:setThrottleFramerateEnabled sets what the host paces by,
+    /// and getThrottleFramerateEnabled reads it back.
+    #[test]
+    fn throttle_framerate_round_trips() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Play));
+        rt.bind_globals().unwrap();
+        let f = rt.lua.load(r#"
+            local rs = game:GetService("RunService")
+            rs:setThrottleFramerateEnabled(true)
+            local on = rs:getThrottleFramerateEnabled()
+            rs:setThrottleFramerateEnabled(false)
+            return on, rs:getThrottleFramerateEnabled()
+        "#).into_function().unwrap();
+        let th = rt.lua.create_thread(f).unwrap();
+        crate::runtime::security::set(&th, crate::runtime::security::CORE);
+        let got = th.resume::<(bool, bool)>(());
+        THROTTLE_FRAMERATE.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(got.unwrap(), (true, false));
     }
 
     #[test]
