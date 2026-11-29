@@ -10427,6 +10427,32 @@ mod weld_offset_tests {
         }
     }
 
+    /// A HumanoidDescription's body part properties live in its
+    /// BodyPartDescription children: writing one makes (or updates) that
+    /// part's child, and the property reads the child's AssetId (the avatar
+    /// editor sets a dynamic head on the Head child only).
+    #[test]
+    fn body_part_properties_live_in_body_part_descriptions() {
+        let out = run(|_| {}, r#"
+            local d = Instance.new("HumanoidDescription")
+            print("FRESH", #d:GetChildren())
+            d.Head = 0
+            d.Torso = "48474356"
+            local head
+            for _, c in d:GetChildren() do
+                if c.BodyPart == Enum.BodyPart.Head then head = c end
+            end
+            head.AssetId = 15093053680
+            print("KIDS", #d:GetChildren())
+            print("HEAD", d.Head)
+            print("TORSO", d.Torso)
+        "#);
+        assert_eq!(line(&out, "FRESH"), "0", "{out:?}");
+        assert_eq!(line(&out, "KIDS"), "2", "{out:?}");
+        assert_eq!(line(&out, "HEAD"), "15093053680", "{out:?}");
+        assert_eq!(line(&out, "TORSO"), "48474356", "{out:?}");
+    }
+
     #[test]
     fn hidden_core_services_invisible_to_game_scripts() {
         let out = run(

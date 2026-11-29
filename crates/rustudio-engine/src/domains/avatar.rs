@@ -156,6 +156,12 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
     if let Some(v) = props::prop_get(lua, r, class, key)? {
         return Ok(Some(v));
     }
+    // A body part's id: its BodyPartDescription's, where it has one
+    // (desc::note_body_part_write).
+    if class == "HumanoidDescription" && matches!(key, "Head" | "Torso" | "LeftArm" | "RightArm" | "LeftLeg" | "RightLeg") {
+        let id = desc::body_part_id(&world(lua)?.d().dom, r, key);
+        return Ok(Some(Value::Number(id as f64)));
+    }
     if class == "FaceControls" {
         if let Some(v) = face::prop_get(lua, r, key)? {
             return Ok(Some(v));
@@ -168,6 +174,10 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
     if props::newindex(lua, r, class, key, value)? {
         return Ok(true);
     }
+    // (the property itself is then written as usual)
+    if class == "HumanoidDescription" && matches!(key, "Head" | "Torso" | "LeftArm" | "RightArm" | "LeftLeg" | "RightLeg") {
+        desc::note_body_part_write(lua, r, key, value)?;
+    }
     if class == "FaceControls" && face::newindex(lua, r, key, value)? {
         return Ok(true);
     }
@@ -175,7 +185,9 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
 }
 
 pub fn write_acts(class: &str, key: &str) -> bool {
-    props::write_acts(class, key) || (class == "FaceControls" && face::is_control(key))
+    (class == "HumanoidDescription" && matches!(key, "Head" | "Torso" | "LeftArm" | "RightArm" | "LeftLeg" | "RightLeg"))
+        || props::write_acts(class, key)
+        || (class == "FaceControls" && face::is_control(key))
 }
 
 /// AvatarEditorService:GetAccessoryType: the AccessoryType an accessory
