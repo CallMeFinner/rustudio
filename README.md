@@ -49,7 +49,7 @@ and GUIs, without Wine.
 ## Install
 
 Download the latest build from the
-[releases page](https://github.com/rippelz/rustudio/releases):
+[releases page](https://github.com/rustudio-org/rustudio/releases):
 
 - **Linux (x86_64):** extract the archive and run `./install.sh`. It installs
   into `~/.local` and adds rustudio to your app launcher. Run it again from a
@@ -60,6 +60,8 @@ Download the latest build from the
 - **macOS 11+ (Apple Silicon and Intel):** unzip, move `rustudio.app` to
   Applications, and the first time right-click it > **Open** (it isn't
   notarized).
+- **Android:** see the recommended Android fork,
+  [GoyDevv/Rustudio-Android](https://github.com/GoyDevv/Rustudio-Android).
 
 Uninstalling keeps your projects, settings, sign-in and downloaded content.
 Downloaded copies check for updates on start (verified against the release's
@@ -70,7 +72,7 @@ Downloaded copies check for updates on start (verified against the release's
 You need Rust 1.95 or newer and a GPU with Vulkan or OpenGL (Metal on macOS).
 
 ```sh
-git clone https://github.com/rippelz/rustudio
+git clone https://github.com/rustudio-org/rustudio
 cd rustudio
 cargo build --release
 ./target/release/rustudio --demo           # sample scene
@@ -103,6 +105,7 @@ export RUSTUDIO_STUDIO_DIR=~/.var/app/org.vinegarhq.Vinegar/data/vinegar/version
 | Linux ARM64 | Should build; untested |
 | macOS 11+ (Apple Silicon and Intel) | Builds and runs (tested on Apple Silicon) |
 | Windows x86_64 (MSVC) | Builds and runs (tested on Windows 11) |
+| Android | Recommended fork: [GoyDevv/Rustudio-Android](https://github.com/GoyDevv/Rustudio-Android) |
 
 CI builds and tests on Linux, Windows and macOS (ARM and Intel).
 

@@ -55,8 +55,6 @@ pub(crate) struct HumDyn {
     pub floor_part: Option<Ref>,
     /// Joint transforms used for this frame's pose.
     pub(super) transforms: HashMap<Ref, Xform>,
-    /// Swimming's vertical speed (the measured swim law).
-    swim_vy: Option<f32>,
     /// A seat this character began to touch and the frames left until the
     /// server's SeatWeld is back on the client (`SEAT_TOUCH_FRAMES`).
     pub seat_wait: Option<(Ref, u8)>,
@@ -83,7 +81,7 @@ impl Default for HumDyn {
     /// A new character is in the air (it spawns above its SpawnLocation).
     fn default() -> Self {
         let hum = Humanoid { state: State::Freefall, bal_p: rustudio_physics::humanoid::BAL_P_FREEFALL, ..Default::default() };
-        HumDyn { hum, had_floor: false, floor_part: None, transforms: HashMap::new(), swim_vy: None, seat_wait: None, seat_left: None, roots_seen: None, script_root: None }
+        HumDyn { hum, had_floor: false, floor_part: None, transforms: HashMap::new(), seat_wait: None, seat_left: None, roots_seen: None, script_root: None }
     }
 }
 
@@ -250,12 +248,17 @@ impl Game {
     /// PreRender (play.rs), with the Focus heading; the rapier path keeps the old
     /// call at the start of the next frame with the view camera's look.
     pub(super) fn hum_face_camera(&mut self) {
-        let Some((humanoid, model)) = self.play.as_ref().and_then(|s| {
+        let Some((humanoid, model, swim_active)) = self.play.as_ref().and_then(|s| {
             let c = s.character.as_ref()?;
-            (s.camera_relative && !c.dead && c.seat.is_none()).then_some((c.humanoid, c.model))
+            let swim_active = c.state == State::Swimming
+                && c.dynamic.hum.v_swim.length_squared() >= rustudio_physics::humanoid::SWIM_ORIENT_MIN_SQ;
+            (s.camera_relative && !c.dead && c.seat.is_none()).then_some((c.humanoid, c.model, swim_active))
         }) else {
             return;
         };
+        if swim_active {
+            return;
+        }
         let (_, auto_rotate) = self.client_move_request(humanoid);
         let sit = matches!(self.doc.prop(humanoid, "Sit"), Some(Variant::Bool(true)))
             || matches!(self.owned_humanoid_prop(humanoid, "Sit"), Some(Variant::Bool(true)));
@@ -273,12 +276,15 @@ impl Game {
         }
         let cam_yaw = rustudio_physics::humanoid::yaw_of_look(look);
         let Some(s) = self.play.as_mut() else { return };
-        let Some((root_xf, _, _)) = s.physics.humanoid_root(model) else { return };
+        let Some((root_xf, _, _)) = s.physics.humanoid_root_shown(model) else { return };
         // Replication and the client render callbacks run after the body's
         // last step. Turn the newest script pose, using the same precedence
         // as the next physics step.
         let script_root = Self::hum_written_root(&self.doc, s);
         let root_xf = script_root.unwrap_or(root_xf);
+        if s.character.as_ref().is_some_and(|c| c.state == State::Swimming) && root_xf.rot.y_axis.y < 0.7 {
+            return;
+        }
         let facing = -root_xf.rot.z_axis;
         if facing.x.abs() + facing.z.abs() < 1e-4 {
             return;
@@ -391,6 +397,13 @@ impl Game {
         else {
             return out;
         };
+        // The character can leave the DOM (a replicated delete: a round's
+        // reset, a death) before the Player's next Character arrives and
+        // replaces it here: nothing of it is stepped meanwhile
+        // (descendants_of on the removed model panicked the gameplay thread).
+        if [model, root, humanoid].iter().any(|r| self.doc.dom.get_by_ref(*r).is_none()) {
+            return out;
+        }
         out.humanoid = humanoid;
         {
             let _scope = rustudio_core::bench::scope("hum_body_refresh");
@@ -457,7 +470,7 @@ impl Game {
         // MoveDirection (H), else Humanoid:MoveTo's (H).
         let mut dir = move_dir;
         let mut mag = move_dir.length().min(1.0);
-        if Vec3::new(dir.x, 0.0, dir.z) != Vec3::ZERO {
+        if dir != Vec3::ZERO {
             if let Some(s) = self.play.as_mut() {
                 s.game.move_target = None;
             }
@@ -590,7 +603,11 @@ impl Game {
             }
         }
         let ladder = senses_ladder(state) && ch.ladder.is_some() && !states_off.contains("Climbing");
-        let in_water = !states_off.contains("Swimming") && s.physics.water_at(root_xf.pos) > mech::SWIM_ENTER_WATER;
+        let (in_water, submerged) = if states_off.contains("Swimming") {
+            (false, false)
+        } else {
+            s.physics.humanoid_water_state(root_xf.pos, root_xf.rot, shape.root_size)
+        };
         drop(sensors);
         // The full hip: ½ root.Size.Y, R6's longer leg, HipHeight.
         let full_hip = shape.root_size.y * 0.5 + legs + hip_height;
@@ -613,6 +630,8 @@ impl Game {
             cos_max_slope: max_slope.to_radians().cos(),
             ladder,
             in_water,
+            submerged,
+            scale: head_y,
             root_rot: root_xf.rot,
             root_pos: root_xf.pos,
             root_v,
@@ -721,54 +740,12 @@ impl Game {
             accel_scale: 1.0,
             ceiling,
         };
-        // Swimming: round 26's measured swim law (SWIM_* in mech.rs, Studio
-        // movement_probe water) on the body; rustudio's water has no
-        // buoyancy for the swim force Studio to work against.
-        let swim = (hd.hum.state == State::Swimming).then(|| {
-            if hd.swim_vy.is_none() {
-                hd.swim_vy = Some(root_v.y);
-            }
-            let flat = Vec3::new(move_dir.x, 0.0, move_dir.z);
-            let swim_move = (move_dir.y.abs() * mech::SWIM_FLAT_RATIO >= flat.length() && move_dir.y.abs() > 1e-3)
-                .then_some(move_dir * speed);
-            let mut walk = match swim_move {
-                Some(m) => Vec3::new(m.x, 0.0, m.z),
-                None if flat.length() > 1e-4 => flat.normalize() * move_dir.length().max(flat.length()) * speed,
-                None => Vec3::ZERO,
-            };
-            let float = s
-                .physics
-                .water_top(root_xf.pos)
-                .map(|top| ((top - mech::SWIM_SURFACE_GAP - root_xf.pos.y) / mech::SWIM_SURFACE_FADE).clamp(0.0, 1.0))
-                .unwrap_or(0.0);
-            let drag = mech::WATER_DRAG_PER_PART * shape.parts as f32 / shape.mass.max(1.0);
-            let drag_k = mech::SWIM_GAIN / (mech::SWIM_GAIN + drag);
-            let jump_v = jump_velocity * mech::JUMP_TAKEOFF_FACTOR;
-            let target = if jump_req {
-                jump_v
-            } else if let Some(m) = swim_move {
-                m.y * drag_k
-            } else if rig_type == RigType::R6 {
-                mech::SWIM_FLOAT_SPEED_R6 * float
-            } else {
-                mech::SWIM_FLOAT_SPEED * float
-            };
-            let vy = hd.swim_vy.unwrap_or(0.0);
-            let dv = (target - vy) * (1.0 - (-mech::SWIM_GAIN * dt).exp());
-            let m = shape.mass.max(1.0);
-            let vy = vy + if jump_req { dv } else { dv.clamp(-mech::SWIM_FORCE_MAX / m * dt, mech::SWIM_FORCE_UP_MAX / m * dt) };
-            hd.swim_vy = Some(vy);
-            walk *= drag_k;
-            Vec3::new(walk.x, vy, walk.z)
-        });
-        if swim.is_none() {
-            hd.swim_vy = None;
-        }
-        let ctl = HumCtl { hum: hd.hum.clone(), step, floor_part: hd.floor_part, hrp: root, last: Default::default(), level, swim };
+        let state_after = hd.hum.state;
+        let ctl = HumCtl { hum: hd.hum.clone(), step, floor_part: hd.floor_part, hrp: root, last: Default::default(), level };
         s.physics.set_humanoid_ctl(model, Some(ctl));
         // Freefall's contact friction rule: Head and RootPart.
         let air_parts: Vec<Ref> = [doc.find_named(model, "Head"), Some(root)].into_iter().flatten().collect();
-        s.physics.humanoid_air_friction(model, &air_parts, hd.hum.state == State::Freefall);
+        s.physics.humanoid_air_friction(model, &air_parts, state_after == State::Freefall);
         // Sitting is a weld into the seat's assembly.
         s.physics.seat_humanoid(model, ch.seat.zip(seat_root));
         let died = matches!(change, Some((_, State::Dead)));
@@ -796,17 +773,19 @@ impl Game {
             return out;
         }
         if out.limbs_off {
-            self.hum_limbs_off(model);
+            self.hum_state_collide(model, state_after);
         }
         self.hum_sync_collide(model);
         out
     }
 
-    /// On a state change the Humanoid sets its limbs CanCollide false (Studio
-    /// probe T17: a limb a script made collide stays so until the next
-    /// state change, then is false that frame; the HumanoidRootPart is never
-    /// reset), on both copies.
-    fn hum_limbs_off(&mut self, model: Ref) {
+    /// On a state change the Humanoid sets its limbs' CanCollide according to
+    /// the new state (true in Swimming so all body parts participate in water
+    /// buoyancy and drag; false in Running / Freefall / Jumping / GettingUp;
+    /// Studio probe T17: a limb a script made collide stays so until the next
+    /// state change; the HumanoidRootPart is never reset), on both copies.
+    fn hum_state_collide(&mut self, model: Ref, state: State) {
+        let want = state == State::Swimming;
         let limbs: Vec<Ref> = self
             .doc
             .dom
@@ -817,17 +796,19 @@ impl Game {
             .map(|i| i.referent())
             .collect();
         for r in limbs {
-            if matches!(self.doc.prop(r, "CanCollide"), Some(Variant::Bool(true))) {
+            let cur = !matches!(self.doc.prop(r, "CanCollide"), Some(Variant::Bool(false)));
+            if cur != want {
                 if let Some(inst) = self.doc.dom.get_by_ref_mut(r) {
-                    inst.properties.insert(ustr("CanCollide"), Variant::Bool(false));
+                    inst.properties.insert(ustr("CanCollide"), Variant::Bool(want));
                 }
                 self.doc.mark_prop(r, ustr("CanCollide"));
             }
             if let Some(s) = self.play.as_mut() {
                 if let (Some(c), Some(cd)) = (s.map.s2c.get(&r).copied(), s.other_doc.as_mut()) {
-                    if matches!(cd.prop(c, "CanCollide"), Some(Variant::Bool(true))) {
+                    let cur = !matches!(cd.prop(c, "CanCollide"), Some(Variant::Bool(false)));
+                    if cur != want {
                         if let Some(inst) = cd.dom.get_by_ref_mut(c) {
-                            inst.properties.insert(ustr("CanCollide"), Variant::Bool(false));
+                            inst.properties.insert(ustr("CanCollide"), Variant::Bool(want));
                         }
                         cd.mark_prop(c, ustr("CanCollide"));
                     }
@@ -883,7 +864,19 @@ impl Game {
                 *x = *h;
             }
         }
+        let rig_key = rig::joints_key(&self.doc, model);
         let Some(s) = self.play.as_mut() else { return };
+        // A joint that holds its parts now and didn't when the rig was read,
+        // or one whose parts or frames changed (a script rescaling the body,
+        // replacing a joint, or an AnimationConstraint's attachment arriving
+        // after the character was taken): the rig is read again, or the limb
+        // past it keeps whatever offset it had and never animates. (A dead
+        // character's joints are broken and its parts fall loose:
+        // `kill_character`.)
+        if let Some(ch) = s.character.as_mut().filter(|c| !c.dead && c.rig_key != rig_key) {
+            ch.rig_key = rig_key;
+            ch.rig = Rig::read(&self.doc, model);
+        }
         // Claim late descendants before the physics sync. Otherwise the
         // character body can collide with a duplicate in the loose world.
         let late: Vec<Ref> = parts.iter().map(|(r, _)| *r).filter(|r| !s.physics.skip.contains(r)).collect();
@@ -971,7 +964,8 @@ impl Game {
         if let Some(c) = s.physics.humanoid_ctl(model) {
             ch.dynamic.hum = c.hum.clone();
         }
-        let Some((mut root_xf, v, _w)) = s.physics.humanoid_root(model) else { return };
+        // (As drawn: between two level-2 solves, part-way along the last one.)
+        let Some((mut root_xf, v, _w)) = s.physics.humanoid_root_shown(model) else { return };
         // A script moved the root while the world stepped (a server Script or
         // LocalScript resumed between stepHumanoid and the publish, the
         // harness's --luau): its CFrame wins and the body goes there instead of
@@ -1099,6 +1093,41 @@ mod anchored_root_tests {
             game.run_luau(Side::Server, "local a = _G.anch; assert(a.root.Position.Y < a.y1 - 4, 'stayed at ' .. a.root.Position.Y)"),
             None
         );
+    }
+
+    /// A character can leave the DOM (a replicated delete)
+    /// before the Player's next Character replaces it: Play keeps stepping.
+    /// The controller used to walk the removed model and panicked the
+    /// gameplay thread (`descendants_of`).
+    #[test]
+    fn a_character_removed_from_the_dom_is_not_stepped() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Play, &mut (), false, None);
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 30);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local plr = game:GetService("Players"):GetPlayers()[1]
+                if not plr.Character then plr:LoadCharacter() end
+            "#),
+            None
+        );
+        tick(&mut game, 60);
+        let model = game.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model).expect("a character");
+        // (a replicated delete: no Lua, no respawn)
+        if game.doc.dom.get_by_ref(model).is_some() {
+            game.doc.dom.destroy(model);
+        } else {
+            let other = game.play.as_mut().and_then(|s| s.other_doc.as_mut()).expect("the other side's DataModel");
+            other.dom.destroy(model);
+        }
+        tick(&mut game, 5);
+        assert!(game.is_playing());
     }
 
     /// A character welded by a Motor6D to a moving Anchored part stays locked
@@ -1410,6 +1439,58 @@ mod script_moves_player_character_tests {
         assert!(client_since.is_some(), "the client never had the server's CFrame");
     }
 
+    /// A server script that moves a joint of the player's R15 character
+    /// (its shoulder frame, as a rescale or a script raising the arm does)
+    /// re-poses the limb past it on both sides: Part1 sits at
+    /// Part0 · frame0 · Transform · frame1⁻¹. The rig was read once, when
+    /// the character was taken, and kept posing the arm from the old frame
+    /// (1 stud off).
+    #[test]
+    fn a_joint_a_script_moves_poses_its_limb() {
+        let mut game = Game::new(None);
+        game.play_rig = Some(rustudio_engine::rig::RigType::R15);
+        game.start_play(RunMode::Play, &mut (), false, None);
+        let ctx = egui::Context::default();
+        tick(&mut game, &ctx, 30);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local plr = game:GetService("Players"):GetPlayers()[1]
+                if not plr.Character then plr:LoadCharacter() end
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 120);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local ch = game:GetService("Players"):GetPlayers()[1].Character
+                local j = ch:FindFirstChild("RightShoulder", true)
+                assert(j, "no RightShoulder")
+                if j:IsA("Motor6D") then
+                    j.C0 = j.C0 + Vector3.new(0, 1, 0)
+                else
+                    j.Attachment0.CFrame = j.Attachment0.CFrame + Vector3.new(0, 1, 0)
+                end
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 30);
+        let check = r#"
+            local ch = game:GetService("Players"):GetPlayers()[1].Character
+            local j = ch:FindFirstChild("RightShoulder", true)
+            local p0, p1, f0, f1
+            if j:IsA("Motor6D") then
+                p0, p1, f0, f1 = j.Part0, j.Part1, j.C0, j.C1
+            else
+                p0, p1, f0, f1 = j.Attachment0.Parent, j.Attachment1.Parent, j.Attachment0.CFrame, j.Attachment1.CFrame
+            end
+            local want = p0.CFrame * f0 * j.Transform * f1:Inverse()
+            local off = (want.Position - p1.Position).Magnitude
+            assert(off < 0.15, string.format("RightUpperArm %.3f studs off its moved shoulder", off))
+        "#;
+        assert_eq!(game.run_luau(Side::Server, check), None, "server");
+        assert_eq!(game.run_luau(Side::Client, &check.replace(r#"game:GetService("Players"):GetPlayers()[1]"#, "game.Players.LocalPlayer")), None, "client");
+    }
+
     /// A player-owned R6 character whose legs exist only on its client
     /// (e.g. the server's character is a Torso and a root, a
     /// LocalScript builds the limbs) stands on those legs, as in Studio,
@@ -1605,5 +1686,191 @@ mod script_moves_player_character_tests {
         );
         // The server still has it solid.
         assert_eq!(game.run_luau(Side::Server, "assert(workspace.Door.CanCollide)"), None);
+    }
+
+    #[test]
+    fn swimming_enter_3d_move_surface_jump_and_exit() {
+        let (mut game, ctx) = playing();
+        tick(&mut game, &ctx, 30);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local plr = game:GetService("Players"):GetPlayers()[1]
+                assert(plr, "no player")
+                if not plr.Character then plr:LoadCharacter() end
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 60);
+
+        // Create a 128x32x128 water pool centered at (0, 26, -120) -> water spans y in [10, 42]
+        // plus a raised shore platform right beside it at (0, 40, -192) so we can exit onto land.
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                workspace.Terrain:FillBlock(CFrame.new(0, 26, -120), Vector3.new(128, 32, 128), Enum.Material.Water)
+                local shore = Instance.new("Part")
+                shore.Name = "Shore"
+                shore.Anchored = true
+                shore.Size = Vector3.new(128, 4, 40)
+                shore.CFrame = CFrame.new(0, 41, -204)
+                shore.Parent = workspace
+                local root = game:GetService("Players"):GetPlayers()[1].Character.HumanoidRootPart
+                root.CFrame = CFrame.new(0, 28, -100)
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 30);
+
+        // 1. Entering water transitions cleanly to Swimming and enables limb collisions.
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local ch = game.Players.LocalPlayer.Character
+                local hum = ch:FindFirstChildOfClass("Humanoid")
+                assert(hum:GetState() == Enum.HumanoidStateType.Swimming, "expected Swimming, got " .. tostring(hum:GetState()))
+                local arm = ch:FindFirstChild("LeftUpperArm") or ch:FindFirstChild("Left Arm")
+                assert(arm and arm.CanCollide, "limbs should be CanCollide=true while Swimming")
+            "#),
+            None
+        );
+
+        // 2. Camera-directed 3D swimming: look level forward (-Z) and swim with Shift-Lock (CameraRelative) enabled.
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local ugs = UserSettings():GetService("UserGameSettings")
+                ugs.RotationType = Enum.RotationType.CameraRelative
+                local cam = workspace.CurrentCamera
+                cam.CameraType = Enum.CameraType.Scriptable
+                cam.CFrame = CFrame.lookAt(Vector3.new(0, 32, -80), Vector3.new(0, 32, -160))
+                local ch = game.Players.LocalPlayer.Character
+                _G.z0 = ch.HumanoidRootPart.Position.Z
+            "#),
+            None
+        );
+        for _ in 0..45 {
+            assert_eq!(
+                game.run_luau(Side::Client, "game.Players.LocalPlayer.Character:FindFirstChildOfClass('Humanoid'):Move(Vector3.new(0, 0, -1), true)"),
+                None
+            );
+            tick(&mut game, &ctx, 1);
+        }
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local ch = game.Players.LocalPlayer.Character
+                local root = ch.HumanoidRootPart
+                local hum = ch:FindFirstChildOfClass("Humanoid")
+                assert(hum:GetState() == Enum.HumanoidStateType.Swimming, "lost Swimming: " .. tostring(hum:GetState()))
+                local moved = _G.z0 - root.Position.Z
+                assert(moved > 5.0, "did not swim forward along -Z: moved=" .. moved)
+                local up = root.CFrame.UpVector
+                assert(up.Z < -0.7, "swimming forward should pitch UpVector toward -Z even in CameraRelative: " .. tostring(up))
+            "#),
+            None
+        );
+
+        // 3. Dive down by pitching the camera 45° downward and holding forward.
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local cam = workspace.CurrentCamera
+                cam.CFrame = CFrame.lookAt(Vector3.new(0, 40, -100), Vector3.new(0, 20, -120))
+                local ch = game.Players.LocalPlayer.Character
+                _G.y_before_dive = ch.HumanoidRootPart.Position.Y
+            "#),
+            None
+        );
+        for _ in 0..60 {
+            assert_eq!(
+                game.run_luau(Side::Client, "game.Players.LocalPlayer.Character:FindFirstChildOfClass('Humanoid'):Move(Vector3.new(0, 0, -1), true)"),
+                None
+            );
+            tick(&mut game, &ctx, 1);
+        }
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local ch = game.Players.LocalPlayer.Character
+                local root = ch.HumanoidRootPart
+                assert(root.Position.Y < _G.y_before_dive - 3.0,
+                    string.format("diving did not descend: %.2f -> %.2f", _G.y_before_dive, root.Position.Y))
+                assert(root.CFrame.UpVector.Y < -0.3, "diving should pitch head down: " .. tostring(root.CFrame.UpVector))
+                -- Stop moving and hold Jump repeatedly to ascend back to the surface.
+                ch:FindFirstChildOfClass("Humanoid"):Move(Vector3.zero, false)
+                _G.y_deep = root.Position.Y
+            "#),
+            None
+        );
+
+        // 4. Hold Jump while deeply submerged: ascends smoothly in Swimming without falling/jittering.
+        for _ in 0..40 {
+            assert_eq!(
+                game.run_luau(Side::Client, "game.Players.LocalPlayer.Character:FindFirstChildOfClass('Humanoid').Jump = true"),
+                None
+            );
+            tick(&mut game, &ctx, 1);
+        }
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local y = game.Players.LocalPlayer.Character.HumanoidRootPart.Position.Y
+                assert(y > _G.y_deep + 4.0, string.format("Space underwater did not ascend: %.2f -> %.2f", _G.y_deep, y))
+            "#),
+            None
+        );
+
+        // 5. Settle calmly at the surface (treading water upright), then press Jump to leap cleanly out of water.
+        tick(&mut game, &ctx, 180);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local ch = game.Players.LocalPlayer.Character
+                local root = ch.HumanoidRootPart
+                local hum = ch:FindFirstChildOfClass("Humanoid")
+                assert(hum:GetState() == Enum.HumanoidStateType.Swimming, "expected Swimming at surface: " .. tostring(hum:GetState()))
+                assert(root.Position.Y > 40.0 and root.Position.Y < 43.0, "expected surface equilibrium near 42: y=" .. root.Position.Y)
+                assert(root.CFrame.UpVector.Y > 0.9, "treading water at surface should be upright: " .. tostring(root.CFrame.UpVector))
+                _G.peak_y = root.Position.Y
+                _G.left_swim = false
+                hum.StateChanged:Connect(function(old, new)
+                    if old == Enum.HumanoidStateType.Swimming and new == Enum.HumanoidStateType.Jumping then
+                        _G.left_swim = true
+                    end
+                end)
+                hum.Jump = true
+            "#),
+            None
+        );
+        for _ in 0..35 {
+            tick(&mut game, &ctx, 1);
+            assert_eq!(
+                game.run_luau(Side::Client, r#"
+                    local y = game.Players.LocalPlayer.Character.HumanoidRootPart.Position.Y
+                    if y > _G.peak_y then _G.peak_y = y end
+                "#),
+                None
+            );
+        }
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                assert(_G.left_swim, "jumping at water surface must transition Swimming -> Jumping")
+                assert(_G.peak_y > 45.0, "surface jump must launch well above water top (42): peak=" .. _G.peak_y)
+            "#),
+            None
+        );
+
+        // 6. Exiting water onto the shore platform transitions cleanly back to Running with limbs CanCollide=false.
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local root = game:GetService("Players"):GetPlayers()[1].Character.HumanoidRootPart
+                root.CFrame = CFrame.new(0, 47, -204)
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 90);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local ch = game.Players.LocalPlayer.Character
+                local hum = ch:FindFirstChildOfClass("Humanoid")
+                assert(hum:GetState() == Enum.HumanoidStateType.Running, "expected Running on shore, got " .. tostring(hum:GetState()))
+                assert(ch.HumanoidRootPart.CFrame.UpVector.Y > 0.95, "should be upright on shore")
+                local arm = ch:FindFirstChild("LeftUpperArm") or ch:FindFirstChild("Left Arm")
+                assert(arm and not arm.CanCollide, "limbs should return to CanCollide=false after leaving Swimming")
+            "#),
+            None
+        );
     }
 }

@@ -54,6 +54,7 @@
 | Scripts started later | a Script / LocalScript parented (or cloned) into a place where it runs starts at the next dispatch, once; e.g. Place A starts each match by cloning a folder of Scripts into an Actor under ServerScriptService | Roblox docs; Place A (Server/Matches) |
 | Script teleports | when a script moves the HumanoidRootPart (PivotTo / CFrame) more than 0.5 studs from where the character controller put it, on either side, the character carries on from there | Roblox behaviour; threshold estimated |
 | Scripts that run | Script (RunContext Legacy) under Workspace / ServerScriptService, Script with RunContext Server anywhere replicated or server-only, Script with RunContext Client on the client; LocalScript only in StarterPlayerScripts (as PlayerScripts), StarterCharacterScripts (copied into the character), PlayerGui, Backpack, the character, and ReplicatedFirst. Disabled / Enabled=false scripts skip | Roblox docs (Script, LocalScript, RunContext) |
+| Instance collector | every 0.5 s of Play (`GC_INTERVAL`) a pass looks at up to 20 000 unparented instances per side (`GC_BUDGET`) and frees those no script holds; a pass stops after 4 ms per side (`GC_PASS_MS`) and the next one runs the following frame | Roblox frees destroyed instances incrementally (its per-frame LuauGc job is bounded by FInt LuaGcMaxKb); the 4 ms is estimated (a map destroyed piece by piece made 37–57 ms passes) |
 
 ## Client and server (Play)
 
@@ -76,6 +77,7 @@
 | Camera | every client has Workspace.CurrentCamera (made when the place has none) | Roblox docs |
 | Output | every script line is tagged [Server] or [Client] while Play runs | person's request |
 | Explorer | Server / Client toggle at the top while Play runs; the viewport shows the side you pick | person's request |
+| Display pacing | with the gameplay step on its worker thread, each display frame waits for the step in flight, at most 66.7 ms (`PLAY_STEP_WAIT_MS`), so a frame shows a new state instead of the last one again | Studio draws the state its DataModel step left; the bound is estimated |
 
 ## Character (Play)
 
@@ -3013,6 +3015,7 @@ Studio is `checks/humanoid-physics/RESULTS.md` (probes T1 to T19 from in a hidde
 | World step | 240 Hz for every body (`mech::PHYSICS_HZ`), at most 16 a frame | Studio's world step |
 | State machine, forces | `crates/rustudio-physics/src/humanoid.rs`: Running (hip-height spring on the floor rays, horizontal PD with the friction limit, yaw servo, balance torque P 5000 / D 100), Jumping, Freefall, Landed, Climbing, Swimming, Seated, PlatformStanding, FallingDown, GettingUp, Ragdoll, Dead | Studio and the state classes' force functions (SPEC §2) |
 | Timestep level | a Running character at WalkSpeed 8 to 16 is solved on every 2nd tick over 2h and is out of the solver in between; a drop of level is immediate, a rise waits 60 ticks | Studio; probes T1, T3, T10 |
+| Drawn pose between solves | after a frame's world steps, a body solved over L ticks (level 2 or 4) is drawn, and its CFrame published, k/L of the way from where its last solve began to where it ended (k = world ticks since; linear position, slerped rotation); the world steps on from the solve's end; a body moved since (teleport, CFrame write) is shown where it is | Studio adaptive linear interpolation (`(timestepId mod L) / L`). Without it a body moves only on its solve ticks: on a 144 Hz display (1.67 ticks a frame) a level-2 body skips frames and a level-4 one is drawn up to a solve ahead (test `adaptive_body_is_drawn_between_its_solves`) |
 | Jump | the take-off speed 1.06 × JumpPower in one step; the push repeats while the root part's own velocity is short of it (a spinning assembly: until the floor rays lose the floor) and never starts under a ceiling (rays 1.5 × root height + Head height up from the root) | Studio; probes T4, T19; tools/fidelity movement-Place B jump_run |
 | Mass | parts weigh their physics geometry (the Head its mesh hull); the assembly's centre and inertia are those of the joints' own pose, whatever the animation does | Studio; measured (AssemblyCenterOfMass constant under animation) |
 | AssemblyLinearVelocity | the centre of mass's velocity | measured (53.0114 against the root part's 52.9998) |

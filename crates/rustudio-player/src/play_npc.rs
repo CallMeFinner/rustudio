@@ -461,6 +461,7 @@ impl Game {
             n.floor_part = floor.and_then(|f| f.1);
             let full_hip = n.shape.root_size.y * 0.5 + view.legs + hip_height;
             let jump = std::mem::take(&mut n.jump) || jump_prop;
+            let (in_water, submerged) = s.physics.humanoid_water_state(root_xf.pos, root_xf.rot, n.shape.root_size);
             let inp = FrameIn {
                 dt,
                 move_dir: dir,
@@ -479,7 +480,9 @@ impl Game {
                 full_hip,
                 cos_max_slope: max_slope.to_radians().cos(),
                 ladder: false,
-                in_water: false,
+                in_water,
+                submerged,
+                scale: 1.0,
                 root_rot: root_xf.rot,
                 root_pos: root_xf.pos,
                 root_v,
@@ -526,7 +529,7 @@ impl Game {
                 }
             }
             let step = StepIn { floor: floor.map(|f| f.0), full_hip, cos_max_slope: inp.cos_max_slope, ladder: false, jump_velocity, accel_scale: 1.0, ceiling: false };
-            let ctl = HumCtl { hum: n.hum.clone(), step, floor_part: n.floor_part, hrp: root, last: Default::default(), level, swim: None };
+            let ctl = HumCtl { hum: n.hum.clone(), step, floor_part: n.floor_part, hrp: root, last: Default::default(), level };
             let freefall = n.hum.state == State::Freefall;
             s.npcs.events.extend(ev);
             s.physics.set_humanoid_ctl(model, Some(ctl));
@@ -712,7 +715,7 @@ impl Game {
         let poses = {
             let _scope = rustudio_core::bench::scope("npc_solve_pose");
             let inputs: Vec<_> = s.npcs.by_model.iter().filter_map(|(&model, npc)| {
-                let (root, _, _) = s.physics.humanoid_root(model)?;
+                let (root, _, _) = s.physics.humanoid_root_shown(model)?;
                 Some((model, root, &npc.rig, &npc.transforms))
             }).collect();
             let solve = |(model, root, rig, transforms): (Ref, Xform, &rig::Rig, &rustc_hash::FxHashMap<Ref, Xform>)| {
