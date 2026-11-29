@@ -10387,6 +10387,26 @@ mod weld_offset_tests {
         assert!(game.starts_with("false ") && game.contains("lacking capability"), "{game}");
     }
 
+    /// MemStorageService's `GUAC:<UserId>:<bundle>` keys answer the GUAC
+    /// bundle (the app-policy bundle), "" for one that can't be read.
+    #[test]
+    fn guac_policy_key_reads_the_bundle() {
+        let policy = r#"{"EligibleForCapturesFeature":true,"EnableCapturesBulkManagement":true,"EnableShareCaptureCTA":true,"CatalogShow3dView":true,"SearchBar":true}"#;
+        crate::runtime::domains::services::core_members::set_guac_for_test("app-policy", policy);
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Play));
+        rt.bind_globals().unwrap();
+        let f = rt.lua.load(r#"
+            local ms = game:GetService("MemStorageService")
+            return ms:GetItem("GUAC:7:app-policy"), ms:GetItem("GUAC:7:other")
+        "#).into_function().unwrap();
+        let th = rt.lua.create_thread(f).unwrap();
+        crate::runtime::security::set(&th, crate::runtime::security::CORE);
+        let (got, other) = th.resume::<(String, String)>(()).unwrap();
+        assert_eq!(got, policy);
+        assert_eq!(other, "");
+    }
+
     #[test]
     fn hidden_core_services_invisible_to_game_scripts() {
         let out = run(

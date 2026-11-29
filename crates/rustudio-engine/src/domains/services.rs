@@ -28,7 +28,7 @@ use rbx_dom_weak::types::{Ref, Variant};
 use crate::runtime::*;
 
 #[path = "services_core.rs"]
-mod core_members;
+pub(crate) mod core_members;
 #[path = "services_encoding.rs"]
 pub(crate) mod encoding;
 #[path = "services_http.rs"]
