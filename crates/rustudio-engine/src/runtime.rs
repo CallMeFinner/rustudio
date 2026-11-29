@@ -10356,6 +10356,32 @@ mod weld_offset_tests {
         assert_eq!(line(&out, "CORNERS"), "0, 8 0.5, 0/0, 8 0, 4/0, 4", "{out:?}");
     }
 
+    /// A RobloxScript member rustudio doesn't implement yet is a typed stub
+    /// for a CoreScript (CoreScripts call
+    /// `SystemThemeService:isSystemThemeAvailable` while they start) and
+    /// still a capability error for a game script.
+    #[test]
+    fn core_script_members_are_stubs_for_core_scripts_only() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Play));
+        rt.bind_globals().unwrap();
+        let run_as = |ident: u8, src: &str| -> mlua::Result<String> {
+            let f = rt.lua.load(src).into_function()?;
+            let th = rt.lua.create_thread(f)?;
+            crate::runtime::security::set(&th, ident);
+            th.resume::<String>(())
+        };
+        let src = r#"
+            local ok, v = pcall(function()
+                return game:GetService("SystemThemeService"):isSystemThemeAvailable()
+            end)
+            return tostring(ok) .. " " .. tostring(v)
+        "#;
+        assert_eq!(run_as(crate::runtime::security::CORE, src).unwrap(), "true false");
+        let game = run_as(crate::runtime::security::GAME, src).unwrap();
+        assert!(game.starts_with("false ") && game.contains("lacking capability"), "{game}");
+    }
+
     #[test]
     fn hidden_core_services_invisible_to_game_scripts() {
         let out = run(
