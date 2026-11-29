@@ -1899,11 +1899,13 @@ impl Game {
                 (sp.clothing.is_some() && d.texture.is_some()) as u32,
             ];
             waiting |= hsr_wait;
-            if recipe.base.is_some() || !recipe.jobs.is_empty() {
-                draw_cache.skin.insert(r, recipe);
-            } else {
-                draw_cache.skin.remove(&r);
-            }
+            // (kept empty too: a part whose drawing follows a mover but has
+            // no skinned copy of its own, such as a body part a garment is
+            // fitted over and drawn by another, has nothing to pose again;
+            // without a record it was resolved again in full every frame its
+            // body moved: ~8 such parts a frame with a few dozen layered
+            // avatars about, 0.2–0.35 ms)
+            draw_cache.skin.insert(r, recipe);
             draw_cache.set(r, sp.xf, flags, waiting || !tex_wait.is_empty());
             let tex_only = !waiting && !tex_wait.is_empty();
             if tex_only {
