@@ -551,6 +551,7 @@ M["HttpRequest.Start"] = function(self, cb)
 		end)
 		return
 	end
+	local started = os.clock()
 	task.spawn(function()
 		while true do
 			task.wait()
@@ -580,6 +581,10 @@ M["HttpRequest.Start"] = function(self, cb)
 							DurationSSLHandshake = 0,
 							DurationMakeRequest = 0,
 							DurationReceiveResponse = 0,
+							-- (seconds from Start to the response; CoreScripts'
+							-- request layer reports RoundTripTime * 1000 as its
+							-- responseTimeMs)
+							RoundTripTime = os.clock() - started,
 						},
 					})
 				else
