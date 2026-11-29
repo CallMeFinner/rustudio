@@ -5205,6 +5205,66 @@ mod client_start_order_tests {
         assert_eq!(client_string(&mut game, "_G.out = _G.own"), "true nil");
     }
 
+    /// ApplyDescription on R6 puts on the body parts a description names
+    /// with BodyPartDescription children (how the avatar editor sets them):
+    /// the torso package's R6 CharacterMesh, the head asset's SpecialMesh in
+    /// place of the Head's mesh.
+    #[test]
+    fn body_part_descriptions_set_the_r6_torso_and_head() {
+        use rbx_dom_weak::types::Enum;
+        // Fixture assets in the asset cache ApplyDescription loads from
+        // (avatar_web::start_asset), under ids no real asset has.
+        let (torso_id, head_id) = (8_100_000_000_000_001u64, 8_100_000_000_000_002u64);
+        let mut pkg = rustudio_core::doc::Document::new_place();
+        let root = pkg.dom.root_ref();
+        let r6 = pkg.dom.insert(root, InstanceBuilder::new("Folder").with_name("R6"));
+        pkg.dom.insert(r6, InstanceBuilder::new("CharacterMesh").with_property("BodyPart", Enum::from_u32(1)).with_property("MeshId", 48112070i64));
+        let torso = pkg.encode(&[r6], false).unwrap();
+        let sm = pkg.dom.insert(root, InstanceBuilder::new("SpecialMesh").with_name("Mesh")
+            .with_property("MeshType", Enum::from_u32(5))
+            .with_property("MeshId", rbx_dom_weak::types::ContentId::from("rbxassetid://134079402")));
+        let head = pkg.encode(&[sm], false).unwrap();
+        let dir = rustudio_core::assets::cache_dir().join("assets");
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = [dir.join(format!("{torso_id}_vlatest.bin")), dir.join(format!("{head_id}_vlatest.bin"))];
+        std::fs::write(&files[0], torso).unwrap();
+        std::fs::write(&files[1], head).unwrap();
+
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Play, &mut (), false, None);
+        tick(&mut game, 10);
+        assert_eq!(game.run_luau(Side::Server, &format!(r#"
+            local m = game:GetService("Players"):CreateHumanoidModelFromDescription(Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R6)
+            m.Parent = workspace
+            local d = Instance.new("HumanoidDescription")
+            for part, id in {{ Torso = {torso_id}, Head = {head_id} }} do
+                local b = Instance.new("BodyPartDescription")
+                b.BodyPart = Enum.BodyPart[part]
+                b.AssetId = id
+                b.Parent = d
+            end
+            _G.r6 = "pending"
+            task.spawn(function()
+                local ok, e = pcall(function() m.Humanoid:ApplyDescription(d) end)
+                local meshes = {{}}
+                for _, c in m:GetChildren() do
+                    if c:IsA("CharacterMesh") then table.insert(meshes, c.BodyPart.Name .. "=" .. c.MeshId) end
+                end
+                local heads = {{}}
+                for _, c in m.Head:GetChildren() do
+                    if c:IsA("SpecialMesh") then table.insert(heads, tostring(c.MeshId)) end
+                end
+                _G.r6 = tostring(ok) .. " " .. tostring(e) .. "|" .. table.concat(meshes, ",") .. "|" .. table.concat(heads, ",")
+            end)
+        "#)), None);
+        tick(&mut game, 60);
+        let e = game.run_luau(Side::Server, "error('OUT[' .. tostring(_G.r6) .. ']', 0)").unwrap_or_default();
+        for f in &files {
+            let _ = std::fs::remove_file(f);
+        }
+        assert!(e.contains("OUT[true nil|Torso=rbxassetid://48112070|rbxassetid://134079402]"), "{e}");
+    }
+
     fn pad_log(game: &mut Game) -> Vec<String> {
         let s = client_string(game, "_G.out = table.concat(_G.log, '|') _G.log = {}");
         s.split('|').filter(|l| !l.is_empty()).map(String::from).collect()
