@@ -199,11 +199,12 @@ pub struct World {
     /// by the server and client runtimes and the physics (replicated in Roblox).
     pub groups: rustudio_core::collision_groups::Shared,
     /// The signed-in person's avatar (Players:GetHumanoidDescriptionFromUserId
-    /// for their user id, as a signed-in Studio answers), and the
-    /// HumanoidDescriptions made from it (CreateHumanoidModelFromDescription
-    /// dresses those models with its clothing, face and accessories).
+    /// for their user id, as a signed-in Studio answers).
     pub avatar: Option<crate::avatar::AvatarLook>,
-    pub avatar_descs: HashSet<Ref>,
+    /// The avatar type of each HumanoidDescription made by
+    /// GetHumanoidDescriptionFromUserId (true R15): the rig
+    /// CreateHumanoidModelFromUserId builds.
+    pub desc_rig: HashMap<Ref, bool>,
     /// Humanoids the server made and replicated to this client
     /// (replicate::note_server_humanoids): their ApplyDescription is the
     /// server's (Studio's `Humanoid::setupApplyDescription`).
@@ -783,7 +784,7 @@ impl World {
             states_disabled: HashMap::new(),
             groups: rustudio_core::collision_groups::shared(),
             avatar: None,
-            avatar_descs: HashSet::new(),
+            desc_rig: HashMap::new(),
             server_humanoids: Default::default(),
             listening: Default::default(),
             touch_refs: Default::default(),
@@ -7638,7 +7639,7 @@ impl Runtime {
                 w.velocities.remove(x);
                 w.humanoid_states.remove(x);
                 w.states_disabled.remove(x);
-                w.avatar_descs.remove(x);
+                w.desc_rig.remove(x);
                 w.listening.remove(x);
                 w.forget_layout_listener(*x);
                 w.abs_seen.remove(x);
@@ -10405,6 +10406,21 @@ mod weld_offset_tests {
         let (got, other) = th.resume::<(String, String)>(()).unwrap();
         assert_eq!(got, policy);
         assert_eq!(other, "");
+    }
+
+    /// Studio's R6 model from a description: PrimaryPart Head, with the
+    /// Animate LocalScript (when a Studio install gives the script).
+    #[test]
+    fn created_r6_model_is_studio_shaped() {
+        let out = run(|_| {}, r#"
+            local m = game:GetService("Players"):CreateHumanoidModelFromDescription(Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R6)
+            print("PRIMARY", m.PrimaryPart and m.PrimaryPart.Name)
+            print("ANIMATE", m:FindFirstChild("Animate") ~= nil)
+        "#);
+        assert_eq!(line(&out, "PRIMARY"), "Head", "{out:?}");
+        if rustudio_core::default_scripts::studio_dir().is_some() {
+            assert_eq!(line(&out, "ANIMATE"), "true", "{out:?}");
+        }
     }
 
     #[test]

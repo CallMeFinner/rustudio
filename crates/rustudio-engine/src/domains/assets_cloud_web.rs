@@ -1,7 +1,7 @@
 //! Worker-backed asset reads. A script yields on the scheduler during HTTP.
 use super::*;
 #[path = "assets_cloud_load.rs"]
-mod load;
+pub(crate) mod load;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use rustudio_account::assets_cloud::Read;
 enum Reply { Json(String), Asset(Vec<u8>,u64) }
