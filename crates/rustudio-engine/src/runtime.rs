@@ -10481,6 +10481,22 @@ mod weld_offset_tests {
         assert_eq!(line(&out, "TORSO"), "48474356", "{out:?}");
     }
 
+    /// `game.Workspace` is the Workspace service even when it is renamed (a
+    /// game's server can name it a GUID); a child lookup by that name isn't.
+    #[test]
+    fn game_workspace_survives_a_renamed_workspace() {
+        let out = run(
+            |d| {
+                let ws = d.workspace().unwrap();
+                d.dom.get_by_ref_mut(ws).unwrap().name = "30391938d1ce4599".into();
+            },
+            r#"
+            print("SAME", game.Workspace == workspace, game:FindFirstChild("Workspace") == nil)
+        "#,
+        );
+        assert_eq!(line(&out, "SAME"), "true true", "{out:?}");
+    }
+
     /// RunService:setThrottleFramerateEnabled sets what the host paces by,
     /// and getThrottleFramerateEnabled reads it back.
     #[test]

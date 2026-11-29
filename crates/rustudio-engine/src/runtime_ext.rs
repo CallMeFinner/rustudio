@@ -5474,6 +5474,15 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
         ("DataModel", "PlaceId" | "GameId" | "CreatorId" | "PlaceVersion") => {
             stored_or(lua, r, key, |_| Ok(Value::Number(0.0)))
         }
+        // DataModel.Workspace (API dump: a read-only property) is the
+        // Workspace service whatever its Name. A game whose server renames
+        // its Workspace (a GUID) left `game.Workspace` nil, and the chat's
+        // ChatBoxContextMenu (`game.Workspace.CurrentCamera` as it loads)
+        // failed with every chat module requiring it.
+        ("DataModel", "Workspace") => {
+            let ws = world(lua)?.d().workspace();
+            ws.map(|ws| inst_value(lua, ws)).transpose()
+        }
         ("Humanoid", "CameraOffset") => stored_or(lua, r, key, |l| {
             Ok(LVector3(Vec3::ZERO).into_value())
         }),
