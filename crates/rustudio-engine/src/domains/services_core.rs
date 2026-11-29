@@ -221,7 +221,8 @@ pub(super) fn get_global_flag(lua: &Lua, method: &str, flag: &str) -> mlua::Resu
                 "NewDevConsoleMaxLogCount" | "NewDevConsoleMaxHttpCount" => "500".to_string(),
                 "StudioSearchWithoutInsertionTimeSeconds" => "60".to_string(),
                 "FileMaxSizeBytes" => "20971520".to_string(),
-                _ => String::new(),
+                // The player's compiled-in default (engine_flags.rs `engine_variable`).
+                _ => rustudio_core::engine_flags::engine_variable(flag).unwrap_or_default().to_string(),
             }
         },
     };
