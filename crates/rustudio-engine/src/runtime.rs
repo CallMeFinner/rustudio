@@ -204,6 +204,10 @@ pub struct World {
     /// dresses those models with its clothing, face and accessories).
     pub avatar: Option<crate::avatar::AvatarLook>,
     pub avatar_descs: HashSet<Ref>,
+    /// Humanoids the server made and replicated to this client
+    /// (replicate::note_server_humanoids): their ApplyDescription is the
+    /// server's (Studio's `Humanoid::setupApplyDescription`).
+    pub server_humanoids: rustc_hash::FxHashSet<Ref>,
     /// Instances with at least one connection or waiter (fires on others are dropped early).
     pub listening: rustc_hash::FxHashSet<Ref>,
     /// Instances something ever connected to (or waited on) for a touch event
@@ -780,6 +784,7 @@ impl World {
             groups: rustudio_core::collision_groups::shared(),
             avatar: None,
             avatar_descs: HashSet::new(),
+            server_humanoids: Default::default(),
             listening: Default::default(),
             touch_refs: Default::default(),
             touch_rev: 0,

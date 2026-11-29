@@ -13,7 +13,7 @@
 -- (Head / Torso / limbs ids) and Proportion / BodyType scales aren't
 -- rebuilt (they swap the rig's MeshParts); see checks/parity/avatar.md.
 
-local is_client, fire, load_start, load_poll, wrap_rbf, wrap_show = ...
+local server_made, fire, load_start, load_poll, wrap_rbf, wrap_show = ...
 local M = __rs_lua_methods
 
 local applied = setmetatable({}, { __mode = "k" }) -- AccessoryDescription / MakeupDescription → instance
@@ -398,8 +398,13 @@ local function apply(self, d, reset, name)
 	if typeof(d) ~= "Instance" or not d:IsA("HumanoidDescription") then
 		error("Unable to cast value to Object", 0)
 	end
-	if is_client() then
-		error("Humanoid::ApplyDescription() can only be called by the backend server", 0)
+	-- A client applies descriptions to Humanoids it made; one the server
+	-- made is the server's (Studio's Humanoid::setupApplyDescription; its
+	-- message under FFlagHumanoidApplyDescriptionErrorMessage, which the
+	-- player ships off).
+	local refused = server_made(self)
+	if refused then
+		error(refused, 0)
 	end
 	local ok, desc = pcall(function()
 		return d:Clone()

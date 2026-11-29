@@ -1568,6 +1568,11 @@ impl Game {
         let Some(cplayer) = s.map.s2c.get(&s.player).copied() else {
             return;
         };
+        // What the client got in its first copy came from the server.
+        self.with_side(Side::Client, |rt, _, map| {
+            let replicated: Vec<Ref> = map.c2s.keys().copied().collect();
+            replicate::note_server_humanoids(rt, &replicated);
+        });
         let mut local = Vec::new();
         if let Some(cdoc) = self.play.as_mut().and_then(|s| s.other_doc.as_mut()) {
             let root = cdoc.dom.root_ref();
@@ -5170,6 +5175,34 @@ mod client_start_order_tests {
         let at = e.find("OUT[").unwrap_or_else(|| panic!("{e}"));
         let rest = &e[at + 4..];
         rest[..rest.rfind(']').unwrap()].to_string()
+    }
+
+    /// A client applies HumanoidDescriptions to Humanoids it made, as a
+    /// server does; the character the server made stays the server's
+    /// (Studio's Humanoid::setupApplyDescription).
+    #[test]
+    fn a_client_applies_descriptions_to_its_own_humanoids() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Play, &mut (), false, None);
+        tick(&mut game, 60);
+        assert_eq!(game.run_luau(Side::Client, r#"
+            local char = game:GetService("Players").LocalPlayer.Character
+            local ok, e = pcall(function() char.Humanoid:ApplyDescription(Instance.new("HumanoidDescription")) end)
+            _G.server_made = tostring(ok) .. " " .. tostring(e)
+            local m = Instance.new("Model")
+            local root = Instance.new("Part") root.Name = "HumanoidRootPart" root.Parent = m
+            local hum = Instance.new("Humanoid") hum.Parent = m
+            m.Parent = workspace
+            _G.own = "pending"
+            task.spawn(function()
+                local ok2, e2 = pcall(function() hum:ApplyDescription(Instance.new("HumanoidDescription")) end)
+                _G.own = tostring(ok2) .. " " .. tostring(e2)
+            end)
+        "#), None);
+        tick(&mut game, 60);
+        let server_made = client_string(&mut game, "_G.out = _G.server_made");
+        assert_eq!(server_made, "false Humanoid::ApplyDescription() can only be called by the backend server");
+        assert_eq!(client_string(&mut game, "_G.out = _G.own"), "true nil");
     }
 
     fn pad_log(game: &mut Game) -> Vec<String> {
