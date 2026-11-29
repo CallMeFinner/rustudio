@@ -434,6 +434,8 @@ pub fn camera_prefs() -> rustudio_render::camera::CameraPrefs {
         scroll_speed: camera_scroll_speed(),
         zoom_to_mouse: camera_zoom_to_mouse(),
         pan_speed: camera_pan_speed(),
+        look_sensitivity: rustudio_core::rustudio_settings::camera_sensitivity(),
+        invert_y: rustudio_core::rustudio_settings::camera_invert_y(),
     }
 }
 
@@ -683,6 +685,7 @@ impl Dialog {
             self.open = false;
             self.editing = None;
             flush();
+            rustudio_core::rustudio_settings::flush();
         }
     }
 
@@ -1104,7 +1107,11 @@ impl Dialog {
             p.galley(Pos2::new(r.min.x + 22.0, top.max.y + 1.0), galley, c::TEXT_DIM);
             let vx = r.min.x + col;
             let vr = Rect::from_min_max(Pos2::new(vx, top.min.y), Pos2::new(top.max.x, top.max.y - 1.0));
-            let vresp = ui.interact(vr, egui::Id::new(("rustudio_option_value", i)), if disabled { Sense::hover() } else { Sense::click() });
+            let vresp = ui.interact(
+                vr,
+                egui::Id::new(("rustudio_option_value", i)),
+                if disabled || matches!(o.kind, OptKind::Float { .. }) { Sense::hover() } else { Sense::click() },
+            );
             if ui.clip_rect().intersects(vr) {
                 self.hits.push((Hit::Opt(i), vr.intersect(ui.clip_rect())));
             }
@@ -1120,6 +1127,39 @@ impl Dialog {
                     }
                     if vresp.clicked() {
                         rs::set_bool(o.key, !b);
+                    }
+                }
+                (OptKind::Float { default, min, max, slider_min, slider_max, log }, Shown::Float(current)) => {
+                    let mut val = current;
+                    let is_default = (val - default).abs() <= 1e-4;
+                    let mut reset = false;
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(vr.shrink2(Vec2::new(4.0, 1.0)))
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    child.spacing_mut().item_spacing.x = 6.0;
+                    let reset_w = if !is_default && !disabled { 42.0 } else { 0.0 };
+                    let slider_w = (child.available_width() - 64.0 - reset_w).clamp(60.0, 180.0);
+                    child.spacing_mut().slider_width = slider_w;
+                    let slider = egui::Slider::new(&mut val, slider_min..=slider_max)
+                        .logarithmic(log)
+                        .clamping(egui::SliderClamping::Never)
+                        .custom_formatter(|n, _| rs::format_float(n as f32))
+                        .custom_parser(|s| rs::parse_float(s, min, max).map(f64::from));
+                    let resp = child.add_enabled(!disabled, slider);
+                    if resp.changed() {
+                        rs::set_float(o.key, val, default, min, max);
+                    }
+                    if !is_default && !disabled
+                        && child
+                            .add(egui::Button::new(egui::RichText::new("Reset").size(11.0).color(c::TEXT_DIM)).frame(false))
+                            .clicked()
+                    {
+                        reset = true;
+                    }
+                    if reset {
+                        rs::set_float(o.key, default, default, min, max);
                     }
                 }
                 // Editor frame limit: type any number, or pick a preset from ▾.
@@ -1602,5 +1642,17 @@ mod tests {
         assert_eq!(parse(d, "Fira Mono : 14pt, Normal"), Some(Val::Font("Fira Mono".into(), 14.0)));
         let d = &DEFS[index("Studio", "Tab Width").unwrap()];
         assert_eq!(parse(d, " 2 "), Some(Val::Num(2.0)));
+    }
+
+    #[test]
+    fn search_finds_camera_sensitivity_options() {
+        let mut dlg = Dialog::default();
+        dlg.search = "sens".to_string();
+        let hits: Vec<&str> = rustudio_core::rustudio_settings::OPTS
+            .iter()
+            .filter(|o| dlg.matches_opt(o))
+            .map(|o| o.key)
+            .collect();
+        assert_eq!(hits, vec!["camera_sensitivity", "play_mouse_sensitivity"]);
     }
 }

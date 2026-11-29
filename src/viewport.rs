@@ -699,15 +699,16 @@ impl Editor {
             }
         }
         if !driving && !over_selector {
+            let prefs = crate::studio_settings::camera_prefs();
             let look = self.game.update_look_grab(&ctx, &resp, delta);
             if let Some(d) = look {
-                self.game.cam.rotate(d.x, d.y);
+                self.game.cam.rotate(d.x, d.y, &prefs);
             }
             if resp.dragged_by(PointerButton::Middle) {
-                self.game.cam.pan(delta.x, delta.y, &crate::studio_settings::camera_prefs());
+                self.game.cam.pan(delta.x, delta.y, &prefs);
             }
             if alt && resp.dragged_by(PointerButton::Primary) && self.drag.is_none() {
-                self.game.cam.orbit(delta.x, delta.y);
+                self.game.cam.orbit(delta.x, delta.y, &prefs);
             }
         }
         // WASD / Q / E fly the camera wherever the mouse is (Studio), except
