@@ -144,6 +144,7 @@ end
 ------------------------------------------------------------ StarterGui SetCore/GetCore registry
 local set_core_handlers = {}
 local get_core_handlers = {}
+local get_core_idents = {}
 
 M["StarterGui.RegisterSetCore"] = function(self, name, fn)
 	local k = str_arg(name, 1)
@@ -158,6 +159,7 @@ M["StarterGui.RegisterGetCore"] = function(self, name, fn)
 		fail("RegisterGetCore: Argument 2 must be a function or BindableFunction")
 	end
 	get_core_handlers[k] = fn
+	get_core_idents[k] = rs.identity()
 end
 
 function __rs_core_set_core(name, val)
@@ -171,15 +173,33 @@ function __rs_core_set_core(name, val)
 	return true
 end
 
+-- StarterGui:GetCore for a registered name (services.luau LM.GetCore, which a
+-- script calls on its own thread). The handler runs on a new thread at its
+-- registrant's identity (a game script's GetCore reaches a CoreScript handler
+-- with the CoreScript's capabilities) and may yield: GetBlockedUserIds asks the
+-- web, and the caller waits for it, as Roblox's GetCore yields. Called from
+-- Rust, a yielding handler couldn't yield ("attempt to yield across
+-- metamethod/C-call boundary") [measured: a large game's PlayerSocial
+-- retried GetCore("GetBlockedUserIds") and its thread was resumed ~1700 times
+-- a frame].
 function __rs_core_get_core(name)
 	local h = get_core_handlers[name]
 	if h == nil then return false, nil end
-	if type(h) == "function" then
-		return true, h()
-	elseif typeof(h) == "Instance" and h:IsA("BindableFunction") then
-		return true, h:Invoke()
+	if typeof(h) == "Instance" then
+		if h:IsA("BindableFunction") then return true, h:Invoke() end
+		return true, nil
 	end
-	return true, nil
+	local caller, results, waiting = coroutine.running(), nil, false
+	rs.spawn_as(get_core_idents[name], function()
+		results = table.pack(pcall(h))
+		if waiting then task.spawn(caller) end
+	end)
+	if results == nil then
+		waiting = true
+		coroutine.yield()
+	end
+	if not results[1] then error(results[2], 0) end
+	return true, table.unpack(results, 2, results.n)
 end
 
 ------------------------------------------------------------ RunService CoreScript members

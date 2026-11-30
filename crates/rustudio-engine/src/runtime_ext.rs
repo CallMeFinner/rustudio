@@ -341,7 +341,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("SetCoreGuiEnabled", "StarterGui"),
     ("GetCoreGuiEnabled", "StarterGui"),
     ("SetCore", "StarterGui"),
-    ("GetCore", "StarterGui"),
     ("PreloadAsync", "ContentProvider"),
     ("RegisterKeyframeSequence", "KeyframeSequenceProvider"),
     ("RegisterActiveKeyframeSequence", "KeyframeSequenceProvider"),
@@ -6074,6 +6073,26 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
     }
 }
 
+/// StarterGui:GetCore for a name no CoreScript registered (services.luau
+/// LM.GetCore asks the registry first): the top bar's state, the chat's
+/// settings, else nil.
+pub fn get_core_native(lua: &Lua, key: &Value) -> mlua::Result<Value> {
+    let Value::String(k) = key else { return Ok(Value::Nil) };
+    let Ok(ks) = k.to_str() else { return Ok(Value::Nil) };
+    let ks = ks.to_string();
+    if ks == "TopbarEnabled" {
+        return Ok(Value::Boolean(!world(lua)?.topbar_off));
+    }
+    if ks.starts_with("Chat") {
+        if let Ok(f) = lua.globals().get::<Function>("__rs_pc_get_core") {
+            if let Ok(v) = f.call::<Value>(ks) {
+                return Ok(v);
+            }
+        }
+    }
+    Ok(Value::Nil)
+}
+
 /// Engine methods from METHODS; None when `name` isn't one of them.
 pub fn call(
     lua: &Lua,
@@ -7046,30 +7065,6 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         }
         "IsMouseButtonPressed" => one(Value::Boolean(false)),
         "GetKeysPressed" => one(Value::Table(lua.create_table()?)),
-        "GetCore" => {
-            if let Value::String(k) = arg(args, 1) {
-                if let Ok(ks) = k.to_str() {
-                    let ks = ks.to_string();
-                    if let Ok(f) = lua.globals().get::<Function>("__rs_core_get_core") {
-                        let (found, v): (bool, Value) = f.call(ks.clone())?;
-                        if found {
-                            return one(v);
-                        }
-                    }
-                    if ks == "TopbarEnabled" {
-                        return one(Value::Boolean(!world(lua)?.topbar_off));
-                    }
-                    if ks.starts_with("Chat") {
-                        if let Ok(f) = lua.globals().get::<Function>("__rs_pc_get_core") {
-                            if let Ok(v) = f.call::<Value>(ks) {
-                                return one(v);
-                            }
-                        }
-                    }
-                }
-            }
-            one(Value::Nil)
-        }
         "RemoveDefaultLoadingScreen" => none(),
         "RegisterKeyframeSequence" | "RegisterActiveKeyframeSequence" => {
             // A temporary content id for the sequence (Studio hands out a hash id).

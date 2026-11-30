@@ -553,6 +553,7 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("Error", "LogService"),
     ("Error", "Logger"),
     ("GetLogHistoryAsync", "LogService"),
+    ("GetCore", "StarterGui"),
     ("SavePlace", "DataModel"),
     ("RequestLimitedAsync", "HttpRbxApiService"),
     ("GetAsync", "HttpRbxApiService"),
@@ -2312,6 +2313,12 @@ pub fn write_acts(class: &str, key: &str) -> bool {
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     lua.set_app_data(State::default());
     let rs = lua.create_table()?;
+    // StarterGui:GetCore's engine answers (runtime_ext.rs get_core_native),
+    // after services.luau LM.GetCore found no registered handler.
+    rs.set(
+        "get_core",
+        lua.create_function(|lua, key: Value| crate::runtime::ext::get_core_native(lua, &key))?,
+    )?;
     rs.set(
         "fire_sync",
         lua.create_function(|lua, args: MultiValue| {

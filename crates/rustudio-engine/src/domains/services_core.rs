@@ -41,6 +41,18 @@ pub(super) fn install(lua: &Lua, rs: &Table) -> mlua::Result<()> {
         })?,
     )?;
     rs.set("guac_policy", lua.create_function(|lua, bundle: String| Ok(guac_policy(lua, &bundle)))?)?;
+    // The calling thread's identity, and f() on a new thread at identity `id`
+    // (a GetCore handler runs at its registrant's: __rs_core_get_core).
+    rs.set("identity", lua.create_function(|lua, ()| Ok(crate::runtime::security::current(lua)))?)?;
+    rs.set(
+        "spawn_as",
+        lua.create_function(|lua, (id, f): (u8, Function)| {
+            let th = crate::runtime::domains::assets_cloud::scene::create_thread(lua, f)?;
+            crate::runtime::security::set(&th, id);
+            crate::runtime::resume(lua, &th, Vec::new());
+            Ok(())
+        })?,
+    )?;
     let m: Table = lua.load(include_str!("services_core.luau")).set_name("=rustudio.services.core").call(rs.clone())?;
     lua.set_named_registry_value("svc_core_impl", m)
 }

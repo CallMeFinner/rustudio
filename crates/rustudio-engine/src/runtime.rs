@@ -6106,6 +6106,15 @@ fn call_method_routed(
 const PRELUDE: &str = r##"
 local rs_wait, rs_wait_signal, rs_output, rs_connect, rs_load_module, rs_index, rs_newindex = ...
 local yield, running = coroutine.yield, coroutine.running
+-- A wait where the thread can't yield (called through an engine call: a
+-- GetCore handler run from Rust) fails as the yield would, before it is
+-- queued: queued, the failed waiter was resumed anyway, out of turn, wherever
+-- its thread was next [measured: a large game's PlayerSocial thread was
+-- resumed ~1700 times a frame].
+local isyieldable = coroutine.isyieldable
+local function can_yield()
+    if not isyieldable() then error("attempt to yield across metamethod/C-call boundary", 0) end
+end
 
 -- Engine calls return (ok, ...) and errors are rethrown here without a
 -- position, like Roblox's own: pcall gets "X is not a valid member of …"
@@ -6163,6 +6172,7 @@ function Signal:ConnectParallel(fn)
 end
 function Signal:Wait()
     gate(self, "wait")
+    can_yield()
     rs_wait_signal(self.__inst, self.__name, running())
     return yield()
 end
@@ -6172,10 +6182,12 @@ function __rs_new_signal(inst, name)
 end
 
 function task.wait(t)
+    can_yield()
     rs_wait(running(), tonumber(t) or 0, false)
     return yield()
 end
 function wait(t)
+    can_yield()
     rs_wait(running(), tonumber(t) or 0, true)
     local elapsed = yield()
     return elapsed, time()
@@ -11344,6 +11356,58 @@ mod weld_offset_tests {
         let out = w.output;
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert!(out.iter().any(|(_, s)| s.starts_with("TOPBAR 128 72")), "{out:?}");
+    }
+
+    /// A game script's GetCore waits for a CoreScript handler that yields
+    /// (GetBlockedUserIds asks the web) and gets its answer; before, the
+    /// handler ran from Rust and its yield failed, and the caller's thread
+    /// was then resumed out of turn every frame.
+    #[test]
+    fn get_core_waits_for_a_yielding_handler() {
+        let mut d = Document::new_place();
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        let p = d.dom.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+        let pg = d.dom.insert(p, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let s = d.dom.insert(
+            pg,
+            InstanceBuilder::new("LocalScript").with_property(
+                "Source",
+                r#"
+                    local sg = game:GetService("StarterGui")
+                    local resumed = 0
+                    task.spawn(function()
+                        local v = sg:GetCore("SlowList")
+                        resumed += 1
+                        print("GOT", typeof(v), v[1], sg:GetCore("TopbarEnabled"))
+                    end)
+                    task.wait(0.2)
+                    print("RESUMED", resumed)
+                "#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        let f = rt.lua.load(r#"
+            game:GetService("StarterGui"):RegisterGetCore("SlowList", function()
+                task.wait()
+                return { 42 }
+            end)
+        "#).into_function().unwrap();
+        let th = rt.lua.create_thread(f).unwrap();
+        crate::runtime::security::set(&th, crate::runtime::security::CORE);
+        th.resume::<()>(()).unwrap();
+        rt.run_script(s);
+        for _ in 0..20 {
+            rt.step(1.0 / 60.0);
+        }
+        let out = rt.leave().output;
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+        assert!(out.iter().any(|(_, s)| s.starts_with("GOT table 42 true ")), "{out:?}");
+        assert!(out.iter().any(|(_, s)| s.starts_with("RESUMED 1 ")), "{out:?}");
     }
 
     #[test]
