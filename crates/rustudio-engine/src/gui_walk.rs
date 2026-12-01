@@ -1769,7 +1769,7 @@ impl<M: AutoText> Sizer<'_, M> {
             for k in kids {
                 let s = self.auto_child_size(k, inner, kid_room, scale, auto, depth + 1);
                 let p = udim2(d, k, "Position");
-                let anchor = vec2(d, k, "AnchorPoint", [0.0, 0.0]);
+                let anchor = anchor_point(d, k);
                 let at = egui::vec2(
                     p[0] * inner.width() + p[1] * scale,
                     p[2] * inner.height() + p[3] * scale,
@@ -1950,7 +1950,7 @@ impl<M: AutoText> Sizer<'_, M> {
         let auto = enum_u32(d.prop(r, "AutomaticSize")).unwrap_or(0);
         if auto != 0 && depth < 24 {
             let px = udim2(d, r, "Position");
-            let anchor = vec2(d, r, "AnchorPoint", [0.0, 0.0]);
+            let anchor = anchor_point(d, r);
             let pos_x = px[0] * parent.width() + px[1] * scale;
             // In a parent growing on X, the room is what it may grow to (a
             // game details page's title: an AutomaticSize XY label in an
@@ -2119,7 +2119,7 @@ impl Walk<'_, '_> {
             Some(l) => l,
             None => {
                 let p = udim2(d, r, "Position");
-                let anchor = vec2(d, r, "AnchorPoint", [0.0, 0.0]);
+                let anchor = anchor_point(d, r);
                 let at = Pos2::new(
                     parent.left() + p[0] * parent.width() + p[1] * dn.scale,
                     parent.top() + p[2] * parent.height() + p[3] * dn.scale,
@@ -2160,7 +2160,7 @@ impl Walk<'_, '_> {
         let (abs_min, abs_size) = match laid {
             Some(_) => (rect.min, rect.size()),
             None => {
-                let anchor = vec2(d, r, "AnchorPoint", [0.0, 0.0]);
+                let anchor = anchor_point(d, r);
                 let shift = egui::vec2(
                     anchor[0] * (size.x - signed.x),
                     anchor[1] * (size.y - signed.y),
@@ -4658,6 +4658,74 @@ mod layout_tests {
         out.textures_delta.clear();
         assert!(gui.layout.contains_key(&game_frame));
         assert!(gui.layout.contains_key(&topbar_frame), "CoreGui frame should return when re-enabled");
+    }
+
+    /// A place with a local player's PlayerGui, and one frame of drawing it.
+    fn player_gui_doc() -> (Document, Ref) {
+        use rbx_dom_weak::InstanceBuilder;
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let players = doc.find_child(root, "Players").unwrap_or_else(|| doc.dom.insert(root, InstanceBuilder::new("Players")));
+        let lp = doc.dom.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+        doc.dom.get_by_ref_mut(players).unwrap().properties.insert("LocalPlayer".into(), Variant::Ref(lp));
+        let pg = doc.dom.insert(lp, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        (doc, pg)
+    }
+
+    fn draw_once(gui: &mut Gui, doc: &Document) {
+        let ctx = egui::Context::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let painter = ui.painter_at(rect);
+            gui.draw(ui.ctx(), &painter, DrawIn {
+                render_state: None,
+                doc,
+                cam: &cam,
+                rect,
+                store: &mut store,
+                doc_dir: None,
+                playing: true,
+                fixed_step: true,
+                roots: Roots::View,
+            });
+        });
+        out.textures_delta.clear();
+    }
+
+    /// AnchorPoint places as if clamped to [0, 1]: a crosshair pip with
+    /// AnchorPoint (2, 1) sits where (1, 1) puts it, as in a Roblox client.
+    #[test]
+    fn anchor_point_past_one_places_as_one() {
+        use rbx_dom_weak::InstanceBuilder;
+        use rbx_dom_weak::types::{UDim, UDim2, Vector2};
+        let (mut doc, pg) = player_gui_doc();
+        let sg = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui"));
+        let pip = doc.dom.insert(sg, InstanceBuilder::new("Frame")
+            .with_property("Position", UDim2::new(UDim::new(0.0, 50), UDim::new(0.0, 100)))
+            .with_property("Size", UDim2::new(UDim::new(0.0, 15), UDim::new(0.0, 2)))
+            .with_property("AnchorPoint", Vector2::new(2.0, 1.0)));
+        let mut gui = Gui::default();
+        draw_once(&mut gui, &doc);
+        let b = gui.layout.get(&pip).expect("pip laid out");
+        assert!((b.pos[0] - 35.0).abs() < 0.01, "left edge {} (AnchorPoint X 2 as 1: 50 - 15)", b.pos[0]);
+    }
+
+    /// ScreenGuis of one DisplayOrder: the one enabled last draws on top, even
+    /// when it came into the PlayerGui first (a game's menu over its HUD).
+    #[test]
+    fn screen_gui_enabled_last_draws_on_top_of_its_display_order() {
+        use rbx_dom_weak::InstanceBuilder;
+        let (mut doc, pg) = player_gui_doc();
+        let menu = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui").with_name("Menu").with_property("Enabled", false));
+        let hud = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui").with_name("Hud"));
+        let mut gui = Gui::default();
+        draw_once(&mut gui, &doc);
+        doc.dom.get_by_ref_mut(menu).unwrap().properties.insert("Enabled".into(), Variant::Bool(true));
+        draw_once(&mut gui, &doc);
+        let at = |r: Ref| gui.layout_roots.iter().position(|g| *g == r).expect("drawn");
+        assert!(at(menu) > at(hud), "menu under the HUD: {:?}", gui.layout_roots);
     }
 
     #[test]

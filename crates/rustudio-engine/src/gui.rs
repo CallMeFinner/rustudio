@@ -548,6 +548,11 @@ pub struct Gui {
     pub layout: HashMap<Ref, GuiBox>,
     layout_from: rustc_hash::FxHashMap<Ref, Vec<Ref>>,
     layout_roots: Vec<Ref>,
+    /// Each drawn ScreenGui's place among ScreenGuis of its DisplayOrder:
+    /// counted up when it is first drawn (it came into the PlayerGui or
+    /// CoreGui, or was enabled again), the latest on top.
+    screen_seq: HashMap<Ref, u64>,
+    next_screen_seq: u64,
     layout_changed: bool,
     hovered: HashSet<Ref>,
     pressed: Option<(Ref, u8)>,
@@ -731,6 +736,15 @@ fn vec2(d: &Document, r: Ref, name: &str, default: [f32; 2]) -> [f32; 2] {
         Some(Variant::Vector2(v)) => [v.x, v.y],
         _ => default,
     }
+}
+
+/// AnchorPoint as layout places by it: each component clamped to [0, 1]; the
+/// property keeps what was set [verified: Roblox client screenshot, a
+/// crosshair pip with AnchorPoint (2, 1) placed as with (1, 1);
+/// measured in a 0.747 client].
+pub(crate) fn anchor_point(d: &Document, r: Ref) -> [f32; 2] {
+    let [x, y] = vec2(d, r, "AnchorPoint", [0.0, 0.0]);
+    [x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)]
 }
 
 fn color(d: &Document, r: Ref, name: &str, default: [f32; 3]) -> [f32; 3] {

@@ -1153,16 +1153,40 @@ impl Gui {
                 });
             }
         }
+        // ScreenGuis on a DisplayOrder tie: the one that came into the
+        // PlayerGui (CoreGui) or was enabled last draws on top [verified: a
+        // game's team menu, enabled after the HUD ScreenGui came in,
+        // drew over its crosshair in a Roblox client; the 0.747 client's
+        // render notes, Studio and 0.747 client captures]. One that isn't
+        // drawn loses its place.
+        {
+            let screens: HashSet<Ref> = roots.iter().filter(|r| r.layer == 2).map(|r| r.gui).collect();
+            self.screen_seq.retain(|g, _| screens.contains(g));
+            for r in roots.iter().filter(|r| r.layer == 2) {
+                self.screen_seq.entry(r.gui).or_insert_with(|| {
+                    self.next_screen_seq += 1;
+                    self.next_screen_seq
+                });
+            }
+        }
         // Back to front: 3D GUIs (far first, AlwaysOnTop after), then ScreenGuis by DisplayOrder.
         {
             let _sort = rustudio_core::bench::scope("gui_z_sort");
             // (stably by layer and order, then far to near: the same order as a
             // stable sort of the roots, sorting small keys instead)
-            let mut keys: Vec<(u8, i64, f32, u32)> =
-                roots.iter().enumerate().map(|(i, r)| (r.layer, r.order, r.dist, i as u32)).collect();
-            keys.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(b.2.total_cmp(&a.2)).then(a.3.cmp(&b.3)));
+            let mut keys: Vec<(u8, i64, f32, u64, u32)> = roots
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let seq = if r.layer == 2 { self.screen_seq.get(&r.gui).copied().unwrap_or(0) } else { 0 };
+                    (r.layer, r.order, r.dist, seq, i as u32)
+                })
+                .collect();
+            keys.sort_unstable_by(|a, b| {
+                a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(b.2.total_cmp(&a.2)).then(a.3.cmp(&b.3)).then(a.4.cmp(&b.4))
+            });
             let mut slots: Vec<Option<Root>> = roots.drain(..).map(Some).collect();
-            roots.extend(keys.iter().map(|k| slots[k.3 as usize].take().expect("each root once")));
+            roots.extend(keys.iter().map(|k| slots[k.4 as usize].take().expect("each root once")));
         }
         drop(place);
 

@@ -4528,10 +4528,7 @@ pub(crate) fn abs_now(w: &mut World, r: Ref) -> AbsBox {
         }
         // (negative sizes are reported as they are, as in Studio)
         size = [size[0] * own, size[1] * own];
-        let anchor = match d.prop(x, "AnchorPoint") {
-            Some(Variant::Vector2(v)) => [v.x, v.y],
-            _ => [0.0, 0.0],
-        };
+        let anchor = crate::gui::anchor_point(d, x);
         let (left, top) = if let Some((slot, grid)) = placed {
             size = [slot.width(), slot.height()];
             if grid && auto != 0 && (drawn(x).is_none() || w.layout_dirty.contains(&x)) {
@@ -5305,10 +5302,7 @@ fn gui_rect(w: &World, r: Ref, depth: usize) -> ([f32; 2], [f32; 2]) {
             size = grown;
         }
     }
-    let anchor = match d.prop(r, "AnchorPoint") {
-        Some(Variant::Vector2(v)) => [v.x, v.y],
-        _ => [0.0, 0.0],
-    };
+    let anchor = crate::gui::anchor_point(d, r);
     let pos = [
         ppos[0] + p[0] * psize[0] + p[1] - anchor[0] * size[0],
         ppos[1] + p[2] * psize[1] + p[3] - anchor[1] * size[1],
