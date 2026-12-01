@@ -980,6 +980,39 @@ print("anim-pass")
 "#, 30);
     }
 
+    /// Studio 0.747 (a playtest, the same clip on the character's Animator):
+    /// a one-keyframe KeyframeSequence (Length 0) fades in (WeightCurrent 0.542
+    /// at 0.054 s, 1 by 0.3 s), its TimePosition keeps growing, it keeps
+    /// playing without Stopped / Ended, Loop on or off, and holds its pose.
+    #[test]
+    fn one_keyframe_clip_fades_in_and_holds_its_pose() {
+        run(r#"
+local model = Instance.new("Model", workspace)
+local animator = Instance.new("Animator", Instance.new("AnimationController", model))
+local root = Instance.new("Part", model); root.Name = "Root"
+local limb = Instance.new("Part", model); limb.Name = "Limb"
+local motor = Instance.new("Motor6D", root); motor.Part0 = root; motor.Part1 = limb
+local seq = Instance.new("KeyframeSequence"); seq.Loop = false
+local kf = Instance.new("Keyframe", seq); kf.Time = 0
+local p = Instance.new("Pose", kf); p.Name = "Root"
+local q = Instance.new("Pose", p); q.Name = "Limb"; q.CFrame = CFrame.Angles(math.rad(90), 0, 0)
+local a = Instance.new("Animation")
+a.AnimationId = game:GetService("KeyframeSequenceProvider"):RegisterKeyframeSequence(seq)
+local t = animator:LoadAnimation(a)
+local ended = false
+t.Stopped:Connect(function() ended = true end)
+t.Ended:Connect(function() ended = true end)
+t:Play()
+task.wait(0.5)
+assert(t.Length == 0, t.Length)
+assert(math.abs(t.WeightCurrent - 1) < 1e-4, t.WeightCurrent)
+assert(t.TimePosition > 0.3, t.TimePosition)
+assert(t.IsPlaying and not ended)
+assert(math.abs(motor.Transform.LookVector.Y - 1) < 1e-3, tostring(motor.Transform))
+print("anim-pass")
+"#, 60);
+    }
+
     #[test]
     fn humanoid_state_api_and_statuses() {
         run(r#"

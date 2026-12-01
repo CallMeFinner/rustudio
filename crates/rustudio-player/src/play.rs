@@ -77,6 +77,14 @@ pub struct Character {
     /// Where the controller last put the HumanoidRootPart (a script moving
     /// it elsewhere teleports the character).
     last_root: Option<Xform>,
+    /// The server copy's HumanoidRootPart.Anchored last frame, and whether
+    /// the server anchored it this frame (`root_anchored`).
+    server_anchored: bool,
+    server_anchor_fresh: bool,
+    /// Its parts (server refs) the owning client has joined into an anchored
+    /// assembly of its own (`pose_client_rejoined`): the body's pose is not
+    /// written to their client copies.
+    client_rejoined: HashSet<Ref>,
     /// The Seat / VehicleSeat it sits in (server ref).
     pub seat: Option<Ref>,
     /// The client copy's Humanoid.Sit last frame (the client owns its
@@ -2308,6 +2316,9 @@ impl Game {
             landed_for: 0.0,
             last_speed: -1.0,
             last_root: None,
+            server_anchored: false,
+            server_anchor_fresh: false,
+            client_rejoined: HashSet::new(),
             seat: None,
             client_sit: false,
             shape: hum_shape(&self.doc, m, root_lift),
@@ -3103,9 +3114,7 @@ impl Game {
                 .map(|ch| ch.rig.solve(root_xf, &ch.dynamic.transforms));
             if let Some(pose) = pose {
                 if let Some(s) = self.play.as_mut() {
-                    if let Some(cdoc) = s.other_doc.as_mut() {
-                        rig::write_pose(cdoc, &pose, Some(&s.map.s2c));
-                    }
+                    s.write_client_pose(&pose);
                     if let Some(ch) = s.character.as_mut() {
                         ch.last_root = Some(root_xf);
                     }
@@ -4096,6 +4105,7 @@ impl Game {
                         s.client_joints.solve(cd, &s.map.c2s);
                     }
                 }
+                self.pose_client_rejoined();
             }
             let lua_sc = rustudio_core::bench::scope("p6b_lua");
             let server_doc_id = self.doc.id;
@@ -4562,6 +4572,7 @@ impl Game {
                     s.client_joints.solve(cd, &s.map.c2s);
                 }
             }
+            self.pose_client_rejoined();
             drop(_cj);
             let _cp = rustudio_core::bench::scope("p6e_client_physics");
             let server_doc = self.doc.id;

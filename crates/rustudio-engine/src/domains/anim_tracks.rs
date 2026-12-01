@@ -1047,8 +1047,14 @@ fn step_track(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<Option<Ref>> {
         let mut stopped_natural = false;
         let mut stopped_zero_weight = false;
         let mut ended_now = false;
-        if length > 0.0 {
-            let seq = st.seq.clone().expect("seq with length");
+        // A loaded clip of one keyframe (Length 0, a held pose such as a tool's
+        // idle) plays like any other: Studio 0.747 (a playtest, a registered
+        // one-keyframe KeyframeSequence on the character's Animator, Loop on or
+        // off): WeightCurrent 0.542 at 0.054 s, 1 by 0.3 s, TimePosition 0.054,
+        // 0.354, 1.358 (never wrapped), IsPlaying stays true, no Stopped or
+        // Ended, the pose held. Stepped as a clip still loading, its weight
+        // stayed 0 and it never posed the rig.
+        if let Some(seq) = st.seq.clone() {
             let frames = &seq.frames;
             // Studio advances current fade BEFORE handling a natural end on this step
             // (so a non-looped end starts its 0.3s fade-out on the NEXT step, not this one).
@@ -1109,7 +1115,9 @@ fn step_track(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<Option<Ref>> {
                     let end = frames.partition_point(|f| f.t < hi || (include_hi && f.t == hi));
                     out.extend((first..end).rev());
                 };
-                if st.looped {
+                if length <= 0.0 {
+                    st.time = after;
+                } else if st.looped {
                     if st.speed >= 0.0 {
                         let wraps = (after / length).floor().max(0.0) as i64;
                         let rem = after.rem_euclid(length);
