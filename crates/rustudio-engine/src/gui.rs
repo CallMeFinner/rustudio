@@ -491,9 +491,6 @@ pub struct Gui {
     /// SurfaceGui / BillboardGui triangles (AlwaysOnTop false) for the
     /// renderer's depth-tested pass, by egui texture (round 23).
     pub world_batches: Vec<rustudio_render::world_gui::GuiBatch>,
-    /// Cache key `(hash, n_in, n_out)` for reusing `world_batches` when the
-    /// camera and all SurfaceGui jobs are unchanged since the previous frame.
-    pub(crate) world_batches_key: Option<(u64, u64, u64)>,
     /// ViewportFrames (drawn by the renderer, vf_render.rs): each one's
     /// render size from its last walk, the texture the renderer drew it
     /// into (`set_vf_textures`), the one that walk composited, and the
@@ -1703,6 +1700,49 @@ fn lerp_vertex(a: &Vertex, b: &Vertex, t: f32) -> Vertex {
             c(a.color.a(), b.color.a()),
         ),
     }
+}
+
+/// The part of a SurfaceGui mesh (canvas space) in front of the camera:
+/// each triangle cut (Sutherland–Hodgman) where `w`, a canvas point's
+/// clip-space w, falls to `min_w`. A SurfaceGui's canvas lies on a plane,
+/// so w is affine over it and the cut exact. A canvas reaching behind the
+/// camera (one standing inside a booth of SurfaceGui walls) is drawn cut
+/// at the near plane, as the GPU cuts any surface; it isn't dropped.
+/// Borrowed back when every vertex is in front.
+fn clip_mesh_front(m: &Mesh, w: impl Fn(Pos2) -> f32, min_w: f32) -> std::borrow::Cow<'_, Mesh> {
+    use std::borrow::Cow;
+    let ws: Vec<f32> = m.vertices.iter().map(|v| w(v.pos)).collect();
+    if ws.iter().all(|w| *w >= min_w) {
+        return Cow::Borrowed(m);
+    }
+    let mut out = Mesh::with_texture(m.texture_id);
+    for tri in m.indices.chunks_exact(3) {
+        let corner = |i: u32| m.vertices.get(i as usize).zip(ws.get(i as usize));
+        let (Some(a), Some(b), Some(c)) = (corner(tri[0]), corner(tri[1]), corner(tri[2])) else { continue };
+        // (one plane adds at most one vertex to a triangle)
+        let mut poly = [Vertex::default(); 4];
+        let mut len = 0;
+        let tri = [a, b, c];
+        for k in 0..3 {
+            let ((va, &wa), (vb, &wb)) = (tri[k], tri[(k + 1) % 3]);
+            if wa >= min_w {
+                poly[len] = *va;
+                len += 1;
+            }
+            if (wa >= min_w) != (wb >= min_w) {
+                poly[len] = lerp_vertex(va, vb, (min_w - wa) / (wb - wa));
+                len += 1;
+            }
+        }
+        if len >= 3 {
+            let base = out.vertices.len() as u32;
+            out.vertices.extend_from_slice(&poly[..len]);
+            for k in 1..len as u32 - 1 {
+                out.indices.extend_from_slice(&[base, base + k, base + k + 1]);
+            }
+        }
+    }
+    Cow::Owned(out)
 }
 
 /// Clips a mesh's triangles to a rect (Sutherland–Hodgman).
@@ -3326,6 +3366,39 @@ fn rich_runs(src: &str) -> Vec<Run> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A SurfaceGui piece reaching behind the camera is cut at the near
+    /// plane, not dropped: what's left lies wholly in front, covers the
+    /// part of the piece that was, and keeps its uvs and colours there.
+    #[test]
+    fn surface_mesh_behind_the_camera_is_cut_at_the_near_plane() {
+        let mut m = Mesh::default();
+        m.add_rect_with_uv(
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(100.0, 100.0)),
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+            Color32::GREEN,
+        );
+        // w falls from 50 at the top edge to -50 at the bottom: the near
+        // plane (w 0.1) crosses the canvas at y 49.9.
+        let w = |p: Pos2| 50.0 - p.y;
+        let cut = clip_mesh_front(&m, w, mech::NEAR);
+        assert!(!cut.indices.is_empty());
+        for v in &cut.vertices {
+            assert!(w(v.pos) >= mech::NEAR - 1e-4, "{v:?}");
+            assert!((v.uv.y - v.pos.y / 100.0).abs() < 1e-5 && v.color == Color32::GREEN, "{v:?}");
+        }
+        let area: f32 = cut
+            .indices
+            .chunks_exact(3)
+            .map(|t| {
+                let [a, b, c] = [0, 1, 2].map(|k| cut.vertices[t[k] as usize].pos);
+                ((b - a).x * (c - a).y - (b - a).y * (c - a).x).abs() * 0.5
+            })
+            .sum();
+        assert!((area - 100.0 * (50.0 - mech::NEAR)).abs() < 0.01, "{area}");
+        // Wholly in front: the same mesh, not a copy.
+        assert!(matches!(clip_mesh_front(&m, |_| 5.0, mech::NEAR), std::borrow::Cow::Borrowed(_)));
+    }
 
     /// GUI images get halved copies with premultiplied means (odd edges kept).
     #[test]
