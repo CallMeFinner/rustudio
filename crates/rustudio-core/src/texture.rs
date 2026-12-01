@@ -664,8 +664,8 @@ pub fn decode_async(bytes: std::sync::Arc<Vec<u8>>, done: std::sync::mpsc::Sende
         if should_start {
             wasm_bindgen_futures::spawn_local(async {
                 let mobile = crate::rustudio_settings::mobile_ui();
-                let budget_ms: u128 = if mobile { 4 } else { 6 };
-                let yield_ms: u32 = if mobile { 12 } else { 4 };
+                let budget_ms: u128 = if mobile { 4 } else { 5 };
+                let yield_ms: u32 = if mobile { 16 } else { 16 };
                 let mut batch_start = crate::time::Instant::now();
                 let mut batch_count = 0usize;
                 loop {

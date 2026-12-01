@@ -29,6 +29,7 @@ pub mod heap;
 pub mod load_trace;
 pub mod log;
 pub mod studio_content;
+pub mod studio_vfs;
 pub mod paths;
 pub mod platform;
 pub mod time;
@@ -52,6 +53,7 @@ pub type RefMap = std::collections::HashMap<rbx_dom_weak::types::Ref, rbx_dom_we
 pub mod editable_source;
 pub mod attachment;
 pub mod game_settings;
+pub mod mobile_layout;
 pub mod rustudio_settings;
 pub mod fbx;
 pub mod fbx_anim;
