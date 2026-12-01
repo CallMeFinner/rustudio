@@ -562,6 +562,7 @@ impl Renderer {
                 &self.globals_layout,
                 &self.vf.targets.get(&vf).unwrap().globals_buf,
                 &self.lights_buf,
+                &self.light_cells_buf,
                 &self.sky_view,
                 &self.sky_sampler,
                 &self.sun.atlas_view,

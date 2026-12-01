@@ -196,6 +196,9 @@ pub fn format_time_of_day(hours: f32) -> String {
     format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
 }
 pub const MAX_LIGHTS: usize = 256; // nearest lights drawn per frame
+pub const LIGHT_CELL_STUDS: f32 = 24.0; // light_cells.rs: the edge of a cell that lists the lights reaching it (estimate: rustudio's own culling; a Range-120 light spans 11 cells a side)
+pub const LIGHT_CELL_DIMS: [usize; 3] = [24, 12, 24]; // cells in the box around the camera (576 × 288 × 576 studs); past it a surface walks every light
+pub const LIGHT_CELL_MAX_ENTRIES: usize = 65536; // light listings the cell buffer holds; with more the grid is off for the frame
 pub const SHADOW_MAP_TEXELS: u32 = 2048; // the depth map the sun's cascades are drawn into one at a time: the largest tile (SUN_CASCADE_TILES)
 pub const SHADOW_LOD_SCALE: f32 = 2.0; // casters can be this much smaller on screen than drawn parts before they're skipped
 pub const ENV_SPEC_ROUGHNESS: f32 = 0.5; // the roughness of every material for the sky reflection and the sun highlight (Studio: 0.089 + 0.911 × a per-material vertex value, VARYING4.w; the table isn't read yet; estimated from Place B Newer's N1 road)
@@ -805,8 +808,8 @@ pub const EVSM_BLEED_CUT: f32 = 0.2; // light-bleed reduction: clamp((p − 0.2)
 pub const LSHADOW_TAN_HALF_FOV: f32 = 1.053_774; // each cube face's projection scale 0.94896 = 1/tan(46.5°): 93° faces
 pub const LSHADOW_NEAR: f32 = 0.1; // face near plane (far = Range)
 pub const LSHADOW_ATLAS: u32 = 2048; // rustudio's atlas side (Studio packs faces at 3/32 × 1/20 of its atlas; its size isn't read yet)
-pub const LSHADOW_FACE: u32 = 128; // pixels per face: 16×16 faces on a 2048 atlas (Studio shrinks faces as its atlas fills)
-pub const LSHADOW_MAX_LIGHTS: usize = 42; // shadowed lights at once: (2048/128)² faces / 6 (Studio has 128 slots)
+pub const LSHADOW_FACE: u32 = 64; // pixels per face: 32×32 faces on a 2048 atlas (Studio shrinks faces as its atlas fills; estimate. At 128 px only 42 lights fit and the rest were marched through the voxel grid: a game lobby measured has 77 shadowed lights in reach)
+pub const LSHADOW_MAX_LIGHTS: usize = 128; // shadowed lights at once: Studio's 128 slots; (2048/64)² faces / 6 = 170 fit
 // The sun's shadow cascades (sun_shadow.rs; docs/MECHANICS.md "Sun shadow cascades").
 pub const SUN_CASCADE_SPLITS: [f32; 5] = [1e-5, 20.0, 45.0, 140.0, 600.0]; // view depths the four cascades span
 pub const SUN_CASCADE_TILES: [u32; 4] = [384, 768, 1024, 2048]; // texels across each cascade's tile (a running Studio's atlas matrices)

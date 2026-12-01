@@ -63,6 +63,48 @@ struct Light {
 //#else
 @group(0) @binding(1) var<uniform> lights: array<Light, 64>;
 //#endif
+
+//#if FULL_BINDINGS
+// The lights per world cell around the camera (light_cells.rs): a header
+// (box corner, cell size, cells per axis), each cell's start, the end, then
+// the light indices.
+@group(0) @binding(23) var<storage, read> light_cells: array<u32>;
+//#endif
+
+/// The lights a surface walks: its cell's listing (`listed`), or every
+/// light (the reduced bindings, no grid, or outside the box).
+struct LightSpan { start: u32, end: u32, listed: bool };
+fn light_span(world: vec3<f32>) -> LightSpan {
+    var s: LightSpan;
+    s.start = 0u;
+//#if STORAGE_LIGHTS
+    s.end = u32(g.params.x);
+//#else
+    s.end = min(u32(g.params.x), 64u);
+//#endif
+    s.listed = false;
+//#if FULL_BINDINGS
+    let size = bitcast<f32>(light_cells[3]);
+    if (size > 0.0) {
+        let origin = vec3<f32>(bitcast<f32>(light_cells[0]), bitcast<f32>(light_cells[1]), bitcast<f32>(light_cells[2]));
+        let dims = vec3<i32>(i32(light_cells[4]), i32(light_cells[5]), i32(light_cells[6]));
+        let c = vec3<i32>(floor((world - origin) / size));
+        if (all(c >= vec3<i32>(0)) && all(c < dims)) {
+            let at = 8u + u32(c.x + dims.x * (c.y + dims.y * c.z));
+            s.start = light_cells[at];
+            s.end = light_cells[at + 1u];
+            s.listed = true;
+        }
+    }
+//#endif
+    return s;
+}
+fn light_index(s: LightSpan, j: u32) -> u32 {
+//#if FULL_BINDINGS
+    if (s.listed) { return light_cells[j]; }
+//#endif
+    return j;
+}
 @group(0) @binding(2) var sky_tex: texture_cube<f32>;
 @group(0) @binding(3) var sky_sampler: sampler;
 // The sun's shadow cascades (sun_shadow.rs): EVSM moments, four tiles.
@@ -944,12 +986,9 @@ fn local_lights(world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
         return local_grid_light(world, n);
     }
     var sum = vec3<f32>(0.0);
-//#if STORAGE_LIGHTS
-    let count = u32(g.params.x);
-//#else
-    let count = min(u32(g.params.x), 64u);
-//#endif
-    for (var i = 0u; i < count; i++) {
+    let span = light_span(world);
+    for (var j = span.start; j < span.end; j++) {
+        let i = light_index(span, j);
         let l = lights[i];
         var c = local_light(l, world, n);
         if (!any(c > vec3<f32>(0.0))) {
@@ -990,13 +1029,9 @@ fn local_pbr(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, rough: f32,
         result.diffuse = local_lights(world, n);
         return result;
     }
-//#if STORAGE_LIGHTS
-    let count = u32(g.params.x);
-//#else
-    let count = min(u32(g.params.x), 64u);
-//#endif
-    for (var i = 0u; i < count; i++) {
-        let light = lights[i];
+    let span = light_span(world);
+    for (var j = span.start; j < span.end; j++) {
+        let light = lights[light_index(span, j)];
         var radiance = local_light(light, world, n);
         if (!any(radiance > vec3<f32>(0.0))) { continue; }
         if (light.extra.w >= 0.0) { radiance *= light_shadow(i32(light.extra.w), world); }
@@ -1021,12 +1056,14 @@ fn local_pbr(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, rough: f32,
 /// the cube face along the light-to-point direction's largest axis.
 fn light_shadow(slot: i32, world: vec3<f32>) -> f32 {
 //#if FULL_BINDINGS
-    let s = lshadow_slots[slot];
-    let v = world - s.pos.xyz;
+    // (the slot's fields read where used: a copy of its six matrices,
+    // indexed by face, spilled out of registers per light per pixel)
+    let pos = lshadow_slots[slot].pos;
+    let v = world - pos.xyz;
     let a = abs(v);
     var f = 0u;
     // A negative inverse far distance selects the single projected face.
-    if (s.pos.w > 0.0) {
+    if (pos.w > 0.0) {
         if (a.x >= a.y && a.x >= a.z) {
             f = select(1u, 0u, v.x > 0.0);
         } else if (a.y >= a.z) {
@@ -1035,14 +1072,14 @@ fn light_shadow(slot: i32, world: vec3<f32>) -> f32 {
             f = select(5u, 4u, v.z > 0.0);
         }
     }
-    let clip = s.vp[f] * vec4<f32>(world, 1.0);
+    let clip = lshadow_slots[slot].vp[f] * vec4<f32>(world, 1.0);
     let w = max(clip.w, 1e-4);
     let ndc = clamp(clip.xy / w, vec2<f32>(-1.0), vec2<f32>(1.0));
     let k = u32(slot) * 6u + f;
     let cell = vec2<f32>(f32(k % LSHADOW_COLS), f32(k / LSHADOW_COLS));
     let uv = (cell + ndc * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5)) * LSHADOW_CELL;
     let m = textureSampleLevel(lshadow_tex, lshadow_sampler, uv, 0.0);
-    return evsm_visibility(m, 2.0 * (w * abs(s.pos.w)) - 1.0);
+    return evsm_visibility(m, 2.0 * (w * abs(pos.w)) - 1.0);
 //#else
     // Reduced bindings: no light shadow atlas (render.rs skips its pass).
     return 1.0;

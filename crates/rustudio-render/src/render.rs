@@ -3158,6 +3158,10 @@ pub struct Renderer {
     /// alone (bindings 0, 2, 3), so the clouds' 8 textures fit in 16.
     sky_globals: Option<(wgpu::BindGroupLayout, wgpu::BindGroup)>,
     lights_buf: wgpu::Buffer,
+    /// The local lights listed per world cell (light_cells.rs), and this
+    /// frame's listing (written only when it changes).
+    light_cells_buf: wgpu::Buffer,
+    light_cells: Vec<u32>,
     /// The depth map the sun's cascades are drawn into, one at a time.
     shadow_view: wgpu::TextureView,
     /// The sun's shadow cascades: the atlas the shaders read (sun_shadow.rs).
@@ -3465,6 +3469,15 @@ impl Renderer {
                         min_binding_size: None,
                     },
                 ),
+                // The lights per world cell (light_cells.rs).
+                frag(
+                    23,
+                    wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                ),
             ], |e| e.binding),
         });
         let shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -3489,6 +3502,18 @@ impl Renderer {
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
             } else {
                 wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST
+            },
+            mapped_at_creation: false,
+        });
+        // (zeroed: a header with no grid, every light walked; bound only
+        // with the full bindings, which have storage buffers)
+        let light_cells_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("light cells"),
+            size: (crate::light_cells::capacity_words() * 4) as u64,
+            usage: if reduced {
+                wgpu::BufferUsages::COPY_DST
+            } else {
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
             },
             mapped_at_creation: false,
         });
@@ -3618,6 +3643,7 @@ impl Renderer {
             &bgl,
             &probe.globals_buf,
             &lights_buf,
+            &light_cells_buf,
             &sky_view,
             &sky_sampler,
             &sun.atlas_view,
@@ -3639,6 +3665,7 @@ impl Renderer {
             &bgl,
             &globals_buf,
             &lights_buf,
+            &light_cells_buf,
             &sky_view,
             &sky_sampler,
             &sun.atlas_view,
@@ -4058,6 +4085,8 @@ impl Renderer {
             sky_globals,
             globals_layout: bgl,
             lights_buf,
+            light_cells_buf,
+            light_cells: Vec::new(),
             shadow_view,
             sun,
             clouds: [None, None, None],
@@ -4608,6 +4637,7 @@ impl Renderer {
         layout: &wgpu::BindGroupLayout,
         globals: &wgpu::Buffer,
         lights: &wgpu::Buffer,
+        light_cells: &wgpu::Buffer,
         sky: &wgpu::TextureView,
         sky_sampler: &wgpu::Sampler,
         shadow: &wgpu::TextureView,
@@ -4636,6 +4666,10 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: lights.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 23,
+                    resource: light_cells.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -4864,6 +4898,7 @@ impl Renderer {
             &self.globals_layout,
             &self.globals_buf,
             &self.lights_buf,
+            &self.light_cells_buf,
             &self.sky_view,
             &self.sky_sampler,
             &self.sun.atlas_view,
@@ -4885,6 +4920,7 @@ impl Renderer {
             &self.globals_layout,
             &self.probe.globals_buf,
             &self.lights_buf,
+            &self.light_cells_buf,
             &self.sky_view,
             &self.sky_sampler,
             &self.sun.atlas_view,
@@ -6193,12 +6229,20 @@ impl Renderer {
         };
         let n_lights = frame.lights.len().min(max_lights);
         self.gui_n_lights = n_lights as u32;
+        rustudio_core::bench::add("count: lights", n_lights as f64, 1);
         if n_lights > 0 {
-            queue.write_buffer(
-                &self.lights_buf,
-                0,
-                bytemuck::cast_slice(&frame.lights[..n_lights]),
-            );
+            queue.write_buffer(&self.lights_buf, 0, bytemuck::cast_slice(&frame.lights[..n_lights]));
+        }
+        // The lights per world cell around the camera (light_cells.rs).
+        {
+            let mut cells = std::mem::take(&mut self.light_cells);
+            let before = cells.clone();
+            let cam = frame.globals.cam_pos;
+            crate::light_cells::build(&frame.lights[..n_lights], [cam[0], cam[1], cam[2]], &mut cells);
+            if cells != before {
+                queue.write_buffer(&self.light_cells_buf, 0, bytemuck::cast_slice(&cells));
+            }
+            self.light_cells = cells;
         }
 
         // The sun's shadow cascades (sun_shadow.rs): which to redraw.
@@ -8686,11 +8730,12 @@ pub const UNIFORM_MAX_LIGHTS: usize = 64;
 
 /// shader.wgsl with the measured constants from mech.rs put in front.
 /// Globals bindings the reduced set leaves out: the local light shadow
-/// atlas (15), local light shadow slots (17), the BRDF table (14) and
-/// the scene probe's blend target (21). With them the part pass binds
-/// 10 + 3 + 2 textures, post 10 + 3 + 3: OpenGL's 16 texture units per
-/// pipeline, and zero storage buffers on OpenGL 4.0 / WebGL2.
-pub const REDUCED_BINDINGS: [u32; 4] = [14, 15, 17, 21];
+/// atlas (15), local light shadow slots (17), the BRDF table (14), the
+/// scene probe's blend target (21) and the lights per cell (23; every
+/// light is walked there). With them the part pass binds 10 + 3 + 2
+/// textures, post 10 + 3 + 3: OpenGL's 16 texture units per pipeline, and
+/// zero storage buffers on OpenGL 4.0 / WebGL2.
+pub const REDUCED_BINDINGS: [u32; 5] = [14, 15, 17, 21, 23];
 
 fn reduce_bindings<T>(reduced: bool, mut entries: Vec<T>, binding: impl Fn(&T) -> u32) -> Vec<T> {
     if reduced {
