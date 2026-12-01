@@ -663,10 +663,17 @@ pub fn decode_async(bytes: std::sync::Arc<Vec<u8>>, done: std::sync::mpsc::Sende
         });
         if should_start {
             wasm_bindgen_futures::spawn_local(async {
+                let mobile = crate::rustudio_settings::mobile_ui();
+                let budget_ms: u128 = if mobile { 4 } else { 6 };
+                let yield_ms: u32 = if mobile { 12 } else { 4 };
+                let mut batch_start = crate::time::Instant::now();
+                let mut batch_count = 0usize;
                 loop {
-                    let limit = if crate::rustudio_settings::mobile_ui() { 4 * 1024 * 1024 } else { WAITING_LIMIT };
+                    let limit = if mobile { 4 * 1024 * 1024 } else { WAITING_LIMIT };
                     if WAITING_BYTES.load(std::sync::atomic::Ordering::Relaxed) > limit {
                         rustudio_account::web::web_http::sleep_ms(32).await;
+                        batch_start = crate::time::Instant::now();
+                        batch_count = 0;
                         continue;
                     }
                     let job = QUEUE.with(|q| q.borrow_mut().pop_front());
@@ -674,15 +681,22 @@ pub fn decode_async(bytes: std::sync::Arc<Vec<u8>>, done: std::sync::mpsc::Sende
                         RUNNING.with(|r| *r.borrow_mut() = false);
                         return;
                     };
+                    let mut large = false;
                     let r = decode(&bytes).map(|img| {
+                        large = img.width.max(img.height) > 256;
                         let mips = mip_chain_for(&img);
                         let waiting = Waiting::new(img.pixels.len() + mips.as_ref().map_or(0, |m| m.len()));
                         (img, mips, Some(waiting))
                     });
                     let _ = done.send((id, r));
-                    // Pace decodes to at most one per frame (~16ms) so bursts of large
-                    // textures never stack into 250-500ms main-thread stalls.
-                    rustudio_account::web::web_http::sleep_ms(16).await;
+                    batch_count += 1;
+                    // Time-budget decodes (~4-6ms per slice) so small icons/decals
+                    // decode quickly while large textures still yield cleanly each frame.
+                    if large || batch_count >= 8 || batch_start.elapsed().as_millis() >= budget_ms {
+                        rustudio_account::web::web_http::sleep_ms(yield_ms).await;
+                        batch_start = crate::time::Instant::now();
+                        batch_count = 0;
+                    }
                 }
             });
         }

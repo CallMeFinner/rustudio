@@ -138,25 +138,27 @@ impl ClientSim {
         self.frame += 1;
         // Skip constructing a second full Physics world (including terrain
         // trimesh colliders) until the client actually owns at least one
-        // non-replicated unanchored BasePart in Workspace. Use the document
-        // journal incrementally after the initial scan to avoid periodically
-        // walking 100k+ Workspace instances.
+        // non-replicated BasePart in Workspace that needs client simulation or
+        // static client-link collision (unanchored or colliding). Use the
+        // document journal incrementally after the initial scan to avoid
+        // periodically walking 100k+ Workspace instances.
         if self.physics.is_none() {
-            let is_local_dynamic = |r: Ref| -> bool {
+            let is_local_part = |r: Ref| -> bool {
                 !c2s.contains_key(&r)
                     && cd.class_of(r).is_some_and(|c| doc::is_a(&c, "BasePart") && c != "Terrain")
-                    && !matches!(cd.prop(r, "Anchored"), Some(Variant::Bool(true)))
+                    && (!matches!(cd.prop(r, "Anchored"), Some(Variant::Bool(true)))
+                        || !matches!(cd.prop(r, "CanCollide"), Some(Variant::Bool(false))))
             };
-            let has_local_dynamic = if !self.scanned {
+            let has_local_part = if !self.scanned {
                 self.scanned = true;
                 self.scan_pos = cd.journal_end();
                 cd.workspace().is_some_and(|ws| {
-                    cd.dom.descendants_of(ws).any(|i| is_local_dynamic(i.referent()))
+                    cd.dom.descendants_of(ws).any(|i| is_local_part(i.referent()))
                 })
             } else {
                 let vel_hit = !vel.is_empty()
                     && cd.workspace().is_some_and(|ws| {
-                        vel.iter().any(|(r, _)| cd.is_ancestor(ws, *r) && is_local_dynamic(*r))
+                        vel.iter().any(|(r, _)| cd.is_ancestor(ws, *r) && is_local_part(*r))
                     });
                 let end = cd.journal_end();
                 let journal_hit = !vel_hit
@@ -166,22 +168,24 @@ impl ClientSim {
                             marks.iter().any(|m| match *m {
                                 doc::Mark::Tree(t) => {
                                     cd.is_ancestor(ws, t)
-                                        && cd.dom.descendants_of(t).any(|i| is_local_dynamic(i.referent()))
+                                        && cd.dom.descendants_of(t).any(|i| is_local_part(i.referent()))
                                 }
-                                doc::Mark::Prop(r, key) if key.as_str() == "Anchored" => {
-                                    cd.is_ancestor(ws, r) && is_local_dynamic(r)
+                                doc::Mark::Prop(r, key)
+                                    if key.as_str() == "Anchored" || key.as_str() == "CanCollide" =>
+                                {
+                                    cd.is_ancestor(ws, r) && is_local_part(r)
                                 }
                                 _ => false,
                             })
                         }),
                         None => cd.workspace().is_some_and(|ws| {
-                            cd.dom.descendants_of(ws).any(|i| is_local_dynamic(i.referent()))
+                            cd.dom.descendants_of(ws).any(|i| is_local_part(i.referent()))
                         }),
                     };
                 self.scan_pos = end;
                 vel_hit || journal_hit
             };
-            if !has_local_dynamic {
+            if !has_local_part {
                 return StepResult::default();
             }
         }

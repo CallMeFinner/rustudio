@@ -331,14 +331,43 @@ pub enum Lookup {
     Unavailable,
 }
 
+/// True while a mesh collider is waiting on background work (V-HACD on native,
+/// or async mesh download on single-threaded `wasm32`).
+pub fn is_pending(id: &str, fidelity: u32) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = fidelity;
+        if rustudio_core::assets::mesh_triangles(id).is_some() {
+            return false;
+        }
+        return rustudio_core::assets::asset_ref(id).is_some_and(|a| {
+            matches!(
+                rustudio_core::assets::public_prefetch(a.id),
+                rustudio_core::assets::Fetch::Pending
+            )
+        });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        matches!(hulls(id, fidelity), Lookup::Pending)
+    }
+}
+
 /// The convex pieces for a mesh at a fidelity (Hull, Default or Precise),
 /// starting the work in the background the first time.
 pub fn hulls(id: &str, fidelity: u32) -> Lookup {
-    // On single-threaded wasm32 there are no V-HACD worker threads; compute
-    // a fast convex hull inline instead of leaving colliders Pending forever.
+    // On single-threaded wasm32 there are no V-HACD worker threads; wait for
+    // remote mesh bytes via async prefetch, then compute a fast convex hull
+    // inline (anchored Default/Precise parts use `col::trimesh` in physics.rs).
     #[cfg(target_arch = "wasm32")]
     let fidelity = {
         let _ = fidelity;
+        if rustudio_core::assets::mesh_triangles(id).is_none() {
+            if is_pending(id, FIDELITY_HULL) {
+                return Lookup::Pending;
+            }
+            return Lookup::Unavailable;
+        }
         FIDELITY_HULL
     };
     let s = store();

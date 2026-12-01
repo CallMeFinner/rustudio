@@ -468,7 +468,7 @@ fn mesh_shape(sig: &Sig) -> Option<(rp::SharedShape, bool)> {
     }
     let key: Key = (id.to_string(), sig.fidelity, sig.size.to_array().map(f32::to_bits), sig.anchored);
     if let Some((s, pending)) = SHAPES.with(|m| m.borrow().get(&key).cloned()) {
-        if !pending || matches!(col::hulls(id, sig.fidelity), Lookup::Pending) {
+        if !pending || col::is_pending(id, sig.fidelity) {
             return Some((s, pending));
         }
     }
@@ -487,6 +487,32 @@ fn mesh_shape(sig: &Sig) -> Option<(rp::SharedShape, bool)> {
 
 fn mesh_shape_uncached(sig: &Sig, id: &str) -> Option<(rp::SharedShape, bool)> {
     use crate::collision::{self as col, Lookup};
+    #[cfg(target_arch = "wasm32")]
+    {
+        // On single-threaded wasm32 there are no V-HACD worker threads:
+        // - Anchored Default/Precise MeshParts use exact triangle meshes
+        //   (fast to build and preserves concave terrain, rooms, and stairs).
+        // - Hull or unanchored MeshParts use a fast inline convex hull.
+        // - If mesh bytes are still downloading, keep a temporary box marked
+        //   `pending = true` so `mesh_pending` rebuilds the collider once ready.
+        let interim_box = || {
+            let h = (sig.size * 0.5).max(Vec3::splat(0.025));
+            rp::SharedShape::cuboid(h.x, h.y, h.z)
+        };
+        if sig.anchored && sig.fidelity != col::FIDELITY_HULL {
+            if let Some(s) = col::trimesh(id, sig.size) {
+                return Some((s, false));
+            }
+            return col::is_pending(id, sig.fidelity).then(|| (interim_box(), true));
+        }
+        return match col::hulls(id, col::FIDELITY_HULL) {
+            Lookup::Ready(h) => col::shape_from_hulls(&h, sig.size).map(|s| (s, false)),
+            Lookup::Pending => Some((interim_box(), true)),
+            Lookup::Unavailable => None,
+        };
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     // RUSTUDIO_DETERMINISTIC=1 (test runs): wait for the decomposition, so the part has
     // its final shape from its first tick on every run (the workers finish on wall time).
     let found = if rbx_dom_weak::deterministic() {
@@ -508,6 +534,7 @@ fn mesh_shape_uncached(sig: &Sig, id: &str) -> Option<(rp::SharedShape, bool)> {
             };
             interim.map(|s| (s, true))
         }
+    }
     }
 }
 
@@ -2673,12 +2700,7 @@ impl Physics {
             let done: Vec<Ref> = self
                 .mesh_pending
                 .iter()
-                .filter(|(_, (id, fid))| {
-                    !matches!(
-                        crate::collision::hulls(id, *fid),
-                        crate::collision::Lookup::Pending
-                    )
-                })
+                .filter(|(_, (id, fid))| !crate::collision::is_pending(id, *fid))
                 .map(|(r, _)| *r)
                 .collect();
             for r in done {
