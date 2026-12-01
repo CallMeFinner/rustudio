@@ -1146,10 +1146,11 @@ impl Game {
         rustudio_core::load_trace::mark("play: physics built");
         self.info(format!("Physics solver: {}", solver.name()));
         // One collision-group table for the session: the server's scripts
-        // set it, the client's queries and the physics read it.
+        // set it, the client's queries and the physics read it. It starts
+        // as the place's (a client's: as its server replicated them).
         let mut server = server;
         let mut client = client;
-        let groups = rustudio_core::collision_groups::shared();
+        let groups = rustudio_core::collision_groups::shared_from_place(&self.doc);
         for w in [server.world.as_mut(), client.as_mut().and_then(|c| c.world.as_mut())]
             .into_iter()
             .flatten()
@@ -5398,6 +5399,31 @@ mod client_start_order_tests {
         let server_made = client_string(&mut game, "_G.out = _G.server_made");
         assert_eq!(server_made, "false Humanoid::ApplyDescription() can only be called by the backend server");
         assert_eq!(client_string(&mut game, "_G.out = _G.own"), "true nil");
+    }
+
+    /// Play starts from the place's collision groups
+    /// (Workspace.CollisionGroupData; a client's arrive so from its
+    /// server): a client script sees them registered and set apart.
+    #[test]
+    fn play_loads_the_places_collision_groups() {
+        let mut game = Game::new(None);
+        let mut data = vec![1, 3];
+        for (id, mask, name) in [(0u8, 0xffff_ffffu32, "Default"), (1, 0xffff_fffb, "Player"), (2, 0xffff_fffd, "Corpse")] {
+            data.extend_from_slice(&[id, 4]);
+            data.extend_from_slice(&mask.to_le_bytes());
+            data.push(name.len() as u8);
+            data.extend_from_slice(name.as_bytes());
+        }
+        let ws = game.doc.workspace().unwrap();
+        game.doc.dom.get_by_ref_mut(ws).unwrap().properties.insert(rbx_dom_weak::ustr("CollisionGroupData"), rbx_dom_weak::types::Variant::BinaryString(data.into()));
+        game.start_play(RunMode::Play, &mut (), false, None);
+        tick(&mut game, 30);
+        let out = client_string(&mut game, r#"
+            local ps = game:GetService("PhysicsService")
+            _G.out = tostring(ps:IsCollisionGroupRegistered("Corpse")) .. " " .. tostring(ps:CollisionGroupsAreCollidable("Corpse", "Player"))
+                .. " " .. tostring(ps:CollisionGroupsAreCollidable("Corpse", "Default"))
+        "#);
+        assert_eq!(out, "true false true");
     }
 
     /// ApplyDescription on R6 puts on the body parts a description names

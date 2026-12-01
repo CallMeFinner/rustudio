@@ -9014,6 +9014,14 @@ impl Runtime {
             ("Character", Variant::Ref(c)) if c.is_some() => Some(*c),
             _ => None,
         };
+        // Workspace's groups from the server become the session's table
+        // (Roblox: `WorldRoot::deprecatedSetCollisionGroupDataCallback`
+        // decodes them into the client's CollisionGroups).
+        if let ("CollisionGroupData", Variant::BinaryString(data), Ok(w)) = (name, &v, world(&self.lua)) {
+            if w.d().class_of(r).is_some_and(|c| c == "Workspace") {
+                w.groups.lock().unwrap().load_data(data.as_ref());
+            }
+        }
         let stored = if pose_joints {
             store_prop(&self.lua, r, name, v)
         } else {

@@ -126,9 +126,27 @@ fn prepare_prop(wire: &str, value: PropValue) -> PreparedProp {
         PropValue::Ref(id) => Prepared::Ref(id),
         PropValue::String(text) if name == "Name" => Prepared::Name(text),
         PropValue::NetAssetHandle(handle) => Prepared::NetAsset(handle),
+        // The group's index byte, then its name, empty for Default
+        // [verified: Studio 0.748 `BasePart::
+        // deprecatedSetCollisionGroupReplicateCallback`@0x100ca54f8; a
+        // server sent "\x06Corpse" (Corpse is group 6 in its
+        // CollisionGroupData) and "\xffMap"]. Kept whole, a part's
+        // CollisionGroup read "\x06Corpse": no group of that name, so it
+        // collided as Default.
+        PropValue::String(text) if wire == "CollisionGroupReplicate" => Prepared::Value(Variant::String(collision_group_name(text.as_bytes()))),
+        PropValue::BinaryString(bytes) if wire == "CollisionGroupReplicate" => Prepared::Value(Variant::String(collision_group_name(&bytes))),
         value => to_variant(&value, name).map_or(Prepared::Unstored, Prepared::Value),
     };
     PreparedProp { name: ustr(name), value }
+}
+
+/// The group name in a CollisionGroupReplicate value (`<index byte><name>`);
+/// no name is Default.
+fn collision_group_name(wire: &[u8]) -> String {
+    match wire.get(1..) {
+        Some(name) if !name.is_empty() => String::from_utf8_lossy(name).into_owned(),
+        _ => "Default".to_string(),
+    }
 }
 
 /// A ChangeAttributeItem body (type byte + value), read by wrapping it as
