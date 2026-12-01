@@ -270,6 +270,10 @@ pub struct World {
     pub layout_gen_seen: u64,
     /// GUI instances with live connections or waiters.
     pub gui_listening: rustc_hash::FxHashSet<Ref>,
+    /// The ScrollingFrames among `gui_listening` (a class never changes):
+    /// `ext::fire_layout_changes` checks them each pass without reading the
+    /// class of every listened GUI.
+    pub scroll_listening: rustc_hash::FxHashSet<Ref>,
     pub layout_listening: rustc_hash::FxHashSet<Ref>,
     /// Newly listened GUI objects and the listened objects drawn last pass.
     pub listen_new: rustc_hash::FxHashSet<Ref>,
@@ -846,6 +850,7 @@ impl World {
             kbm_quiet: false,
             layout_gen_seen: 0,
             gui_listening: Default::default(),
+            scroll_listening: Default::default(),
             layout_listening: Default::default(),
             listen_new: Default::default(),
             abs_laid: Default::default(),
@@ -929,6 +934,9 @@ impl World {
         let Some(class) = self.d().class_of(r) else { return };
         if doc::is_a(&class, "GuiBase2d") {
             self.gui_listening.insert(r);
+            if class == "ScrollingFrame" {
+                self.scroll_listening.insert(r);
+            }
             if first && seed_box {
                 ext::seed_unlaid(self, r);
             }
@@ -942,6 +950,7 @@ impl World {
 
     fn forget_layout_listener(&mut self, r: Ref) {
         self.gui_listening.remove(&r);
+        self.scroll_listening.remove(&r);
         self.layout_listening.remove(&r);
         self.layout_content.remove(&r);
         self.listen_new.remove(&r);

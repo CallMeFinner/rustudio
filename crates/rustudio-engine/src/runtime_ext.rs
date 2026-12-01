@@ -4640,6 +4640,77 @@ fn layout_ancestor_dirty(d: &Document, roots: &rustc_hash::FxHashSet<Ref>, mut r
     false
 }
 
+/// `layout_ancestor_dirty` for many refs against one `roots` while the tree
+/// doesn't change: every ref a walk passes keeps the walk's answer.
+#[derive(Default)]
+struct AncestorDirty {
+    memo: rustc_hash::FxHashMap<Ref, bool>,
+    path: Vec<Ref>,
+}
+
+impl AncestorDirty {
+    fn check(&mut self, d: &Document, roots: &rustc_hash::FxHashSet<Ref>, r: Ref) -> bool {
+        if roots.is_empty() {
+            return false;
+        }
+        self.path.clear();
+        let mut cur = r;
+        let found = loop {
+            if let Some(&known) = self.memo.get(&cur) {
+                break known;
+            }
+            let Some(instance) = d.dom.get_by_ref(cur) else { break false };
+            if roots.contains(&cur) {
+                break true;
+            }
+            self.path.push(cur);
+            cur = instance.parent();
+        };
+        for &p in &self.path {
+            self.memo.insert(p, found);
+        }
+        found
+    }
+}
+
+/// Every ref `layout_ancestor_dirty` finds dirty: the roots in the tree and
+/// everything under them. None once more than `limit` are found.
+fn under_roots(d: &Document, roots: &rustc_hash::FxHashSet<Ref>, limit: usize) -> Option<rustc_hash::FxHashSet<Ref>> {
+    let mut out = rustc_hash::FxHashSet::default();
+    let mut stack: Vec<Ref> = Vec::new();
+    for &x in roots {
+        stack.push(x);
+        while let Some(r) = stack.pop() {
+            let Some(i) = d.dom.get_by_ref(r) else { continue };
+            // (already found: its subtree was pushed then)
+            if !out.insert(r) {
+                continue;
+            }
+            if out.len() > limit {
+                return None;
+            }
+            stack.extend_from_slice(i.children());
+        }
+    }
+    Some(out)
+}
+
+/// Every r with `d.is_ancestor(r, x)` for some x of `of`: each chain is
+/// walked up only until it meets one already walked.
+fn strict_ancestors(d: &Document, of: impl Iterator<Item = Ref>) -> rustc_hash::FxHashSet<Ref> {
+    let mut out = rustc_hash::FxHashSet::default();
+    for x in of {
+        let mut cur = d.dom.get_by_ref(x).map(|i| i.parent());
+        while let Some(p) = cur {
+            if p.is_none() || !out.insert(p) {
+                break;
+            }
+            cur = d.dom.get_by_ref(p).map(|i| i.parent());
+        }
+    }
+    out
+}
+
 fn layout_needs_read(w: &World, r: Ref) -> bool {
     w.abs_all
         || layout_ancestor_dirty(w.d(), &w.abs_dirty, r)
@@ -4914,6 +4985,19 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         let listen_new = std::mem::take(&mut w.listen_new);
         let mut boxes = Vec::new();
         let mut laid = std::mem::take(&mut w.abs_laid);
+        // Undrawn listened GUIs (a game's hidden menus and stored templates:
+        // ~3,000 GUIs listened in a large game) are checked against the
+        // refs under this pass's layout roots, walked down from the roots;
+        // walking up from each GUI read every one of its ancestors from the
+        // tree (13 % of that game's gameplay thread). Roots too large to walk
+        // within that many refs fall back to shared upward walks.
+        let under = if all || roots.is_empty() {
+            None
+        } else {
+            under_roots(w.d(), &roots, w.gui_listening.len())
+        };
+        let mut dirty_memo = AncestorDirty::default();
+        rustudio_core::bench::add("count: abs_listening", w.gui_listening.len() as f64, 1);
         for &r in &w.gui_listening {
             if let Some(now) = drawn_box(&w, r) {
                 laid.insert(r);
@@ -4922,7 +5006,14 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 }
             } else {
                 let was_laid = laid.remove(&r);
-                if all || was_laid || listen_new.contains(&r) || layout_ancestor_dirty(w.d(), &roots, r) {
+                if all
+                    || was_laid
+                    || listen_new.contains(&r)
+                    || match &under {
+                        Some(under) => under.contains(&r),
+                        None => dirty_memo.check(w.d(), &roots, r),
+                    }
+                {
                     boxes.push((r, None));
                 }
             }
@@ -4960,9 +5051,14 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         // or the frame's own box changes either derived size (DeveloperFramework's
         // Grid / MaterialGrid resizes its wrapper from AbsoluteCanvasSize).
         // Skip ScrollingFrames untouched by this frame's layout/journal changes.
+        // Strict ancestors of every layout root and changed box, built at most
+        // once (testing each ScrollingFrame against each of them walked
+        // ancestor chains per pair: scroll frames × changed boxes).
+        let mut above: Option<rustc_hash::FxHashSet<Ref>> = None;
         let scroll_frames: Vec<Ref> = w.gui_listening.iter().copied()
             .filter(|r| {
-                if w.d().class_of(*r).as_deref() != Some("ScrollingFrame") {
+                // (the class read only for the listened ScrollingFrames)
+                if !w.scroll_listening.contains(r) || w.d().class_of(*r).as_deref() != Some("ScrollingFrame") {
                     return false;
                 }
                 if all
@@ -4983,8 +5079,9 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                     return true;
                 }
                 let d = w.d();
-                roots.iter().any(|x| d.is_ancestor(*r, *x))
-                    || changed_boxes.iter().any(|x| d.is_ancestor(*r, *x))
+                above
+                    .get_or_insert_with(|| strict_ancestors(d, roots.iter().chain(changed_boxes.iter()).copied()))
+                    .contains(r)
             })
             .collect();
         for r in scroll_frames {
@@ -7441,6 +7538,43 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shared-walk helpers answer exactly as the per-ref walks they
+    /// replace (`layout_ancestor_dirty`, `Document::is_ancestor`), in any
+    /// order of asking, including refs outside the tree.
+    #[test]
+    fn ancestor_walk_helpers_match_the_per_ref_walks() {
+        use rbx_dom_weak::InstanceBuilder;
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let a = d.dom.insert(root, InstanceBuilder::new("Folder"));
+        let b = d.dom.insert(a, InstanceBuilder::new("Folder"));
+        let c = d.dom.insert(b, InstanceBuilder::new("Frame"));
+        let e = d.dom.insert(b, InstanceBuilder::new("Frame"));
+        let f = d.dom.insert(root, InstanceBuilder::new("Folder"));
+        let g = d.dom.insert(f, InstanceBuilder::new("Frame"));
+        let gone = d.dom.insert(g, InstanceBuilder::new("Frame"));
+        d.dom.destroy(gone);
+        let all = [c, e, g, b, a, f, root, gone, Ref::none()];
+        for roots in [vec![], vec![b], vec![f, c], vec![root], vec![gone]] {
+            let set: rustc_hash::FxHashSet<Ref> = roots.iter().copied().collect();
+            let mut memo = AncestorDirty::default();
+            for &r in all.iter().chain(all.iter().rev()) {
+                assert_eq!(memo.check(&d, &set, r), layout_ancestor_dirty(&d, &set, r), "{r:?} under {roots:?}");
+            }
+            let above = strict_ancestors(&d, roots.iter().copied());
+            for &r in &all {
+                assert_eq!(above.contains(&r), roots.iter().any(|x| d.is_ancestor(r, *x)), "{r:?} above {roots:?}");
+            }
+            let under = under_roots(&d, &set, usize::MAX).expect("no limit");
+            for &r in &all {
+                assert_eq!(under.contains(&r), layout_ancestor_dirty(&d, &set, r), "{r:?} under {roots:?}");
+            }
+        }
+        // Past its limit it gives up (the caller walks upward instead).
+        let set: rustc_hash::FxHashSet<Ref> = [root].into_iter().collect();
+        assert!(under_roots(&d, &set, 3).is_none());
+    }
 
     // The native GetDescendants gives the same Instances, in the same
     // breadth-first order, as walking GetChildren; empty and one-element
