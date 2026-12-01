@@ -233,8 +233,8 @@ mod tests {
     /// PlayView.settings so toggling CameraYInverted On then Off (even after
     /// the 1 s `shown` window expires), changing MouseSensitivity, and
     /// changing MasterVolume all round-trip cleanly.
-    /// A threaded Play on a phone: scripts that start with Play see the
-    /// phone, not a desktop, even before the first frame.
+    /// A threaded Play on a phone: the client's scripts, starting when the
+    /// player joins (mech::PLAY_JOIN_DELAY_S), see the phone, not a desktop.
     #[test]
     fn threaded_play_starts_with_the_simulated_flags() {
         let mut game = Game::new(None);
@@ -253,6 +253,10 @@ mod tests {
         game.fixed_dt = Some(1.0 / 60.0);
         game.start_play_threaded(RunMode::Play, &mut (), false, None);
         assert!(game.has_play_worker());
+        let ctx = egui::Context::default();
+        for _ in 0..10 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
         let e = game.run_luau(Side::Client, "error('PREF[' .. tostring(_G.pref) .. ']', 0)").unwrap_or_default();
         assert!(e.contains("PREF[Touch]"), "{e}");
     }

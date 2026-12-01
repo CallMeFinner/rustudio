@@ -302,6 +302,7 @@ pub const CHARACTER_RADIUS: f32 = 1.0;
 pub const CHARACTER_HALF_HEIGHT: f32 = 1.5; // capsule: 5 studs tall
 pub const CHARACTER_HOVER: f32 = 0.05; // the character controller keeps its capsule this far off what it stands on; the rig is lowered by it so the feet touch (Studio: root rests HipHeight + half the root part above the floor exactly, tools/fidelity restingHeight)
 pub const RESPAWN_TIME: f32 = 5.0; // Players.RespawnTime default
+pub const PLAY_JOIN_DELAY_S: f64 = 0.077; // Play: server game time before the local player joins (PlayerAdded, then the client's scripts): Studio 0.679 logs, 187 Play sessions, PlaySolo waypoint kPSMServerRanCB to the server's "Player … added": median 77 ms (p10 55, p90 104; the client had its join snapshot at a median 101 ms)
 pub const CHARACTER_STEP_HEIGHT: f32 = 1.1; // ledges the character walks up (estimated)
 pub const MAX_SLOPE_DEG: f32 = 89.0; // Humanoid.MaxSlopeAngle default
 pub const PLAYER_NAME: &str = "Player"; // offline Studio names the Play player "Player" (seen in an offline Studio)

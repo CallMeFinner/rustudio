@@ -432,6 +432,9 @@ pub struct PlaySession {
     /// The Player instance (server ref).
     pub player: Ref,
     initial_spawn_frames: Option<u8>,
+    /// The local player's join, held until the server has run
+    /// `mech::PLAY_JOIN_DELAY_S` (with the client's CoreScripts to start).
+    join_pending: Option<CoreScriptsLoad>,
     respawn_at: Option<f64>,
     /// The dead character's parts the server took over (lane DEATH): server part → the
     /// client copy's interpolation buffer (physics::hum_body::Handover).
@@ -524,6 +527,7 @@ impl PlaySession {
             character: None,
             player: Ref::none(),
             initial_spawn_frames: None,
+            join_pending: None,
             respawn_at: None,
             handover: HashMap::default(),
             time: 0.0,
@@ -1234,6 +1238,43 @@ impl Game {
         });
         rustudio_core::load_trace::mark("play: server scripts started");
         if two {
+            // Studio's client connects once the server is running: the
+            // server's scripts get its first frames to themselves
+            // (mech::PLAY_JOIN_DELAY_S); `step_join` makes the player then.
+            if let Some(s) = self.play.as_mut() {
+                s.join_pending = Some(core_scripts);
+            }
+            if mech::PLAY_JOIN_DELAY_S <= 0.0 {
+                self.step_join(host);
+            }
+        }
+        self.start_autoplay_sounds();
+        #[cfg(target_arch = "wasm32")]
+        if rustudio_core::rustudio_settings::mobile_ui() {
+            self.with_side(Side::Server, |rt, _, _| rt.gc_collect());
+            if two {
+                self.with_side(Side::Client, |rt, _, _| rt.gc_collect());
+            }
+        }
+        rustudio_core::load_trace::mark("play: DataModels running");
+    }
+
+    /// The local player joins a Play session once the server has run
+    /// `mech::PLAY_JOIN_DELAY_S` of game time: the server makes the Player
+    /// (PlayerAdded), then the client starts its scripts.
+    fn step_join(&mut self, host: &mut dyn GameHost) {
+        let due = self
+            .play
+            .as_ref()
+            .is_some_and(|s| s.join_pending.is_some() && s.time >= mech::PLAY_JOIN_DELAY_S);
+        if !due {
+            return;
+        }
+        let Some(core_scripts) = self.play.as_mut().and_then(|s| s.join_pending.take()) else { return };
+        // The server's DataModel in front while the player is made (the
+        // editor may be showing the client's), then the shown one again.
+        self.server_front();
+        {
             self.create_player();
             if self.play.as_ref().is_some_and(|s| s.map.streaming()) {
                 let (position, _) = self.character_spawn_point();
@@ -1274,9 +1315,9 @@ impl Game {
             self.with_side(Side::Client, |rt, _, _| rt.warm_queries());
             rustudio_core::load_trace::mark("play: client queries warmed");
             self.setup_client_player(core_scripts);
-            // Client CoreScripts startup ran synchronously after server scripts
-            // started (still at s.time == 0, before frame 1). Re-anchor server
-            // timer wall clocks so server waits do not burst-fire on frame 1.
+            // The client's CoreScripts start synchronously here, between
+            // two server frames. Re-anchor server timer wall clocks so
+            // server waits do not burst-fire on the next frame.
             self.with_side(Side::Server, |rt, _, _| rt.reset_timer_walls());
             rustudio_core::load_trace::mark("play: client player set up");
             // Players.CharacterAutoLoads false: no character until a script
@@ -1292,20 +1333,33 @@ impl Game {
             } else {
                 self.info("No character: Players.CharacterAutoLoads is false (a script's Player:LoadCharacter spawns one)");
             }
-            // Studio shows the client's view while playing.
-            if self.play_shows_client {
-                self.show_play_side(Side::Client, host);
-            }
         }
-        self.start_autoplay_sounds();
-        #[cfg(target_arch = "wasm32")]
-        if rustudio_core::rustudio_settings::mobile_ui() {
-            self.with_side(Side::Server, |rt, _, _| rt.gc_collect());
-            if two {
-                self.with_side(Side::Client, |rt, _, _| rt.gc_collect());
-            }
+        self.shown_front();
+        // Studio shows the client's view while playing.
+        if self.play_shows_client {
+            self.show_play_side(Side::Client, host);
         }
-        rustudio_core::load_trace::mark("play: DataModels running");
+    }
+
+    /// For tests (unit and integration): Play, run the server alone for the
+    /// frames of `mech::PLAY_JOIN_DELAY_S`, then join the local player, so a
+    /// test starts from the state just after the join (between frames).
+    #[doc(hidden)]
+    pub fn start_play_joined(&mut self) {
+        self.start_play(RunMode::Play, &mut (), false, None);
+        let ctx = egui::Context::default();
+        for _ in 0..600 {
+            let Some(s) = self.play.as_ref() else { return };
+            if s.join_pending.is_none() {
+                return;
+            }
+            if s.time >= mech::PLAY_JOIN_DELAY_S {
+                self.step_join(&mut ());
+                return;
+            }
+            self.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        panic!("the player never joined");
     }
 
     /// Player.CharacterRemoving (on both sides) just before the old character
@@ -1586,7 +1640,7 @@ impl Game {
     /// filled from StarterPlayerScripts), then LocalScripts start.
     fn setup_client_player(
         &mut self,
-        core: Option<Result<(rustudio_core::core_scripts::Installed, String), String>>,
+        core: CoreScriptsLoad,
     ) {
         let Some(s) = self.play.as_ref() else { return };
         let Some(cplayer) = s.map.s2c.get(&s.player).copied() else {
@@ -3361,6 +3415,8 @@ impl Game {
     pub(crate) fn step_play(&mut self, dt: f32, host: &mut dyn GameHost, keyboard: &PlayKeyboard, render_in_parallel: bool) -> bool {
         let mut dt = dt;
         let mut display_keys = None;
+        // The deferred join, between frames, with the shown side in front.
+        self.step_join(host);
         if let Some((phase, deferred)) = self.play.as_mut().and_then(|s| s.server_phase.take()) {
             // (Its server half ran early: play_worker_idle.)
             dt += deferred;
@@ -4923,6 +4979,9 @@ fn kept_on_spawn(d: &Document, r: Ref) -> bool {
         && matches!(d.prop(r, "ResetOnSpawn"), Some(Variant::Bool(false)))
 }
 
+/// What `load_core_scripts` made for the client, carried to the join.
+type CoreScriptsLoad = Option<Result<(rustudio_core::core_scripts::Installed, String), String>>;
+
 /// Puts Studio's data model patch in the client's DataModel
 /// (core_scripts::install). Returns what to start and a line for Output.
 fn load_core_scripts(cdoc: &mut Document) -> Result<(rustudio_core::core_scripts::Installed, String), String> {
@@ -5130,12 +5189,47 @@ mod client_start_order_tests {
             ustr("SignalBehavior2"),
             Enum::from_u32(2).into(),
         );
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         let play = game.play.as_ref().unwrap();
         for side in [&play.server, &play.client] {
             let world = side.as_ref().unwrap().world.as_ref().unwrap();
             assert_eq!(world.signal_mode, SignalMode::Deferred);
         }
+    }
+
+    /// Studio's client connects once the server is running
+    /// (mech::PLAY_JOIN_DELAY_S): the server's scripts get its first frames
+    /// to themselves, and the client's first scripts see what they did.
+    #[test]
+    fn the_player_joins_after_the_server_has_run() {
+        let mut game = Game::new(None);
+        let root = game.doc.dom.root_ref();
+        let sss = game.doc.find_child(root, "ServerScriptService")
+            .unwrap_or_else(|| game.doc.dom.insert(root, InstanceBuilder::new("ServerScriptService").with_name("ServerScriptService")));
+        game.doc.dom.insert(sss, InstanceBuilder::new("Script").with_property("Source", r#"
+            task.wait()
+            workspace:SetAttribute("Ready", true)
+        "#.to_string()));
+        let rf = game.doc.find_child(root, "ReplicatedFirst")
+            .unwrap_or_else(|| game.doc.dom.insert(root, InstanceBuilder::new("ReplicatedFirst").with_name("ReplicatedFirst")));
+        game.doc.dom.insert(rf, InstanceBuilder::new("LocalScript").with_property("Source", r#"
+            _G.readyAtStart = workspace:GetAttribute("Ready")
+        "#.to_string()));
+        game.start_play(RunMode::Play, &mut (), false, None);
+        assert!(game.play.as_ref().unwrap().player.is_none(), "no player before the server has run");
+        let ctx = egui::Context::default();
+        let mut frames = 0;
+        while game.play.as_ref().unwrap().player.is_none() {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            frames += 1;
+            assert!(frames < 60, "the player never joined");
+        }
+        let t = game.play.as_ref().unwrap().time;
+        assert!(t >= rustudio_core::mech::PLAY_JOIN_DELAY_S && t < rustudio_core::mech::PLAY_JOIN_DELAY_S + 1.0 / 30.0, "joined at {t}");
+        for _ in 0..3 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(game.run_luau(Side::Client, r#"assert(_G.readyAtStart == true, tostring(_G.readyAtStart))"#), None);
     }
 
     /// Studio Play: a ReplicatedFirst LocalScript runs before the
@@ -5169,7 +5263,7 @@ mod client_start_order_tests {
             c.Name = "Cover"
             c.Parent = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
         "#));
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         assert!(game.is_playing());
         let ctx = egui::Context::default();
         for _ in 0..30 {
@@ -5195,7 +5289,7 @@ mod client_start_order_tests {
             crate::device_view::Scaling::FitToWindow, rustudio_core::devices::Insets::default(), 96.0, 1.0);
         game.viewport_rect = view.screen_win;
         game.device = Some(view);
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         tick(&mut game, 5);
         assert!(game.touch_mode());
         game.play.as_mut().unwrap().mouse_behavior = 1;
@@ -5230,7 +5324,7 @@ mod client_start_order_tests {
         game.viewport_rect = view.screen_win;
         let want = view.safe_size();
         game.device = Some(view);
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         tick(&mut game, 30);
         assert_eq!(
             game.run_luau(Side::Client, &format!(r#"
@@ -5271,7 +5365,7 @@ mod client_start_order_tests {
     #[test]
     fn stylesheet_restyles_the_roots_a_change_touches() {
         let mut game = Game::new(None);
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         tick(&mut game, 10);
         let client = |game: &mut Game, src: &str| {
             let err = game.run_luau(Side::Client, src);
@@ -5357,7 +5451,7 @@ mod client_start_order_tests {
         } else {
             game.viewport_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
         }
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         // (no host pads: one plugged into the test machine would take Gamepad1)
         game.play.as_mut().unwrap().gamepads = Default::default();
         tick(&mut game, 30);
@@ -5379,7 +5473,7 @@ mod client_start_order_tests {
     #[test]
     fn a_client_applies_descriptions_to_its_own_humanoids() {
         let mut game = Game::new(None);
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         tick(&mut game, 60);
         assert_eq!(game.run_luau(Side::Client, r#"
             local char = game:GetService("Players").LocalPlayer.Character
@@ -5416,7 +5510,7 @@ mod client_start_order_tests {
         }
         let ws = game.doc.workspace().unwrap();
         game.doc.dom.get_by_ref_mut(ws).unwrap().properties.insert(rbx_dom_weak::ustr("CollisionGroupData"), rbx_dom_weak::types::Variant::BinaryString(data.into()));
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         tick(&mut game, 30);
         let out = client_string(&mut game, r#"
             local ps = game:GetService("PhysicsService")
@@ -5452,7 +5546,7 @@ mod client_start_order_tests {
         std::fs::write(&files[1], head).unwrap();
 
         let mut game = Game::new(None);
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         tick(&mut game, 10);
         assert_eq!(game.run_luau(Side::Server, &format!(r#"
             local m = game:GetService("Players"):CreateHumanoidModelFromDescription(Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R6)
@@ -6026,7 +6120,7 @@ mod client_start_order_tests {
             assert(tool and tool.TextureId == "rbxassetid://123", "spawn loadout missing when GUI started")
             _G.spawnReady = true
         "#.to_string()));
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         assert_eq!(
             game.run_luau(Side::Client, r#"
                 local player = game:GetService("Players").LocalPlayer
@@ -6075,7 +6169,7 @@ mod client_start_order_tests {
             ),
         ));
         game.play_shows_client = false;
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         tick(&mut game, 6);
         let s = game.play.as_ref().unwrap();
         let gui = game.doc.find_child(s.player, "PlayerGui").unwrap();
@@ -6144,7 +6238,7 @@ mod client_start_order_tests {
             assert(p:FindFirstChild("AfterBeat"), "the GUI started before the player's replicated data")
             table.insert(_G.log, "gui char=" .. tostring(p.Character ~= nil))
         "#));
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         tick(&mut game, 30);
         assert_eq!(
             game.run_luau(Side::Client, r#"
@@ -6169,7 +6263,7 @@ mod client_start_order_tests {
             .unwrap_or_else(|| game.doc.dom.insert(root, InstanceBuilder::new("StarterGui").with_name("StarterGui")));
         game.doc.dom.insert(sg, InstanceBuilder::new("ScreenGui").with_name("Resets"));
         game.doc.dom.insert(sg, InstanceBuilder::new("ScreenGui").with_name("Keeps").with_property("ResetOnSpawn", false));
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         tick(&mut game, 30);
         assert_eq!(
             game.run_luau(Side::Client, r#"
@@ -6204,7 +6298,7 @@ mod client_start_order_tests {
         if game.doc.find_child(root, "Chat").is_none() {
             game.doc.dom.insert(root, InstanceBuilder::new("Chat").with_name("Chat"));
         }
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         assert_eq!(
             game.run_luau(Side::Server, r#"assert(game:GetService("Chat"):FindFirstChild("ChatModules") ~= nil, "missing ChatModules")"#),
             None
@@ -6223,7 +6317,7 @@ mod client_start_order_tests {
             .unwrap()
             .properties
             .insert(rbx_dom_weak::ustr("LoadDefaultChat"), rbx_dom_weak::types::Variant::Bool(false));
-        game_off.start_play(RunMode::Play, &mut (), false, None);
+        game_off.start_play_joined();
         assert_eq!(
             game_off.run_luau(Side::Server, r#"assert(game:GetService("Chat"):FindFirstChild("ChatModules") == nil, "unexpected ChatModules")"#),
             None
@@ -6262,7 +6356,7 @@ mod character_weld_and_fall_tests {
     #[test]
     fn part_welded_onto_character_after_spawn_rides_with_it() {
         let mut game = with_floor();
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         tick(&mut game, 60);
         assert_eq!(game.run_luau(Side::Server, r#"
             local ch = game:GetService("Players"):GetPlayers()[1].Character
@@ -6289,7 +6383,7 @@ mod character_weld_and_fall_tests {
         let mut game = with_floor();
         let workspace = game.doc.workspace().unwrap();
         game.doc.set_prop_live(workspace, "FallenPartsDestroyHeight".into(), (-1000.0f32).into());
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         tick(&mut game, 10);
         assert_eq!(game.run_luau(Side::Server, r#"
             local character = game:GetService("Players"):GetPlayers()[1].Character
@@ -6312,7 +6406,7 @@ mod character_weld_and_fall_tests {
     #[test]
     fn fallen_part_is_unparented_with_signals() {
         let mut game = with_floor();
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         tick(&mut game, 10);
         assert_eq!(game.run_luau(Side::Server, r#"
             _G.fall = {}
@@ -6342,7 +6436,7 @@ mod character_weld_and_fall_tests {
     #[test]
     fn fallen_primary_part_clears_primary_part_and_empty_model() {
         let mut game = Game::new(None);
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         let ctx = egui::Context::default();
         let tick = |game: &mut Game, n: usize| {
             for _ in 0..n {
@@ -6404,7 +6498,7 @@ mod spawn_script_order_tests {
         "#));
         game.doc.dom.insert(gui, ls(r#"table.insert(_G.log, "gui")"#));
         game.doc.dom.insert(scs, ls(r#"table.insert(_G.log, "char")"#).with_name("Probe"));
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         let ctx = egui::Context::default();
         let tick = |game: &mut Game, n: usize| {
             for _ in 0..n {
@@ -6547,7 +6641,7 @@ mod respawn_gui_tests {
                 InstanceBuilder::new("LocalScript").with_name("Bind").with_property("Source", script(name)),
             );
         }
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         assert!(game.is_playing());
         let ctx = egui::Context::default();
         let tick = |game: &mut Game, n: usize| {
@@ -6643,7 +6737,7 @@ mod respawn_gui_tests {
                 .with_property("Anchored", Variant::Bool(true)),
         );
         let _ = root;
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         let ctx = egui::Context::default();
         let tick = |game: &mut Game, n: usize| {
             for _ in 0..n {
@@ -6709,7 +6803,7 @@ mod respawn_gui_tests {
             rbx_dom_weak::InstanceBuilder::new("Humanoid"),
         );
         assert!(game.doc.dom.descendants_of(sc).any(|i| i.class == "Motor6D"));
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         let ctx = egui::Context::default();
         for _ in 0..30 {
             game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
@@ -6744,7 +6838,7 @@ mod respawn_gui_tests {
                 rbx_dom_weak::types::Variant::Bool(false),
             );
         }
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         assert!(game.is_playing());
         let ctx = egui::Context::default();
         let tick = |game: &mut Game, n: usize| {
@@ -6876,7 +6970,7 @@ mod respawn_gui_tests {
                 ),
         );
 
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         assert!(game.is_playing());
         let ctx = egui::Context::default();
         for _ in 0..20 {
@@ -6930,7 +7024,7 @@ mod respawn_gui_tests {
                 .with_property("Anchored", Variant::Bool(false)),
         );
 
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         assert!(game.is_playing());
         assert_eq!(game.play.as_ref().unwrap().showing, Side::Client);
         let ctx = egui::Context::default();
@@ -7151,7 +7245,7 @@ mod autoplay_sound_tests {
                 .with_property("Playing", Variant::Bool(true))
                 .with_property("SoundId", ContentId::from("rbxasset://sounds/autoplay-probe.wav")),
         );
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         assert!(game.is_playing());
         let ctx = egui::Context::default();
         for _ in 0..10 {

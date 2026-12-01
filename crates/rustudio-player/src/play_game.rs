@@ -2933,7 +2933,7 @@ mod tool_tests {
         let pack = game.doc.find_child(game.doc.dom.root_ref(), "StarterPack").unwrap();
         let tool = game.doc.dom.insert(pack, InstanceBuilder::new("Tool").with_name("Gear"));
         game.doc.dom.insert(tool, InstanceBuilder::new("Part").with_name("Handle"));
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         let ctx = egui::Context::default();
         let tick = |game: &mut Game, n: usize| {
             for _ in 0..n {

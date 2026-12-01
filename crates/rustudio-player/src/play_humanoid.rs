@@ -1226,7 +1226,7 @@ mod anchored_root_tests {
     #[test]
     fn anchored_root_holds_the_character() {
         let mut game = Game::new(None);
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         assert!(game.is_playing());
         let ctx = egui::Context::default();
         let tick = |game: &mut Game, n: usize| {
@@ -1276,7 +1276,7 @@ mod anchored_root_tests {
     #[test]
     fn a_root_the_client_unanchors_moves_though_the_server_anchored_it() {
         let mut game = Game::new(None);
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         let ctx = egui::Context::default();
         let tick = |game: &mut Game, n: usize| {
             for _ in 0..n {
@@ -1329,7 +1329,7 @@ mod anchored_root_tests {
     #[test]
     fn a_part_the_client_joins_to_its_view_model_follows_it() {
         let mut game = Game::new(None);
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         let ctx = egui::Context::default();
         let tick = |game: &mut Game, n: usize| {
             for _ in 0..n {
@@ -1421,7 +1421,7 @@ mod anchored_root_tests {
     #[test]
     fn a_character_removed_from_the_dom_is_not_stepped() {
         let mut game = Game::new(None);
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         let ctx = egui::Context::default();
         let tick = |game: &mut Game, n: usize| {
             for _ in 0..n {
@@ -1454,7 +1454,7 @@ mod anchored_root_tests {
     #[test]
     fn welded_to_anchored_part_holds_the_character() {
         let mut game = Game::new(None);
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         let ctx = egui::Context::default();
         let tick = |game: &mut Game, n: usize| {
             for _ in 0..n {
@@ -1521,7 +1521,7 @@ mod anchored_root_tests {
     #[test]
     fn client_edits_to_replicated_character_vector_force_act() {
         let mut game = Game::new(None);
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         let ctx = egui::Context::default();
         let tick = |game: &mut Game, n: usize| {
             for _ in 0..n {
@@ -1589,7 +1589,7 @@ mod presim_mover_tests {
     #[test]
     fn presimulation_mover_write_is_solved_that_frame() {
         let mut game = Game::new(None);
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         assert!(game.is_playing());
         let ctx = egui::Context::default();
         let tick = |game: &mut Game, n: usize| {
@@ -1667,7 +1667,7 @@ mod script_moves_player_character_tests {
 
     fn playing() -> (Game, egui::Context) {
         let mut game = Game::new(None);
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         assert!(game.is_playing());
         let ctx = egui::Context::default();
         (game, ctx)
@@ -1768,7 +1768,7 @@ mod script_moves_player_character_tests {
     fn a_joint_a_script_moves_poses_its_limb() {
         let mut game = Game::new(None);
         game.play_rig = Some(rustudio_engine::rig::RigType::R15);
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         let ctx = egui::Context::default();
         tick(&mut game, &ctx, 30);
         assert_eq!(
@@ -1822,7 +1822,7 @@ mod script_moves_player_character_tests {
     fn r6_legs_only_the_owning_client_has_hold_the_character_up() {
         let mut game = Game::new(None);
         game.play_rig = Some(rustudio_engine::rig::RigType::R6);
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         let ctx = egui::Context::default();
         tick(&mut game, &ctx, 30);
         assert_eq!(
@@ -1928,7 +1928,7 @@ mod script_moves_player_character_tests {
         props.insert(ustr("StreamingMinRadius"), Variant::Int32(64));
         props.insert(ustr("StreamingTargetRadius"), Variant::Int32(128));
         props.insert(ustr("StreamOutBehavior"), Variant::Enum(Enum::from_u32(2)));
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         let ctx = egui::Context::default();
         tick(&mut game, &ctx, 120);
         assert_eq!(game.run_luau(Side::Client, r#"
