@@ -5287,22 +5287,132 @@ fn pivot_to(lua: &Lua, r: Ref, target: Xform) -> mlua::Result<()> {
     move_model(lua, r, target, None, doc::is_a(&class, "Model"))
 }
 
-fn move_model(lua: &Lua, r: Ref, target: Xform, primary: Option<(Ref, Xform)>, is_model: bool) -> mlua::Result<()> {
-    let (pivot, parts) = {
+/// The BasePart descendants (in `descendants_of` order) of models scripts
+/// move or measure: a first-person viewmodel PivotTo'd every RenderStepped
+/// is a few dozen parts among hundreds of attachments, sounds and effects,
+/// all walked per call. Kept until a tree mark inside the model
+/// (`Reader::ModelParts`); each part's parent is kept too and checked on
+/// use, so one moved without a mark is noticed.
+#[derive(Default)]
+struct ModelParts {
+    doc_id: u64,
+    lists: rustc_hash::FxHashMap<Ref, ModelPartList>,
+    trees: Vec<Ref>,
+}
+
+struct ModelPartList {
+    /// (part, its parent when listed)
+    parts: std::rc::Rc<[(Ref, Ref)]>,
+    /// The model and every descendant.
+    members: rustc_hash::FxHashSet<Ref>,
+}
+
+/// `model`'s BasePart descendants (itself first when it is one), each with
+/// its parent when listed (see `ModelParts`).
+pub(crate) fn model_parts(lua: &Lua, model: Ref) -> mlua::Result<std::rc::Rc<[(Ref, Ref)]>> {
+    if lua.app_data_ref::<ModelParts>().is_none() {
+        lua.set_app_data(ModelParts::default());
+    }
+    let mut w = world(lua)?;
+    let d = w.dm();
+    let mut c = lua
+        .app_data_mut::<ModelParts>()
+        .ok_or_else(|| rt_err("model part lists missing"))?;
+    let c = &mut *c;
+    if c.doc_id != d.id || c.lists.is_empty() {
+        c.lists.clear();
+        c.doc_id = d.id;
+        d.discard_marks_for(doc::Reader::ModelParts);
+    } else {
+        let trees = &mut c.trees;
+        trees.clear();
+        let current = d.visit_marks_for(doc::Reader::ModelParts, |m| {
+            if let doc::Mark::Tree(t) = *m {
+                trees.push(t);
+            }
+        });
+        if !current {
+            c.lists.clear();
+        }
+        for &t in &c.trees {
+            // A member moved or went away, or something arrived under a model.
+            c.lists.retain(|_, e| !e.members.contains(&t));
+            let mut up = d.dom.get_by_ref(t).map(|i| i.parent());
+            while let Some(p) = up.filter(|p| p.is_some()) {
+                c.lists.remove(&p);
+                up = d.dom.get_by_ref(p).map(|i| i.parent());
+            }
+        }
+    }
+    if let Some(e) = c.lists.get(&model) {
+        return Ok(e.parts.clone());
+    }
+    if c.lists.len() >= mech::MODEL_PART_LISTS {
+        c.lists.clear();
+    }
+    let mut members = rustc_hash::FxHashSet::default();
+    let mut parts = Vec::new();
+    for i in d.dom.descendants_of(model) {
+        members.insert(i.referent());
+        if doc::is_a(&i.class, "BasePart") {
+            parts.push((i.referent(), i.parent()));
+        }
+    }
+    let parts: std::rc::Rc<[(Ref, Ref)]> = parts.into();
+    c.lists.insert(model, ModelPartList { parts: parts.clone(), members });
+    Ok(parts)
+}
+
+/// Drops `model`'s kept part list (a part in it was found moved).
+pub(crate) fn forget_model_parts(lua: &Lua, model: Ref) {
+    if let Some(mut c) = lua.app_data_mut::<ModelParts>() {
+        c.lists.remove(&model);
+    }
+}
+
+/// Each of `model`'s BasePart descendants that `read` answers for, in
+/// `descendants_of` order (from the kept list when it is current).
+pub(crate) fn model_parts_map<T>(
+    lua: &Lua,
+    model: Ref,
+    mut read: impl FnMut(&Document, Ref, &str) -> Option<T>,
+) -> mlua::Result<Vec<T>> {
+    let list = model_parts(lua, model)?;
+    {
         let w = world(lua)?;
-        let pivot = primary.map_or_else(|| model_pivot(&w, r), |(_, frame)| frame);
-        let parts: Vec<(Ref, Xform)> = w
-            .d()
-            .dom
-            .descendants_of(r)
-            .filter(|i| doc::is_a(&i.class, "BasePart"))
-            .filter_map(|i| match w.d().prop(i.referent(), "CFrame") {
-                Some(Variant::CFrame(cf)) => Some((i.referent(), Xform::from_cframe(&cf))),
-                _ => None,
-            })
-            .collect();
-        (pivot, parts)
+        let d = w.d();
+        let mut out = Vec::with_capacity(list.len());
+        let mut current = true;
+        for &(p, parent) in list.iter() {
+            let Some(i) = d.dom.get_by_ref(p).filter(|i| i.parent() == parent) else {
+                current = false;
+                break;
+            };
+            out.extend(read(d, p, i.class.as_str()));
+        }
+        if current {
+            return Ok(out);
+        }
+    }
+    forget_model_parts(lua, model);
+    let w = world(lua)?;
+    let d = w.d();
+    Ok(d.dom
+        .descendants_of(model)
+        .filter(|i| doc::is_a(&i.class, "BasePart"))
+        .filter_map(|i| read(d, i.referent(), i.class.as_str()))
+        .collect())
+}
+
+fn move_model(lua: &Lua, r: Ref, target: Xform, primary: Option<(Ref, Xform)>, is_model: bool) -> mlua::Result<()> {
+    let pivot = {
+        let w = world(lua)?;
+        primary.map_or_else(|| model_pivot(&w, r), |(_, frame)| frame)
     };
+    let parts: Vec<(Ref, Xform)> = model_parts_map(lua, r, |d, p, _| match d.prop(p, "CFrame") {
+        Some(Variant::CFrame(cf)) => Some((p, Xform::from_cframe(&cf))),
+        _ => None,
+    })?;
     let delta = cf_mul(&target, &cf_inv(&pivot));
     for (part, frame) in parts {
         let moved = if primary.is_some_and(|(root, _)| part == root) {
@@ -10125,6 +10235,43 @@ mod tests {
         "#);
         assert!(
             out.iter().any(|(level, line)| *level == Level::Info && line.starts_with("legacy primary part frame")),
+            "{out:?}"
+        );
+    }
+
+    /// PivotTo and GetBoundingBox keep a model's part list between calls:
+    /// parts added (deep or shallow), removed, or carried out inside a
+    /// folder between calls are seen at the next call.
+    #[test]
+    fn kept_model_part_lists_follow_tree_changes() {
+        let out = run(r#"
+            local function near(v, w) return (v - w).Magnitude < 1e-4 end
+            local m = Instance.new("Model")
+            local a = Instance.new("Part") a.Anchored = true a.Size = Vector3.new(4, 1, 2) a.Position = Vector3.new(0, 0, 0) a.Parent = m
+            local f = Instance.new("Folder") f.Parent = m
+            local b = Instance.new("Part") b.Anchored = true b.Size = Vector3.new(4, 1, 2) b.Position = Vector3.new(4, 0, 0) b.Parent = f
+            m.PrimaryPart = a m.Parent = workspace
+            m:PivotTo(CFrame.new(0, 10, 0))
+            assert(near(b.Position, Vector3.new(4, 10, 0)), "b " .. tostring(b.Position))
+            local inner = Instance.new("Folder") inner.Parent = f
+            local c = Instance.new("Part") c.Anchored = true c.Size = Vector3.new(4, 1, 2) c.Position = Vector3.new(0, 10, 8) c.Parent = inner
+            m:PivotTo(CFrame.new(0, 20, 0))
+            assert(near(c.Position, Vector3.new(0, 20, 8)), "c " .. tostring(c.Position))
+            local _, size = m:GetBoundingBox()
+            assert(near(size, Vector3.new(8, 1, 10)), "size " .. tostring(size))
+            f.Parent = workspace
+            m:PivotTo(CFrame.new(0, 30, 0))
+            assert(near(b.Position, Vector3.new(4, 20, 0)) and near(c.Position, Vector3.new(0, 20, 8)), "carried out")
+            _, size = m:GetBoundingBox()
+            assert(near(size, Vector3.new(4, 1, 2)), "size after " .. tostring(size))
+            a:Destroy()
+            local d = Instance.new("Part") d.Anchored = true d.Position = Vector3.new(0, 30, 0) d.Parent = m
+            m:PivotTo(CFrame.new(0, 40, 0))
+            assert(near(d.Position, Vector3.new(0, 40, 0)), "d " .. tostring(d.Position))
+            print("model part lists ok")
+        "#);
+        assert!(
+            out.iter().any(|(level, line)| *level == Level::Info && line.starts_with("model part lists ok")),
             "{out:?}"
         );
     }

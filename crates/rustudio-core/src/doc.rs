@@ -135,9 +135,23 @@ pub enum Reader {
     StepPhysicsJoints = 26,
     /// Property writes observed by the StyleSheet applier (`gui_input.rs`).
     StyleProps = 27,
+    /// The BasePart lists of models scripts move or measure (PivotTo,
+    /// GetBoundingBox: crates/rustudio-engine/src/runtime.rs `model_parts`).
+    ModelParts = 28,
 }
 
-const JOURNAL_READERS: usize = Reader::StyleProps as usize + 1;
+const JOURNAL_READERS: usize = Reader::ModelParts as usize + 1;
+
+/// Readers that keep only the marks they use in lists of their own
+/// (`Journal::filtered`): their slot there.
+fn filtered_slot(reader: Reader) -> Option<usize> {
+    match reader {
+        Reader::Query => Some(0),
+        Reader::Tags => Some(1),
+        Reader::ModelParts => Some(2),
+        _ => None,
+    }
+}
 
 /// What a reader gets back: everything changed (rebuild), or the new marks.
 pub enum Marks {
@@ -150,10 +164,15 @@ struct Journal {
     /// Sequence number of `marks[0]`.
     base: u64,
     marks: Vec<Mark>,
-    /// Spatial queries can be idle through many unrelated UI or script
-    /// changes. Retain only marks the query cache consumes until its next
-    /// read. None means its next read must rebuild.
-    query: Option<Vec<Mark>>,
+    /// Readers that can be idle through many unrelated changes (a frame of
+    /// animation writes is thousands of marks) retain only the marks they
+    /// consume until their next read, so they don't fall behind the
+    /// general journal and rebuild: spatial queries (`Reader::Query`:
+    /// tree, CFrame, Size, CanCollide, CanQuery, SmoothGrid and Shape
+    /// marks), CollectionService's tag index (`Reader::Tags`: tree and
+    /// Tags marks) and model part lists (`Reader::ModelParts`: tree marks).
+    /// By `filtered_slot`; None means the next read must rebuild.
+    filtered: [Option<Vec<Mark>>; 3],
     /// Selector inputs can outlive the general journal between GUI steps.
     styles: Option<Vec<Mark>>,
     /// Next sequence number each reader wants; None = hasn't read yet.
@@ -887,7 +906,7 @@ impl Document {
             journal: Journal {
                 base: 0,
                 marks: Vec::new(),
-                query: None,
+                filtered: [None, None, None],
                 styles: None,
                 read: [None; JOURNAL_READERS],
                 graph_pos: std::sync::atomic::AtomicU64::new(0),
@@ -929,7 +948,7 @@ impl Document {
 
     /// Everything may have changed: readers rebuild.
     pub fn mark_all(&mut self) {
-        self.journal.query = None;
+        self.journal.filtered = [None, None, None];
         self.journal.styles = None;
         self.style_revision += 1;
         self.reset_general_marks();
@@ -961,23 +980,31 @@ impl Document {
 
     fn push_mark(&mut self, m: Mark) {
         let j = &mut self.journal;
-        if let Some(query) = &mut j.query {
-            let relevant = match m {
-                Mark::Tree(_) => true,
-                Mark::Prop(_, name) => matches!(
-                    name.as_str(), "CFrame" | "Size" | "CanCollide" | "CanQuery" | "SmoothGrid" | "Shape"
-                ),
+        if j.filtered.iter().any(Option::is_some) {
+            // Which filtered readers keep it (by slot, see `filtered_slot`).
+            let keeps = match m {
+                Mark::Tree(_) => [true; 3],
+                Mark::Prop(_, name) => {
+                    let s = name.as_str();
+                    [
+                        matches!(s, "CFrame" | "Size" | "CanCollide" | "CanQuery" | "SmoothGrid" | "Shape"),
+                        s == "Tags",
+                        false,
+                    ]
+                }
             };
-            if relevant {
-                if query.len() >= mech::JOURNAL_READER_LAG {
-                    j.query = None;
-                } else {
-                    query.push(m);
+            for (list, keep) in j.filtered.iter_mut().zip(keeps) {
+                if let (Some(marks), true) = (list.as_mut(), keep) {
+                    if marks.len() >= mech::JOURNAL_READER_LAG {
+                        *list = None;
+                    } else {
+                        marks.push(m);
+                    }
                 }
             }
         }
         if j.marks.len() >= mech::JOURNAL_LIMIT {
-            // General readers rebuild. Spatial queries still have their
+            // General readers rebuild. Filtered readers still have their
             // relevant marks, including the one that overflowed this list.
             self.reset_general_marks();
             return;
@@ -988,14 +1015,13 @@ impl Document {
     /// The marks `reader` hasn't seen yet (All on its first call, or when it
     /// fell too far behind). Marks every reader has seen are dropped.
     pub fn marks_for(&mut self, reader: Reader) -> Marks {
+        if let Some(slot) = filtered_slot(reader) {
+            return self.journal.filtered[slot].replace(Vec::new()).map_or(Marks::All, Marks::Some);
+        }
         let j = &mut self.journal;
-        let out = if reader == Reader::Query {
-            j.query.replace(Vec::new()).map_or(Marks::All, Marks::Some)
-        } else {
-            match j.read[reader as usize] {
-                Some(pos) if pos >= j.base => Marks::Some(j.marks[(pos - j.base) as usize..].to_vec()),
-                _ => Marks::All,
-            }
+        let out = match j.read[reader as usize] {
+            Some(pos) if pos >= j.base => Marks::Some(j.marks[(pos - j.base) as usize..].to_vec()),
+            _ => Marks::All,
         };
         self.advance_mark_reader(reader);
         out
@@ -1004,32 +1030,32 @@ impl Document {
     /// Visits every mark `reader` hasn't seen yet without cloning the journal
     /// slice. Returns `false` when `reader` must rebuild from scratch (`Marks::All`).
     pub fn visit_marks_for(&mut self, reader: Reader, mut visit: impl FnMut(&Mark)) -> bool {
+        if let Some(slot) = filtered_slot(reader) {
+            let list = &mut self.journal.filtered[slot];
+            return match list.as_mut() {
+                Some(q) => {
+                    for m in q.iter() {
+                        visit(m);
+                    }
+                    q.clear();
+                    true
+                }
+                None => {
+                    *list = Some(Vec::new());
+                    false
+                }
+            };
+        }
         let ok = {
             let j = &mut self.journal;
-            if reader == Reader::Query {
-                match j.query.as_mut() {
-                    Some(q) => {
-                        for m in q.iter() {
-                            visit(m);
-                        }
-                        q.clear();
-                        true
+            match j.read[reader as usize] {
+                Some(pos) if pos >= j.base => {
+                    for m in &j.marks[(pos - j.base) as usize..] {
+                        visit(m);
                     }
-                    None => {
-                        j.query = Some(Vec::new());
-                        false
-                    }
+                    true
                 }
-            } else {
-                match j.read[reader as usize] {
-                    Some(pos) if pos >= j.base => {
-                        for m in &j.marks[(pos - j.base) as usize..] {
-                            visit(m);
-                        }
-                        true
-                    }
-                    _ => false,
-                }
+                _ => false,
             }
         };
         self.advance_mark_reader(reader);
@@ -1038,8 +1064,9 @@ impl Document {
 
     /// Advance past changes already known to a reader, such as its own writes.
     pub fn discard_marks_for(&mut self, reader: Reader) {
-        if reader == Reader::Query {
-            self.journal.query.get_or_insert_with(Vec::new).clear();
+        if let Some(slot) = filtered_slot(reader) {
+            self.journal.filtered[slot].get_or_insert_with(Vec::new).clear();
+            return;
         }
         self.advance_mark_reader(reader);
     }
@@ -2465,6 +2492,28 @@ mod tests {
         assert!(matches!(doc.marks_for(Reader::Query), Marks::Some(m) if m == [changed]));
         doc.mark_all();
         assert!(matches!(doc.marks_for(Reader::Query), Marks::All));
+    }
+
+    #[test]
+    fn idle_tag_and_model_readers_keep_their_marks_through_journal_churn() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        assert!(!doc.visit_marks_for(Reader::Tags, |_| {}));
+        assert!(matches!(doc.marks_for(Reader::ModelParts), Marks::All));
+        let _ = doc.marks_for(Reader::Physics);
+        doc.mark_prop(root, ustr("Tags"));
+        doc.mark_tree(root);
+        for _ in 0..=mech::JOURNAL_READER_LAG {
+            doc.mark_prop(root, ustr("CFrame"));
+        }
+        let _ = doc.marks_for(Reader::Physics);
+        let mut tags = Vec::new();
+        assert!(doc.visit_marks_for(Reader::Tags, |m| tags.push(*m)));
+        assert_eq!(tags, [Mark::Prop(root, ustr("Tags")), Mark::Tree(root)]);
+        assert!(matches!(doc.marks_for(Reader::ModelParts), Marks::Some(m) if m == [Mark::Tree(root)]));
+        doc.mark_all();
+        assert!(!doc.visit_marks_for(Reader::Tags, |_| {}));
+        assert!(matches!(doc.marks_for(Reader::ModelParts), Marks::All));
     }
 
     #[test]

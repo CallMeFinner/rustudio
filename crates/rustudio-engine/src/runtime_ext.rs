@@ -1246,7 +1246,6 @@ struct QueryCache {
     cached_terrain: HashMap<String, CachedTerrain>,
     /// Reusable scratch buffers for incremental journal sync in `query_parts`.
     scratch_touched: rustc_hash::FxHashSet<Ref>,
-    scratch_props: rustc_hash::FxHashMap<Ref, u8>,
     cached_terrain_seq: u64,
     /// Whether a class is a BasePart (a query part when under Workspace):
     /// property marks of other instances (a rig's Bones, Attachments) are
@@ -1254,6 +1253,13 @@ struct QueryCache {
     part_classes: rustc_hash::FxHashMap<rbx_dom_weak::Ustr, bool>,
     /// The same per instance (an instance's class never changes).
     part_refs: rustc_hash::FxHashMap<Ref, bool>,
+    /// A sync's queue of listed parts whose values changed: (index in
+    /// `parts`, changed-property bits), each part once …
+    queued: Vec<(usize, u8)>,
+    /// … by part index: (the sync that queued it, its place in `queued`).
+    queued_at: Vec<(u32, u32)>,
+    /// The current sync (`queued_at`).
+    stamp: u32,
 }
 
 impl QueryCache {
@@ -1275,6 +1281,15 @@ impl QueryCache {
         self.part_refs.insert(r, p);
         p
     }
+
+    /// The listed part `r`, found at `hint` in `parts` when it is still
+    /// there (the grid's cells keep each part's index), else by `index`.
+    fn part(&self, r: Ref, hint: u32) -> Option<&QPart> {
+        match self.parts.get(hint as usize) {
+            Some(p) if p.r == r => Some(p),
+            _ => self.index.get(&r).and_then(|i| self.parts.get(*i)),
+        }
+    }
 }
 
 /// A uniform grid over the query parts (by bounding box) so rays and box
@@ -1282,7 +1297,10 @@ impl QueryCache {
 /// `big` and are always tested.
 #[derive(Default)]
 struct QueryGrid {
-    cells: rustc_hash::FxHashMap<[i32; 3], Vec<Ref>>,
+    /// Each cell's parts, with the part's index in `QueryCache::parts` when
+    /// it went in: a hint a ray checks against `parts` (`QueryCache::part`)
+    /// before looking the part up by Ref (a swap_remove moves one).
+    cells: rustc_hash::FxHashMap<[i32; 3], Vec<(Ref, u32)>>,
     /// Each part's cell range (inclusive).
     of: rustc_hash::FxHashMap<Ref, ([i32; 3], [i32; 3])>,
     /// Parts spanning too many cells, stored with their world AABB `(lo, hi)`
@@ -1319,7 +1337,7 @@ impl QueryGrid {
                     for z in a[2]..=b[2] {
                         let k = [x, y, z];
                         if let Some(v) = self.cells.get_mut(&k) {
-                            v.retain(|x| *x != r);
+                            v.retain(|x| x.0 != r);
                             if v.is_empty() {
                                 self.cells.remove(&k);
                             }
@@ -1349,7 +1367,7 @@ impl QueryGrid {
         }
         for k in hit {
             if let Some(v) = self.cells.get_mut(&k) {
-                v.retain(|x| !rs.contains(x));
+                v.retain(|x| !rs.contains(&x.0));
                 if v.is_empty() {
                     self.cells.remove(&k);
                 }
@@ -1357,9 +1375,9 @@ impl QueryGrid {
         }
     }
 
-    /// A part moved or resized: nothing to do while it stays in the same
-    /// cells (most moving parts, most frames).
-    fn update(&mut self, p: &QPart) {
+    /// A part (at `at` in `parts`) moved or resized: nothing to do while it
+    /// stays in the same cells (most moving parts, most frames).
+    fn update(&mut self, p: &QPart, at: usize) {
         if let Some(range) = self.of.get(&p.r) {
             let (lo, hi) = part_aabb(p);
             if lo.is_finite() && hi.is_finite() && Self::cell_range(lo, hi) == *range {
@@ -1367,10 +1385,24 @@ impl QueryGrid {
             }
         }
         self.remove(p.r);
-        self.insert(p);
+        self.insert(p, at);
     }
 
-    fn insert(&mut self, p: &QPart) {
+    /// `update` for a part whose previous values are `old` (as the grid
+    /// holds it): nothing to look up while it stays in the same cells.
+    fn moved(&mut self, old: &QPart, p: &QPart, at: usize) {
+        let ((ol, oh), (nl, nh)) = (part_aabb(old), part_aabb(p));
+        if ol.is_finite() && oh.is_finite() && nl.is_finite() && nh.is_finite() {
+            let (a, b) = Self::cell_range(nl, nh);
+            let count = Self::cells_in(a, b);
+            if (a, b) == Self::cell_range(ol, oh) && count > 0 && count <= mech::QUERY_GRID_MAX_CELLS as i64 {
+                return;
+            }
+        }
+        self.update(p, at);
+    }
+
+    fn insert(&mut self, p: &QPart, at: usize) {
         let (lo, hi) = part_aabb(p);
         let (a, b) = Self::cell_range(lo, hi);
         let count = Self::cells_in(a, b);
@@ -1384,7 +1416,7 @@ impl QueryGrid {
         for x in a[0]..=b[0] {
             for y in a[1]..=b[1] {
                 for z in a[2]..=b[2] {
-                    self.cells.entry([x, y, z]).or_default().push(p.r);
+                    self.cells.entry([x, y, z]).or_default().push((p.r, at as u32));
                 }
             }
         }
@@ -1393,8 +1425,8 @@ impl QueryGrid {
 
     fn rebuild(&mut self, parts: &[QPart]) {
         *self = QueryGrid::default();
-        for p in parts {
-            self.insert(p);
+        for (at, p) in parts.iter().enumerate() {
+            self.insert(p, at);
         }
     }
 
@@ -1419,7 +1451,7 @@ impl QueryGrid {
             for y in a[1]..=b[1] {
                 for z in a[2]..=b[2] {
                     if let Some(v) = self.cells.get(&[x, y, z]) {
-                        out.extend(v.iter().copied());
+                        out.extend(v.iter().map(|e| e.0));
                     }
                 }
             }
@@ -1427,10 +1459,10 @@ impl QueryGrid {
         Some(out)
     }
 
-    /// `in_box` for rays: the cells' parts without the always-tested big
-    /// ones and without removing repeats (a ray testing a part twice gets
-    /// the same nearest hit), into a reused buffer.
-    fn in_box_into(&self, lo: Vec3, hi: Vec3, out: &mut Vec<Ref>) -> bool {
+    /// `in_box` for rays: the cells' parts (with their index hints) without
+    /// the always-tested big ones and without removing repeats (a ray
+    /// testing a part twice gets the same nearest hit), into a reused buffer.
+    fn in_box_into(&self, lo: Vec3, hi: Vec3, out: &mut Vec<(Ref, u32)>) -> bool {
         let (a, b) = Self::cell_range(lo, hi);
         let count = Self::cells_in(a, b);
         if count > mech::QUERY_GRID_SCAN_CELLS as i64 || count <= 0 {
@@ -1565,9 +1597,21 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
         }
         doc::Marks::Some(m) if !m.is_empty() => {
             let mut touched = std::mem::take(&mut c.scratch_touched);
-            let mut props = std::mem::take(&mut c.scratch_props);
             touched.clear();
-            props.clear();
+            // Property changes of parts already listed: class and place in
+            // the tree are as they were, only these values are read again.
+            // Their place in `parts`, and which of CFrame 1, Size 2,
+            // CanCollide 4, CanQuery 8 changed (`queued`, each part once:
+            // `queued_at` by part index says whether this sync has it).
+            c.stamp = c.stamp.wrapping_add(1);
+            if c.stamp == 0 {
+                c.queued_at.iter_mut().for_each(|e| *e = (0, 0));
+                c.stamp = 1;
+            }
+            let stamp = c.stamp;
+            c.queued.clear();
+            // Work counts for the bench: marks read, parts read again.
+            rustudio_core::bench::add("rq_marks", 0.0, m.len() as u64);
             // (Names compared as interned pointers: a frame of animation
             // writes is thousands of marks, most of other properties.)
             thread_local!(static NAMES: [rbx_dom_weak::Ustr; 6] =
@@ -1589,9 +1633,22 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                         };
                         // Parts only (a rig's Bones and Attachments are most
                         // of a frame's marks: qpart answers None for them).
+                        // A listed part is one (looked up once: a frame of
+                        // animation is a thousand of these).
                         if bit != 0 {
-                            if c.index.contains_key(&r) {
-                                *props.entry(r).or_default() |= bit;
+                            let listed = c.index.get(&r).copied();
+                            if let Some(i) = listed {
+                                if c.queued_at.len() <= i {
+                                    let n = c.parts.len().max(i + 1);
+                                    c.queued_at.resize(n, (0, 0));
+                                }
+                                let (s, at) = c.queued_at[i];
+                                if s == stamp {
+                                    c.queued[at as usize].1 |= bit;
+                                } else {
+                                    c.queued_at[i] = (stamp, c.queued.len() as u32);
+                                    c.queued.push((i, bit));
+                                }
                             } else if c.is_part(d, r) {
                                 // Not a query part yet: checked in full.
                                 touched.insert(r);
@@ -1613,24 +1670,22 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                     }
                 }
             }
-            if !props.is_empty() || !touched.is_empty() {
+            // (Nothing to read again: the shared part list isn't copied.)
+            if !c.queued.is_empty() || !touched.is_empty() {
                 let QueryCache {
-                    parts, index, grid, ..
+                    parts, index, grid, queued, ..
                 } = &mut *c;
                 let parts = std::rc::Rc::make_mut(parts);
-                thread_local!(static KEYS: [rbx_dom_weak::Ustr; 4] =
-                    ["CFrame", "Size", "CanCollide", "CanQuery"].map(rbx_dom_weak::ustr));
-                let [k_cf, k_size, k_collide, k_query] = KEYS.with(|k| *k);
-                for (r, bits) in props.drain() {
+                for &(i, bits) in queued.iter() {
+                    let r = parts[i].r;
                     if touched.contains(&r) {
                         continue;
                     }
-                    let Some(&i) = index.get(&r) else {
-                        touched.insert(r);
-                        continue;
-                    };
                     // The instance once, names interned once (stored values;
                     // Document::prop_key for defaults).
+                    thread_local!(static KEYS: [rbx_dom_weak::Ustr; 4] =
+                        ["CFrame", "Size", "CanCollide", "CanQuery"].map(rbx_dom_weak::ustr));
+                    let [k_cf, k_size, k_collide, k_query] = KEYS.with(|k| *k);
                     let Some(inst) = d.dom.get_by_ref(r) else {
                         touched.insert(r);
                         continue;
@@ -1638,13 +1693,23 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                     let get = |k: rbx_dom_weak::Ustr| {
                         inst.properties.get(&k).cloned().or_else(|| d.prop_key(r, k))
                     };
+                    let old = parts[i];
                     let p = &mut parts[i];
                     if bits & 1 != 0 {
-                        let Some(Variant::CFrame(cf)) = get(k_cf) else {
+                        // (Read in place: a stored CFrame is most of these.)
+                        let cf = match inst.properties.get(&k_cf) {
+                            Some(Variant::CFrame(cf)) => Some(rustudio_core::math::Xform::from_cframe(cf)),
+                            Some(_) => None,
+                            None => match d.prop_key(r, k_cf) {
+                                Some(Variant::CFrame(cf)) => Some(rustudio_core::math::Xform::from_cframe(&cf)),
+                                _ => None,
+                            },
+                        };
+                        let Some(xf) = cf else {
                             touched.insert(r);
                             continue;
                         };
-                        p.xf = rustudio_core::math::Xform::from_cframe(&cf).orthonormalized();
+                        p.xf = xf.orthonormalized();
                     }
                     if bits & 2 != 0 {
                         p.size = rustudio_render::scene::vec3_of(get(k_size)).unwrap_or(Vec3::ONE);
@@ -1656,8 +1721,9 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                         p.query = !matches!(get(k_query), Some(Variant::Bool(false)));
                     }
                     let p = *p;
-                    grid.update(&p);
+                    grid.moved(&old, &p, i);
                 }
+                rustudio_core::bench::add("rq_parts", 0.0, (queued.len() + touched.len()) as u64);
                 // Out of the grid all at once, then back in (re-read) one by one.
                 if touched.len() > 64 {
                     grid.remove_many(&touched);
@@ -1669,11 +1735,11 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                     }
                     match (qpart(d, r), index.get(&r).copied()) {
                         (Some(p), Some(i)) => {
-                            grid.insert(&p);
+                            grid.insert(&p, i);
                             parts[i] = p;
                         }
                         (Some(p), None) => {
-                            grid.insert(&p);
+                            grid.insert(&p, parts.len());
                             index.insert(r, parts.len());
                             parts.push(p);
                         }
@@ -1689,7 +1755,6 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                 }
             }
             c.scratch_touched = touched;
-            c.scratch_props = props;
         }
         _ => {}
     }
@@ -2065,7 +2130,7 @@ fn cast_swept_once(
     let step = mech::QUERY_GRID_CELL * 4.0;
     let mut t0 = 0.0f32;
     let mut scanned_all = false;
-    let mut refs: Vec<Ref> = Vec::new();
+    let mut refs: Vec<(Ref, u32)> = Vec::new();
     let mut big_done = false;
     let ray_lo = origin.min(origin + dir) - grow;
     let ray_hi = origin.max(origin + dir) + grow;
@@ -2090,11 +2155,11 @@ fn cast_swept_once(
                                 && phi.y >= ray_lo.y
                                 && plo.z <= ray_hi.z
                                 && phi.z >= ray_lo.z);
-                        overlap.then_some(*r)
+                        overlap.then_some((*r, u32::MAX))
                     }));
                 }
-                for r in &refs {
-                    if let Some(p) = c.index.get(r).and_then(|i| c.parts.get(*i)) {
+                for &(r, hint) in &refs {
+                    if let Some(p) = c.part(r, hint) {
                         test(p, d, &mut best);
                     }
                 }
@@ -3407,21 +3472,12 @@ fn break_joints(lua: &Lua, r: Ref) -> mlua::Result<()> {
 }
 
 fn model_bounds(lua: &Lua, r: Ref) -> mlua::Result<(Vec3, Vec3)> {
-    let w = world(lua)?;
-    let d = w.d();
-    let mut lo = Vec3::splat(f32::INFINITY);
-    let mut hi = Vec3::splat(f32::NEG_INFINITY);
-    for i in d.dom.descendants_of(r) {
-        if !doc::is_a(&i.class, "BasePart") {
-            continue;
-        }
-        let Some(xf) = rustudio_render::scene::xform_of(d, i.referent()) else {
-            continue;
-        };
-        let size = rustudio_render::scene::vec3_of(d.prop(i.referent(), "Size")).unwrap_or(Vec3::ONE);
-        let xf = geometry_box(d, i.referent(), &i.class, xf, size);
-        let (a, b) = part_aabb(&QPart {
-            r: i.referent(),
+    let boxes = super::model_parts_map(lua, r, |d, p, class| {
+        let xf = rustudio_render::scene::xform_of(d, p)?;
+        let size = rustudio_render::scene::vec3_of(d.prop(p, "Size")).unwrap_or(Vec3::ONE);
+        let xf = geometry_box(d, p, class, xf, size);
+        Some(part_aabb(&QPart {
+            r: p,
             xf,
             size,
             collide: true,
@@ -3430,7 +3486,11 @@ fn model_bounds(lua: &Lua, r: Ref) -> mlua::Result<(Vec3, Vec3)> {
             shape: 0,
             cvx: 0,
             initial: Vec3::ONE,
-        });
+        }))
+    })?;
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    for (a, b) in boxes {
         lo = lo.min(a);
         hi = hi.max(b);
     }
@@ -9053,6 +9113,29 @@ mod tests {
             print(table.concat(s, " "))
         "#);
         assert!(out.iter().any(|l| l.starts_with("P Q nil PQ nil PQ nil PQ nilQnilQP nil  ")), "{out:?}");
+    }
+
+    /// The grid's index hints: a part moved to another place in the list
+    /// (a removal's swap) and a new part taking its old place are both
+    /// still found by rays.
+    #[test]
+    fn query_grid_hints_survive_list_swaps() {
+        let (out, _) = run(r#"
+            local function part(name, x)
+                local p = Instance.new("Part") p.Name = name p.Anchored = true p.Size = Vector3.new(4, 1, 4)
+                p.Position = Vector3.new(x, 10, 600) p.Parent = workspace
+                return p
+            end
+            local function ray(x) local r = workspace:Raycast(Vector3.new(x, 20, 600), Vector3.new(0, -20, 0)) return r and r.Instance.Name or "nil" end
+            local a, b, c = part("A", 300), part("B", 350), part("C", 400)
+            local s = { ray(300), ray(350), ray(400) }
+            a:Destroy()
+            table.insert(s, ray(300) .. ray(350) .. ray(400))
+            part("D", 450)
+            table.insert(s, ray(350) .. ray(400) .. ray(450))
+            print(table.concat(s, " "))
+        "#);
+        assert!(out.iter().any(|l| l.starts_with("A B C nilBC BCD  ")), "{out:?}");
     }
 
     /// A part far out saturates its cell indices; the width must not wrap
