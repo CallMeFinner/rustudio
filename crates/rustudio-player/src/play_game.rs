@@ -1836,9 +1836,9 @@ impl Game {
                         self.audio_listener(),
                     )
                 });
-                let len = Audio::length(&bytes);
                 let Some(s) = self.play.as_mut() else { return };
                 let audio = s.game.audio.get_or_insert_with(Audio::new);
+                let len = audio.length_cached(&bytes);
                 if let Some((groups, settings)) = graph {
                     audio.configure(key, groups, settings);
                 }
