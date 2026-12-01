@@ -293,7 +293,7 @@ impl Game {
         ctx: &egui::Context,
         resp: &egui::Response,
         pointer_delta: Vec2,
-        notches: f32,
+        wheel: &[f32],
     ) {
         use egui::viewport::CursorGrab;
         use egui::ViewportCommand as V;
@@ -479,8 +479,8 @@ impl Game {
                 s.mouse_moved = true;
                 s.mouse_move_processed |= move_sunk;
             }
-            if (resp.hovered() || grabbed) && notches != 0.0 {
-                s.wheel += notches * mech::WHEEL_INPUT_PER_NOTCH;
+            if (resp.hovered() || grabbed) && !wheel.is_empty() {
+                s.wheel.extend_from_slice(wheel);
                 s.wheel_processed |= wheel_sunk;
             }
         }
@@ -4226,23 +4226,29 @@ fn orient_sky(cube: [Vec<u8>; 6], size: u32, orient: Vec3) -> [Vec<u8>; 6] {
 }
 
 
-pub fn wheel_notches(ctx: &egui::Context) -> f32 {
-        // Raw wheel notches (not egui's smoothed scroll) so each click moves at once.
-        ctx.input(|i| {
-            i.raw
-                .events
-                .iter()
-                .filter_map(|e| match e {
-                    egui::Event::MouseWheel { unit, delta, .. } => Some(match unit {
-                        egui::MouseWheelUnit::Line => delta.y,
-                        egui::MouseWheelUnit::Point => delta.y / mech::WHEEL_POINTS_PER_NOTCH,
-                        egui::MouseWheelUnit::Page => delta.y * 3.0,
-                    }),
-                    _ => None,
-                })
-                .sum()
-        })
+/// The frame's wheel events, in notches each (raw, not egui's smoothed
+/// scroll, so each click moves at once); vertical only.
+pub fn wheel_events(ctx: &egui::Context) -> Vec<f32> {
+    ctx.input(|i| {
+        i.raw
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                egui::Event::MouseWheel { unit, delta, .. } => Some(match unit {
+                    egui::MouseWheelUnit::Line => delta.y,
+                    egui::MouseWheelUnit::Point => delta.y / mech::WHEEL_POINTS_PER_NOTCH,
+                    egui::MouseWheelUnit::Page => delta.y * 3.0,
+                }),
+                _ => None,
+            })
+            .filter(|n| *n != 0.0)
+            .collect()
+    })
+}
 
+/// The frame's wheel notches, summed.
+pub fn wheel_notches(ctx: &egui::Context) -> f32 {
+    wheel_events(ctx).iter().sum()
 }
 
 impl Game {
@@ -4254,7 +4260,7 @@ impl Game {
         let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
         if self.play_game_input() {
             let delta = ctx.input(|i| i.pointer.delta());
-            self.update_game_mouse(&ctx, &resp, delta, wheel_notches(&ctx));
+            self.update_game_mouse(&ctx, &resp, delta, &wheel_events(&ctx));
         } else {
             self.release_game_mouse(&ctx);
         }

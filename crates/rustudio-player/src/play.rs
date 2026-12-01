@@ -473,7 +473,8 @@ pub struct PlaySession {
     pub spawns: u32,
     pub mouse_moved: bool,
     pub mouse_move_processed: bool,
-    pub wheel: f32,
+    /// Wheel events since the last frame, in notches each.
+    pub wheel: Vec<f32>,
     pub wheel_processed: bool,
     /// The client's UserInputService.MouseBehavior (0 Default, 1 LockCenter,
     /// 2 LockCurrentPosition) and MouseIconEnabled, read after its scripts ran.
@@ -540,7 +541,7 @@ impl PlaySession {
             spawns: 0,
             mouse_moved: false,
             mouse_move_processed: false,
-            wheel: 0.0,
+            wheel: Vec::new(),
             wheel_processed: false,
             mouse_behavior: 0,
             mouse_icon: true,
@@ -3966,7 +3967,7 @@ impl Game {
                             std::mem::take(&mut s.wheel_processed),
                         )
                     }
-                    None => ([0.0, 0.0], glam::Vec2::ZERO, false, false, 0.0, false),
+                    None => ([0.0, 0.0], glam::Vec2::ZERO, false, false, Vec::new(), false),
                 };
             let (mx, my) = (
                 mouse_xy[0] as f64,
@@ -4315,15 +4316,32 @@ impl Game {
                         mouse_move_processed,
                     );
                 }
-                if wheel != 0.0 && !touch_mode {
-                    ev(
-                        "Change",
-                        "MouseWheel",
-                        "Unknown",
-                        (mx, my, wheel as f64),
-                        (0.0, 0.0),
-                        wheel_processed,
-                    );
+                // One InputObject per wheel event of the system, Position.Z
+                // its delta (1 a notch); PointerAction gets half of it
+                // [verified: Roblox's "Upcoming changes to scroll delta
+                // behavior" (devforum 3505033): "On Windows, wheel delta = 0.5
+                // for PointerAction but 1 for InputObjects", the delta now
+                // "directly proportional to what the underlying system scroll
+                // event specified"; mech POINTER_ACTION_WHEEL_PER_NOTCH].
+                if !touch_mode {
+                    for &z in &wheel {
+                        let s = |x: &str| Value::String(rt.lua.create_string(x).expect("lua string"));
+                        rt.spawn_global(
+                            "__rs_input_event",
+                            vec![
+                                s("Change"),
+                                s("MouseWheel"),
+                                s("Unknown"),
+                                Value::Number(mx),
+                                Value::Number(my),
+                                Value::Number(z as f64),
+                                Value::Number(0.0),
+                                Value::Number(0.0),
+                                Value::Boolean(wheel_processed),
+                                Value::Number((z * mech::POINTER_ACTION_WHEEL_PER_NOTCH) as f64),
+                            ],
+                        );
+                    }
                 }
                 // Button releases after the GUI's events (Up / Click / Activated).
                 mouse_buttons(false);
@@ -5158,7 +5176,7 @@ mod client_start_order_tests {
         let ctx = egui::Context::default();
         ctx.run_ui(egui::RawInput::default(), |ui| {
             let resp = ui.allocate_rect(ui.max_rect(), egui::Sense::click_and_drag());
-            game.update_game_mouse(ui.ctx(), &resp, egui::Vec2::ZERO, 0.0);
+            game.update_game_mouse(ui.ctx(), &resp, egui::Vec2::ZERO, &[]);
         })
         .textures_delta
         .clear();

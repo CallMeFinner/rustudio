@@ -320,7 +320,7 @@ pub const STARTER_PLAYER_TO_PLAYER: &[(&str, &str)] = &[
 ];
 pub const JUMP_TAKEOFF_FACTOR: f32 = 1.06; // Humanoid jump: commanded speed (JumpPower, or √(2gh)/1.06) leaves at 1.06× (Studio, constant .rdata Studio); Studio: 7.27 studs at JumpPower 50, 28.86 at 100
 pub const JUMP_SPEED_MAX: f32 = 1000.0; // JumpHeight's commanded speed is clamped to [0, 1000] (Studio, .rdata Studio)
-pub const WHEEL_INPUT_PER_NOTCH: f32 = 0.5; // the game's wheel input (InputObject.Position.Z, PointerAction) per notch: Studio's camera zoomed 12.5 → 23.375 → 14.917 → 19.146 studs for one Qt wheel event of −3 / +2 / −1 notches, the ZoomController step for 0.5 per notch
+pub const POINTER_ACTION_WHEEL_PER_NOTCH: f32 = 0.5; // UserInputService.PointerAction's wheel per notch (a MouseWheel InputObject's Position.Z is 1): Studio's camera, which zooms by PointerAction, went 12.5 → 23.375 → 14.917 → 19.146 studs for one Qt wheel event of −3 / +2 / −1 notches, the ZoomController step for 0.5 per notch; Roblox: "On Windows, wheel delta = 0.5 for PointerAction but 1 for InputObjects" (devforum 3505033)
 pub const CAMERA_TYPE_CUSTOM: u32 = 5; // Enum.CameraType.Custom: a joining client's camera
 pub const CHARACTER_SKIN: [u8; 3] = [245, 205, 48]; // head and arms: Studio's offline Play character (offline Studio: Head / RightUpperArm.Color)
 pub const CHARACTER_SHIRT: [u8; 3] = [13, 105, 172]; // torso (offline Studio: UpperTorso / LowerTorso.Color)
