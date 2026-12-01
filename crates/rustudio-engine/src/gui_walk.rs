@@ -2130,7 +2130,11 @@ impl Walk<'_, '_> {
                 )
             }
         };
-        let rot = num(d, r, "Rotation", 0.0);
+        // An object a UIListLayout / UIGridLayout places doesn't turn
+        // [verified: Studio, AbsoluteRotation 0 for a Rotation 45 child of a
+        // list or grid, 45 for its unlaid sibling; a game's overhead
+        // streak icon stood tilted].
+        let rot = if laid.is_some() { 0.0 } else { num(d, r, "Rotation", 0.0) };
         let mut me = dn;
         me.scale *= child_of_class(d, r, "UIScale")
             .map(|s| num(d, s, "Scale", 1.0))
@@ -4710,6 +4714,26 @@ mod layout_tests {
         draw_once(&mut gui, &doc);
         let b = gui.layout.get(&pip).expect("pip laid out");
         assert!((b.pos[0] - 35.0).abs() < 0.01, "left edge {} (AnchorPoint X 2 as 1: 50 - 15)", b.pos[0]);
+    }
+
+    /// A UIListLayout's child doesn't turn by its Rotation; its unlaid
+    /// sibling does (Studio: AbsoluteRotation 0 and 45).
+    #[test]
+    fn a_layout_child_does_not_turn() {
+        use rbx_dom_weak::InstanceBuilder;
+        use rbx_dom_weak::types::{UDim, UDim2};
+        let (mut doc, pg) = player_gui_doc();
+        let sg = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui"));
+        let row = doc.dom.insert(sg, InstanceBuilder::new("Frame")
+            .with_property("Size", UDim2::new(UDim::new(0.0, 200), UDim::new(0.0, 50))));
+        doc.dom.insert(row, InstanceBuilder::new("UIListLayout"));
+        let size = UDim2::new(UDim::new(0.0, 20), UDim::new(0.0, 20));
+        let laid = doc.dom.insert(row, InstanceBuilder::new("ImageLabel").with_property("Size", size).with_property("Rotation", 45.0f32));
+        let free = doc.dom.insert(sg, InstanceBuilder::new("ImageLabel").with_property("Size", size).with_property("Rotation", 45.0f32));
+        let mut gui = Gui::default();
+        draw_once(&mut gui, &doc);
+        assert_eq!(gui.layout.get(&laid).expect("laid").rot, 0.0);
+        assert!((gui.layout.get(&free).expect("free").rot - 45.0).abs() < 1e-3);
     }
 
     /// ScreenGuis of one DisplayOrder: the one enabled last draws on top, even

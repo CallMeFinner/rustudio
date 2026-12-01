@@ -4547,7 +4547,8 @@ pub(crate) fn abs_now(w: &mut World, r: Ref) -> AbsBox {
         let (sn, cs) = cur.rot.to_radians().sin_cos();
         let (dx, dy) = (cx - pcx, cy - pcy);
         let (tx, ty) = (pcx + cs * dx - sn * dy, pcy + sn * dx + cs * dy);
-        let rot = rustudio_render::scene::f32_of(d.prop(x, "Rotation")).unwrap_or(0.0);
+        // (a UIListLayout / UIGridLayout's child doesn't turn: gui_walk)
+        let rot = if placed.is_some() { 0.0 } else { rustudio_render::scene::f32_of(d.prop(x, "Rotation")).unwrap_or(0.0) };
         cur = AbsBox { pos: [tx - size[0] * 0.5, ty - size[1] * 0.5], size, rot: cur.rot + rot };
         cur_ref = x;
         scroll_basis = csize;
