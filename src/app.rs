@@ -337,6 +337,8 @@ pub struct Editor {
     pub start: crate::start_page::StartPage,
     /// File > Experience Settings (src/game_settings_ui.rs).
     pub game_settings: crate::game_settings_ui::GameSettingsState,
+    /// Full Studio Collaborate window (src/collaborate_ui.rs).
+    pub collaborate: crate::collaborate_ui::CollaborateState,
     /// Requests switching to the main viewport tab.
     pub switch_to_viewport: bool,
     /// In-flight yielding Command Bar evaluations `(play_side, eval_id)`.
@@ -529,6 +531,7 @@ impl RustudioApp {
             pending_user_shot: None,
             start: Default::default(),
             game_settings: Default::default(),
+            collaborate: Default::default(),
             switch_to_viewport: false,
             command_evals: Vec::new(),
             command_eval_seq: 0,

@@ -2263,9 +2263,22 @@ impl Editor {
                             .color(theme::TEXT_DIM),
                         );
                         ui.add_space(8.0);
-                        if ui.button("Manage Collaborators on Creator Hub ↗").clicked() {
-                            open_url = Some(creator_hub::collaborators(origin.universe_id));
-                        }
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Open Collaborate…").color(Color32::WHITE),
+                                    )
+                                    .fill(theme::ACCENT),
+                                )
+                                .clicked()
+                            {
+                                self.cloud.live_collaborators_open = true;
+                            }
+                            if ui.button("Manage Collaborators on Creator Hub ↗").clicked() {
+                                open_url = Some(creator_hub::collaborators(origin.universe_id));
+                            }
+                        });
                     });
             });
         }

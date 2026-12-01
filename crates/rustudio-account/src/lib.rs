@@ -15,6 +15,7 @@ pub mod assets_cloud;
 pub mod avatar;
 pub mod characters;
 pub mod cloud;
+pub mod collaborators;
 pub mod config;
 pub mod data;
 pub mod game_settings;

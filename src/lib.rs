@@ -30,6 +30,7 @@ pub mod ribbon_quick;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod cloud_ui;
+pub mod collaborate_ui;
 pub mod game_settings_ui;
 pub mod join_ui;
 pub mod app;
