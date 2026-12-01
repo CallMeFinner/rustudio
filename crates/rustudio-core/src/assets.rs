@@ -2382,11 +2382,10 @@ impl TextureCache {
                     return None;
                 }
                 // Decoded (with the mip chain) on the decode workers, the
-                // part redone on arrival, as Roblox's TextureManager2 decodes
-                // every image on a `TaskScheduler::submitAsyncTask` task
-                // (`submitAsyncLoadImageInner` 0x1050f9038). Small images
-                // were decoded here, their mips made at upload (`sd_texture`
-                // reached tens of ms of a frame as characters arrived).
+                // part redone on arrival, matching Roblox's async image
+                // decoding. Small images were decoded here, their mips made at
+                // upload (`sd_texture` reached tens of ms of a frame as
+                // characters arrived).
                 Fetch::Ready(bytes) if sync_decode() => Some(texture::decode(&bytes).map(|i| (i, None, None))),
                 Fetch::Ready(bytes) => {
                     if self.decoding.len() + self.decoded.len() >= MAX_INFLIGHT_DECODES {

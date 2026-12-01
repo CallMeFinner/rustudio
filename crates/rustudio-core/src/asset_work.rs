@@ -4,16 +4,11 @@
 //! without (a composite); the finished result is uploaded later under a
 //! per-frame budget (assets.rs `MeshCache`, `TextureCache`).
 //!
-//! As Roblox (Studio's code): its renderer's meshes are
-//! parsed by a `TaskScheduler::submitAsyncTask` (0x102bbe0f4) task started
-//! from `MeshManager2::onMeshContentReceived` (0x10517b03a, `ReadFileMesh`
-//! on the RSL async pool), and only their buffers are made on the render
-//! thread (`uploadPendingMeshesToGpu` 0x10517c6a6); textures decode the same
-//! way and upload in `TextureManager2::processPendingImages` (0x10538b0a2)
-//! until 4 ms are spent. Roblox composites clothing on the GPU
-//! (`TextureCompositor::render` 0x10535d64c, at most 8 active jobs); here
-//! the composite stays the CPU one it was (assets.rs `r15_composite`,
-//! `composite_over`), made on these workers instead of in the frame.
+//! As in Roblox's client: meshes are parsed on async worker tasks and only
+//! their GPU buffers are built on the render thread; textures decode the same
+//! way and upload under a 4 ms per-frame budget. Clothing and SurfaceAppearance
+//! composites stay on CPU here (`assets.rs` `r15_composite`, `composite_over`),
+//! run on these workers instead of on the main frame thread.
 
 use std::sync::{mpsc, Arc, LazyLock, Mutex};
 

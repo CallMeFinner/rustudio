@@ -1298,12 +1298,9 @@ pub struct Decoder {
     /// Streaming flag (set from `SET_GLOBALS` byte 0): gates the mode byte on `0x8d` terrain packets.
     pub terrain_streaming: bool,
     /// This peer edits the place (Team Create) rather than plays it. Then
-    /// `ChangeAttributeItem` ends with a bool of attribute version info:
-    /// `ClientReplicator::readAttributeVersionInfo` reads it only when
-    /// `isCloudEdit()` and the common capability bit 1 (attribute
-    /// synchronization) are both set [verified: Studio 0.748 disassembly,
-    /// `0x106711410`; a game server's stream has the next item right after
-    /// the value].
+    /// `ChangeAttributeItem` ends with a bool of attribute version info
+    /// (present only in cloud edit sessions; a game server's stream has the
+    /// next item right after the value).
     pub cloud_edit: bool,
 }
 

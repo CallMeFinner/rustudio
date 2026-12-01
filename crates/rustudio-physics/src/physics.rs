@@ -4084,12 +4084,9 @@ impl Physics {
 
     fn register_collider(&mut self, handle: rp::ColliderHandle, part: Ref) {
         self.by_collider.insert(handle, part);
-        // Studio's ContactManager::onAssemblyAdded inserts into the query
-        // broad phase before the next world step (including floor rays):
-        // Studio 0.747 `ContactManager::onAssemblyAdded` (0x100275f5e), the
-        // Humanoid's floor rays (`ControllerPartSensor::findFloorRaycast`,
-        // 0x100cb233c, through `ContactManager::raycastBatched`). A map regen's
-        // fresh ground unseen for a frame let the character fall.
+        // Insert into the query broad phase immediately so floor raycasts see
+        // newly added ground before the next world step (a map regen's fresh
+        // ground unseen for a frame let the character fall).
         if self.query_live {
             let world = &mut self.world;
             if let Some(collider) = world.colliders.get(handle) {

@@ -23,8 +23,7 @@ const BUDGET: f32 = 0.8;
 /// Steps owed at which the level rises regardless of cost (Studio = 2).
 const LATE_STEPS: u32 = 2;
 /// The stepped fraction at or below which a frame runs only
-/// mech::THROTTLED_MAX_PHYSICS_STEPS world steps (Studio 0.746: the float 0.4 at
-/// 0x108f46868 compared in `World::updateStepsRequiredForCyclicExecutive`).
+/// `mech::THROTTLED_MAX_PHYSICS_STEPS` world steps (0.4).
 const THROTTLED_STEPS_FRACTION: f32 = 0.4;
 
 /// Workspace.PhysicsEnvironmentalThrottle.
@@ -124,10 +123,9 @@ impl Throttle {
         (f64::from(self.fraction()) * 100.0).round()
     }
 
-    /// World steps one frame may run (Studio 0.746 `World::updateStepsRequiredForCyclicExecutive`
-    /// 0x100309f1e: `DFInt::MaxMissedWorldStepsRemembered` (12, at least 12) while more than
-    /// 0.4 of the frames step the environment, else 4, one 60 Hz frame's worth). Studio's
-    /// rule reads the throttle factor; Always and Disabled have none here, so they keep 12.
+    /// World steps one frame may run (`DFInt::MaxMissedWorldStepsRemembered`
+    /// = 12 while more than 0.4 of frames step the environment, else 4, one
+    /// 60 Hz frame's worth). Always and Disabled bypass throttling and keep 12.
     pub fn max_world_steps(&self) -> usize {
         let throttled = matches!(self.mode, Mode::Default | Mode::Skip(_)) && self.fraction() <= THROTTLED_STEPS_FRACTION;
         if throttled {

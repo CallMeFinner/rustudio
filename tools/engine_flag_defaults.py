@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Dumps the compiled-in default of every C++ fast variable of a Windows
-Roblox executable (RobloxPlayerBeta.exe or RobloxStudioBeta.exe, x64 PE) as
-JSON {"<prefixed name>": "<value>"}.
+"""Dumps the compiled-in default of every C++ fast variable from a Windows
+x64 PE client binary as JSON {"<prefixed name>": "<value>"}.
 
 A port of MaximumADHD/Roblox-Studio-Mod-Manager ProjectSrc/Utility/
 StudioFFlagDumper.cs (ScanCppFlags / DumpCppFlagDefaults, MIT), which reads
-the flag table the engine keeps in .rdata. Each descriptor is 8-byte aligned:
+the flag table kept in .rdata. Each descriptor is 8-byte aligned:
 
     00 const char* name     (into .rdata)
     08 size_t      nameLen
@@ -19,10 +18,9 @@ bool/int32/byte (zero in .bss); a String is an MSVC std::string whose bytes a
 dynamic initializer copies from a .rdata literal of the stored length.
 
 rustudio embeds the result as assets/engine-flag-defaults.json
-(client_flags.rs `engine_variable`), from the Windows player of the build in
-`version` (the CDN package RobloxApp.zip):
+(engine_flags.rs `engine_variable`):
 
-    python3 tools/engine_flag_defaults.py RobloxPlayerBeta.exe 0.748.0.7481526 version-2c6fd5e09aaf4cfa > assets/engine-flag-defaults.json
+    python3 tools/engine_flag_defaults.py <client.exe> <version> <hash> > assets/engine-flag-defaults.json
 """
 import json
 import struct

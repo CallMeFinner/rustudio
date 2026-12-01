@@ -413,10 +413,7 @@ fn sync_slot(lua: &Lua, helper: &Function, animator: Ref, slot: usize) -> mlua::
 //
 // A game server doesn't use the slots: the character's owner fires
 // `Animator.OnCombinedUpdate` for each change to one of its tracks; the
-// server plays its own copy and forwards the update to the other clients
-// [verified: Studio 0.746 `Animator::replicateAnimationUpdate` 0x1058d615c,
-// `Animator::onCombinedUpdate` 0x1058c551a, `ServerReplicator::
-// rebroadcastEvent`].
+// server plays its own copy and forwards the update to the other clients.
 
 /// `OnCombinedUpdate`'s last argument: which of the others to apply.
 pub mod mask {
