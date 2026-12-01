@@ -1910,7 +1910,11 @@ fn light_field(
                 let mut energy = (1.0 - (3.0 - 2.0 * t) * t * t) * 1.35 / (shifted * shifted + 1.35);
                 if l.color[3] > 0.5 {
                     let cosine = d.dot(dir) / distance.max(1e-6);
-                    energy *= ((cosine - l.dir[3]) / (1.0 - l.dir[3]).max(1e-6)).clamp(0.0, 1.0);
+                    if l.color[3] > 1.5 && l.dir[3] >= 0.9999 {
+                        energy *= if cosine >= 0.999 { 1.0 } else { 0.0 };
+                    } else {
+                        energy *= ((cosine - l.dir[3]) / (1.0 - l.dir[3]).max(1e-6)).clamp(0.0, 1.0);
+                    }
                 }
                 field[si(p)] = energy * visibility;
             }
@@ -2733,5 +2737,13 @@ mod local_tests {
             decode(&surface, [6, 6, 4]) > decode(&spot, [6, 6, 4]),
             "distance is from the emitting rectangle"
         );
+        // SurfaceLight with Angle == 0 (cos_cut == 1.0) still emits a collimated beam straight ahead.
+        l.dir[3] = 1.0;
+        let collimated = local_lights_dims(&occ, &[l], [16; 3]);
+        assert!(
+            decode(&collimated, [6, 4, 4]) > 0.3,
+            "Angle=0 SurfaceLight must illuminate directly ahead of its emitting face"
+        );
+        assert_eq!(decode(&collimated, [2, 4, 4]), 0.0);
     }
 }

@@ -3597,7 +3597,7 @@ impl Renderer {
             },
             primitive: wgpu::PrimitiveState {
                 topology: T::TriangleList,
-                cull_mode: None,
+                cull_mode: Some(wgpu::Face::Back),
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -3637,7 +3637,7 @@ impl Renderer {
             },
             primitive: wgpu::PrimitiveState {
                 topology: T::TriangleList,
-                cull_mode: None,
+                cull_mode: Some(wgpu::Face::Back),
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {

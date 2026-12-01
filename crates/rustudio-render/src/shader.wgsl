@@ -741,8 +741,16 @@ fn local_light(l: Light, world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     if (kind > 0.5) {
         // Spot / surface: inside the cone (Angle is the full cone), fading
         // as the square of the way from its edge to its axis.
+        // A SurfaceLight with Angle == 0 (cos_cut == 1) emits a collimated
+        // rectangular beam straight out of its emitting face: points inside
+        // the rectangle's forward projection have c == 1 and get full light.
         let c = dot(-dir, l.dir.xyz);
-        let cone = clamp((c - l.dir.w) / max(1.0 - l.dir.w, 1e-3), 0.0, 1.0);
+        var cone: f32;
+        if (kind > 1.5 && l.dir.w >= 0.9999) {
+            cone = smoothstep(0.998, 0.9999, c);
+        } else {
+            cone = clamp((c - l.dir.w) / max(1.0 - l.dir.w, 1e-3), 0.0, 1.0);
+        }
         k *= cone * cone;
         if (kind > 1.5) {
             // Surface lights shine from the whole face: wrapped by its size.

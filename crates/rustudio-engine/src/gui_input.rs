@@ -155,6 +155,10 @@ impl Gui {
                 .is_some_and(|i| i.class == "SurfaceGui" || i.class == "BillboardGui")
                 && ws.is_some_and(|w| d.is_ancestor(w, r))
         };
+        let is_humanoid = |d: &Document, r: Ref| {
+            d.dom.get_by_ref(r).is_some_and(|i| i.class == "Humanoid")
+                && ws.is_some_and(|w| d.is_ancestor(w, r))
+        };
         // Adornments under the LocalPlayer's PlayerGui come from the same
         // journal (scanning that subtree every frame was 4 ms in Place E); a new
         // PlayerGui (LocalPlayer set, respawn) is scanned once.
@@ -203,6 +207,19 @@ impl Gui {
                             self.world_roots.retain(|x| *x != r);
                             self.root_boxes.remove(&r);
                         }
+                        let keep_hum = is_humanoid(d, r);
+                        let has_hum = self.humanoid_roots_set.contains(&r);
+                        if keep_hum && !has_hum {
+                            self.humanoid_roots_set.insert(r);
+                            self.humanoid_roots.push(r);
+                        } else if !keep_hum && has_hum {
+                            self.humanoid_roots_set.remove(&r);
+                            self.humanoid_roots.retain(|x| *x != r);
+                        }
+                    }
+                    if !d.exists(t) {
+                        self.humanoid_roots.retain(|r| d.exists(*r));
+                        self.humanoid_roots_set.retain(|r| d.exists(*r));
                     }
                 }
             }
@@ -221,6 +238,16 @@ impl Gui {
                     None => Vec::new(),
                 };
                 self.world_roots_set = self.world_roots.iter().copied().collect();
+                self.humanoid_roots = match ws {
+                    Some(ws) => d
+                        .dom
+                        .descendants_of(ws)
+                        .filter(|i| i.class == "Humanoid")
+                        .map(|i| i.referent())
+                        .collect(),
+                    None => Vec::new(),
+                };
+                self.humanoid_roots_set = self.humanoid_roots.iter().copied().collect();
                 self.adorn_roots = match ws {
                     Some(ws) => d
                         .dom
@@ -953,7 +980,9 @@ impl Gui {
                             let (target, canvas, abs_offset) = self.screen_root(rect, screen, si, inset);
                             roots.push(Root {
                                 on_top: true,
-                                layer: 2,
+                                // CoreGui ScreenGuis always render above PlayerGui ScreenGuis
+                                // regardless of DisplayOrder (e.g. CoreGui.PlayerList above game HUD).
+                                layer: 3,
                                 light: 1.0,
                                 order: num(d, g, "DisplayOrder", 0.0) as i64,
                                 dist: 0.0,
@@ -1769,6 +1798,19 @@ impl Gui {
                     }
                 );
             }
+        }
+        // Native Humanoid overhead nameplates and health bars (depth-tested
+        // 3D billboards anchored 1.5 studs above each character's Head).
+        if inp.roots == Roots::View && !self.humanoid_roots.is_empty() {
+            self.append_humanoid_billboards(
+                ctx,
+                &mut inp,
+                rect,
+                ppp_out,
+                &view_proj,
+                &view_proj_rz,
+                &mut world_parts,
+            );
         }
         // The world SurfaceGuis' triangles, then every world root's in order.
         {
@@ -2815,6 +2857,307 @@ impl Gui {
         let h = self.hits.iter().find(|h| h.r == r)?;
         Some((h.quad.iter().fold(egui::Vec2::ZERO, |a, p| a + p.to_vec2()) / 4.0).to_pos2())
     }
+
+    /// Native Roblox Humanoid overhead nameplates and health bars, rendered as
+    /// depth-tested 3D billboards anchored 1.5 studs above each character Head.
+    #[allow(clippy::too_many_arguments)]
+    fn append_humanoid_billboards(
+        &mut self,
+        ctx: &egui::Context,
+        inp: &mut DrawIn<'_>,
+        rect: Rect,
+        ppp_out: f32,
+        view_proj: &glam::Mat4,
+        view_proj_rz: &glam::Mat4,
+        world_parts: &mut Vec<WorldPart>,
+    ) {
+        let d = inp.doc;
+        let root = d.dom.root_ref();
+        let players_svc = d.find_child(root, "Players");
+        let local_char = if inp.playing {
+            players_svc.and_then(|ps| match d.prop(ps, "LocalPlayer") {
+                Some(Variant::Ref(lp)) if d.exists(lp) => match d.prop(lp, "Character") {
+                    Some(Variant::Ref(ch)) if d.exists(ch) => Some(ch),
+                    _ => None,
+                },
+                _ => None,
+            })
+        } else {
+            None
+        };
+        let find_head = |model: Ref| -> Option<Ref> {
+            children(d, model).into_iter().find(|&c| {
+                d.dom
+                    .get_by_ref(c)
+                    .is_some_and(|i| i.name == "Head" && doc::is_a(&i.class, "BasePart"))
+            })
+        };
+        let local_hum = local_char.and_then(|ch| child_of_class(d, ch, "Humanoid"));
+        let local_head_pos = local_char
+            .and_then(find_head)
+            .and_then(|h| match d.prop(h, "CFrame") {
+                Some(Variant::CFrame(cf)) => Some(Vec3::new(cf.position.x, cf.position.y, cf.position.z)),
+                _ => None,
+            });
+        // Map Character Ref -> Team color [f32; 3] for non-neutral Players.
+        let mut char_team_colors: Vec<(Ref, [f32; 3])> = Vec::new();
+        if let Some(ps) = players_svc {
+            for p in children(d, ps) {
+                if d.class_of(p).as_deref() != Some("Player") {
+                    continue;
+                }
+                if boolp(d, p, "Neutral", true) {
+                    continue;
+                }
+                let Some(Variant::Ref(ch)) = d.prop(p, "Character") else { continue };
+                if !d.exists(ch) {
+                    continue;
+                }
+                if let Some(Variant::BrickColor(bc)) = d.prop(p, "TeamColor") {
+                    let c = bc.to_color3uint8();
+                    char_team_colors.push((ch, [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0]));
+                }
+            }
+        }
+        let fade_alpha = |dist: f32, max_d: f32| -> f32 {
+            if max_d <= 0.0 || !max_d.is_finite() || dist >= max_d {
+                0.0
+            } else if dist <= 0.9 * max_d {
+                1.0
+            } else {
+                ((max_d - dist) / (0.1 * max_d)).clamp(0.0, 1.0)
+            }
+        };
+        struct Entry {
+            cam_dist: f32,
+            anchor: Vec3,
+            center: Pos2,
+            font_size: f32,
+            name: String,
+            name_color: [f32; 3],
+            name_alpha: f32,
+            health_frac: Option<f32>,
+            health_alpha: f32,
+        }
+        let mut entries: Vec<Entry> = Vec::new();
+        for &hum in &self.humanoid_roots {
+            let Some(hinst) = d.dom.get_by_ref(hum) else { continue };
+            let model = hinst.parent();
+            if !d.exists(model) || d.class_of(model).as_deref() != Some("Model") {
+                continue;
+            }
+            if local_char == Some(model) {
+                continue;
+            }
+            // DisplayDistanceType: 0 = Viewer, 1 = Subject, 2 = None.
+            let ddt = enum_u32(d.prop(hum, "DisplayDistanceType")).unwrap_or(0);
+            if ddt == 2 {
+                continue;
+            }
+            let Some(head) = find_head(model) else {
+                continue;
+            };
+            if num(d, head, "Transparency", 0.0) > 0.99 {
+                continue;
+            }
+            let Some(Variant::CFrame(hcf)) = d.prop(head, "CFrame") else { continue };
+            let anchor = Vec3::new(hcf.position.x, hcf.position.y + 1.5, hcf.position.z);
+            let cam_dist = (anchor - inp.cam.pos).length();
+            let eval_dist = local_head_pos.map_or(cam_dist, |lh| (anchor - lh).length());
+            let (name_max, health_max) = if ddt == 1 {
+                (
+                    num(d, hum, "NameDisplayDistance", 100.0),
+                    num(d, hum, "HealthDisplayDistance", 100.0),
+                )
+            } else {
+                (
+                    local_hum.map_or(100.0, |lh| num(d, lh, "NameDisplayDistance", 100.0)),
+                    local_hum.map_or(100.0, |lh| num(d, lh, "HealthDisplayDistance", 100.0)),
+                )
+            };
+            if eval_dist >= name_max && eval_dist >= health_max {
+                continue;
+            }
+            let name_alpha = fade_alpha(eval_dist, name_max);
+            let health_alpha = fade_alpha(eval_dist, health_max);
+            let max_hp = num(d, hum, "MaxHealth", 100.0);
+            let hp = match d.prop(hum, "Health").or_else(|| d.prop(hum, "Health_XML")) {
+                Some(Variant::Float32(v)) => v,
+                Some(Variant::Float64(v)) => v as f32,
+                _ => max_hp,
+            };
+            // HealthDisplayType: 0 = DisplayWhenDamaged, 1 = AlwaysOn, 2 = AlwaysOff.
+            let hdt = enum_u32(d.prop(hum, "HealthDisplayType")).unwrap_or(0);
+            let show_hp = health_alpha > 0.0
+                && max_hp > 0.0
+                && (hdt == 1 || (hdt == 0 && hp < max_hp));
+            let name = match d.prop(hum, "DisplayName") {
+                Some(Variant::String(s)) if !s.is_empty() => s.clone(),
+                _ => d.dom.get_by_ref(model).map(|m| m.name.clone()).unwrap_or_default(),
+            };
+            let show_name = name_alpha > 0.0 && !name.is_empty();
+            if !show_name && !show_hp {
+                continue;
+            }
+            let clip = *view_proj * anchor.extend(1.0);
+            if clip.w <= 1e-4 {
+                continue;
+            }
+            let ndc = clip.truncate() / clip.w;
+            let center = Pos2::new(
+                rect.min.x + (ndc.x + 1.0) * 0.5 * rect.width(),
+                rect.min.y + (1.0 - ndc.y) * 0.5 * rect.height(),
+            );
+            if center.x < rect.min.x - 320.0
+                || center.x > rect.max.x + 320.0
+                || center.y < rect.min.y - 120.0
+                || center.y > rect.max.y + 120.0
+            {
+                continue;
+            }
+            let font_size = if cam_dist < 20.0 {
+                24.0
+            } else if cam_dist < 50.0 {
+                18.0
+            } else {
+                12.0
+            };
+            let name_color = char_team_colors
+                .iter()
+                .find(|(ch, _)| *ch == model)
+                .map(|(_, c)| *c)
+                .unwrap_or([1.0, 1.0, 1.0]);
+            entries.push(Entry {
+                cam_dist,
+                anchor,
+                center,
+                font_size,
+                name: if show_name { name } else { String::new() },
+                name_color,
+                name_alpha,
+                health_frac: show_hp.then(|| (hp / max_hp).clamp(0.0, 1.0)),
+                health_alpha,
+            });
+        }
+        if entries.is_empty() {
+            return;
+        }
+        entries.sort_unstable_by(|a, b| b.cam_dist.total_cmp(&a.cam_dist));
+        let font_spec = ("SourceSans".to_string(), 700, false);
+        let family = self.family(ctx, inp.store, &font_spec);
+        let em_per_size = ctx.fonts_mut(|fonts| {
+            let h = fonts.row_height(&egui::FontId::new(100.0, family.clone()));
+            if h > 1.0 { (100.0 / h).clamp(0.5, 1.2) } else { 0.85 }
+        });
+        let width = rect.width().max(1.0);
+        let height = rect.height().max(1.0);
+        let mut world_part: Vec<rustudio_render::world_gui::GuiBatch> = Vec::new();
+        for e in entries {
+            let clip_rz = *view_proj_rz * e.anchor.extend(1.0);
+            let depth = if clip_rz.w <= 1e-6 { 1.0 } else { clip_rz.z / clip_rz.w };
+            let mut shapes: Vec<Shape> = Vec::new();
+            if !e.name.is_empty() {
+                let c = e.name_color;
+                // Perceptual lightness threshold matching Roblox overhead drop shadow.
+                let lum = (0.25 * c[0] + 0.21 * c[1] + 0.0722 * c[2]).max(0.0).cbrt();
+                let light_shadow = (lum * 116.0 - 16.0) / 100.0 < 0.52;
+                let sh_v = if light_shadow { 0.8901961 } else { 0.19215687 };
+                let sh_col = rgba([sh_v, sh_v, sh_v], e.name_alpha * 0.5);
+                let fg_col = rgba(c, e.name_alpha);
+                let mut job = egui::text::LayoutJob::default();
+                let mut fmt = egui::TextFormat::simple(
+                    egui::FontId::new((e.font_size * em_per_size).max(1.0), family.clone()),
+                    fg_col,
+                );
+                fmt.line_height = Some(e.font_size);
+                job.append(&e.name, 0.0, fmt);
+                job.halign = egui::Align::Center;
+                job.round_output_to_gui = false;
+                let galley = ctx.fonts_mut(|fonts| fonts.layout_job(job));
+                let pos = Pos2::new(e.center.x, e.center.y - 2.0 - e.font_size);
+                let mut shadow_ts = egui::epaint::TextShape::new(pos + egui::vec2(1.0, 1.0), galley.clone(), sh_col);
+                shadow_ts.override_text_color = Some(sh_col);
+                shapes.push(Shape::Text(shadow_ts));
+                shapes.push(Shape::Text(egui::epaint::TextShape::new(pos, galley, fg_col)));
+            }
+            if let Some(frac) = e.health_frac {
+                let bar_w = e.font_size * 4.0;
+                let x0 = e.center.x - bar_w * 0.5;
+                let x1 = x0 + bar_w;
+                let y0 = e.center.y + 2.0;
+                let y1 = e.center.y + 6.0;
+                let bg_col = rgba([0.396, 0.392, 0.392], e.health_alpha * 0.5);
+                let border_col = rgba([0.392, 0.392, 0.392], e.health_alpha);
+                // Backing and 1px frame.
+                shapes.push(Shape::rect_filled(
+                    Rect::from_min_max(Pos2::new(x0 - 1.0, y0 - 1.0), Pos2::new(x1 + 1.0, y1 + 1.0)),
+                    0.0,
+                    bg_col,
+                ));
+                shapes.push(Shape::rect_stroke(
+                    Rect::from_min_max(Pos2::new(x0 - 1.0, y0 - 1.0), Pos2::new(x1 + 1.0, y1 + 1.0)),
+                    0.0,
+                    egui::Stroke::new(1.0, border_col),
+                    egui::StrokeKind::Inside,
+                ));
+                let hp_rgb = if frac <= 0.1 {
+                    [1.0, 0.10980392, 0.0]
+                } else if frac >= 0.8 {
+                    [0.105882354, 0.9882353, 0.41960785]
+                } else if frac < 0.5 {
+                    let t = (frac - 0.1) / 0.4;
+                    [1.0, 0.10980392 + t * (0.85 - 0.10980392), 0.0]
+                } else {
+                    let t = (frac - 0.5) / 0.3;
+                    [
+                        1.0 + t * (0.105882354 - 1.0),
+                        0.85 + t * (0.9882353 - 0.85),
+                        t * 0.41960785,
+                    ]
+                };
+                if frac > 0.0 {
+                    shapes.push(Shape::rect_filled(
+                        Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x0 + bar_w * frac, y1)),
+                        0.0,
+                        rgba(hp_rgb, e.health_alpha),
+                    ));
+                }
+            }
+            // Refresh the tessellator's font atlas dimensions after layout_job
+            // so newly rasterized glyphs on frame 1 or atlas resize have valid UVs.
+            let atlas = ctx.fonts(|f| f.font_image_size());
+            let mut local_tess = Tessellator::new(
+                ppp_out,
+                TessellationOptions::default(),
+                atlas,
+                Vec::new(),
+            );
+            for shape in shapes {
+                let mut mesh = Mesh::default();
+                local_tess.tessellate_shape(shape, &mut mesh);
+                if mesh.is_empty() {
+                    continue;
+                }
+                let verts = mesh.vertices.iter().map(|v| rustudio_render::world_gui::GuiVertex {
+                    ndc: [
+                        (v.pos.x - rect.min.x) / width * 2.0 - 1.0,
+                        1.0 - (v.pos.y - rect.min.y) / height * 2.0,
+                    ],
+                    depth,
+                    uv: [v.uv.x, v.uv.y],
+                    color: v.color.to_array(),
+                    light: [1.0; 3],
+                    dist: e.cam_dist,
+                    alpha_mul: 1.0,
+                    ..Default::default()
+                });
+                rustudio_render::world_gui::push(&mut world_part, mesh.texture_id, verts, &mesh.indices);
+            }
+        }
+        if !world_part.is_empty() {
+            world_parts.push(WorldPart::Batches(world_part));
+        }
+    }
 }
 
 /// Where a SurfaceGui / BillboardGui is drawn, its canvas size and distance.
@@ -2926,7 +3269,47 @@ fn place_3d(
     };
     let world_off = vec3_of(d.prop(g, "StudsOffsetWorldSpace")).unwrap_or(Vec3::ZERO);
     let cam_off = vec3_of(d.prop(g, "StudsOffset")).unwrap_or(Vec3::ZERO);
-    let p = base + world_off + cam.right() * cam_off.x + cam.up() * cam_off.y
+    let ext_cam = vec3_of(d.prop(g, "ExtentsOffset")).unwrap_or(Vec3::ZERO);
+    let ext_world = vec3_of(d.prop(g, "ExtentsOffsetWorldSpace")).unwrap_or(Vec3::ZERO);
+    let extents_off = if ext_cam != Vec3::ZERO || ext_world != Vec3::ZERO {
+        let half = if doc::is_a(&host_class, "BasePart") {
+            let sz = vec3_of(d.prop(host, "Size")).unwrap_or(Vec3::new(2.0, 1.0, 2.0));
+            let rot = match d.prop(host, "CFrame") {
+                Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf).rot,
+                _ => Mat3::IDENTITY,
+            };
+            let h = sz * 0.5;
+            Vec3::new(
+                rot.x_axis.x.abs() * h.x + rot.y_axis.x.abs() * h.y + rot.z_axis.x.abs() * h.z,
+                rot.x_axis.y.abs() * h.x + rot.y_axis.y.abs() * h.y + rot.z_axis.y.abs() * h.z,
+                rot.x_axis.z.abs() * h.x + rot.y_axis.z.abs() * h.y + rot.z_axis.z.abs() * h.z,
+            )
+        } else if doc::is_a(&host_class, "Model") {
+            let mut lo = Vec3::splat(f32::INFINITY);
+            let mut hi = Vec3::splat(f32::NEG_INFINITY);
+            for inst in d.dom.descendants_of(host) {
+                if !doc::is_a(&inst.class, "BasePart") {
+                    continue;
+                }
+                if let Some(Variant::CFrame(cf)) = d.prop(inst.referent(), "CFrame") {
+                    let pos = Vec3::new(cf.position.x, cf.position.y, cf.position.z);
+                    let h = vec3_of(d.prop(inst.referent(), "Size")).unwrap_or(Vec3::ONE) * 0.5;
+                    lo = lo.min(pos - h);
+                    hi = hi.max(pos + h);
+                }
+            }
+            if lo.is_finite() && hi.is_finite() { (hi - lo) * 0.5 } else { Vec3::ZERO }
+        } else {
+            Vec3::ZERO
+        };
+        ext_world * half
+            + cam.right() * (ext_cam.x * half.x)
+            + cam.up() * (ext_cam.y * half.y)
+            - cam.forward() * (ext_cam.z * half.z)
+    } else {
+        Vec3::ZERO
+    };
+    let p = base + world_off + extents_off + cam.right() * cam_off.x + cam.up() * cam_off.y
         - cam.forward() * cam_off.z;
     let dist = (p - cam.pos).length();
     let max = num(d, g, "MaxDistance", 0.0);
@@ -3855,5 +4238,144 @@ mod device_screen_tests {
             clip_rect_drawn.min.x <= 0.5 && clip_rect_drawn.max.x >= 842.5,
             "clip rect should cover full screen, got {clip_rect_drawn:?}"
         );
+    }
+
+    #[test]
+    fn core_gui_renders_above_high_display_order_player_gui() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let players = d.find_child(root, "Players").unwrap_or_else(|| d.insert(root, InstanceBuilder::new("Players").with_name("Players")));
+        let lp = d.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+        d.set_prop_live(players, "LocalPlayer".into(), Variant::Ref(lp));
+        let pg = d.insert(lp, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let admin_sg = d.insert(
+            pg,
+            InstanceBuilder::new("ScreenGui")
+                .with_name("AdminGui")
+                .with_property("DisplayOrder", Variant::Int32(999)),
+        );
+        let admin_btn = d.insert(
+            admin_sg,
+            InstanceBuilder::new("TextButton")
+                .with_name("AdminBtn")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 40))),
+        );
+        let core = d.find_child(root, "CoreGui").unwrap_or_else(|| d.insert(root, InstanceBuilder::new("CoreGui").with_name("CoreGui")));
+        let pl_sg = d.insert(
+            core,
+            InstanceBuilder::new("ScreenGui")
+                .with_name("PlayerList")
+                .with_property("DisplayOrder", Variant::Int32(1)),
+        );
+        let pl_btn = d.insert(
+            pl_sg,
+            InstanceBuilder::new("TextButton")
+                .with_name("PlayerListRow")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 40))),
+        );
+
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let mut painter = ui.painter().clone();
+            painter.set_clip_rect(rect);
+            gui.draw(
+                ui.ctx(),
+                &painter,
+                DrawIn {
+                    render_state: None,
+                    doc: &d,
+                    cam: &cam,
+                    rect,
+                    store: &mut store,
+                    doc_dir: None,
+                    playing: true,
+                    fixed_step: true,
+                    roots: Roots::View,
+                },
+            );
+        });
+        out.textures_delta.clear();
+        assert_eq!(
+            gui.object_at(Pos2::new(50.0, 75.0)),
+            Some(pl_btn),
+            "CoreGui ScreenGui (DisplayOrder 1) must sit above PlayerGui ScreenGui (DisplayOrder 999); admin_btn={admin_btn:?}"
+        );
+    }
+
+    #[test]
+    fn humanoid_overhead_nameplate_draws_and_skips_local_player() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let ws = d.workspace().expect("workspace");
+        let npc = d.insert(ws, InstanceBuilder::new("Model").with_name("Spawn Shop"));
+        let cam = Camera::default();
+        let head_pos = cam.pos + cam.forward() * 20.0;
+        let _head = d.insert(
+            npc,
+            InstanceBuilder::new("Part")
+                .with_name("Head")
+                .with_property(
+                    "CFrame",
+                    Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+                        rbx_dom_weak::types::Vector3::new(head_pos.x, head_pos.y, head_pos.z),
+                        rbx_dom_weak::types::Matrix3::identity(),
+                    )),
+                )
+                .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(2.0, 1.0, 1.0))),
+        );
+        let hum = d.insert(
+            npc,
+            InstanceBuilder::new("Humanoid")
+                .with_name("Humanoid")
+                .with_property("DisplayDistanceType", Variant::Enum(Enum::from_u32(0))),
+        );
+
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        gui.sync_roots(&mut d);
+        let mut store = AssetStore::default();
+        let mut draw_once = |gui: &mut Gui, d: &Document| {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let mut painter = ui.painter().clone();
+                painter.set_clip_rect(rect);
+                gui.draw(
+                    ui.ctx(),
+                    &painter,
+                    DrawIn {
+                        render_state: None,
+                        doc: d,
+                        cam: &cam,
+                        rect,
+                        store: &mut store,
+                        doc_dir: None,
+                        playing: true,
+                        fixed_step: true,
+                        roots: Roots::View,
+                    },
+                );
+            });
+            out.textures_delta.clear();
+            gui.world_batches.len()
+        };
+        assert!(!gui.humanoid_roots.is_empty(), "sync_roots must track Workspace Humanoids (roots_doc={} doc_id={})", gui.roots_doc, d.id);
+        let batches = draw_once(&mut gui, &d);
+        assert!(batches > 0, "NPC Humanoid nameplate should emit world GUI batches (humanoids={})", gui.humanoid_roots.len());
+
+        // DisplayDistanceType = None (2) hides the nameplate.
+        d.set_prop_live(hum, "DisplayDistanceType".into(), Variant::Enum(Enum::from_u32(2)));
+        assert_eq!(draw_once(&mut gui, &d), 0, "DisplayDistanceType=None must hide nameplate");
+
+        // Re-enable, then mark as LocalPlayer.Character -> hidden.
+        d.set_prop_live(hum, "DisplayDistanceType".into(), Variant::Enum(Enum::from_u32(0)));
+        let players = d.find_child(root, "Players").unwrap_or_else(|| d.insert(root, InstanceBuilder::new("Players").with_name("Players")));
+        let lp = d.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+        d.set_prop_live(players, "LocalPlayer".into(), Variant::Ref(lp));
+        d.set_prop_live(lp, "Character".into(), Variant::Ref(npc));
+        assert_eq!(draw_once(&mut gui, &d), 0, "LocalPlayer's own Humanoid nameplate must be hidden");
     }
 }

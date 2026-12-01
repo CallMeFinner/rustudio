@@ -280,6 +280,8 @@ impl TextFitCache {
         bounds: egui::Vec2,
         max: f32,
         simple: bool,
+        line_height: f32,
+        has_custom_size: bool,
         build: impl Fn(f32, bool) -> LayoutJob,
     ) -> Option<f32> {
         let _p = rustudio_core::bench::scope("gui_text_fit");
@@ -301,21 +303,25 @@ impl TextFitCache {
         } else {
             Default::default()
         };
-        // Plain text has a uniform explicit line height. Reject sizes
-        // that cannot fit even one row, allowing for physical-pixel rounding.
-        let line_height = if simple && !style.text.is_empty() {
-            style.sections.first().and_then(|s| s.format.line_height)
-                .filter(|height| height.is_finite() && *height > 0.0)
-        } else {
-            None
+        // Roblox LineHeight scales the gap between lines only, not the single
+        // or final line (`text_rows_height`). Reject sizes that cannot fit even
+        // one row, allowing for physical-pixel rounding.
+        let use_rows_height = !has_custom_size || (line_height - 1.0).abs() >= 1e-4;
+        let measured_height = |galley: &egui::Galley, mid: f32| -> f32 {
+            if use_rows_height {
+                text_rows_height(galley.rows.len(), mid, line_height)
+            } else {
+                galley.size().y
+            }
         };
+        let reject_single = simple && !style.text.is_empty();
         let height_limit = bounds.y + 0.5 + ctx.pixels_per_point().recip();
         // Resume this search at the first unmeasured size next frame.
         // A probe is the smallest unit of atlas work.
         let mut search = || {
             while step < 10 && lo + 1.0 < hi {
                 let mid = ((lo + hi) * 0.5).floor();
-                if line_height.is_some_and(|height| mid * height > height_limit) {
+                if reject_single && mid > height_limit {
                     hi = mid;
                     step += 1;
                     continue;
@@ -325,7 +331,8 @@ impl TextFitCache {
                         std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                         std::collections::hash_map::Entry::Vacant(entry) => {
                             let probe = self.probe(ctx, build(mid, false))?;
-                            *entry.insert((probe.size(), probe.intrinsic_size().x))
+                            let sz = egui::vec2(probe.size().x, measured_height(&probe, mid));
+                            *entry.insert((sz, probe.intrinsic_size().x))
                         }
                     };
                     // epaint skips the wrapping loop when the paragraph advance
@@ -346,7 +353,7 @@ impl TextFitCache {
                     } else {
                         let _p = rustudio_core::bench::scope("gui_text_fit_wrapped");
                         let galley = self.probe(ctx, job)?;
-                        let measure = galley.size();
+                        let measure = egui::vec2(galley.size().x, measured_height(&galley, mid));
                         let broken = has_mid_word_break(&galley);
                         self.wrapped.insert(key, ((*galley.job).clone(), measure, broken));
                         (measure, broken)
@@ -3142,6 +3149,7 @@ impl Walk<'_, '_> {
         if text.is_empty() && !focused {
             return (Some([0.0, size]), size <= rect.height() + 0.5);
         }
+        let has_custom_size = rich && runs.iter().any(|r| r.size.is_some());
         let simple = !rich && !truncate && single_line_ascii(&text);
         let mut fitted = Some(size);
         if scaled {
@@ -3150,7 +3158,7 @@ impl Walk<'_, '_> {
                 .unwrap_or(100.0)
                 .min(100.0)
                 * me.scale.max(1.0);
-            fitted = self.gui.text_fit.size(ctx, rect.size(), max, simple, &build);
+            fitted = self.gui.text_fit.size(ctx, rect.size(), max, simple, line_height, has_custom_size, &build);
             if let Some(fitted) = fitted {
                 size = fitted;
                 if let Some(c) = tsc {
@@ -3184,6 +3192,14 @@ impl Walk<'_, '_> {
             return (None, false);
         };
         let gs = galley.size();
+        // Roblox LineHeight adds spacing between lines only; epaint pads each
+        // row below the glyphs to `size * line_height`, so align vertically by
+        // the visual glyph block height rather than the padded galley height.
+        let vis_h = if has_custom_size && (line_height - 1.0).abs() < 1e-4 {
+            gs.y
+        } else {
+            text_rows_height(galley.rows.len(), size, line_height)
+        };
         // The galley's rows are aligned around x by its halign.
         let x = match xa {
             0 => rect.left(),
@@ -3192,8 +3208,8 @@ impl Walk<'_, '_> {
         };
         let y = match ya {
             0 => rect.top(),
-            2 => rect.bottom() - gs.y,
-            _ => rect.center().y - gs.y * 0.5,
+            2 => rect.bottom() - vis_h,
+            _ => rect.center().y - vis_h * 0.5,
         };
         // Sync script cursor/selection writes so drawing reflects live CursorPosition/SelectionStart.
         let (tb_cur, tb_sel) = if focused {
@@ -3349,18 +3365,26 @@ impl Walk<'_, '_> {
             } else {
                 None
             };
-            for k in 0..8 {
-                let a = std::f32::consts::TAU * k as f32 / 8.0;
-                let at = pos + egui::vec2(a.cos(), a.sin()) * th;
-                let ts = match &tinted {
-                    Some(g) => TextShape::new(at, g.clone(), c),
-                    None => {
-                        let mut ts = TextShape::new(at, galley.clone(), c);
-                        ts.override_text_color = Some(c);
-                        ts
-                    }
-                };
-                self.push(Shape::Text(ts), &text_down);
+            let mut push_ring = |radius: f32, taps: usize| {
+                for k in 0..taps {
+                    let a = std::f32::consts::TAU * k as f32 / taps as f32;
+                    let at = pos + egui::vec2(a.cos(), a.sin()) * radius;
+                    let ts = match &tinted {
+                        Some(g) => TextShape::new(at, g.clone(), c),
+                        None => {
+                            let mut ts = TextShape::new(at, galley.clone(), c);
+                            ts.override_text_color = Some(c);
+                            ts
+                        }
+                    };
+                    self.push(Shape::Text(ts), &text_down);
+                }
+            };
+            if th > 1.25 {
+                push_ring(th * 0.5, 8);
+                push_ring(th, if th > 1.5 { 12 } else { 8 });
+            } else {
+                push_ring(th, 8);
             }
         }
         let fill = match &fill_grad {
@@ -3571,7 +3595,7 @@ mod tests {
                                     hi = mid;
                                 }
                             }
-                            let fitted = cache.size(&ctx, egui::vec2(width, height), max, single_line_ascii(text), build);
+                            let fitted = cache.size(&ctx, egui::vec2(width, height), max, single_line_ascii(text), 1.0, false, build);
                             assert_eq!(fitted, Some(lo as f32), "{text:?} {width}×{height} max {max}");
                         }
                     }
@@ -3598,11 +3622,56 @@ mod tests {
                     job.round_output_to_gui = false;
                     job
                 };
-                let fitted = cache.size(&ctx, egui::vec2(width, height), 100.0, true, build).unwrap();
+                let fitted = cache.size(&ctx, egui::vec2(width, height), 100.0, true, 1.0, false, build).unwrap();
                 let g = ctx.fonts_mut(|fonts| fonts.layout_job(build(fitted, true)));
                 assert_eq!(g.rows.len(), 1, "{word} at size {fitted} wrapped into {} rows", g.rows.len());
                 assert!(!has_mid_word_break(&g), "{word} broke mid-word");
             }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn text_scaled_single_line_is_not_shrunk_by_line_height() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {
+            let mut cache = TextFitCache::default();
+            let width = 360.0;
+            let height = 45.0;
+            let line_height = 3.0;
+            let build = |size: f32, wrap: bool| {
+                let mut job = LayoutJob::simple(
+                    "<0> Player, Level: 2".into(),
+                    FontId::proportional(size),
+                    egui::Color32::WHITE,
+                    if wrap { width } else { f32::INFINITY },
+                );
+                job.sections[0].format.line_height = Some(size * line_height);
+                job.round_output_to_gui = false;
+                job
+            };
+            let fitted_lh3 = cache
+                .size(&ctx, egui::vec2(width, height), 100.0, true, line_height, false, build)
+                .unwrap();
+            let build_lh1 = |size: f32, wrap: bool| {
+                let mut job = LayoutJob::simple(
+                    "<0> Player, Level: 2".into(),
+                    FontId::proportional(size),
+                    egui::Color32::WHITE,
+                    if wrap { width } else { f32::INFINITY },
+                );
+                job.sections[0].format.line_height = Some(size);
+                job.round_output_to_gui = false;
+                job
+            };
+            let fitted_lh1 = cache
+                .size(&ctx, egui::vec2(width, height), 100.0, true, 1.0, false, build_lh1)
+                .unwrap();
+            assert_eq!(
+                fitted_lh3, fitted_lh1,
+                "single-line TextScaled with LineHeight=3 must match LineHeight=1 (got {fitted_lh3} vs {fitted_lh1})"
+            );
+            assert!(fitted_lh3 >= 24.0, "expected full-box size, got {fitted_lh3}");
         });
         output.textures_delta.clear();
     }

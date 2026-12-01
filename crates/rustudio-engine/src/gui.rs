@@ -555,6 +555,10 @@ pub struct Gui {
     /// `sync_roots`), for the document `roots_doc`.
     world_roots: Vec<Ref>,
     world_roots_set: HashSet<Ref>,
+    /// Humanoids under Workspace (kept by `sync_roots`), for native overhead
+    /// nameplates and health bars.
+    humanoid_roots: Vec<Ref>,
+    humanoid_roots_set: HashSet<Ref>,
     /// Handle adornments under Workspace (gui_adorn.rs).
     adorn_roots: HashSet<Ref>,
     /// Adornments under the LocalPlayer's PlayerGui (`adorn_pg_of`), kept
