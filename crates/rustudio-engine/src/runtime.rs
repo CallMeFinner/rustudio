@@ -290,6 +290,26 @@ pub struct World {
     pub abs_all: bool,
     pub(crate) layout_dirty: rustc_hash::FxHashSet<Ref>,
     pub(crate) read_layout: rustc_hash::FxHashMap<Ref, ext::ReadLayout>,
+    /// Boxes `ext::abs_now` worked out for reads, kept across frames until
+    /// something they depend on changes: a script reading the same undrawn
+    /// objects again (a game's marquee poll: 277 labels every 0.5 s,
+    /// most in hidden menus) laid each one out again on every read.
+    /// `abs_memo_key`: what they all depend on (the view, the device, the
+    /// text faces). `abs_stamps`: when each object (or what it lays out)
+    /// last changed, by `abs_clock`. `abs_epoch` moves with the journal and
+    /// the drawn layout (`abs_epoch_key`); a read kept in the current one
+    /// is not checked again. `abs_holders`: the non-GUI objects on the way
+    /// up of a kept read (a Folder, a Model holding frames).
+    pub(crate) abs_memo: rustc_hash::FxHashMap<Ref, ext::AbsMemo>,
+    pub(crate) abs_memo_key: Option<ext::AbsMemoKey>,
+    pub(crate) abs_stamps: rustc_hash::FxHashMap<Ref, u64>,
+    pub(crate) abs_clock: u64,
+    pub(crate) abs_epoch: u64,
+    pub(crate) abs_epoch_key: (u64, u64),
+    pub(crate) abs_holders: rustc_hash::FxHashSet<Ref>,
+    /// TextBounds measured for reads of undrawn text (`ext::text_bounds_kept`),
+    /// kept like `abs_memo`.
+    pub(crate) text_memo: rustc_hash::FxHashMap<Ref, ext::TextMemo>,
     /// The collector (`Runtime::collect`): how many unparented instances
     /// were left watched after its last pass, and whether that pass saw new
     /// ones or freed any (`Runtime::gc_step` works faster then).
@@ -860,6 +880,14 @@ impl World {
             abs_all: true,
             layout_dirty: Default::default(),
             read_layout: Default::default(),
+            abs_memo: Default::default(),
+            abs_memo_key: None,
+            abs_stamps: Default::default(),
+            abs_clock: 0,
+            abs_epoch: 0,
+            abs_epoch_key: (u64::MAX, u64::MAX),
+            abs_holders: Default::default(),
+            text_memo: Default::default(),
             orphans_seen: 0,
             gc_busy: true,
             gc_cut: false,
@@ -3080,8 +3108,15 @@ fn set_parent_opts(lua: &Lua, r: Ref, new_parent: Ref, replicate: bool, stop_scr
                 .collect();
             w.requests.removed_sounds.extend(removed);
         }
-        if old.is_some() && w.d().class_of(r).is_some_and(|c| doc::is_a(&c, "GuiBase2d") || doc::is_a(&c, "UIComponent")) {
-            ext::invalidate_layout_parent(&mut w, old);
+        if old.is_some() {
+            let class = w.d().class_of(r);
+            let component = class.is_some_and(|c| doc::is_a(&c, "UIComponent"));
+            if component || class.is_some_and(|c| doc::is_a(&c, "GuiBase2d")) {
+                ext::invalidate_layout_parent(&mut w, old, component);
+            } else {
+                // (a Folder or Model of GUI objects leaving a GUI object)
+                ext::note_child_left(&mut w, old, false);
+            }
         }
         w.dm().dom.transfer_within(r, new_parent);
         if new_parent.is_none() {
@@ -5492,7 +5527,7 @@ fn detach_quiet_leaf_prefix(lua: &Lua, w: &mut World, parent: Ref, first: Ref) -
     if count == 0 {
         return None;
     }
-    ext::invalidate_layout_parent(w, parent);
+    ext::invalidate_layout_parent(w, parent, true);
     let quiet = w.dm().dom.detach_children_prefix(parent, count);
     for &child in &quiet {
         w.orphans.insert(child);
@@ -7938,6 +7973,10 @@ impl Runtime {
                 w.forget_layout_listener(*x);
                 w.abs_seen.remove(x);
                 w.scroll_seen.remove(x);
+                w.abs_memo.remove(x);
+                w.text_memo.remove(x);
+                w.abs_stamps.remove(x);
+                w.abs_holders.remove(x);
                 w.started.remove(x);
                 w.orphans.remove(x);
                 w.input.sound_pos.remove(x);
@@ -11403,6 +11442,71 @@ mod weld_offset_tests {
         let out = w.output;
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert!(out.iter().any(|(_, s)| s.starts_with("TOPBAR 128 72")), "{out:?}");
+    }
+
+    /// Box reads of undrawn objects are kept between reads (`ext::abs_now`'s
+    /// memo) while nothing changed, and a change above them (an ancestor's
+    /// Size / Position, or its text) is in the next read, as Studio lays out
+    /// on the read.
+    #[test]
+    fn kept_box_reads_follow_a_change_above() {
+        let mut d = Document::new_place();
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        let p = d.dom.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+        let pg = d.dom.insert(p, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let s = d.dom.insert(
+            pg,
+            InstanceBuilder::new("LocalScript").with_property(
+                "Source",
+                r#"
+                    local sg = Instance.new("ScreenGui")
+                    local outer = Instance.new("Frame")
+                    outer.Size = UDim2.new(0, 400, 0, 200)
+                    outer.Position = UDim2.new(0, 10, 0, 20)
+                    outer.Parent = sg
+                    local inner = Instance.new("Frame")
+                    inner.Size = UDim2.new(0.5, 0, 0.5, 0)
+                    inner.Position = UDim2.new(0.5, 0, 0, 5)
+                    inner.Parent = outer
+                    local label = Instance.new("TextLabel")
+                    label.Size = UDim2.new(1, 0, 0.5, 0)
+                    label.Text = ""
+                    label.Parent = inner
+                    sg.Parent = script.Parent
+                    local function box(o) return tostring(o.AbsolutePosition) .. " " .. tostring(o.AbsoluteSize) end
+                    local a1, a2 = box(label), box(label)
+                    assert(a1 == a2, a1 .. " / " .. a2)
+                    assert(label.AbsoluteSize.X == 200 and label.AbsoluteSize.Y == 50, a1)
+                    local y0 = label.AbsolutePosition.Y
+                    assert(label.AbsolutePosition.X == 210 and inner.AbsolutePosition.Y == y0, a1)
+                    outer.Size = UDim2.new(0, 600, 0, 200)
+                    assert(label.AbsoluteSize.X == 300 and label.AbsolutePosition.X == 310, box(label))
+                    outer.Position = UDim2.new(0, 10, 0, 40)
+                    assert(label.AbsolutePosition.Y == y0 + 20, box(label))
+                    assert(inner.AbsolutePosition.Y == y0 + 20, box(inner))
+                    local t0 = label.TextBounds
+                    assert(t0 == label.TextBounds and t0.X == 0, tostring(t0))
+                    label.Text = "Hello"
+                    assert(label.TextBounds.Y > 0, tostring(label.TextBounds))
+                    print("KEPT", box(label))
+                "#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        w.input.view_size = [1000.0, 600.0];
+        // (A host-numbered drawn layout, as Play hands over: reads are kept.)
+        w.input.gui_layout_gen = 1;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        let w = rt.leave();
+        assert!(!w.abs_memo.is_empty(), "the reads were kept");
+        let out = w.output;
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+        assert!(out.iter().any(|(_, s)| s.starts_with("KEPT")), "{out:?}");
     }
 
     /// A game script's GetCore waits for a CoreScript handler that yields

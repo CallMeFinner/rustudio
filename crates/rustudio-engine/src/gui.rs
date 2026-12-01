@@ -2044,6 +2044,7 @@ impl Gui {
             ));
         }
         self.fonts.insert(path, name);
+        text_fonts_changed();
         // (the face is used from the next frame)
         self.no_cache = Some("font added");
         FontFamily::Proportional
@@ -3843,7 +3844,7 @@ pub fn measure_text_string(text: &str, text_size: f32, font: &FaceKey, frame_w: 
             text, ts, 1.0, 1.0, legacy_scale, wrap, rich, font,
             |fk| exact_text_face(fk).map(|(_, f, e)| (f, e)).unwrap_or_else(|| (base_fam.clone(), base_em)),
         );
-        let g = ctx.fonts_mut(|fo| fo.layout_job(job));
+        let g = measured_layout(ctx, job);
         let h = if has_custom_size { g.rect.height().ceil() } else { walk::text_rows_height(g.rows.len(), ts, 1.0).ceil() };
         return [g.rect.width().ceil(), h];
     }
@@ -3866,7 +3867,7 @@ pub fn measure_text_string(text: &str, text_size: f32, font: &FaceKey, frame_w: 
             text, ts, 1.0, 1.0, legacy_scale, wrap, rich, font,
             |_| (family.clone(), em),
         );
-        let g = ctx.fonts_mut(|fo| fo.layout_job(job));
+        let g = measured_layout(ctx, job);
         let h = if has_custom_size { g.rect.height().ceil() } else { walk::text_rows_height(g.rows.len(), ts, 1.0).ceil() };
         return [g.rect.width().ceil(), h];
     }
@@ -3893,8 +3894,82 @@ pub(super) fn note_text_face(ctx: &egui::Context, font: &FaceKey, family: &FontF
     let _ = TEXT_CTX.set(ctx.clone());
     let mut m = TEXT_FACES.lock().unwrap_or_else(|e| e.into_inner());
     let m = m.get_or_insert_with(HashMap::new);
-    if *family != FontFamily::Proportional || !m.contains_key(font) {
+    if (*family != FontFamily::Proportional || !m.contains_key(font)) && m.get(font).is_none_or(|(f, e)| f != family || *e != em) {
         m.insert(font.clone(), (family.clone(), em));
+        FACES_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Faces registered for reads (`TEXT_FACES`) changed this many times.
+static FACES_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Moves whenever a read's text measurement may come out differently for
+/// the same object: fonts added, another pixels per point (`MEASURE_GEN`),
+/// or another face registered for a font (`FACES_GEN`). (Both only grow,
+/// so their sum moves when either does.)
+pub(crate) fn text_measure_gen() -> u64 {
+    use std::sync::atomic::Ordering;
+    MEASURE_GEN.load(Ordering::Acquire).wrapping_add(FACES_GEN.load(Ordering::Acquire))
+}
+
+/// Galleys laid out for reads outside the GUI walk (TextBounds, TextFits,
+/// AutomaticSize, TextService:GetTextSize), by their job. egui's own cache
+/// keeps only what its last pass used (epaint `GalleyCache::flush_cache`),
+/// so a script polling the same labels laid each one out again on every
+/// read, under the drawing thread's context lock. An entry counts while
+/// the fonts and pixels per point are those it was laid out with
+/// (`MEASURE_GEN`).
+static MEASURED: std::sync::Mutex<Option<HashMap<u64, (u64, Arc<egui::Galley>)>>> = std::sync::Mutex::new(None);
+static MEASURE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// A font was added: it takes effect at the context's next pass.
+static FONTS_ADDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MEASURE_PPP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Entries kept before the cache starts over (a bound on its memory, not a
+/// behaviour: a miss lays the text out as before).
+const MEASURED_MAX: usize = 4096;
+
+/// `ctx.fonts_mut(|f| f.layout_job(job))` for a read outside the walk.
+fn measured_layout(ctx: &egui::Context, job: egui::text::LayoutJob) -> Arc<egui::Galley> {
+    use std::sync::atomic::Ordering;
+    let key = egui::epaint::util::hash(&job);
+    let generation = MEASURE_GEN.load(Ordering::Acquire);
+    {
+        let m = MEASURED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((g, galley)) = m.as_ref().and_then(|m| m.get(&key)) {
+            if *g == generation {
+                return galley.clone();
+            }
+        }
+    }
+    let galley = ctx.fonts_mut(|fo| fo.layout_job(job));
+    let mut m = MEASURED.lock().unwrap_or_else(|e| e.into_inner());
+    let m = m.get_or_insert_with(HashMap::new);
+    if m.len() >= MEASURED_MAX {
+        m.clear();
+    }
+    m.insert(key, (generation, galley.clone()));
+    galley
+}
+
+/// Fonts were added to the text context: what was measured before, and
+/// until its next pass puts them to use, is measured again.
+pub(super) fn text_fonts_changed() {
+    MEASURE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    FONTS_ADDED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Once a frame on the drawing thread, inside the context's pass: fonts
+/// added since the last pass, or another pixels per point, start the
+/// measurement cache over. (While the GUI isn't drawn nothing adds fonts.)
+pub(super) fn note_text_pass(ctx: &egui::Context) {
+    use std::sync::atomic::Ordering;
+    if TEXT_CTX.get().is_none_or(|t| t != ctx) {
+        return;
+    }
+    let ppp = ctx.pixels_per_point().to_bits();
+    let ppp_changed = MEASURE_PPP.swap(ppp, Ordering::AcqRel) != ppp;
+    if FONTS_ADDED.swap(false, Ordering::AcqRel) || ppp_changed {
+        MEASURE_GEN.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -3942,7 +4017,7 @@ pub fn text_bounds_now(d: &Document, r: Ref, size: [f32; 2], ui_scale: f32) -> O
             &text, ts, line_height, ui_scale, legacy_scale, max_w, rich, &font,
             |fk| exact_text_face(fk).map(|(_, f, e)| (f, e)).unwrap_or_else(|| (family.clone(), em)),
         );
-        (ctx.fonts_mut(|fo| fo.layout_job(job)), has_custom_size)
+        (measured_layout(ctx, job), has_custom_size)
     };
     if scaled {
         let max = tsc.map(|c| num(d, c, "MaxTextSize", 100.0)).unwrap_or(100.0).min(100.0) * ui_scale.max(1.0);
@@ -4026,7 +4101,7 @@ impl walk::AutoText for FaceText {
             &text, size, lh, scale, legacy_scale, wrap.max(1.0), rich, &font,
             |fk| exact_text_face(fk).map(|(_, f, e)| (f, e)).unwrap_or_else(|| (family.clone(), em)),
         );
-        let g = ctx.fonts_mut(|fo| fo.layout_job(job));
+        let g = measured_layout(ctx, job);
         let h = if has_custom_size && (lh - 1.0).abs() < 1e-4 {
             g.rect.height().ceil()
         } else {
@@ -4092,7 +4167,11 @@ pub(crate) fn prime_text_measure() {
     let line = ctx.fonts_mut(|f| f.row_height(&egui::FontId::new(100.0, FontFamily::Proportional))) / 100.0;
     let em = rustudio_core::mech::GUI_FONT_EM_PER_TEXT_SIZE / line.max(0.5);
     let mut m = TEXT_FACES.lock().unwrap_or_else(|e| e.into_inner());
-    m.get_or_insert_with(HashMap::new).entry((String::new(), 0, false)).or_insert((FontFamily::Proportional, em));
+    let faces = m.get_or_insert_with(HashMap::new);
+    if !faces.contains_key(&(String::new(), 0, false)) {
+        faces.insert((String::new(), 0, false), (FontFamily::Proportional, em));
+        FACES_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 /// What RichText leaves of a string once its tags are gone (ContentText).
