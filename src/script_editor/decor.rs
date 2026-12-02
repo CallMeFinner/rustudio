@@ -844,7 +844,7 @@ pub fn paint_hover_card(
                     }
                     for d in diags {
                         let (icon, col) = match d.severity {
-                            DiagSeverity::Error => ("✕", theme::ERROR),
+                            DiagSeverity::Error => ("✖", theme::ERROR),
                             DiagSeverity::Warning => ("⚠", theme::WARN),
                         };
                         ui.label(

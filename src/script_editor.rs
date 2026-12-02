@@ -1208,7 +1208,7 @@ impl Editor {
                             } else {
                                 if error_count > 0 {
                                     let btn = egui::Button::new(
-                                        RichText::new(format!("✕ {error_count}")).size(11.5).color(theme::ERROR),
+                                        RichText::new(format!("✖ {error_count}")).size(11.5).color(theme::ERROR),
                                     )
                                     .fill(if buf.show_diags { theme::ACTIVE_TAB } else { Color32::TRANSPARENT })
                                     .stroke(if buf.show_diags {
@@ -1290,7 +1290,7 @@ impl Editor {
                 .show(&mut prob_ui, |ui| {
                     for d in &all_diags {
                         let (glyph, color) = match d.severity {
-                            runtime::DiagSeverity::Error => ("✕", theme::ERROR),
+                            runtime::DiagSeverity::Error => ("✖", theme::ERROR),
                             runtime::DiagSeverity::Warning => ("⚠", theme::WARN),
                         };
                         let row_w = ui.available_width();
