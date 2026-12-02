@@ -2295,13 +2295,30 @@ pub fn show_popup(
     }
     let anchor = ac.anchor_rect?;
     let screen = ctx.content_rect();
-    let visible_rows = ac.items.len().min(POPUP_MAX_VISIBLE_ROWS);
+    let ime_h = crate::android_bridge::ime_height_dp(ctx.pixels_per_point());
+    let visible_bottom = (screen.bottom() - ime_h - 4.0).max(screen.top() + 56.0);
+    let avail_h = (visible_bottom - screen.top() - 8.0).max(POPUP_ROW_H + 6.0);
+    let max_rows_for_screen = ((avail_h - 6.0) / POPUP_ROW_H).floor().max(1.0) as usize;
+    let visible_rows = ac
+        .items
+        .len()
+        .min(POPUP_MAX_VISIBLE_ROWS)
+        .min(max_rows_for_screen);
     let content_h = visible_rows as f32 * POPUP_ROW_H + 6.0;
     let popup_w = POPUP_WIDTH.min((screen.width() - 16.0).max(160.0));
 
     let mut pos = Pos2::new(anchor.left(), anchor.bottom() + 2.0);
-    if pos.y + content_h > screen.bottom() - 8.0 && anchor.top() - content_h - 2.0 >= screen.top() {
-        pos.y = anchor.top() - content_h - 2.0;
+    if pos.y + content_h > visible_bottom {
+        if anchor.top() - content_h - 2.0 >= screen.top() + 4.0 {
+            pos.y = anchor.top() - content_h - 2.0;
+        } else {
+            // Tiny landscape viewport above mobile keyboard: keep entirely visible
+            // above the keyboard and nudge horizontally clear of the caret if possible.
+            pos.y = (visible_bottom - content_h).max(screen.top() + 4.0);
+            if anchor.right() + 12.0 + popup_w <= screen.right() - 4.0 {
+                pos.x = anchor.right() + 12.0;
+            }
+        }
     }
     pos.x = pos.x.clamp(screen.left() + 4.0, (screen.right() - popup_w - 4.0).max(screen.left() + 4.0));
 
@@ -2311,7 +2328,7 @@ pub fn show_popup(
     let badge_font = FontId::monospace((font.size - 2.0).max(9.5));
 
     let area_resp = egui::Area::new(popup_id)
-        .order(egui::Order::Foreground)
+        .order(egui::Order::Tooltip)
         .fixed_pos(pos)
         .interactable(true)
         .show(ctx, |ui| {
@@ -2332,6 +2349,7 @@ pub fn show_popup(
                     .id_salt(popup_id.with("scroll"))
                     .max_height(visible_rows as f32 * POPUP_ROW_H)
                     .auto_shrink([false, true])
+                    .scroll_source(egui::scroll_area::ScrollSource::ALL)
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing = Vec2::ZERO;
                         let scroll_sel = ac.scroll_to_selected;

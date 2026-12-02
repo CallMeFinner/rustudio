@@ -2641,7 +2641,18 @@ impl Editor {
                                 } else {None}
                             }
                             rustudio_net::replicator::RepOp::ChangeProperty {id,name,value} if name=="Source" => {
-                                if let Some(source)=live_source_text(value) {live.drafts.receive(*id,source);}
+                                let ot_active = live
+                                    .model
+                                    .reference(*id)
+                                    .and_then(|r| live.live_ot_sessions.get(&r))
+                                    .is_some_and(|c| c.opened);
+                                let auto_commit_in_flight = live
+                                    .script_commits
+                                    .values()
+                                    .any(|(sid, _, _, _)| *sid == *id);
+                                if !ot_active && !auto_commit_in_flight {
+                                    if let Some(source)=live_source_text(value) {live.drafts.receive(*id,source);}
+                                }
                                 Some(*id)
                             }
                             _=>None,
@@ -2710,9 +2721,22 @@ impl Editor {
                             }
                         }
                         if let Some(id)=source_id {
-                            if let Some(draft)=live.drafts.get(id).filter(|d| !d.submitted) {
-                                let text=draft.text.clone();
-                                if let Some(reference)=live.model.reference(id) {
+                            if let Some(reference)=live.model.reference(id) {
+                                // Never let a stale replicated `ChangeProperty("Source")`
+                                // echo roll back an uncommitted draft, an active Jupiter OT
+                                // live-scripting session, or an in-flight atomic update.
+                                let keep_text = if let Some(draft)=live.drafts.get(id).filter(|d| !d.submitted) {
+                                    Some(draft.text.clone())
+                                } else if let Some(client)=live.live_ot_sessions.get(&reference).filter(|c| c.opened) {
+                                    Some(client.text.clone())
+                                } else {
+                                    live.script_commits
+                                        .iter()
+                                        .filter(|(_, (sid, _, _, _))| *sid == id)
+                                        .max_by_key(|(req, _)| *req)
+                                        .map(|(_, (_, _, text, _))| text.clone())
+                                };
+                                if let Some(text) = keep_text {
                                     if let Some(inst)=live.model.dom_mut().get_by_ref_mut(reference) {inst.properties.insert("Source".into(),rbx_types::Variant::String(text));}
                                 }
                             }

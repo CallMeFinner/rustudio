@@ -1739,6 +1739,7 @@ impl Editor {
                     b.completions.clear();
                     b.edited = Instant::now();
                     let after = b.text.clone();
+                    crate::android_bridge::keep_keyboard_alive();
                     ui.ctx().memory_mut(|m| m.request_focus(editor_id));
                     ui.ctx().request_repaint();
                     if let Some(c) = crate::plugin_host::script_docs::diff(&before, &after) {
@@ -1757,7 +1758,14 @@ impl Editor {
                         ui.ctx()
                             .input(|i| i.pointer.interact_pos().is_some_and(|p| pr.contains(p)))
                     });
-                    if !pointer_in_popup {
+                    if pointer_in_popup {
+                        // Touching/clicking down on a completion row fires TextEdit's
+                        // `clicked_elsewhere()` before pointer-up triggers `clicked`.
+                        // Keep focus on `editor_id` in this same frame so the mobile
+                        // soft keyboard never blurs/collapses mid-tap!
+                        crate::android_bridge::keep_keyboard_alive();
+                        ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+                    } else {
                         b.autocomplete.dismiss();
                     }
                 }

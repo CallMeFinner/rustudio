@@ -64,6 +64,24 @@ pub fn is_ime_visible() -> bool {
     ime_height_dp(1.0) > 40.0
 }
 
+/// Returns `true` once when the browser's hidden text input lost focus
+/// externally (e.g. user tapped iOS Safari's keyboard Done `✓` button).
+pub fn take_input_blurred() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(win) = web_sys::window() {
+            if let Ok(fn_val) = js_sys::Reflect::get(&win, &"__rswTakeInputBlurred".into()) {
+                if let Ok(func) = wasm_bindgen::JsCast::dyn_into::<js_sys::Function>(fn_val) {
+                    if let Ok(v) = func.call0(&wasm_bindgen::JsValue::NULL) {
+                        return v.as_bool().unwrap_or(false);
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn sync_keyboard(_wants_keyboard: bool) -> bool {
     false
 }

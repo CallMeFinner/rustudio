@@ -28,7 +28,15 @@
       const cv = document.getElementById("rustudio_canvas");
       if (!cv) return;
       // Harden eframe's hidden text_agent <input> on mobile browsers so iOS/Android
-      // keyboards do not auto-correct Luau identifiers or mangle punctuation.
+      // keyboards do not auto-correct Luau identifiers or mangle punctuation, and
+      // detect when the user dismisses the OS keyboard (e.g. iOS Done ✓) so egui
+      // surrenders focus and future scroll-releases don't re-open the keyboard.
+      let inputBlurredFlag = false;
+      window.__rswTakeInputBlurred = () => {
+        const v = inputBlurredFlag;
+        inputBlurredFlag = false;
+        return v;
+      };
       const patchTextAgent = (el) => {
         if (!el || el.tagName !== "INPUT") return;
         el.setAttribute("autocorrect", "off");
@@ -36,6 +44,18 @@
         el.setAttribute("autocapitalize", "off");
         el.setAttribute("spellcheck", "false");
         el.setAttribute("data-gramm", "false");
+        if (!el.__rswBlurHooked) {
+          el.__rswBlurHooked = true;
+          el.addEventListener("blur", () => {
+            // Defer one microtask so eframe's synchronous touchend
+            // `set_focus(false); set_focus(true)` re-focus isn't treated as a dismiss.
+            queueMicrotask(() => {
+              if (document.activeElement !== el) {
+                inputBlurredFlag = true;
+              }
+            });
+          });
+        }
       };
       document.addEventListener("focusin", (e) => patchTextAgent(e.target), true);
       if (typeof MutationObserver !== "undefined" && document.body) {

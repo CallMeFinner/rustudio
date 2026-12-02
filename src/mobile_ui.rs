@@ -291,6 +291,7 @@ pub struct MobileUiState {
     pub scripts_search: String,
     /// `0 = All`, `1 = Script`, `2 = LocalScript`, `3 = ModuleScript`.
     pub scripts_filter: u8,
+    was_ime_open: bool,
     anims: MobileAnims,
 }
 
@@ -351,6 +352,7 @@ impl Default for MobileUiState {
             scripts_browser_open: false,
             scripts_search: String::new(),
             scripts_filter: 0,
+            was_ime_open: false,
             anims,
         }
     }
@@ -2914,6 +2916,17 @@ impl Editor {
         }
 
         let ime_open = ime_h > 40.0;
+        let dismissed_keyboard =
+            (self.mobile_ui.was_ime_open && !ime_open) || android_bridge::take_input_blurred();
+        if dismissed_keyboard {
+            ctx.memory_mut(|m| {
+                if let Some(focused_id) = m.focused() {
+                    m.surrender_focus(focused_id);
+                }
+            });
+            android_bridge::hide_keyboard_now();
+        }
+        self.mobile_ui.was_ime_open = ime_open;
         let scripts_browsing = drawer == MobileDrawer::Scripts
             && (self.mobile_ui.open_scripts.is_empty() || self.mobile_ui.scripts_browser_open);
         let scripts_typing_ime = drawer == MobileDrawer::Scripts && !scripts_browsing && ime_open;
@@ -2968,10 +2981,10 @@ impl Editor {
         };
 
         // Keep LayerId/Order stable across IME open/close so TextEdits inside the
-        // drawer never lose focus when the Android keyboard animates in or out.
+        // drawer never lose focus when the mobile soft keyboard animates in or out.
         let area_pos = drawer_rect.min + slide_off;
         egui::Area::new(egui::Id::new("mobile_drawer_sheet"))
-            .order(if scripts_expanded { egui::Order::Foreground } else { egui::Order::Middle })
+            .order(if drawer == MobileDrawer::Scripts { egui::Order::Foreground } else { egui::Order::Middle })
             .fixed_pos(area_pos)
             .default_size(drawer_rect.size())
             .interactable(self.mobile_ui.open_drawer.is_some())
