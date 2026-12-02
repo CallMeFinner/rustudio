@@ -583,6 +583,31 @@ impl Editor {
         } else if resp.hovered() || drop.is_some() {
             painter.rect_filled(rect, 0.0, theme::HOVER_BG);
         }
+        // Team Create remote collaborator selection highlight in Explorer.
+        if let Some((peer_name, peer_col)) = self.live_peer_selecting(r) {
+            let c32 = Color32::from_rgb(
+                (peer_col[0].clamp(0.0, 1.0) * 255.0) as u8,
+                (peer_col[1].clamp(0.0, 1.0) * 255.0) as u8,
+                (peer_col[2].clamp(0.0, 1.0) * 255.0) as u8,
+            );
+            let tint = Color32::from_rgba_unmultiplied(c32.r(), c32.g(), c32.b(), 28);
+            if !selected {
+                painter.rect_filled(rect, 0.0, tint);
+            }
+            let bar = Rect::from_min_max(rect.min, Pos2::new(rect.min.x + 3.0, rect.max.y));
+            painter.rect_filled(bar, 0.0, c32);
+            painter.rect_stroke(rect.shrink(0.5), 1.0, Stroke::new(1.0, c32), egui::StrokeKind::Inside);
+            if resp.hovered() {
+                let _ = resp.clone().on_hover_text(format!("Selected by {peer_name}"));
+            }
+        }
+        // Script uncommitted draft indicator dot in Explorer.
+        if matches!(class.as_str(), "Script" | "LocalScript" | "ModuleScript")
+            && self.live_script_has_draft(r) == Some(true)
+        {
+            let dot = Pos2::new(rect.max.x - 10.0, rect.center().y);
+            painter.circle_filled(dot, 3.0, theme::ACCENT);
+        }
         let x0 = rect.min.x + 4.0 + depth as f32 * INDENT;
         match drop {
             Some(Drop::Into) => {

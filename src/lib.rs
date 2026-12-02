@@ -67,6 +67,7 @@ pub mod fidelity;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod engine_tables;
 pub mod icons;
+pub mod drafts_panel;
 pub mod live_drafts;
 pub mod live_sync;
 #[cfg(not(target_arch = "wasm32"))]

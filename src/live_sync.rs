@@ -361,7 +361,15 @@ pub fn renew_shared_script_guids(doc: &mut Document, model: &LiveModel, marks: &
 /// properties from `api-dump.json`.
 pub fn server_owned(class: &str, name: &str) -> bool {
     use rbx_reflection::{PropertyKind, PropertySerialization, PropertyTag};
-    if matches!(name, "numExpectedDirectChildren" | "NetworkOwnerV3" | "NetworkOwnerV2" | "NetworkIsSleeping") {
+    if matches!(
+        name,
+        "numExpectedDirectChildren" | "NetworkOwnerV3" | "NetworkOwnerV2" | "NetworkIsSleeping"
+    ) {
+        return true;
+    }
+    // Terrain voxel grids replicate over 0x8d ClusterItem, never as a 0x03
+    // ChangeProperty; sending SmoothGrid as a property fails sync and blocks saving.
+    if class == "Terrain" && matches!(name, "SmoothGrid" | "PhysicsGrid") {
         return true;
     }
     let has_wire_alias = rustudio_net::writer::wire_name(name) != name;

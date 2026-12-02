@@ -559,12 +559,14 @@ impl Editor {
     }
 
     pub fn script_tab_ui(&mut self, ui: &mut egui::Ui, r: Ref) {
+        self.live_script_opened(r);
         self.live_draft_toolbar(ui,r);
         let Some(_inst) = self.game.doc.dom.get_by_ref(r) else {
             ui.add_space(12.0);
             ui.label(RichText::new("This script is not in the DataModel being shown (it may belong to the edit copy while playing).").color(theme::TEXT_DIM));
             return;
         };
+        let remote_cursors = self.live_script_remote_cursors(r);
         let source = match self.game.doc.prop(r, "Source") {
             Some(Variant::String(s)) => s,
             _ => String::new(),
@@ -949,6 +951,99 @@ impl Editor {
                         file_indent.width,
                         Some(buf.last_cursor.0),
                     );
+
+                    // Paint Team Create remote collaborator selections, carets, and name pills.
+                    if !remote_cursors.is_empty() {
+                        let painter = ui.painter();
+                        for (peer_name, rgb, spans) in &remote_cursors {
+                            let peer_col = Color32::from_rgb(
+                                (rgb[0].clamp(0.0, 1.0) * 255.0) as u8,
+                                (rgb[1].clamp(0.0, 1.0) * 255.0) as u8,
+                                (rgb[2].clamp(0.0, 1.0) * 255.0) as u8,
+                            );
+                            let sel_fill = Color32::from_rgba_unmultiplied(
+                                peer_col.r(),
+                                peer_col.g(),
+                                peer_col.b(),
+                                60,
+                            );
+                            for span in spans {
+                                let a_idx = crate::plugin_host::script_docs::index_of(
+                                    &buf.text,
+                                    span.anchor_line.max(1) as i64,
+                                    span.anchor_col.max(1) as i64,
+                                );
+                                let p_idx = crate::plugin_host::script_docs::index_of(
+                                    &buf.text,
+                                    span.pos_line.max(1) as i64,
+                                    span.pos_col.max(1) as i64,
+                                );
+                                let (lo, hi) = (a_idx.min(p_idx), a_idx.max(p_idx));
+                                if lo < hi {
+                                    let p_lo = out
+                                        .galley
+                                        .pos_from_cursor(egui::text::CCursor::new(lo))
+                                        .translate(out.galley_pos.to_vec2());
+                                    let p_hi = out
+                                        .galley
+                                        .pos_from_cursor(egui::text::CCursor::new(hi))
+                                        .translate(out.galley_pos.to_vec2());
+                                    if (p_lo.min.y - p_hi.min.y).abs() < row_h * 0.5 {
+                                        let r_sel = egui::Rect::from_min_max(
+                                            egui::pos2(p_lo.min.x, p_lo.min.y),
+                                            egui::pos2(p_hi.max.x.max(p_lo.min.x + 2.0), p_hi.max.y),
+                                        );
+                                        painter.rect_filled(r_sel, 2.0, sel_fill);
+                                    } else {
+                                        let r_first = egui::Rect::from_min_max(
+                                            p_lo.min,
+                                            egui::pos2(guide_rect.max.x, p_lo.max.y),
+                                        );
+                                        painter.rect_filled(r_first, 1.0, sel_fill);
+                                        if p_hi.min.y > p_lo.max.y + 1.0 {
+                                            let r_mid = egui::Rect::from_min_max(
+                                                egui::pos2(out.galley_pos.x, p_lo.max.y),
+                                                egui::pos2(guide_rect.max.x, p_hi.min.y),
+                                            );
+                                            painter.rect_filled(r_mid, 0.0, sel_fill);
+                                        }
+                                        let r_last = egui::Rect::from_min_max(
+                                            egui::pos2(out.galley_pos.x, p_hi.min.y),
+                                            egui::pos2(p_hi.max.x, p_hi.max.y),
+                                        );
+                                        painter.rect_filled(r_last, 1.0, sel_fill);
+                                    }
+                                }
+                                let caret = out
+                                    .galley
+                                    .pos_from_cursor(egui::text::CCursor::new(p_idx))
+                                    .translate(out.galley_pos.to_vec2());
+                                let bar = egui::Rect::from_min_size(
+                                    caret.min,
+                                    egui::vec2(2.0, caret.height().max(row_h)),
+                                );
+                                painter.rect_filled(bar, 1.0, peer_col);
+                                // Compact collaborator name tag above the caret
+                                let tag_galley = painter.layout_no_wrap(
+                                    peer_name.clone(),
+                                    FontId::proportional(10.0),
+                                    Color32::WHITE,
+                                );
+                                let tag_sz = tag_galley.size() + egui::vec2(8.0, 2.0);
+                                let tag_y = (bar.min.y - tag_sz.y).max(code_rect.min.y + 2.0);
+                                let tag_rect = egui::Rect::from_min_size(
+                                    egui::pos2(bar.min.x, tag_y),
+                                    tag_sz,
+                                );
+                                painter.rect_filled(tag_rect, 3.0, peer_col);
+                                painter.galley(
+                                    tag_rect.min + egui::vec2(4.0, 1.0),
+                                    tag_galley,
+                                    Color32::WHITE,
+                                );
+                            }
+                        }
+                    }
 
                     // Hover card (type + docs + diagnostics) and Ctrl+Click Go-to-Definition!
                     if resp.hovered() {
@@ -1360,12 +1455,19 @@ impl Editor {
         let mut state = egui::TextEdit::load_state(ui.ctx(), editor_id);
         let mut word_end: Option<usize> = None;
         let mut cursor_byte: Option<usize> = None;
+        let mut live_cursor_span: Option<(usize, usize, usize, usize)> = None;
         if let Some(st) = state.as_mut() {
             if let Some(cr) = st.cursor.char_range() {
                 let (a, b) = (cr.primary.index.0, cr.secondary.index.0);
                 let pa = crate::plugin_host::script_docs::pos_of(&buf.text, a);
                 let pb = crate::plugin_host::script_docs::pos_of(&buf.text, b);
                 buf.last_cursor = (pa.0.max(1) as usize, pa.1.max(1) as usize);
+                live_cursor_span = Some((
+                    pb.0.max(1) as usize,
+                    pb.1.max(1) as usize,
+                    pa.0.max(1) as usize,
+                    pa.1.max(1) as usize,
+                ));
                 crate::plugin_host::script_docs::set_selection(r, (pa.0, pa.1, pb.0, pb.1), true);
                 if a == b {
                     word_end = Some(a);
@@ -1455,6 +1557,9 @@ impl Editor {
         }
 
         // Apply deferred cross-tab / global actions safely outside `buf` borrow
+        if let Some((al, ac, pl, pc)) = live_cursor_span {
+            self.live_script_cursor_moved(r, al, ac, pl, pc);
+        }
         if open_global_find {
             self.scripts.global_find.open = true;
             self.scripts.global_find.focus = true;

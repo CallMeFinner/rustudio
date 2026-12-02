@@ -55,6 +55,8 @@ pub enum Tab {
     Explorer,
     Properties,
     Output,
+    /// Native Team Create Script Drafts panel (Window > Script > Drafts).
+    Drafts,
     /// Studio's Avatar Settings (File > Avatar Settings).
     AvatarSettings,
     /// Studio's Terrain Editor (Home / View > Terrain Editor).
@@ -85,6 +87,7 @@ impl Tab {
             Tab::Explorer => "Explorer",
             Tab::Properties => "Properties",
             Tab::Output => "Output",
+            Tab::Drafts => "Drafts",
             Tab::AvatarSettings => "Avatar Settings",
             Tab::TerrainEditor => "Terrain Editor",
             Tab::Toolbox => "Toolbox",
@@ -339,6 +342,8 @@ pub struct Editor {
     pub game_settings: crate::game_settings_ui::GameSettingsState,
     /// Full Studio Collaborate window (src/collaborate_ui.rs).
     pub collaborate: crate::collaborate_ui::CollaborateState,
+    /// Native Team Create Drafts panel state (src/drafts_panel.rs).
+    pub drafts_panel: crate::drafts_panel::DraftsPanelState,
     /// Requests switching to the main viewport tab.
     pub switch_to_viewport: bool,
     /// Opt-in customizable touch-first Mobile Studio UI & Edit fly pad.
@@ -567,6 +572,7 @@ impl RustudioApp {
             start: Default::default(),
             game_settings: Default::default(),
             collaborate: Default::default(),
+            drafts_panel: Default::default(),
             switch_to_viewport: false,
             mobile_ui: crate::mobile_ui::MobileUiState::default(),
             command_evals: Vec::new(),
@@ -1955,6 +1961,9 @@ impl Editor {
                 self.show_start_page();
             }
             PendingAction::Quit => {
+                // Cleanly close any live Team Create session (sends QUIC
+                // CONNECTION_CLOSE and flushes pending DraftStore files) before exit.
+                self.disconnect_live_session();
                 crate::studio_settings::flush();
                 rustudio_core::rustudio_settings::flush();
                 std::process::exit(0)
@@ -2037,6 +2046,7 @@ impl Editor {
         // ScriptEditorService documents (a tab the person closed closes its
         // document; the front one is StudioService.ActiveScript).
         for r in std::mem::take(&mut self.close_script) {
+            self.live_script_closed(r);
             let tab = Tab::Script(r);
             if let Some(at) = dock.find_tab(&tab) {
                 dock.remove_tab(at);
@@ -2084,6 +2094,7 @@ impl Editor {
             crate::plugin_host::script_docs::set_active(Some(*r));
         }
         for r in std::mem::take(&mut self.open_script) {
+            self.live_script_opened(r);
             let tab = Tab::Script(r);
             if let Some(w) = panels.popped.iter_mut().find(|w| w.dock.find_tab(&tab).is_some()) {
                 if let Some(at) = w.dock.find_tab(&tab) {
@@ -2240,6 +2251,7 @@ impl TabViewer for Viewer<'_> {
             Tab::Properties => self.ed.properties_ui(ui),
             Tab::Output if self.window.is_none() => self.ed.docked_panel(ui, *tab, Editor::output_ui),
             Tab::Output => self.ed.output_ui(ui),
+            Tab::Drafts => self.ed.drafts_panel_ui(ui),
             Tab::AvatarSettings => self.ed.avatar_settings_ui(ui),
             Tab::TerrainEditor => self.ed.terrain_editor_ui(ui),
             Tab::Plugin(n) => self.ed.plugin_widget_ui(ui, *n),
@@ -2353,6 +2365,9 @@ impl TabViewer for Viewer<'_> {
             // the panel goes when the widget is disabled.
             self.ed.plugin_widget_close(n);
             return egui_dock::tab_viewer::OnCloseResponse::Ignore;
+        }
+        if let Tab::Script(r) = *tab {
+            self.ed.live_script_closed(r);
         }
         egui_dock::tab_viewer::OnCloseResponse::Close
     }
@@ -3119,6 +3134,7 @@ impl RustudioApp {
             (Tab::Explorer, "Explorer"),
             (Tab::Properties, "Properties"),
             (Tab::Output, "Output"),
+            (Tab::Drafts, "Drafts"),
             (Tab::AvatarSettings, "Avatar Settings"),
             (Tab::TerrainEditor, "Terrain Editor"),
             (Tab::Toolbox, "Toolbox"),

@@ -1008,7 +1008,7 @@ impl Editor {
         // background box, hidden when behind camera.
         if !self.cloud.collaborator_labels.is_empty() {
             let label_painter = painter.with_clip_rect(rect);
-            let font = egui::FontId::proportional(14.0);
+            let font = egui::FontId::new(14.0, egui::FontFamily::Name("bold".into()));
             for (world, name) in &self.cloud.collaborator_labels {
                 let Some(point) = self.game.cam.project(rect, *world) else { continue; };
                 if !rect.contains(point) {
