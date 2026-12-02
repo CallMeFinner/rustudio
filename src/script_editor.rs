@@ -402,6 +402,7 @@ pub struct ScriptBuf {
     diff_sig: Option<(usize, usize)>,
     pub(crate) last_cursor: (usize, usize),
     last_scroll_y: f32,
+    last_code_height: f32,
     pending_scroll_y: Option<f32>,
 }
 
@@ -461,6 +462,7 @@ impl Editor {
             diff_sig: None,
             last_cursor: (1, 1),
             last_scroll_y: 0.0,
+            last_code_height: 0.0,
             pending_scroll_y: None,
         });
         let chars: Vec<char> = buf.text.chars().collect();
@@ -600,6 +602,7 @@ impl Editor {
             diff_sig: None,
             last_cursor: (1, 1),
             last_scroll_y: 0.0,
+            last_code_height: 0.0,
             pending_scroll_y: None,
         });
         let editor_id = egui::Id::new(("script_text", r));
@@ -797,9 +800,12 @@ impl Editor {
         let bracket_pair = pre_cursor_byte.and_then(|cb| decor::matching_pair(&buf.text, cb));
 
         // ----------------------------------------- Code Canvas + Overview Ruler + Bottom Problems Drawer + Status Footer
+        let mobile = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
+        let touch_scroll_mode = mobile && !self.mobile_ui.script_touch_select;
         let full_avail = ui.available_rect_before_wrap();
-        let footer_h = 22.0;
-        let problems_h = if buf.show_diags && !all_diags.is_empty() {
+        let compact_mobile = mobile && full_avail.height() < 180.0;
+        let footer_h = if compact_mobile { 0.0 } else { 22.0 };
+        let problems_h = if !compact_mobile && buf.show_diags && !all_diags.is_empty() {
             140.0_f32.min((full_avail.height() - footer_h - 60.0).max(0.0))
         } else {
             0.0
@@ -855,6 +861,11 @@ impl Editor {
         let mut scroll_area = egui::ScrollArea::both()
             .auto_shrink([false, false])
             .id_salt(("script_scroll", r));
+        if touch_scroll_mode {
+            scroll_area = scroll_area.scroll_source(egui::scroll_area::ScrollSource::ALL);
+        } else if mobile {
+            scroll_area = scroll_area.scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR);
+        }
         if let Some(sy) = buf.pending_scroll_y.take() {
             scroll_area = scroll_area.vertical_scroll_offset(sy);
         }
@@ -932,6 +943,7 @@ impl Editor {
                         .desired_width(f32::INFINITY)
                         .desired_rows(lines.max(24))
                         .lock_focus(true)
+                        .touch_scroll_priority(touch_scroll_mode)
                         .layouter(&mut layouter)
                         .show(ui);
                     let resp = out.response.response;
@@ -1076,13 +1088,29 @@ impl Editor {
                         }
                     }
 
+                    let viewport_resized = (focused || resp.has_focus())
+                        && buf.last_code_height > 0.0
+                        && (code_rect.height() - buf.last_code_height).abs() > 20.0;
                     if let Some(c) = out.cursor_range {
                         let at = out.galley.pos_from_cursor(c.primary).translate(out.galley_pos.to_vec2());
                         caret_rect = Some(at);
-                        if indented || shortcut.text_changed || ac_action == autocomplete::KeyAction::Accepted {
-                            ui.scroll_to_rect(at, None);
+                        let keep_caret_visible = resp.changed()
+                            || resp.gained_focus()
+                            || indented
+                            || shortcut.text_changed
+                            || ac_action == autocomplete::KeyAction::Accepted
+                            || viewport_resized;
+                        if keep_caret_visible {
+                            let pad = egui::vec2(28.0, row_h * 0.75);
+                            let align = if viewport_resized || (mobile && resp.gained_focus()) {
+                                Some(egui::Align::Center)
+                            } else {
+                                None
+                            };
+                            ui.scroll_to_rect(at.expand2(pad), align);
                         }
                     }
+                    buf.last_code_height = code_rect.height();
                     if resp.changed() {
                         changed = true;
                         buf.edited = Instant::now();
@@ -1124,13 +1152,17 @@ impl Editor {
         }
 
         // Floating Sticky Scroll overlay pinned to the top edge of code_rect (ZERO layout shift!).
+        // Hide on compact mobile typing viewports so it never covers the few visible code lines.
         let top_vis_line = ((buf.last_scroll_y / row_h).floor().max(0.0) as usize) + 1;
-        let sticky_fn = buf
-            .fn_spans
-            .iter()
-            .rev()
-            .find(|f| top_vis_line > f.start_line && top_vis_line <= f.end_line)
-            .cloned();
+        let sticky_fn = if compact_mobile && code_rect.height() < 120.0 {
+            None
+        } else {
+            buf.fn_spans
+                .iter()
+                .rev()
+                .find(|f| top_vis_line > f.start_line && top_vis_line <= f.end_line)
+                .cloned()
+        };
         if let Some(sf) = sticky_fn {
             let sticky_w = (code_rect.width() - 180.0).clamp(120.0, (code_rect.width() - 24.0).max(120.0));
             let sticky_rect = egui::Rect::from_min_size(code_rect.min, egui::vec2(sticky_w, 22.0));
@@ -1176,6 +1208,8 @@ impl Editor {
         }
 
         // Floating Top-Right Overlay Pill (diagnostic counts + search + global find, NO duplicate title!)
+        // Hide while typing in a tiny landscape mobile viewport so code stays completely unobstructed.
+        if !(compact_mobile && code_rect.height() < 120.0) {
         let overlay_anchor = egui::pos2((code_rect.max.x - 18.0).max(code_rect.min.x + 80.0), code_rect.min.y + 8.0);
         egui::Area::new(egui::Id::new(("script_top_right_overlay", r)))
             .order(egui::Order::Foreground)
@@ -1260,6 +1294,7 @@ impl Editor {
                         });
                     });
             });
+        }
 
         // Collapsible Bottom Problems Drawer (above status footer — never shifts the top of code!)
         if problems_rect.height() >= 32.0 && buf.show_diags && !all_diags.is_empty() {

@@ -70,7 +70,20 @@ pub fn sync_keyboard(_wants_keyboard: bool) -> bool {
 
 pub fn keep_keyboard_alive() {}
 pub fn show_keyboard_now() {}
-pub fn hide_keyboard_now() {}
+pub fn hide_keyboard_now() {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(win) = web_sys::window() {
+            if let Some(doc) = win.document() {
+                if let Some(el) = doc.active_element() {
+                    if let Ok(html) = wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(el) {
+                        let _ = html.blur();
+                    }
+                }
+            }
+        }
+    }
+}
 pub fn push_ime_text(_text: String) {}
 
 pub fn set_orientation(mode: u8) {
