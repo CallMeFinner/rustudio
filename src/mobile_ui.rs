@@ -464,6 +464,7 @@ impl Editor {
             || self.mobile_ui.insert_open
             || self.mobile_ui.open_dropdown.is_some()
             || self.ui.studio_settings.open
+            || self.plugin_bar.shortcuts.open
             || self.cloud.settings_open
             || self.plugin_store.ui.open
             || self.game.account.open
