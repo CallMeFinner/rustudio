@@ -1021,15 +1021,9 @@ impl Game {
                 i.properties.insert(ustr("PlaceId"), Variant::Int64(o.place_id as i64));
                 i.properties.insert(ustr("GameId"), Variant::Int64(o.universe_id as i64));
                 i.properties.insert(ustr("CreatorId"), Variant::Int64(o.creator_id as i64));
-                #[cfg(not(target_arch = "wasm32"))]
                 i.properties.insert(
                     ustr("CreatorType"),
                     Variant::Enum(Enum::from_u32(o.creator_type.enum_value())),
-                );
-                #[cfg(target_arch = "wasm32")]
-                i.properties.insert(
-                    ustr("CreatorType"),
-                    Variant::Enum(Enum::from_u32(o.creator_type)),
                 );
                 i.properties.insert(ustr("PlaceVersion"), Variant::Int32(o.version as i32));
             }
@@ -4744,8 +4738,21 @@ impl Game {
         if due || !reload.is_empty() {
             self.respawn();
         }
+        #[cfg(target_arch = "wasm32")]
+        let waiting_for_avatar = self.account.signed_in()
+            && self.account.avatar().is_none()
+            && self.account.busy();
+        #[cfg(not(target_arch = "wasm32"))]
+        let waiting_for_avatar = false;
         let initial_due = self.play.as_mut().is_some_and(|s| {
             let Some(frames) = s.initial_spawn_frames.as_mut() else { return false };
+            if waiting_for_avatar && s.time < 6.0 {
+                // Hold the initial spawn briefly on wasm32 until the signed-in
+                // avatar finishes its parallel download so Play never flashes a
+                // temporary default Noob before respawning into the real avatar.
+                *frames = (*frames).max(1);
+                return false;
+            }
             *frames -= 1;
             if *frames != 0 {
                 return false;
