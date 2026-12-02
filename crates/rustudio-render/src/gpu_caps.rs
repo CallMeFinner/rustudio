@@ -140,6 +140,10 @@ impl GpuCaps {
     /// (as Studio does through quality level 16), which also leaves out the
     /// 4x-only HBAO.
     pub fn sampled_msaa(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        if self.weak_reason().is_some() {
+            return false;
+        }
         self.backend != wgpu::Backend::Gl
     }
 

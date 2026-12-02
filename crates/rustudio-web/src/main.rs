@@ -105,16 +105,21 @@ fn main() {
         // - Android Chrome: uncached Dawn->Vulkan shader compilation of the 30+
         //   viewport pipelines stalls Adreno/Mali GPUs for 30-40s and triggers
         //   Chrome's GPU watchdog (`GPU device lost`), whereas WebGL2 loads in ~5s.
+        // - ChromeOS (CrOS): low-power Chromebook Intel/ARM GPUs stutter on Dawn
+        //   WebGPU after playtests, while ANGLE WebGL2 stays smooth.
         let firefox_linux = ua.contains("Firefox") && ua.contains("Linux");
         let android = ua.contains("Android");
+        let chromeos = ua.contains("CrOS");
         let webgl2_available = web_sys::window()
             .and_then(|w| w.document())
             .and_then(|d| d.create_element("canvas").ok())
             .and_then(|el| el.dyn_into::<web_sys::HtmlCanvasElement>().ok())
             .and_then(|c| c.get_context("webgl2").ok().flatten())
             .is_some();
-        if force_webgl || ((firefox_linux || android) && !force_webgpu && webgl2_available) {
-            log::info!("Selecting WebGL2 backend (firefox_linux={firefox_linux}, android={android}, force_webgl={force_webgl})");
+        if force_webgl || ((firefox_linux || android || chromeos) && !force_webgpu && webgl2_available) {
+            log::info!(
+                "Selecting WebGL2 backend (firefox_linux={firefox_linux}, android={android}, chromeos={chromeos}, force_webgl={force_webgl})"
+            );
             create_new.instance_descriptor.backends = egui_wgpu::wgpu::Backends::GL;
         }
         create_new.device_descriptor = std::sync::Arc::new(move |adapter| {
