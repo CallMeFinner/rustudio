@@ -2973,7 +2973,19 @@ impl Editor {
                                 ui.set_max_height(inner.y.max(80.0));
 
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(drawer.title()).size(13.5).strong().color(theme::TEXT));
+                            if drawer == MobileDrawer::Explorer
+                                && self.explorer.multi_select
+                                && !self.game.doc.selection.is_empty()
+                            {
+                                ui.label(
+                                    RichText::new(format!("{} ({})", drawer.title(), self.game.doc.selection.len()))
+                                        .size(13.5)
+                                        .strong()
+                                        .color(theme::TEXT),
+                                );
+                            } else {
+                                ui.label(RichText::new(drawer.title()).size(13.5).strong().color(theme::TEXT));
+                            }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if icon_pill(ui, "x", 26.0, false, theme::TEXT, "Close").clicked() {
                                     self.mobile_ui.open_drawer = None;
@@ -3036,6 +3048,26 @@ impl Editor {
                                 ) {
                                     if icon_pill(ui, "keyboard", 26.0, false, theme::TEXT, "Show Keyboard").clicked() {
                                         android_bridge::show_keyboard_now();
+                                    }
+                                }
+                                if drawer == MobileDrawer::Explorer {
+                                    let multi_tip = if self.explorer.multi_select {
+                                        "Multi-Select (On — tap rows or drag left third)"
+                                    } else {
+                                        "Multi-Select (Off)"
+                                    };
+                                    if icon_pill(
+                                        ui,
+                                        "list-check",
+                                        26.0,
+                                        self.explorer.multi_select,
+                                        theme::TEXT,
+                                        multi_tip,
+                                    )
+                                    .clicked()
+                                    {
+                                        android_bridge::haptic(HapticKind::Tick);
+                                        self.explorer.multi_select = !self.explorer.multi_select;
                                     }
                                 }
                                 if drawer == MobileDrawer::Plugins {
