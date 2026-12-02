@@ -533,7 +533,7 @@ pub fn run() -> eframe::Result<()> {
     restore_parent_fds();
     rustudio_core::diagnostics::init();
     log::info!(
-        "RusTudio {} ({}) on {}/{}",
+        "Rustudio {} ({}) on {}/{}",
         env!("CARGO_PKG_VERSION"),
         option_env!("RUSTUDIO_GIT_SHA")
             .or(option_env!("RUSTUDIO_GIT"))

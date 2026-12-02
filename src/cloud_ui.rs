@@ -3544,7 +3544,7 @@ impl Editor {
                 );
                 ui.add_space(6.0);
                 ui.label(
-                    "Joining a live Team Create session from RusTudio uses an unofficial implementation \
+                    "Joining a live Team Create session from Rustudio uses an unofficial implementation \
                      of Roblox's live replication protocol. Using it may risk account moderation or \
                      unexpected sync issues compared to opening a local copy.",
                 );

@@ -1859,15 +1859,15 @@ fn bundled_vide_suite_plugins_load_act_and_unmount_cleanly() {
     // 2) WindControl: open (mounts CoreGui ScreenGui overlay!), verify GlobalWind HUD & unmount cleanly.
     let wind_btn = btn_of("rustudio_WindControl");
     let core_gui = doc.find_child(doc.dom.root_ref(), "CoreGui").expect("CoreGui");
-    assert!(doc.find_named(core_gui, "RusTudioWindControlGui").is_none());
+    assert!(doc.find_named(core_gui, "RustudioWindControlGui").is_none());
     host.trigger(super::Trigger::Fire(wind_btn, "Click"));
     frames(&mut host, &mut doc, 4);
-    let wind_gui = doc.find_named(core_gui, "RusTudioWindControlGui").expect("CoreGui WindControl HUD");
+    let wind_gui = doc.find_named(core_gui, "RustudioWindControlGui").expect("CoreGui WindControl HUD");
     let val_disp = doc.find_named(wind_gui, "ValueDisplay").expect("ValueDisplay");
     assert_eq!(doc.prop(val_disp, "Text"), Some(Variant::String("0.0 sps".into())));
     host.trigger(super::Trigger::Fire(wind_btn, "Click"));
     frames(&mut host, &mut doc, 2);
-    assert!(doc.find_named(core_gui, "RusTudioWindControlGui").is_none());
+    assert!(doc.find_named(core_gui, "RustudioWindControlGui").is_none());
 
     // 3) CollisionGroups: open, click Default row -> verify Default checkbox renders & toggles cleanly!
     let cg_btn = btn_of("rustudio_CollisionGroups");
@@ -2134,13 +2134,13 @@ fn bundled_vide_suite_plugins_load_act_and_unmount_cleanly() {
     let cg = doc.find_child(doc.dom.root_ref(), "CoreGui").expect("CoreGui");
     host.trigger(super::Trigger::Fire(fv_btn, "Click"));
     frames(&mut host, &mut doc, 4);
-    let fv_hud = doc.find_named(cg, "RusTudioForceVisualization").expect("ForceVisualization CoreGui HUD");
+    let fv_hud = doc.find_named(cg, "RustudioForceVisualization").expect("ForceVisualization CoreGui HUD");
     let net_btn = doc.find_named(fv_hud, "Toggle_DrawTotalNetForce").expect("Toggle_DrawTotalNetForce");
     host.trigger(super::Trigger::Fire(net_btn, "Activated"));
     frames(&mut host, &mut doc, 2);
     host.trigger(super::Trigger::Fire(fv_btn, "Click"));
     frames(&mut host, &mut doc, 2);
-    assert!(doc.find_named(cg, "RusTudioForceVisualization").is_none(), "ForceVisualization HUD should unmount cleanly");
+    assert!(doc.find_named(cg, "RustudioForceVisualization").is_none(), "ForceVisualization HUD should unmount cleanly");
 
     // Verify every bundled Vide plugin's placement matches STUDIO-PANELS.md.
     use crate::panels::{placement, Spot};
