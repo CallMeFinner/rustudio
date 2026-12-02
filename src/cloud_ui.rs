@@ -1023,22 +1023,70 @@ impl Editor {
         Some(live.drafts.get(id).is_some())
     }
 
+    /// Server base source for a script in an active Team Create session (used
+    /// for inline draft diff bars in the script editor gutter).
+    pub fn live_script_base_source(&self, reference: rbx_types::Ref) -> Option<String> {
+        let live = self.cloud.live.as_ref().filter(|l| l.document_id == Some(self.game.doc.id))?;
+        let id = live.model.server_id(reference)?;
+        live.drafts.source(id).map(str::to_string)
+    }
+
     pub fn live_draft_toolbar(&mut self,ui:&mut egui::Ui,reference:rbx_types::Ref) {
         let Some(live)=self.cloud.live.as_ref().filter(|l|l.document_id==Some(self.game.doc.id)) else {return;};
         let Some(id)=live.model.server_id(reference) else {return;};
         let Some(draft)=live.drafts.get(id).cloned() else {
-            ui.label(egui::RichText::new("Live script edits are kept as private drafts until you commit them").small().color(theme::TEXT_DIM));
             return;
         };
         let conflict=live.drafts.conflict(id);
         let committing=live.script_commits.values().any(|(script,_,_)| *script==id);
         let server=live.drafts.source(id).unwrap_or("").to_string();
         let mut action=0;
-        ui.horizontal(|ui| {
-            ui.label(if conflict {"Draft conflicts with a newer server version"} else if draft.submitted {"Draft sent to server"} else {"Local draft"});
-            if !draft.submitted && ui.add_enabled(!committing,egui::Button::new(if conflict {"Replace server with my draft"} else {"Commit draft"})).clicked() {action=1;}
-            if ui.add_enabled(!committing,egui::Button::new("Use server version")).clicked() {action=2;}
-        });
+        egui::Frame::NONE
+            .fill(theme::PANEL_DARK)
+            .stroke(egui::Stroke::new(1.0, if conflict { theme::WARN } else { theme::DIVIDER }))
+            .inner_margin(egui::Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let dot_col = if conflict { theme::WARN } else { theme::ACCENT };
+                    ui.label(egui::RichText::new("●").size(10.0).color(dot_col));
+                    ui.label(
+                        egui::RichText::new(if conflict {
+                            "Draft conflicts with a newer server version"
+                        } else if draft.submitted {
+                            "Draft sent to server"
+                        } else {
+                            "Uncommitted draft"
+                        })
+                        .size(12.0)
+                        .color(if conflict { theme::WARN } else { theme::TEXT }),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                !committing,
+                                egui::Button::new(egui::RichText::new("Discard").size(11.5).color(theme::TEXT_DIM)),
+                            )
+                            .on_hover_text("Revert to the server version")
+                            .clicked()
+                        {
+                            action = 2;
+                        }
+                        if !draft.submitted {
+                            let label = if conflict { "Replace Server" } else { "Commit" };
+                            if ui
+                                .add_enabled(
+                                    !committing,
+                                    egui::Button::new(egui::RichText::new(label).size(11.5).color(egui::Color32::WHITE))
+                                        .fill(theme::ACCENT),
+                                )
+                                .clicked()
+                            {
+                                action = 1;
+                            }
+                        }
+                    });
+                });
+            });
         if conflict {egui::CollapsingHeader::new("Compare server and draft").show(ui,|ui| {
             ui.columns(2,|cols| {
                 cols[0].label("Server");egui::ScrollArea::both().id_salt(("server_source_diff",id)).max_height(180.0).show(&mut cols[0],|ui|{ui.monospace(&server);});

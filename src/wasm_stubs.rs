@@ -2502,6 +2502,16 @@ impl Editor {
         Some(live.drafts.get(id).is_some_and(|d| !d.submitted))
     }
 
+    pub fn live_script_base_source(&self, reference: Ref) -> Option<String> {
+        let live = self
+            .cloud
+            .live
+            .as_ref()
+            .filter(|l| l.document_id == Some(self.game.doc.id))?;
+        let id = live.model.server_id(reference)?;
+        live.drafts.source(id).map(str::to_string)
+    }
+
     pub fn mcp_top_button(&mut self, _ui: &mut egui::Ui) {}
     pub fn mcp_windows(&mut self, _ctx: &egui::Context) {}
     pub fn mcp_tick(&mut self, _ctx: &egui::Context) {}

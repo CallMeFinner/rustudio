@@ -161,7 +161,6 @@ impl Harness {
             && self.run.input.actions.is_empty()
             && self.run.shots.is_empty()
             && !self.run.start_play
-            && self.open_roblox.is_none()
             && self.roblox_picker.is_none()
             && !self.roblox_settings
             && self.run.result.is_none()
@@ -622,5 +621,15 @@ mod tests {
             }
             other => panic!("expected leaf node, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn open_roblox_keeps_plain_layout() {
+        let mut h = Harness::test_empty();
+        h.run.no_ui = false;
+        h.open_roblox = Some((7090309283, false));
+        assert!(h.plain(), "opening a place via --open-roblox must keep saved layout");
+        h.run.no_ui = true;
+        assert!(!h.plain(), "--no-ui must disable saved layout");
     }
 }

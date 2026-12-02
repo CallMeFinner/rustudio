@@ -584,7 +584,8 @@ impl RustudioApp {
         if ed.game.renderer.is_none() && !ed.harness.run.no_render {
             ed.error("No wgpu renderer available; the 3D viewport is disabled.");
         }
-        let open_none = open.is_none();
+        let open_none =
+            open.is_none() && ed.harness.open_roblox.is_none() && ed.harness.team_create.is_none();
         if let Some(path) = open {
             ed.open_path(path);
         } else if demo {
@@ -2029,6 +2030,9 @@ impl Editor {
     fn open_script_tabs(&mut self, dock: &mut DockState<Tab>, panels: &mut crate::panels::Panels) {
         // Open In Editor: File Sync's scripts go to the OS editor instead.
         self.file_sync_open_external();
+        if let Some(r) = self.scripts.close_requested.take() {
+            self.close_script.push(r);
+        }
         // Tabs plugins closed, then the open script tabs as
         // ScriptEditorService documents (a tab the person closed closes its
         // document; the front one is StudioService.ActiveScript).
@@ -2040,6 +2044,33 @@ impl Editor {
             for w in panels.popped.iter_mut() {
                 if let Some(at) = w.dock.find_tab(&tab) {
                     w.dock.remove_tab(at);
+                }
+            }
+        }
+        if std::mem::take(&mut self.scripts.next_tab_requested) {
+            let script_tabs: Vec<Tab> = dock
+                .iter_all_tabs()
+                .filter_map(|(_, t)| matches!(t, Tab::Script(_)).then_some(*t))
+                .collect();
+            if script_tabs.len() > 1 {
+                let cur = dock.find_active_focused().map(|(_, t)| *t);
+                let idx = cur
+                    .and_then(|c| script_tabs.iter().position(|t| *t == c))
+                    .map_or(0, |i| (i + 1) % script_tabs.len());
+                if let Some(at) = dock.find_tab(&script_tabs[idx]) {
+                    let _ = dock.set_active_tab(at);
+                }
+            }
+        }
+        if let Some(split_ref) = self.scripts.split_requested.take() {
+            let tab = Tab::Script(split_ref);
+            let tree = dock.main_surface_mut();
+            if let Some((node, tab_idx)) = tree.find_tab(&tab) {
+                let leaf_len = tree[node].tabs().map_or(0, |t| t.len());
+                if leaf_len > 1 {
+                    if let Some(removed) = tree.remove_tab((node, tab_idx)) {
+                        tree.split_right(node, 0.5, vec![removed]);
+                    }
                 }
             }
         }
@@ -2141,7 +2172,15 @@ impl TabViewer for Viewer<'_> {
 
     fn title(&mut self, tab: &mut Tab) -> egui::WidgetText {
         match tab {
-            Tab::Script(r) => format!("📜 {}", self.ed.script_title(*r)).into(),
+            Tab::Script(r) => {
+                let draft = self.ed.live_script_has_draft(*r) == Some(true);
+                let title = self.ed.script_title(*r);
+                if draft {
+                    RichText::new(format!("● {title}")).color(theme::ACCENT).into()
+                } else {
+                    title.into()
+                }
+            }
             // Studio's document tab: the place's name.
             Tab::Viewport => match self.ed.game.play_status() {
                 Some(s) => RichText::new(format!("{} — {s}", self.ed.game.doc.title))
@@ -2160,6 +2199,27 @@ impl TabViewer for Viewer<'_> {
             Tab::Script(r) => egui::Id::new(("script_tab", *r)),
             Tab::Plugin(n) => egui::Id::new(("plugin_widget_tab", *n)),
             other => egui::Id::new(("tab", other.title())),
+        }
+    }
+
+    fn tab_icon(&mut self, tab: &mut Tab) -> Option<f32> {
+        match tab {
+            Tab::Script(_) => Some(14.0),
+            _ => None,
+        }
+    }
+
+    fn paint_tab_icon(&mut self, ui: &mut egui::Ui, tab: &mut Tab, rect: egui::Rect) {
+        if let Tab::Script(r) = tab {
+            let class = self
+                .ed
+                .game
+                .doc
+                .dom
+                .get_by_ref(*r)
+                .map(|i| i.class.as_str())
+                .unwrap_or("Script");
+            crate::icons::paint_class_icon(ui.painter(), rect, class);
         }
     }
 
@@ -3099,6 +3159,7 @@ impl RustudioApp {
         let ed = &mut self.ed;
         ed.number_sequence_editor_ui(&ctx);
         ed.insert_popup_ui(&ctx);
+        ed.script_global_find_ui(&ctx);
         ed.about_ui(&ctx);
         ed.plugins_ui(&ctx);
         ed.studio_settings_ui(&ctx);
