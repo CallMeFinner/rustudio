@@ -907,22 +907,34 @@
       window.addEventListener("unhandledrejection", (e) => {
         record("unhandledrejection", fmtArg(e.reason), true);
       });
-      // Capture WebGPU validation/OOM/internal errors directly on GPUDevice
-      // when `?debug=` is active (in case a browser fails to route through wgpu's callback).
+      // Capture WebGPU validation/OOM/internal errors directly on WebGPU
+      // prototypes when `?debug=` is active (wasm-bindgen calls prototype
+      // methods directly rather than instance properties).
       try {
         if (window.GPUAdapter && GPUAdapter.prototype && GPUAdapter.prototype.requestDevice) {
+          let gpuErrCount = 0;
+          const seenGpuErr = new Set();
+          const logGpuErr = (tag, err) => {
+            if (!err) return;
+            const kind = (err.constructor && err.constructor.name) || "GPUError";
+            const msg = err.message || String(err);
+            const key = `${tag}|${kind}|${msg}`;
+            if (seenGpuErr.has(key) || ++gpuErrCount > 40) return;
+            seenGpuErr.add(key);
+            record("webgpu", `${tag} -> ${kind}: ${msg}`, true);
+          };
+          const encDevice = new WeakMap();
+          const encPasses = new WeakMap();
+          const passEnc = new WeakMap();
+          const bufTrace = new WeakMap();
+          const queueDevice = new WeakMap();
+
           const origRequestDevice = GPUAdapter.prototype.requestDevice;
           GPUAdapter.prototype.requestDevice = async function (...args) {
             const dev = await origRequestDevice.apply(this, args);
             try {
-              let gpuErrCount = 0;
-              dev.addEventListener("uncapturederror", (ev) => {
-                if (++gpuErrCount > 25) return;
-                const err = ev && ev.error;
-                const kind = (err && err.constructor && err.constructor.name) || "GPUError";
-                const msg = (err && err.message) || String(err || "unknown");
-                record("webgpu", `${kind}: ${msg}`, true);
-              });
+              if (dev.queue) queueDevice.set(dev.queue, dev);
+              dev.addEventListener("uncapturederror", (ev) => logGpuErr("uncaptured", ev && ev.error));
               if (dev.lost && dev.lost.then) {
                 dev.lost.then((info) => {
                   if (info && info.reason !== "destroyed") {
@@ -933,6 +945,124 @@
             } catch {}
             return dev;
           };
+
+          const wrapDev = (name, labelFn) => {
+            const orig = GPUDevice.prototype[name];
+            if (!orig) return;
+            GPUDevice.prototype[name] = function (desc) {
+              this.pushErrorScope("validation");
+              const res = orig.call(this, desc);
+              this.popErrorScope().then((err) => {
+                if (err) logGpuErr(`${name}(${labelFn(desc)})`, err);
+              });
+              return res;
+            };
+          };
+          wrapDev("createShaderModule", (d) => (d && d.label) || "?");
+          wrapDev("createRenderPipeline", (d) =>
+            `${(d && d.label) || "?"} vs=${d && d.vertex && d.vertex.entryPoint} fs=${d && d.fragment && d.fragment.entryPoint}`
+          );
+          wrapDev("createComputePipeline", (d) => (d && d.label) || "?");
+          wrapDev("createBindGroup", (d) => (d && d.label) || "?");
+          wrapDev("createBindGroupLayout", (d) => (d && d.label) || "?");
+          wrapDev("createTexture", (d) =>
+            `${(d && d.label) || "?"} ${d && d.format} ${(d && d.sampleCount) || 1}x ${JSON.stringify(d && d.size)}`
+          );
+          wrapDev("createBuffer", (d) => `${(d && d.label) || "?"} ${d && d.size}B`);
+          wrapDev("createSampler", (d) => (d && d.label) || "?");
+
+          const origCreateEnc = GPUDevice.prototype.createCommandEncoder;
+          if (origCreateEnc) {
+            GPUDevice.prototype.createCommandEncoder = function (desc) {
+              const enc = origCreateEnc.call(this, desc);
+              encDevice.set(enc, this);
+              encPasses.set(enc, []);
+              return enc;
+            };
+          }
+          const origBegin = GPUCommandEncoder.prototype.beginRenderPass;
+          if (origBegin) {
+            GPUCommandEncoder.prototype.beginRenderPass = function (pdesc) {
+              const pinfo = { l: (pdesc && pdesc.label) || "?", pipes: [] };
+              const list = encPasses.get(this);
+              if (list) list.push(pinfo);
+              const pass = origBegin.call(this, pdesc);
+              passEnc.set(pass, pinfo);
+              return pass;
+            };
+          }
+          const origSetPipe = GPURenderPassEncoder.prototype.setPipeline;
+          if (origSetPipe) {
+            GPURenderPassEncoder.prototype.setPipeline = function (pipe) {
+              const pinfo = passEnc.get(this);
+              if (pinfo) {
+                const pl = (pipe && pipe.label) || "?";
+                if (pinfo.pipes[pinfo.pipes.length - 1] !== pl && pinfo.pipes.length < 16) {
+                  pinfo.pipes.push(pl);
+                }
+              }
+              return origSetPipe.call(this, pipe);
+            };
+          }
+          const origFinish = GPUCommandEncoder.prototype.finish;
+          if (origFinish) {
+            GPUCommandEncoder.prototype.finish = function (...fargs) {
+              const dev = encDevice.get(this);
+              const passes = encPasses.get(this) || [];
+              if (!dev) return origFinish.apply(this, fargs);
+              dev.pushErrorScope("validation");
+              const buf = origFinish.apply(this, fargs);
+              const lbl = this.label || "?";
+              const trace = passes.map((p) => `${p.l}[${p.pipes.join(",")}]`).join(" ; ");
+              if (buf) bufTrace.set(buf, `${lbl}:{${trace}}`);
+              dev.popErrorScope().then((err) => {
+                if (err) {
+                  logGpuErr(`enc.finish(${lbl}) passes={${trace}}`, err);
+                }
+              });
+              return buf;
+            };
+          }
+          const origSubmit = GPUQueue.prototype.submit;
+          if (origSubmit) {
+            GPUQueue.prototype.submit = function (cmds) {
+              const dev = queueDevice.get(this);
+              if (!dev) return origSubmit.call(this, cmds);
+              const summary = Array.from(cmds || []).map((c) => bufTrace.get(c) || "?").join(" | ");
+              dev.pushErrorScope("validation");
+              const res = origSubmit.call(this, cmds);
+              dev.popErrorScope().then((err) => {
+                if (err) logGpuErr(`queue.submit(n=${cmds && cmds.length} ${summary})`, err);
+              });
+              return res;
+            };
+          }
+          const origWriteBuf = GPUQueue.prototype.writeBuffer;
+          if (origWriteBuf) {
+            GPUQueue.prototype.writeBuffer = function (buf, off, data, doff, sz) {
+              const dev = queueDevice.get(this);
+              if (!dev) return origWriteBuf.call(this, buf, off, data, doff, sz);
+              dev.pushErrorScope("validation");
+              const res = origWriteBuf.call(this, buf, off, data, doff, sz);
+              dev.popErrorScope().then((err) => {
+                if (err) logGpuErr(`queue.writeBuffer(${buf && buf.label} off=${off} sz=${sz})`, err);
+              });
+              return res;
+            };
+          }
+          const origWriteTex = GPUQueue.prototype.writeTexture;
+          if (origWriteTex) {
+            GPUQueue.prototype.writeTexture = function (dst, data, layout, size) {
+              const dev = queueDevice.get(this);
+              if (!dev) return origWriteTex.call(this, dst, data, layout, size);
+              dev.pushErrorScope("validation");
+              const res = origWriteTex.call(this, dst, data, layout, size);
+              dev.popErrorScope().then((err) => {
+                if (err) logGpuErr(`queue.writeTexture(${dst && dst.texture && dst.texture.label} size=${JSON.stringify(size)})`, err);
+              });
+              return res;
+            };
+          }
         }
       } catch {}
       if (rawFetch) {
