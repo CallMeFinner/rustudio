@@ -372,15 +372,24 @@ pub fn server_owned(class: &str, name: &str) -> bool {
     if class == "Terrain" && matches!(name, "SmoothGrid" | "PhysicsGrid") {
         return true;
     }
+    // Local-only Studio viewport toggle (Explorer eye icon on StarterGui).
+    if class == "StarterGui" && name == "ShowDevelopmentGui" {
+        return true;
+    }
     let has_wire_alias = rustudio_net::writer::wire_name(name) != name;
     let db = rustudio_core::doc::db();
     if let Some(cls) = db.classes.get(class) {
         if let Some(p) = db.superclasses_iter(cls).find_map(|c| c.properties.get(name)) {
+            if !has_wire_alias
+                && !matches!(name, "Source" | "ScriptGuid")
+                && p.tags.contains(&PropertyTag::NotReplicated)
+            {
+                return true;
+            }
             if !matches!(p.kind, PropertyKind::Canonical { serialization: PropertySerialization::DoesNotSerialize }) {
                 return false;
             }
-            return p.tags.contains(&PropertyTag::NotScriptable)
-                || (!has_wire_alias && p.tags.contains(&PropertyTag::NotReplicated));
+            return p.tags.contains(&PropertyTag::NotScriptable);
         }
     }
     if !has_wire_alias {
