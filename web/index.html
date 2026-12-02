@@ -907,6 +907,34 @@
       window.addEventListener("unhandledrejection", (e) => {
         record("unhandledrejection", fmtArg(e.reason), true);
       });
+      // Capture WebGPU validation/OOM/internal errors directly on GPUDevice
+      // when `?debug=` is active (in case a browser fails to route through wgpu's callback).
+      try {
+        if (window.GPUAdapter && GPUAdapter.prototype && GPUAdapter.prototype.requestDevice) {
+          const origRequestDevice = GPUAdapter.prototype.requestDevice;
+          GPUAdapter.prototype.requestDevice = async function (...args) {
+            const dev = await origRequestDevice.apply(this, args);
+            try {
+              let gpuErrCount = 0;
+              dev.addEventListener("uncapturederror", (ev) => {
+                if (++gpuErrCount > 25) return;
+                const err = ev && ev.error;
+                const kind = (err && err.constructor && err.constructor.name) || "GPUError";
+                const msg = (err && err.message) || String(err || "unknown");
+                record("webgpu", `${kind}: ${msg}`, true);
+              });
+              if (dev.lost && dev.lost.then) {
+                dev.lost.then((info) => {
+                  if (info && info.reason !== "destroyed") {
+                    record("webgpu", `device.lost (${info.reason}): ${info.message || ""}`, true);
+                  }
+                });
+              }
+            } catch {}
+            return dev;
+          };
+        }
+      } catch {}
       if (rawFetch) {
         const prevFetch = window.fetch.bind(window);
         window.fetch = async function (input, init) {
@@ -1349,7 +1377,7 @@
       }
     };
     window.__rswPromptPaste = () => {
-      return window.prompt("Paste RSTUI1:... share code or JSON layout:") || "";
+      return window.prompt("Paste from clipboard:") || "";
     };
     window.__rswShareText = (title, text) => {
       if (navigator.share) {
