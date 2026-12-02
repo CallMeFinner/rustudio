@@ -2624,13 +2624,16 @@ impl ViewportPipelines {
             bind_group_layouts: &[Some(&bgl), Some(&terrain_bgl)],
             immediate_size: 0,
         });
-        let terrain_pipeline = |constants| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("terrain"),
+        let terrain_pipeline = |constants: &[(&str, f64)]| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(if constants.is_empty() { "terrain" } else { "terrain-low" }),
             layout: Some(&terrain_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_terrain"),
-                compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
+                // vs_terrain does not reference override TERRAIN_LOW; passing
+                // an unreferenced override constant to a vertex stage fails
+                // strict WebGPU pipeline validation (WebKit / iOS Safari).
+                compilation_options: Default::default(),
                 buffers: &[Some(terrain_vertex_layout.clone())],
             },
             primitive: wgpu::PrimitiveState {
@@ -2661,8 +2664,8 @@ impl ViewportPipelines {
         });
         let terrain = terrain_pipeline(&[]);
         let terrain_low = (samples == 1).then(|| terrain_pipeline(&[("TERRAIN_LOW", 1.0)]));
-        let grass_pipeline = |constants| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("grass"),
+        let grass_pipeline = |constants: &[(&str, f64)]| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(if constants.is_empty() { "grass" } else { "grass-low" }),
             layout: Some(&terrain_layout),
             vertex: wgpu::VertexState {
                 module: &shader,

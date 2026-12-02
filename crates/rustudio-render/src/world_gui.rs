@@ -1042,10 +1042,18 @@ enum Kind {
 
 fn stage(
     staging: &mut wgpu::util::StagingBelt,
+    queue: &wgpu::Queue,
+    direct_queue: bool,
     target: &wgpu::Buffer,
     encoder: &mut wgpu::CommandEncoder,
     data: &[u8],
 ) {
+    if direct_queue {
+        if !data.is_empty() {
+            queue.write_buffer(target, 0, data);
+        }
+        return;
+    }
     if let Some(size) = wgpu::BufferSize::new(data.len() as u64) {
         staging.write_buffer(encoder, target, 0, size).copy_from_slice(data);
     }
@@ -1145,6 +1153,8 @@ fn ensure_buf(
 /// Writes `data` into an already-sized buffer `slot` (see [`ensure_buf`]).
 fn fill_existing(
     staging: &mut wgpu::util::StagingBelt,
+    queue: &wgpu::Queue,
+    direct_queue: bool,
     encoder: &mut wgpu::CommandEncoder,
     slot: &Option<wgpu::Buffer>,
     data: &[u8],
@@ -1153,7 +1163,7 @@ fn fill_existing(
         return;
     }
     if let Some(b) = slot {
-        stage(staging, b, encoder, data);
+        stage(staging, queue, direct_queue, b, encoder, data);
     }
 }
 
@@ -2138,6 +2148,14 @@ impl WorldGuiPass {
         if draws.is_empty() {
             return None;
         }
+        // WebKit's WebGPU (iOS/macOS Safari) rejects `queue.submit` with
+        // `Validation failure.` when a `StagingBelt` encodes multiple
+        // `copyBufferToBuffer` commands from a still-mapped `mappedAtCreation`
+        // chunk and schedules `map_buffer_on_submit`. Use `queue.write_buffer`
+        // directly on `wasm32` (zero mapped staging chunks, also lower VRAM).
+        let direct_queue = cfg!(target_arch = "wasm32");
+        let queue = &rs.queue;
+        let (Some(g0), Some(g1)) = (&self.glass[0], &self.glass[1]) else { return None };
         let vert_bytes: &[u8] = bytemuck::cast_slice(&vertices[..gui_v_count]);
         let idx_bytes: &[u8] = bytemuck::cast_slice(&indices[..gui_i_count]);
         let strip_bytes: &[u8] = bytemuck::cast_slice(&f.strips[..strip_v_count]);
@@ -2145,14 +2163,16 @@ impl WorldGuiPass {
         let part_bytes: &[u8] = bytemuck::cast_slice(&f.particles[..part_count]);
         {
             let _scope = rustudio_core::bench::scope("fx_tone_write");
-            stage(&mut self.staging, &self.tone_buf, encoder, bytemuck::cast_slice(&u));
+            stage(&mut self.staging, queue, direct_queue, &self.tone_buf, encoder, bytemuck::cast_slice(&u));
         }
         let glass_upload = rustudio_core::bench::scope("fx_glass_upload");
         // (storage bindings can't be empty)
-        let [g0, g1] = &self.glass;
-        fill_existing(&mut self.staging, encoder, g0, glass_bytes);
-        fill_existing(&mut self.staging, encoder, g1, glass_idx_bytes);
-        let (Some(g0), Some(g1)) = (&self.glass[0], &self.glass[1]) else { return None };
+        if !glass_bytes.is_empty() {
+            stage(&mut self.staging, queue, direct_queue, g0, encoder, glass_bytes);
+        }
+        if !glass_idx_bytes.is_empty() {
+            stage(&mut self.staging, queue, direct_queue, g1, encoder, glass_idx_bytes);
+        }
         drop(glass_upload);
         let views = [depth, &self.sun_atlas, &self.sun_grid];
         let buffers = [&self.lights, g0, g1];
@@ -2186,13 +2206,15 @@ impl WorldGuiPass {
         let [b0, b1, b2, b3, b4] = &self.bufs;
         if !indices.is_empty() {
             let _upload = rustudio_core::bench::scope("gui_world_mesh_upload");
-            fill_existing(&mut self.staging, encoder, b0, vert_bytes);
-            fill_existing(&mut self.staging, encoder, b1, idx_bytes);
+            fill_existing(&mut self.staging, queue, direct_queue, encoder, b0, vert_bytes);
+            fill_existing(&mut self.staging, queue, direct_queue, encoder, b1, idx_bytes);
         }
-        fill_existing(&mut self.staging, encoder, b2, strip_bytes);
-        fill_existing(&mut self.staging, encoder, b3, strip_idx_bytes);
-        fill_existing(&mut self.staging, encoder, b4, part_bytes);
-        self.staging.finish_and_recall_on_submit(encoder);
+        fill_existing(&mut self.staging, queue, direct_queue, encoder, b2, strip_bytes);
+        fill_existing(&mut self.staging, queue, direct_queue, encoder, b3, strip_idx_bytes);
+        fill_existing(&mut self.staging, queue, direct_queue, encoder, b4, part_bytes);
+        if !direct_queue {
+            self.staging.finish_and_recall_on_submit(encoder);
+        }
         Some(Upload { depth_bg, draws })
     }
 
