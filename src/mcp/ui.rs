@@ -530,20 +530,6 @@ impl Editor {
     fn mcp_draw_page(&mut self, ui: &mut egui::Ui, narrow: bool) {
         // Page title header (matching Experience Settings)
         ui.label(RichText::new(self.mcp.tab.label()).size(20.0).strong().color(Color32::WHITE));
-        ui.add_space(4.0);
-        let subtitle = match self.mcp.tab {
-            Tab::Settings => {
-                if cfg!(target_arch = "wasm32") {
-                    "Configure the Web MCP relay connection, endpoint URL, and authentication for this browser tab."
-                } else {
-                    "Configure the local MCP HTTP server, listening port, and authentication token."
-                }
-            }
-            Tab::Permissions => "Control which tools external MCP agents can call and when Rustudio asks for your confirmation.",
-            Tab::Connect => "Copy a ready-to-paste configuration into any Streamable HTTP MCP client.",
-            Tab::Activity => "Inspect recent MCP tool calls, arguments, timings, and results.",
-        };
-        ui.label(RichText::new(subtitle).size(12.0).color(theme::TEXT_DIM));
         ui.add_space(10.0);
         section_divider(ui);
         ui.add_space(12.0);
@@ -564,30 +550,27 @@ impl Editor {
         #[cfg(target_arch = "wasm32")]
         let forced = false;
 
-        section_heading(ui, "Server", "Enable live AI agent control while this editor stays open.");
+        section_heading(ui, "Server");
         ui.add_space(8.0);
         setting_row(ui, narrow, "MCP Server", |ui| {
-            let desc = if forced {
-                "Forced on for this run via RUSTUDIO_MCP."
-            } else if cfg!(target_arch = "wasm32") {
-                "Connects this browser tab to the Rustudio Web MCP relay so external MCP clients can drive it live."
-            } else {
-                "Listens on 127.0.0.1 over Streamable HTTP so local MCP clients can drive this window live."
-            };
-            changed |= toggle_row(ui, &mut self.mcp.settings.enabled, desc);
+            changed |= toggle_row(ui, &mut self.mcp.settings.enabled, None);
+            if forced {
+                ui.add_space(3.0);
+                ui.label(RichText::new("Forced on via RUSTUDIO_MCP").size(11.5).color(theme::TEXT_DIM));
+            }
         });
 
         ui.add_space(12.0);
         section_divider(ui);
         ui.add_space(12.0);
 
-        section_heading(ui, "Transport", "How external MCP clients reach this editor.");
+        section_heading(ui, "Transport");
         ui.add_space(8.0);
         setting_row(ui, narrow, "Protocol", |ui| {
             #[cfg(target_arch = "wasm32")]
-            ui.label(RichText::new("Streamable HTTP (2025-11-25) over WebSocket relay + OAuth 2.1").size(12.5).color(theme::TEXT));
+            ui.label(RichText::new("Streamable HTTP (WebSocket relay + OAuth 2.1)").size(12.5).color(theme::TEXT));
             #[cfg(not(target_arch = "wasm32"))]
-            ui.label(RichText::new("Streamable HTTP (2025-11-25), localhost only (127.0.0.1)").size(12.5).color(theme::TEXT));
+            ui.label(RichText::new("Streamable HTTP (127.0.0.1)").size(12.5).color(theme::TEXT));
         });
         ui.add_space(8.0);
 
@@ -610,7 +593,7 @@ impl Editor {
                         if self.mcp.env_port.is_some() {
                             ui.label(RichText::new(format!("using {p} (RUSTUDIO_MCP)")).size(11.5).color(theme::TEXT_DIM));
                         } else if p != self.mcp.settings.port {
-                            ui.label(RichText::new(format!("using {p} (port taken by another window)")).size(11.5).color(theme::TEXT_DIM));
+                            ui.label(RichText::new(format!("using {p} (port taken)")).size(11.5).color(theme::TEXT_DIM));
                         }
                     }
                 });
@@ -643,15 +626,10 @@ impl Editor {
         section_divider(ui);
         ui.add_space(12.0);
 
-        section_heading(ui, "Authentication", "Protect this session from unauthorized callers.");
+        section_heading(ui, "Authentication");
         ui.add_space(8.0);
         setting_row(ui, narrow, "Require Token", |ui| {
-            let desc = if cfg!(target_arch = "wasm32") {
-                "Require Authorization: Bearer <token> or an approved OAuth 2.1 client."
-            } else {
-                "Require Authorization: Bearer <token> on every HTTP request."
-            };
-            changed |= toggle_row(ui, &mut self.mcp.settings.require_token, desc);
+            changed |= toggle_row(ui, &mut self.mcp.settings.require_token, None);
         });
         ui.add_space(8.0);
         setting_row(ui, narrow, "Bearer Token", |ui| {
@@ -672,7 +650,7 @@ impl Editor {
                     copy_text(ui.ctx(), t);
                 }
                 if secondary_small_btn(ui, "Rotate Token")
-                    .on_hover_text("Generates a new secret token; clients with the old token stop working")
+                    .on_hover_text("Generates a new secret token")
                     .clicked()
                 {
                     self.mcp.settings.token = super::settings::new_token();
@@ -684,9 +662,9 @@ impl Editor {
         if !self.mcp.settings.require_token {
             ui.add_space(8.0);
             let msg = if cfg!(target_arch = "wasm32") {
-                "Token authentication is off — anyone who knows your session URL can control this tab."
+                "Token auth is off — anyone with the URL can control this tab."
             } else {
-                "Token authentication is off — any local program on this computer can drive Rustudio."
+                "Token auth is off — any local app can control Rustudio."
             };
             warning_banner(ui, msg);
         }
@@ -727,7 +705,7 @@ impl Editor {
                 ui.add_space(10.0);
                 info_banner(
                     ui,
-                    "Mobile Safari pauses background tabs after ~15–30s. Keep Rustudio Web in the foreground while an agent calls tools.",
+                    "Keep Rustudio Web in the foreground while an agent calls tools (iOS pauses background tabs).",
                 );
             }
         }
@@ -740,19 +718,20 @@ impl Editor {
     fn mcp_permissions_ui(&mut self, ui: &mut egui::Ui, narrow: bool) {
         let mut changed = false;
 
-        section_heading(ui, "Allowed Tool Groups", "Disabled groups are refused immediately with an explanation.");
+        section_heading(ui, "Allowed Tool Groups");
         ui.add_space(10.0);
         for (i, g) in Group::ALL.iter().copied().enumerate() {
             if i > 0 {
-                ui.add_space(10.0);
+                ui.add_space(8.0);
             }
             let on = self.mcp.settings.groups.get_mut(g);
             let label = g.label();
+            let hint = g.hint();
             setting_row(ui, narrow, label, |ui| {
-                changed |= toggle_row(ui, on, g.hint());
+                changed |= toggle_row(ui, on, Some(hint));
                 if g == Group::Live && *on {
                     ui.add_space(4.0);
-                    warning_banner(ui, "Live Team Create writes are enabled — agent edits will replicate to every collaborator.");
+                    warning_banner(ui, "Edits replicate to all Team Create collaborators.");
                 }
             });
         }
@@ -761,23 +740,19 @@ impl Editor {
         section_divider(ui);
         ui.add_space(12.0);
 
-        section_heading(ui, "Confirmation Prompt", "Choose when Rustudio pops an in-editor Allow / Deny dialog before running a tool.");
+        section_heading(ui, "Confirmation Prompt");
         ui.add_space(8.0);
         setting_row(ui, narrow, "Ask Before", |ui| {
             for c in [Confirm::Never, Confirm::Live, Confirm::Writes] {
                 let selected = self.mcp.settings.confirm == c;
-                let desc = match c {
-                    Confirm::Never => "Run allowed tools without prompting",
-                    Confirm::Live => "Prompt only when writing to a live Team Create session",
-                    Confirm::Writes => "Prompt before every tool that modifies the place",
-                };
-                ui.horizontal(|ui| {
-                    changed |= ui.radio_value(&mut self.mcp.settings.confirm, c, RichText::new(c.label()).size(13.0).color(if selected { Color32::WHITE } else { theme::TEXT })).changed();
-                });
-                ui.indent(("mcp_confirm_desc", c.label()), |ui| {
-                    ui.label(RichText::new(desc).size(11.5).color(theme::TEXT_DIM));
-                });
-                ui.add_space(4.0);
+                changed |= ui
+                    .radio_value(
+                        &mut self.mcp.settings.confirm,
+                        c,
+                        RichText::new(c.label()).size(13.0).color(if selected { Color32::WHITE } else { theme::TEXT }),
+                    )
+                    .changed();
+                ui.add_space(2.0);
             }
         });
 
@@ -785,7 +760,7 @@ impl Editor {
             ui.add_space(8.0);
             card_frame(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Every call is currently allowed until Rustudio closes.").size(12.0).color(theme::WARN));
+                    ui.label(RichText::new("All calls allowed for this session.").size(12.0).color(theme::WARN));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if secondary_small_btn(ui, "Ask Again").clicked() {
                             self.mcp.allow_all = false;
@@ -807,72 +782,36 @@ impl Editor {
 
         #[cfg(target_arch = "wasm32")]
         {
-            snippet_card(
-                ui,
-                "Streamable HTTP JSON",
-                "Paste into your MCP client's server configuration (mcpServers JSON).",
-                &sn.json_http,
-                7,
-            );
+            snippet_card(ui, "Streamable HTTP JSON", &sn.json_http, 7);
             ui.add_space(10.0);
-            snippet_card(
-                ui,
-                "MCP Endpoint URL",
-                "For clients with a URL or OAuth 2.1 form. If prompted to authorize, tap Approve inside Rustudio Web (or paste your token).",
-                &url,
-                1,
-            );
+            snippet_card(ui, "MCP Endpoint URL", &url, 1);
             if let Some(t) = token {
                 ui.add_space(10.0);
                 let hdr = format!("Authorization: Bearer {t}");
-                snippet_card(
-                    ui,
-                    "Authorization Header",
-                    "Use when your MCP client asks for URL and Header fields separately.",
-                    &hdr,
-                    1,
-                );
+                snippet_card(ui, "Authorization Header", &hdr, 1);
             }
         }
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            snippet_card(
-                ui,
-                "Streamable HTTP JSON",
-                "Talks directly to this window's local HTTP port.",
-                &sn.json_http,
-                7,
-            );
+            snippet_card(ui, "Streamable HTTP JSON", &sn.json_http, 7);
             ui.add_space(10.0);
-            snippet_card(
-                ui,
-                "Stdio Bridge JSON (any open window)",
-                "Finds any open Rustudio window with MCP enabled and lets the agent switch windows.",
-                &sn.json_stdio,
-                6,
-            );
+            snippet_card(ui, "Stdio Bridge JSON (any window)", &sn.json_stdio, 6);
             ui.add_space(10.0);
-            snippet_card(ui, "CLI (stdio bridge)", "For CLI clients supporting `mcp add`.", &sn.claude_stdio, 1);
+            snippet_card(ui, "CLI (stdio bridge)", &sn.claude_stdio, 1);
             ui.add_space(10.0);
-            snippet_card(ui, "CLI (direct HTTP)", "Connects directly to this window's port.", &sn.claude_http, 1);
+            snippet_card(ui, "CLI (direct HTTP)", &sn.claude_http, 1);
         }
     }
 
     fn mcp_activity_ui(&mut self, ui: &mut egui::Ui) {
         if self.mcp.activity.is_empty() {
             card_frame(ui, |ui| {
-                ui.add_space(16.0);
+                ui.add_space(12.0);
                 ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("No MCP calls yet").size(14.0).strong().color(theme::TEXT));
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("Turn on the MCP server in General, connect a client from the Connect tab, and tool calls will stream here live.")
-                            .size(12.0)
-                            .color(theme::TEXT_DIM),
-                    );
+                    ui.label(RichText::new("No MCP calls yet").size(13.0).color(theme::TEXT_DIM));
                 });
-                ui.add_space(16.0);
+                ui.add_space(12.0);
             });
             return;
         }
@@ -1064,9 +1003,8 @@ impl Editor {
 
 // ------------------------------------------------------------------ Studio Layout Primitives (matching game_settings_ui)
 
-fn section_heading(ui: &mut egui::Ui, title: &str, subtitle: &str) {
+fn section_heading(ui: &mut egui::Ui, title: &str) {
     ui.label(RichText::new(title).size(14.5).strong().color(Color32::WHITE));
-    ui.label(RichText::new(subtitle).size(11.5).color(theme::TEXT_DIM));
 }
 
 fn section_divider(ui: &mut egui::Ui) {
@@ -1100,20 +1038,24 @@ fn setting_row(ui: &mut egui::Ui, narrow: bool, label: &str, body: impl FnOnce(&
     });
 }
 
-fn toggle_row(ui: &mut egui::Ui, value: &mut bool, description: &str) -> bool {
+fn toggle_row(ui: &mut egui::Ui, value: &mut bool, tooltip: Option<&str>) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        changed = studio_toggle(ui, value).changed();
+        let mut r = studio_toggle(ui, value);
+        changed = r.changed();
         ui.add_space(6.0);
-        ui.label(
+        let mut lbl = ui.label(
             RichText::new(if *value { "On" } else { "Off" })
                 .size(12.0)
                 .strong()
                 .color(if *value { STUDIO_BLUE } else { theme::TEXT_DIM }),
         );
+        if let Some(tip) = tooltip {
+            r = r.on_hover_text(tip);
+            lbl = lbl.on_hover_text(tip);
+            let _ = (r, lbl);
+        }
     });
-    ui.add_space(3.0);
-    ui.add(egui::Label::new(RichText::new(description).size(11.5).color(theme::TEXT_DIM)).wrap());
     changed
 }
 
@@ -1163,7 +1105,7 @@ fn mono_pill_box(ui: &mut egui::Ui, text: &str) {
         });
 }
 
-fn snippet_card(ui: &mut egui::Ui, title: &str, hint: &str, text: &str, rows: usize) {
+fn snippet_card(ui: &mut egui::Ui, title: &str, text: &str, rows: usize) {
     card_frame(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new(title).size(13.0).strong().color(Color32::WHITE));
@@ -1173,10 +1115,6 @@ fn snippet_card(ui: &mut egui::Ui, title: &str, hint: &str, text: &str, rows: us
                 }
             });
         });
-        if !hint.is_empty() {
-            ui.add_space(2.0);
-            ui.label(RichText::new(hint).size(11.5).color(theme::TEXT_DIM));
-        }
         ui.add_space(6.0);
         let mut t = text.to_string();
         ui.add(
