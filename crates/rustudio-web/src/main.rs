@@ -232,10 +232,15 @@ fn main() {
                         log::info!("mobile_ctx: skipped 41MB studio-extra preload to stay under iOS Safari memory limit");
                     }
                     // Load Roblox's real CoreGui UI sprites + DataModelPatch.rbxm sequentially
-                    // in the background so Play Mode runs the real latest Roblox Chrome Unibar,
-                    // ExperienceChat, SettingsHub Pause Menu, PlayerList Leaderboard, and Backpack
-                    // without overlapping their peak WASM allocations at boot.
-                    if !search.contains("nocore=1") {
+                    // in the background on desktop so Play Mode runs the real latest Roblox Chrome
+                    // Unibar, ExperienceChat, SettingsHub Pause Menu, PlayerList Leaderboard, and
+                    // Backpack without overlapping their peak WASM allocations at boot.
+                    // On mobile browsers, skip by default (decoding the 17 MB DataModelPatch.rbxm
+                    // on Play stalls single-threaded mobile WASM for 30+ seconds and trips Android
+                    // WebGPU device-lost / iOS Jetsam OOM kills; Rustudio's built-in CoreGui runs
+                    // instantaneously instead). Pass `?core=1` on mobile to opt back in.
+                    let force_core = search.contains("core=1");
+                    if (!is_mobile || force_core) && !search.contains("nocore=1") {
                         rustudio_core::studio_vfs::begin_bg_load();
                         wasm_bindgen_futures::spawn_local(async move {
                             let loaded_local_ui = if !use_cdn_packs {
@@ -305,6 +310,8 @@ fn main() {
                                 Err(e) => log::warn!("DataModelPatch.rbxm fetch failed: {e}"),
                             }
                         });
+                    } else if is_mobile {
+                        log::info!("mobile_ctx: skipped CoreGui DataModelPatch.rbxm on mobile (using lightweight built-in CoreGui; pass ?core=1 to opt in)");
                     }
                 }
                 Err(err) => {

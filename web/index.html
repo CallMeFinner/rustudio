@@ -865,22 +865,29 @@
         }
       };
 
-      const wasmLink = document.querySelector('link[rel="preload"][as="fetch"]');
-      const buildName = wasmLink ? (wasmLink.getAttribute("href") || "").split("/").pop() : "unknown";
-      let glInfo = "none";
-      try {
-        const c = document.createElement("canvas");
-        const gl = c.getContext("webgl2");
-        if (gl) {
-          const dbg = gl.getExtension("WEBGL_debug_renderer_info");
-          glInfo = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)) : "webgl2";
-        }
-      } catch {}
-      record(
-        "boot",
-        `build=${buildName} gpu=${!!navigator.gpu} webgl2=${glInfo} dpr=${window.devicePixelRatio} vp=${innerWidth}x${innerHeight} scr=${screen.width}x${screen.height} ua=${navigator.userAgent}`,
-        true
-      );
+      const logBoot = () => {
+        const wasmLink = document.querySelector('link[rel="preload"][as="fetch"]');
+        const buildName = wasmLink ? (wasmLink.getAttribute("href") || "").split("/").pop() : "unknown";
+        let glInfo = "none";
+        try {
+          const c = document.createElement("canvas");
+          const gl = c.getContext("webgl2");
+          if (gl) {
+            const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+            glInfo = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)) : "webgl2";
+          }
+        } catch {}
+        record(
+          "boot",
+          `build=${buildName} gpu=${!!navigator.gpu} webgl2=${glInfo} dpr=${window.devicePixelRatio} vp=${innerWidth}x${innerHeight} scr=${screen.width}x${screen.height} ua=${navigator.userAgent}`,
+          true
+        );
+      };
+      if (document.readyState === "loading") {
+        window.addEventListener("DOMContentLoaded", logBoot, { once: true });
+      } else {
+        logBoot();
+      }
 
       for (const lv of ["error", "warn", "info", "log"]) {
         const orig = console[lv] ? console[lv].bind(console) : null;
@@ -1171,13 +1178,30 @@
       }
     })();
 
+    // Mobile/iPhone helpers: safe-area insets, touch detection, haptics, share & copy.
+    window.__rswIsMobile = () => {
+      const ua = navigator.userAgent || "";
+      if (/iPhone|iPad|iPod|Android|Mobile/i.test(ua)) return true;
+      const mm = window.matchMedia ? (q) => window.matchMedia(q).matches : () => false;
+      const coarse = mm("(pointer: coarse)");
+      const hasFine = mm("(any-pointer: fine)");
+      if (coarse && !hasFine) return true;
+      // iPadOS Safari in Desktop Mode reports Macintosh + maxTouchPoints > 1.
+      if (/Macintosh/i.test(ua) && (navigator.maxTouchPoints || 0) > 1 && mm("(any-pointer: coarse)")) {
+        return true;
+      }
+      return false;
+    };
+
     // Start downloading the ~5 MB Studio boot bundle in parallel with WASM,
-    // then immediately prefetch DataModelPatch.rbxm so real Roblox CoreScripts
-    // are ready before the user taps Play.
+    // then immediately prefetch DataModelPatch.rbxm on desktop so real Roblox
+    // CoreScripts are ready before the user taps Play. Mobile skips the 17 MB
+    // DataModelPatch.rbxm by default (decoding it synchronously on Play stalls
+    // mobile CPUs and trips mobile GPU/OOM kills; pass ?core=1 to opt in).
     window.__rswBootPack = fetch("./studio-boot.pack.gz")
       .then((r) => (r.ok ? r.arrayBuffer() : null))
       .catch(() => null);
-    if (!location.search.includes("nocore=1")) {
+    if ((!window.__rswIsMobile() || location.search.includes("core=1")) && !location.search.includes("nocore=1")) {
       window.__rswCorePatch = window.__rswBootPack.then((boot) =>
         boot
           ? fetch("./DataModelPatch.rbxm")
@@ -1212,20 +1236,6 @@
       }
     }, { capture: true });
 
-    // Mobile/iPhone helpers: safe-area insets, touch detection, haptics, share & copy.
-    window.__rswIsMobile = () => {
-      const ua = navigator.userAgent || "";
-      if (/iPhone|iPad|iPod|Android|Mobile/i.test(ua)) return true;
-      const mm = window.matchMedia ? (q) => window.matchMedia(q).matches : () => false;
-      const coarse = mm("(pointer: coarse)");
-      const hasFine = mm("(any-pointer: fine)");
-      if (coarse && !hasFine) return true;
-      // iPadOS Safari in Desktop Mode reports Macintosh + maxTouchPoints > 1.
-      if (/Macintosh/i.test(ua) && (navigator.maxTouchPoints || 0) > 1 && mm("(any-pointer: coarse)")) {
-        return true;
-      }
-      return false;
-    };
     // On 3x Retina iPhones/phones, WebGL2 swapchains at 2778x1284 + 3x font atlases push
     // iOS Safari over its per-tab Jetsam memory limit. Cap DPR at 1.5x on mobile and remove
     // ResizeObserverEntry.prototype.devicePixelContentBoxSize so eframe uses contentBoxSize * DPR.
