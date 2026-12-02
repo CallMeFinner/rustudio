@@ -23,6 +23,42 @@ const STUDIO_PACKS_DIRS = [
 const PORT = Number(process.env.PORT || 8088);
 const HOSTS = (process.env.HOSTS || "0.0.0.0").split(",").filter(Boolean);
 const DIAG_LOG_PATH = process.env.DISABLE_DIAG_LOG === "1" ? null : path.join(os.tmpdir(), "rsw-diag.log");
+const DIAG_MAX_LOG_BYTES = 4 * 1024 * 1024;
+const DIAG_RATE_WINDOW_MS = 60_000;
+const DIAG_RATE_LIMIT = 120;
+const diagRate = new Map();
+
+function diagAllow(ip) {
+  const now = Date.now();
+  let rec = diagRate.get(ip);
+  if (!rec || now - rec.t > DIAG_RATE_WINDOW_MS) {
+    rec = { t: now, n: 0 };
+    diagRate.set(ip, rec);
+    if (diagRate.size > 2048) {
+      for (const [k, v] of diagRate) {
+        if (now - v.t > DIAG_RATE_WINDOW_MS) diagRate.delete(k);
+      }
+    }
+  }
+  rec.n += 1;
+  return rec.n <= DIAG_RATE_LIMIT;
+}
+
+function scrubSecrets(text) {
+  return String(text || "")
+    .replace(/\.ROBLOSECURITY=[^\s;"']+/gi, ".ROBLOSECURITY=[REDACTED]")
+    .replace(/_\|WARNING:-DO-NOT-SHARE-THIS[^\s"'&;]+/g, "[REDACTED_ROBLOSECURITY]");
+}
+
+function appendDiagLog(line) {
+  if (!DIAG_LOG_PATH) return;
+  try {
+    if (fs.existsSync(DIAG_LOG_PATH) && fs.statSync(DIAG_LOG_PATH).size > DIAG_MAX_LOG_BYTES) {
+      fs.renameSync(DIAG_LOG_PATH, DIAG_LOG_PATH + ".1");
+    }
+    fs.appendFileSync(DIAG_LOG_PATH, line);
+  } catch {}
+}
 
 function isInsideDir(baseDir, candidate) {
   return candidate === baseDir || candidate.startsWith(baseDir + path.sep);
@@ -247,16 +283,33 @@ function handle(req, res) {
     handleRbxProxy(req, res, rawUrl);
     return;
   }
-  if (req.method === "POST" && urlPath === "/__diag") {
+  if (req.method === "POST" && (urlPath === "/__diag" || urlPath === "/__debug_log")) {
+    const clientIp =
+      String(req.headers["cf-connecting-ip"] || req.headers["x-forwarded-for"] || req.socket.remoteAddress || "")
+        .split(",")[0]
+        .trim() || "unknown";
+    if (!diagAllow(clientIp)) {
+      res.writeHead(429);
+      res.end();
+      return;
+    }
     let body = "";
     req.on("data", (chunk) => {
-      if (body.length < 32768) body += chunk;
+      if (body.length < 16384) body += chunk;
     });
     req.on("end", () => {
-      const line = `[diag ${new Date().toISOString()} ${req.socket.remoteAddress}] ${body.trim()}\n`;
-      process.stdout.write(line);
-      if (DIAG_LOG_PATH) {
-        try { fs.appendFileSync(DIAG_LOG_PATH, line); } catch {}
+      const clean = scrubSecrets(body.trim());
+      if (clean) {
+        const tag = urlPath === "/__debug_log" ? "debug" : "diag";
+        const ts = new Date().toISOString();
+        const out = clean
+          .split(/\r?\n/)
+          .filter(Boolean)
+          .slice(0, 60)
+          .map((l) => `[${tag} ${ts}] ${l.slice(0, 1500)}\n`)
+          .join("");
+        process.stdout.write(out);
+        appendDiagLog(out);
       }
       res.writeHead(204);
       res.end();
