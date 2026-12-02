@@ -238,9 +238,13 @@ impl Editor {
     fn sync_hover_refs(&mut self, hover: Ref) {
         let key = (hover, self.game.doc.id, self.game.doc.journal_end());
         if self.hover_outline_refs.0 != Some(key) {
-            let refs = std::iter::once(hover)
-                .chain(self.game.doc.dom.descendants_of(hover).map(|i| i.referent()))
-                .collect();
+            let refs = if self.game.doc.dom.get_by_ref(hover).is_some() {
+                std::iter::once(hover)
+                    .chain(self.game.doc.dom.descendants_of(hover).map(|i| i.referent()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             self.hover_outline_refs = (Some(key), refs);
         }
     }
