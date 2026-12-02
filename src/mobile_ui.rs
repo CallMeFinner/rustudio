@@ -530,7 +530,7 @@ impl Editor {
                 };
                 (pl.visible, pl, s, hz, w.opacity)
             })
-            .unwrap_or((true, WidgetPlacement::new(rustudio_core::mobile_layout::AnchorH::Right, rustudio_core::mobile_layout::AnchorV::Bottom, 56.0, 62.0), 46.0, false, 0.88));
+            .unwrap_or((true, WidgetPlacement::new(rustudio_core::mobile_layout::AnchorH::Right, rustudio_core::mobile_layout::AnchorV::Bottom, 80.0, 62.0), 46.0, false, 0.88));
 
         let pad_r = (j_rad * j_pl.scale * if compact { 0.86 } else { 1.0 }).clamp(34.0, 88.0);
         let knob_r = (pad_r * 0.41).clamp(14.0, 34.0);
