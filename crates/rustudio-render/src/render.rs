@@ -511,6 +511,26 @@ pub mod gpu_check {
             ..scene.parts[0].draw
         };
         r.set_item(Ref::new(), vec![empty_draw]);
+        // A Texture over a block's top face, as game_view.rs builds it: the
+        // decal depth, colour and low-profile decal pipelines.
+        let up = [Vec3::Y; 6];
+        let quad = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)];
+        let plane = r.add_mesh(
+            &device,
+            &quad.map(|(x, z)| Vec3::new(x, 0.5, z)),
+            &up,
+            &quad.map(|(x, z)| glam::Vec2::new(x + 0.5, z + 0.5)),
+        );
+        let host = PartDraw {
+            xf: Xform { pos: Vec3::new(0.0, 0.5, 0.0), rot: glam::Mat3::IDENTITY },
+            size: Vec3::new(8.0, 1.0, 8.0),
+            mesh: MeshKind::Block,
+            custom_mesh: None,
+            alpha: 1.0,
+            ..scene.parts[0].draw
+        };
+        let texture = PartDraw { custom_mesh: Some(plane), texture: Some(0), tex_mode: TexMode::Decal, cast_shadow: false, ..host };
+        r.set_item(Ref::new(), vec![host, texture]);
         let test_lights: Vec<LightRaw> = (0..70)
             .map(|i| LightRaw {
                 pos_range: [i as f32, 4.0, 0.0, 12.0],
@@ -660,6 +680,23 @@ mod gpu_tests {
         }
         for index in [0usize, MeshKind::Ball as usize, MeshKind::Cylinder as usize] {
             assert!(meshes[index].iter().all(|v| v.projection[0] == 0.0));
+        }
+    }
+
+    /// A Decal / Texture is never a shadow caster: every caster list (the
+    /// sun's cascades, local lights, the static batches) takes Pass::Opaque
+    /// and Pass::Cutout draws only, and its CastShadow bit is off.
+    #[test]
+    fn decals_are_never_shadow_casters() {
+        let mut doc = rustudio_core::doc::Document::new_place();
+        let mut scene = crate::scene::Scene::default();
+        scene.sync(&mut doc);
+        let host = PartDraw { alpha: 1.0, mesh: MeshKind::Block, custom_mesh: None, ..scene.parts[0].draw };
+        assert_eq!(pass_of(&host), Some(Pass::Opaque));
+        for alpha in [1.0, 0.5] {
+            let decal = PartDraw { custom_mesh: Some(0), texture: Some(0), tex_mode: TexMode::Decal, cast_shadow: false, alpha, ..host };
+            assert_eq!(pass_of(&decal), None, "a decal at alpha {alpha} in a caster pass");
+            assert_ne!(to_raw(&decal, 0.0).extra[1] as u32 & NO_SHADOW_BIT, 0);
         }
     }
 
@@ -2552,6 +2589,15 @@ struct ViewportPipelines {
     transparent: wgpu::RenderPipeline,
     decal_depth: wgpu::RenderPipeline,
     decal_depth_culled: wgpu::RenderPipeline,
+    /// Decals and Textures (Studio's decal technique: on the face's own
+    /// plane, winning its depth test by a depth bias): their opaque-texel
+    /// depth [two-sided, cull back], and their colour [linear, encoded]
+    /// [two-sided, cull back].
+    decal_depth_biased: [wgpu::RenderPipeline; 2],
+    decal_color: [[wgpu::RenderPipeline; 2]; 2],
+    /// Decals on parts opaque_low draws, lit as that face (shader.wgsl
+    /// shade_decal_low): [no shadow map, shadow map] [linear, encoded].
+    decal_low: Option<[[wgpu::RenderPipeline; 2]; 2]>,
     lines: wgpu::RenderPipeline,
     ssao_layout: wgpu::BindGroupLayout,
     ssao_down: wgpu::RenderPipeline,
@@ -2590,6 +2636,7 @@ impl ViewportPipelines {
         terrain_bgl: &wgpu::BindGroupLayout,
         samples: u32,
         reduced: bool,
+        bias_clamp: bool,
         storage_lights: bool,
         full_mat: bool,
     ) -> Self {
@@ -2640,10 +2687,11 @@ impl ViewportPipelines {
                     depth_write: bool,
                     depth_compare: wgpu::CompareFunction,
                     blend: Option<wgpu::BlendState>,
-                    constants: &[(&str, f64)]| {
+                    constants: &[(&str, f64)],
+                    bias: wgpu::DepthBiasState| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
-                layout: Some(if fs.starts_with("fs_part") || fs == "fs_decal_depth" { &part_layout } else { &layout }),
+                layout: Some(if fs.starts_with("fs_part") || fs.starts_with("fs_decal") { &part_layout } else { &layout }),
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some(vs),
@@ -2660,7 +2708,7 @@ impl ViewportPipelines {
                     depth_write_enabled: Some(depth_write),
                     depth_compare: Some(depth_compare),
                     stencil: Default::default(),
-                    bias: Default::default(),
+                    bias,
                 }),
                 multisample: ms,
                 fragment: Some(wgpu::FragmentState {
@@ -2686,7 +2734,7 @@ impl ViewportPipelines {
                     depth_write: bool,
                     depth_compare: wgpu::CompareFunction,
                     blend: Option<wgpu::BlendState>| {
-            make_c(label, vs, fs, buffers, topology, cull, depth_write, depth_compare, blend, &[])
+            make_c(label, vs, fs, buffers, topology, cull, depth_write, depth_compare, blend, &[], Default::default())
         };
         use wgpu::CompareFunction as C;
         use wgpu::PrimitiveTopology as T;
@@ -2799,6 +2847,41 @@ impl ViewportPipelines {
         let decal_depth_culled = make("decal opaque texel depth culled", "vs_part", "fs_decal_depth",
             &[Some(vertex_layout.clone()), Some(instance_layout.clone())],
             T::TriangleList, Some(wgpu::Face::Back), true, C::Greater, None);
+        // Decals and Textures lie on their face's own plane and win its
+        // depth test by Studio's decal depth bias: its decal technique's
+        // RasterizerState carries depthBias 16 (MaterialGenerator::
+        // createDecalMaterial), which its Metal device sets as
+        // setDepthBias:16 slopeScale:16/32 clamp:16·2^-19 and its GL device
+        // as glPolygonOffset(16/32, 16); with reversed Z that is toward the
+        // camera. Being relative to the depth's own precision, it holds at any
+        // distance and grazing angle, where a fixed lift off the face did not.
+        let decal_bias = {
+            let units = rustudio_core::mech::DECAL_DEPTH_BIAS;
+            wgpu::DepthBiasState {
+                constant: units,
+                slope_scale: units as f32 * rustudio_core::mech::DEPTH_BIAS_SLOPE_PER_UNIT,
+                clamp: if bias_clamp { units as f32 * rustudio_core::mech::DEPTH_BIAS_CLAMP_PER_UNIT } else { 0.0 },
+            }
+        };
+        let part_buffers = [Some(vertex_layout.clone()), Some(instance_layout.clone())];
+        let decal_depth_biased = [None, Some(wgpu::Face::Back)].map(|cull| {
+            make_c("decal opaque texel depth (biased)", "vs_part", "fs_decal_depth", &part_buffers,
+                T::TriangleList, cull, true, C::Greater, None, &[], decal_bias)
+        });
+        let decal_color = ["fs_part", "fs_part_enc"].map(|fs| {
+            [None, Some(wgpu::Face::Back)].map(|cull| {
+                make_c("decal colour", "vs_part", fs, &part_buffers, T::TriangleList, cull, false, C::GreaterEqual,
+                    Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), &[], decal_bias)
+            })
+        });
+        let decal_low = (samples == 1).then(|| {
+            [["fs_decal_low", "fs_decal_low_enc"], ["fs_decal_low_shadowed", "fs_decal_low_shadowed_enc"]].map(|pair| {
+                pair.map(|fs| {
+                    make_c(fs, "vs_decal_low", fs, &part_buffers, T::TriangleList, None, false, C::GreaterEqual,
+                        Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), &[], decal_bias)
+                })
+            })
+        });
         let transparent = make(
             "parts-transparent",
             "vs_part",
@@ -3065,6 +3148,9 @@ impl ViewportPipelines {
             transparent,
             decal_depth,
             decal_depth_culled,
+            decal_depth_biased,
+            decal_color,
+            decal_low,
             lines,
             ssao_layout,
             ssao_down,
@@ -4352,12 +4438,13 @@ impl Renderer {
             && std::env::var_os("RUSTUDIO_NO_PIPELINE_PREBUILD").is_none()
         {
             let (device, queue) = (device.clone(), queue.clone());
-            let (g, t, gl, tr, reduced, storage_lights, full_mat) = (
+            let (g, t, gl, tr, reduced, clamp, storage_lights, full_mat) = (
                 r.globals_layout.clone(),
                 r.tex_layout.clone(),
                 r.glass_layout.clone(),
                 r.terrain_layout.clone(),
                 r.reduced,
+                r.caps.depth_bias_clamp(),
                 r.caps.storage_buffers(),
                 full_mat_params(&r.caps),
             );
@@ -4365,7 +4452,7 @@ impl Renderer {
             let spawned = std::thread::Builder::new().name("rustudio-pipelines".into()).spawn(move || {
                 let Some(_gpu) = crate::render_thread::gpu_work() else { return };
                 let (device, queue, g, t, gl, tr, tx) = (device, queue, g, t, gl, tr, tx);
-                let _ = tx.send(ViewportPipelines::new(&device, &queue, &g, &t, &gl, &tr, 1, reduced, storage_lights, full_mat));
+                let _ = tx.send(ViewportPipelines::new(&device, &queue, &g, &t, &gl, &tr, 1, reduced, clamp, storage_lights, full_mat));
             });
             if spawned.is_ok() {
                 r.lower_pending = Some(rx);
@@ -5565,8 +5652,8 @@ impl Renderer {
                 let t0 = Instant::now();
                 let made = ViewportPipelines::new(
                     &rs.device, &rs.queue, &self.globals_layout, &self.tex_layout, &self.glass_layout,
-                    &self.terrain_layout, samples, self.reduced, self.caps.storage_buffers(),
-                    full_mat_params(&self.caps),
+                    &self.terrain_layout, samples, self.reduced, self.caps.depth_bias_clamp(),
+                    self.caps.storage_buffers(), full_mat_params(&self.caps),
                 );
                 if rustudio_core::load_trace::startup_trace() {
                     eprintln!("[startup] viewport pipelines for {samples} sample(s) a pixel built in {} ms", t0.elapsed().as_millis());
@@ -7219,10 +7306,19 @@ impl Renderer {
                 || !overlay_runs.is_empty()
                 || static_ranges.iter().any(|r| r.0 == Pass::Decal));
         let pipes = if encoded { &viewport.see_pipes } else { &linear_pipes };
+        let enc = usize::from(encoded);
+        // A Decal / Texture on a solid host is lit as the face under it is
+        // drawn (opaque_pipe): with opaque_low's light at a low profile,
+        // else with fs_part's.
+        let surface_decal_pipe = frame
+            .quality
+            .filter(|profile| profile.detail() < 2.0)
+            .zip(viewport.decal_low.as_ref())
+            .map_or(&viewport.decal_color[enc][0], |(profile, low)| &low[usize::from(profile.shadow_tile_divisor() != 0)][enc]);
         let surface_decals = |pass: &mut wgpu::RenderPass, calls: &mut usize| {
             if !surface_decal_runs.is_empty() {
                 unbind();
-                pass.set_pipeline(&pipes.transparent);
+                pass.set_pipeline(surface_decal_pipe);
                 pass.set_vertex_buffer(1, self.instance_buf.slice(..));
                 for r in &surface_decal_runs {
                     draw_scene_dynamic(pass, r.0, r.1..r.2, calls);
@@ -7274,6 +7370,8 @@ impl Renderer {
             for r in &blend_runs {
                 pass.set_pipeline(if r.1 < glass_end {
                     if self.culls_back(r.0 .0) { &pipes.glass_culled } else { &pipes.glass }
+                } else if raw[r.1 as usize].extra[3] == DECAL_TEX_MODE {
+                    &viewport.decal_color[enc][usize::from(self.culls_back(r.0 .0))]
                 } else if self.culls_back(r.0 .0) {
                     &pipes.transparent_culled
                 } else {
@@ -7567,17 +7665,13 @@ impl Renderer {
                 }
             }
             pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-            pass.set_pipeline(&viewport.decal_depth);
+            pass.set_pipeline(&viewport.decal_depth_biased[0]);
             for r in &surface_decal_runs {
                 draw_dynamic_uncounted(&mut pass, r.0, r.1..r.2);
             }
             for r in &blend_runs {
                 if raw[r.1 as usize..r.2 as usize].iter().any(|part| part.extra[3] == DECAL_TEX_MODE) {
-                    pass.set_pipeline(if self.culls_back(r.0.0) {
-                        &viewport.decal_depth_culled
-                    } else {
-                        &viewport.decal_depth
-                    });
+                    pass.set_pipeline(&viewport.decal_depth_biased[usize::from(self.culls_back(r.0.0))]);
                     draw_dynamic_uncounted(&mut pass, r.0, r.1..r.2);
                 }
             }
