@@ -717,6 +717,30 @@ impl Editor {
         }
         let mut changed = false;
 
+        // Normalize mobile OS smart punctuation (iOS curly quotes “” / ‘’ and
+        // double-hyphen em-dash —) into plain ASCII Luau punctuation before
+        // auto-pairs, shortcuts, and TextEdit consume the events.
+        if focused {
+            let normalize = |s: &mut String| {
+                if s.bytes().any(|b| b >= 0x80) {
+                    *s = s
+                        .replace(['\u{201C}', '\u{201D}', '\u{201E}', '\u{201F}'], "\"")
+                        .replace(['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'], "'")
+                        .replace('\u{2014}', "--")
+                        .replace('\u{2013}', "-");
+                }
+            };
+            ui.ctx().input_mut(|i| {
+                for ev in &mut i.events {
+                    match ev {
+                        egui::Event::Text(s) => normalize(s),
+                        egui::Event::Ime(egui::ImeEvent::Commit(s)) => normalize(s),
+                        _ => {}
+                    }
+                }
+            });
+        }
+
         // 1. Autocomplete shortcuts (Ctrl+Space, Up/Down, Tab/Enter accept, Esc)
         let ac_action = if focused {
             autocomplete::handle_keys(ui.ctx(), editor_id, &mut buf.text, &mut buf.autocomplete, &ac_cfg)
@@ -943,25 +967,45 @@ impl Editor {
                         .desired_width(f32::INFINITY)
                         .desired_rows(lines.max(24))
                         .lock_focus(true)
-                        .touch_scroll_priority(touch_scroll_mode)
+                        .drag_to_select(if mobile { Some(self.mobile_ui.script_touch_select) } else { None })
                         .layouter(&mut layouter)
                         .show(ui);
                     let resp = out.response.response;
 
-                    // Paint subtle active-line tint + vertical indent guides aligned to text metrics.
+                    // Paint subtle active-line tint + vertical indent guides aligned to exact galley metrics.
                     let guide_rect = egui::Rect::from_min_max(
                         out.galley_pos,
                         egui::pos2(resp.rect.max.x.max(code_rect.max.x), resp.rect.max.y),
                     );
+                    let galley_row_h = out
+                        .galley
+                        .rows
+                        .first()
+                        .map(|r| r.rect().height())
+                        .filter(|&h| h > 1.0)
+                        .unwrap_or(row_h);
+                    let (cur_caret_line, cur_caret_band_y) = if let Some(c) = out.cursor_range {
+                        let at = out
+                            .galley
+                            .pos_from_cursor(c.primary)
+                            .translate(out.galley_pos.to_vec2());
+                        let line = crate::plugin_host::script_docs::pos_of(&buf.text, c.primary.index.0)
+                            .0
+                            .max(1) as usize;
+                        (Some(line), Some((at.min.y, at.max.y)))
+                    } else {
+                        (Some(buf.last_cursor.0), None)
+                    };
                     decor::paint_editor_guides(
                         ui.painter(),
                         out.galley_pos,
                         guide_rect,
                         &buf.text,
-                        row_h,
+                        galley_row_h,
                         char_w,
                         file_indent.width,
-                        Some(buf.last_cursor.0),
+                        cur_caret_line,
+                        cur_caret_band_y,
                     );
 
                     // Paint Team Create remote collaborator selections, carets, and name pills.
@@ -1517,7 +1561,8 @@ impl Editor {
         }
 
         // Paint floating Signature Help pill above caret when inside a call (and autocomplete isn't open).
-        if focused && !buf.autocomplete.open {
+        // Skip on tiny compact mobile typing viewports so it never covers the visible code lines.
+        if focused && !buf.autocomplete.open && !(compact_mobile && code_rect.height() < 120.0) {
             if let (Some(cb), Some(cr)) = (cursor_byte, caret_rect) {
                 if let Some(sig) = analysis::signature_help_at(&buf.text, cb, &buf.analysis) {
                     decor::paint_signature_popup(ui.ctx(), cr, &sig);

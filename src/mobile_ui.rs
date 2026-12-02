@@ -2924,7 +2924,7 @@ impl Editor {
                 + insets[1].max(2.0)
                 + if scripts_expanded { 2.0 } else { 48.0 };
             let bottom = if ime_open {
-                (screen.max.y - ime_h - 2.0).max(safe_top + 110.0)
+                (screen.max.y - ime_h).max(safe_top + 110.0)
             } else {
                 (screen.max.y - insets[3].max(8.0) - 46.0).max(safe_top + 180.0)
             };
@@ -2949,7 +2949,7 @@ impl Editor {
                 + insets[1].max(2.0)
                 + if scripts_expanded { 2.0 } else { 46.0 };
             let bottom = if ime_open {
-                (screen.max.y - ime_h - 2.0).max(top + 84.0)
+                (screen.max.y - ime_h).max(top + 84.0)
             } else {
                 (screen.max.y - insets[3].max(8.0)).max(top + 160.0)
             };
@@ -3103,37 +3103,15 @@ impl Editor {
                                         self.output_view.touch_select = !self.output_view.touch_select;
                                     }
                                 }
+                                #[cfg(target_os = "android")]
                                 if matches!(
                                     drawer,
-                                    MobileDrawer::Scripts
-                                        | MobileDrawer::Output
+                                    MobileDrawer::Output
                                         | MobileDrawer::Properties
                                         | MobileDrawer::Explorer
                                 ) {
-                                    let kb_active = ime_open
-                                        || (drawer == MobileDrawer::Scripts
-                                            && self.mobile_ui.active_script.is_some_and(|r| {
-                                                ctx.memory(|m| m.has_focus(egui::Id::new(("script_text", r))))
-                                            }));
-                                    let kb_tip = if kb_active { "Hide Keyboard" } else { "Show Keyboard" };
-                                    if icon_pill(ui, "keyboard", 26.0, kb_active, theme::TEXT, kb_tip).clicked() {
-                                        if kb_active {
-                                            if let Some(r) = self.mobile_ui.active_script {
-                                                ctx.memory_mut(|m| {
-                                                    m.surrender_focus(egui::Id::new(("script_text", r)));
-                                                });
-                                            }
-                                            android_bridge::hide_keyboard_now();
-                                        } else {
-                                            if drawer == MobileDrawer::Scripts {
-                                                if let Some(r) = self.mobile_ui.active_script {
-                                                    ctx.memory_mut(|m| {
-                                                        m.request_focus(egui::Id::new(("script_text", r)));
-                                                    });
-                                                }
-                                            }
-                                            android_bridge::show_keyboard_now();
-                                        }
+                                    if icon_pill(ui, "keyboard", 26.0, false, theme::TEXT, "Show Keyboard").clicked() {
+                                        android_bridge::show_keyboard_now();
                                     }
                                 }
                                 if drawer == MobileDrawer::Explorer {
@@ -3201,7 +3179,7 @@ impl Editor {
                                 }
                                 MobileDrawer::Toolbox => self.toolbox_ui(ui),
                                 MobileDrawer::Terrain => self.terrain_editor_ui(ui),
-                                MobileDrawer::Scripts => self.mobile_scripts_body(ui, compact_script_chrome, ime_open),
+                                MobileDrawer::Scripts => self.mobile_scripts_body(ui, compact_script_chrome),
                                 MobileDrawer::Plugins => self.mobile_plugins_body(ctx, ui),
                             }
                         });
@@ -3501,14 +3479,6 @@ impl Editor {
         self.plugin_drag_tick(ctx);
     }
 
-    fn mobile_script_class_badge(class: &str) -> (&'static str, Color32) {
-        match class {
-            "LocalScript" => ("L", Color32::from_rgb(76, 158, 255)),
-            "ModuleScript" => ("M", Color32::from_rgb(176, 118, 255)),
-            _ => ("S", Color32::from_rgb(84, 204, 132)),
-        }
-    }
-
     fn mobile_insert_new_script(&mut self, class: &str) {
         let root = self.game.doc.dom.root_ref();
         let find_service = |name: &str| -> Option<Ref> {
@@ -3682,13 +3652,16 @@ impl Editor {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        let filters: [(u8, String, Color32); 4] = [
-                            (0, format!("All ({total_count})"), theme::ACCENT),
-                            (1, format!("Script ({count_server})"), Color32::from_rgb(84, 204, 132)),
-                            (2, format!("Local ({count_local})"), Color32::from_rgb(76, 158, 255)),
-                            (3, format!("Module ({count_module})"), Color32::from_rgb(176, 118, 255)),
+                        let (s_icon, s_col) = crate::class_icons::icon_for("Script");
+                        let (l_icon, l_col) = crate::class_icons::icon_for("LocalScript");
+                        let (m_icon, m_col) = crate::class_icons::icon_for("ModuleScript");
+                        let filters: [(u8, Option<&'static str>, String, Color32); 4] = [
+                            (0, None, format!("All ({total_count})"), theme::ACCENT),
+                            (1, Some(s_icon), format!("Script ({count_server})"), s_col),
+                            (2, Some(l_icon), format!("Local ({count_local})"), l_col),
+                            (3, Some(m_icon), format!("Module ({count_module})"), m_col),
                         ];
-                        for (id, label, accent) in filters {
+                        for (id, icon_opt, label, accent) in filters {
                             let sel = self.mobile_ui.scripts_filter == id;
                             let fill = if sel {
                                 Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 58)
@@ -3701,13 +3674,54 @@ impl Editor {
                                 Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 18))
                             };
                             let text_col = if sel { Color32::WHITE } else { theme::TEXT_DIM };
-                            let btn = egui::Button::new(
-                                RichText::new(label).size(11.0).color(text_col),
-                            )
-                            .fill(fill)
-                            .stroke(stroke)
-                            .corner_radius(7.0);
-                            if ui.add(btn).clicked() {
+                            let resp = if let Some(ic) = icon_opt {
+                                let mut job = egui::text::LayoutJob::default();
+                                if let Some((ch, fam)) = rustudio_engine::ti::glyph(ic) {
+                                    job.append(
+                                        &ch.to_string(),
+                                        0.0,
+                                        egui::TextFormat {
+                                            font_id: FontId::new(12.0, fam),
+                                            color: accent,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    job.append(
+                                        " ",
+                                        0.0,
+                                        egui::TextFormat {
+                                            font_id: FontId::proportional(11.0),
+                                            color: text_col,
+                                            ..Default::default()
+                                        },
+                                    );
+                                }
+                                job.append(
+                                    &label,
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: FontId::proportional(11.0),
+                                        color: text_col,
+                                        ..Default::default()
+                                    },
+                                );
+                                ui.add(
+                                    egui::Button::new(job)
+                                        .fill(fill)
+                                        .stroke(stroke)
+                                        .corner_radius(7.0),
+                                )
+                            } else {
+                                ui.add(
+                                    egui::Button::new(
+                                        RichText::new(label).size(11.0).color(text_col),
+                                    )
+                                    .fill(fill)
+                                    .stroke(stroke)
+                                    .corner_radius(7.0),
+                                )
+                            };
+                            if resp.clicked() {
                                 android_bridge::haptic(HapticKind::Tick);
                                 self.mobile_ui.scripts_filter = id;
                             }
@@ -3820,14 +3834,20 @@ impl Editor {
                             ui.add_space(6.0);
                         }
                         last_service = s.service.clone();
-                        ui.label(
-                            RichText::new(&s.service)
-                                .size(10.5)
-                                .strong()
-                                .color(theme::TEXT_DIM),
-                        );
+                        let (svc_icon, svc_col) = crate::class_icons::icon_for(&s.service);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let (ir, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+                            rustudio_engine::ti::paint(ui.painter(), ir, svc_icon, svc_col);
+                            ui.label(
+                                RichText::new(&s.service)
+                                    .size(10.5)
+                                    .strong()
+                                    .color(theme::TEXT_DIM),
+                            );
+                        });
                     }
-                    let (badge_txt, badge_col) = Self::mobile_script_class_badge(&s.class);
+                    let (icon_name, icon_col) = crate::class_icons::icon_for(&s.class);
                     let row_h = if s.rel_path.is_empty() { 34.0 } else { 42.0 };
                     let row_w = ui.available_width();
                     let (rect, resp) =
@@ -3851,28 +3871,12 @@ impl Editor {
                     };
                     ui.painter().rect(rect, 8.0, bg, stroke, egui::StrokeKind::Inside);
 
-                    // Left class badge pill (S / L / M)
+                    // Left colored script class icon (matching Explorer)
                     let badge_rect = Rect::from_center_size(
                         Pos2::new(rect.min.x + 17.0, rect.center().y),
-                        Vec2::splat(20.0),
+                        Vec2::splat(18.0),
                     );
-                    ui.painter().rect_filled(
-                        badge_rect,
-                        5.0,
-                        Color32::from_rgba_unmultiplied(
-                            badge_col.r(),
-                            badge_col.g(),
-                            badge_col.b(),
-                            42,
-                        ),
-                    );
-                    ui.painter().text(
-                        badge_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        badge_txt,
-                        FontId::proportional(11.0),
-                        badge_col,
-                    );
+                    rustudio_engine::ti::paint(ui.painter(), badge_rect, icon_name, icon_col);
 
                     // Right metadata (line count + open dot)
                     let meta = format!("{} ln", s.lines);
@@ -3946,7 +3950,7 @@ impl Editor {
         }
     }
 
-    fn mobile_scripts_body(&mut self, ui: &mut egui::Ui, compact_chrome: bool, ime_open: bool) {
+    fn mobile_scripts_body(&mut self, ui: &mut egui::Ui, compact_chrome: bool) {
         if self.mobile_ui.open_scripts.is_empty() || self.mobile_ui.scripts_browser_open {
             self.mobile_scripts_browser(ui);
             return;
@@ -3954,10 +3958,9 @@ impl Editor {
 
         let mut close_one = None;
         let mut toolbar_touched = false;
-        let active = self.mobile_ui.active_script;
 
         if compact_chrome {
-            // Single combined 26px bar (Browse + scrollable tabs + Select/KB/Fullscreen/Close)
+            // Single combined 24px bar (Browse + scrollable tabs + Select/Fullscreen/Close)
             // so typing above a landscape phone keyboard keeps maximum code lines visible.
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
@@ -3966,7 +3969,7 @@ impl Editor {
                     android_bridge::haptic(HapticKind::Tick);
                     self.mobile_ui.scripts_browser_open = true;
                 }
-                let controls_w = 104.0;
+                let controls_w = 78.0;
                 let tabs_w = (ui.available_width() - controls_w).max(60.0);
                 egui::ScrollArea::horizontal()
                     .id_salt("mobile_script_tabs_compact")
@@ -3977,18 +3980,46 @@ impl Editor {
                             ui.spacing_mut().item_spacing.x = 3.0;
                             let open_list = self.mobile_ui.open_scripts.clone();
                             for r in open_list {
-                                let name = self
+                                let (name, cls) = self
                                     .game
                                     .doc
                                     .dom
                                     .get_by_ref(r)
-                                    .map(|i| i.name.clone())
-                                    .unwrap_or_else(|| "Script".into());
+                                    .map(|i| (i.name.clone(), i.class.as_str().to_string()))
+                                    .unwrap_or_else(|| ("Script".into(), "Script".into()));
+                                let (ic, ic_col) = crate::class_icons::icon_for(&cls);
                                 let sel = self.mobile_ui.active_script == Some(r);
-                                let tab_resp = ui.selectable_label(
-                                    sel,
-                                    RichText::new(name).size(11.5),
+                                let mut job = egui::text::LayoutJob::default();
+                                if let Some((ch, fam)) = rustudio_engine::ti::glyph(ic) {
+                                    job.append(
+                                        &ch.to_string(),
+                                        0.0,
+                                        egui::TextFormat {
+                                            font_id: FontId::new(12.0, fam),
+                                            color: ic_col,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    job.append(
+                                        " ",
+                                        0.0,
+                                        egui::TextFormat {
+                                            font_id: FontId::proportional(11.5),
+                                            color: if sel { Color32::WHITE } else { theme::TEXT },
+                                            ..Default::default()
+                                        },
+                                    );
+                                }
+                                job.append(
+                                    &name,
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: FontId::proportional(11.5),
+                                        color: if sel { Color32::WHITE } else { theme::TEXT },
+                                        ..Default::default()
+                                    },
                                 );
+                                let tab_resp = ui.selectable_label(sel, job);
                                 if tab_resp.clicked() {
                                     self.mobile_ui.active_script = Some(r);
                                 }
@@ -4002,29 +4033,6 @@ impl Editor {
                     ui.spacing_mut().item_spacing.x = 3.0;
                     if icon_pill(ui, "x", 22.0, false, theme::TEXT, "Close").clicked() {
                         self.mobile_ui.open_drawer = None;
-                    }
-                    let kb_active = ime_open
-                        || active.is_some_and(|r| {
-                            ui.ctx().memory(|m| m.has_focus(egui::Id::new(("script_text", r))))
-                        });
-                    let kb_icon = if kb_active { "chevron-down" } else { "keyboard" };
-                    let kb_tip = if kb_active { "Hide Keyboard" } else { "Show Keyboard" };
-                    if icon_pill(ui, kb_icon, 22.0, kb_active, theme::TEXT, kb_tip).clicked() {
-                        if kb_active {
-                            if let Some(r) = active {
-                                ui.ctx().memory_mut(|m| {
-                                    m.surrender_focus(egui::Id::new(("script_text", r)));
-                                });
-                            }
-                            android_bridge::hide_keyboard_now();
-                        } else {
-                            if let Some(r) = active {
-                                ui.ctx().memory_mut(|m| {
-                                    m.request_focus(egui::Id::new(("script_text", r)));
-                                });
-                            }
-                            android_bridge::show_keyboard_now();
-                        }
                     }
                     let sel_tip = if self.mobile_ui.script_touch_select {
                         "Text Select Mode (On — drag to highlight)"
@@ -4059,15 +4067,46 @@ impl Editor {
                     ui.horizontal(|ui| {
                         let open_list = self.mobile_ui.open_scripts.clone();
                         for r in open_list {
-                            let name = self
+                            let (name, cls) = self
                                 .game
                                 .doc
                                 .dom
                                 .get_by_ref(r)
-                                .map(|i| i.name.clone())
-                                .unwrap_or_else(|| "Script".into());
+                                .map(|i| (i.name.clone(), i.class.as_str().to_string()))
+                                .unwrap_or_else(|| ("Script".into(), "Script".into()));
+                            let (ic, ic_col) = crate::class_icons::icon_for(&cls);
                             let sel = self.mobile_ui.active_script == Some(r);
-                            if ui.selectable_label(sel, name).clicked() {
+                            let mut job = egui::text::LayoutJob::default();
+                            if let Some((ch, fam)) = rustudio_engine::ti::glyph(ic) {
+                                job.append(
+                                    &ch.to_string(),
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: FontId::new(13.0, fam),
+                                        color: ic_col,
+                                        ..Default::default()
+                                    },
+                                );
+                                job.append(
+                                    " ",
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: FontId::proportional(12.5),
+                                        color: if sel { Color32::WHITE } else { theme::TEXT },
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                            job.append(
+                                &name,
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: FontId::proportional(12.5),
+                                    color: if sel { Color32::WHITE } else { theme::TEXT },
+                                    ..Default::default()
+                                },
+                            );
+                            if ui.selectable_label(sel, job).clicked() {
                                 self.mobile_ui.active_script = Some(r);
                             }
                             if icon_pill(ui, "x", 20.0, false, theme::TEXT_DIM, "Close Script").clicked() {

@@ -27,6 +27,26 @@
     window.addEventListener("DOMContentLoaded", () => {
       const cv = document.getElementById("rustudio_canvas");
       if (!cv) return;
+      // Harden eframe's hidden text_agent <input> on mobile browsers so iOS/Android
+      // keyboards do not auto-correct Luau identifiers or mangle punctuation.
+      const patchTextAgent = (el) => {
+        if (!el || el.tagName !== "INPUT") return;
+        el.setAttribute("autocorrect", "off");
+        el.setAttribute("autocomplete", "off");
+        el.setAttribute("autocapitalize", "off");
+        el.setAttribute("spellcheck", "false");
+        el.setAttribute("data-gramm", "false");
+      };
+      document.addEventListener("focusin", (e) => patchTextAgent(e.target), true);
+      if (typeof MutationObserver !== "undefined" && document.body) {
+        new MutationObserver((muts) => {
+          for (const m of muts) {
+            for (const n of m.addedNodes) {
+              if (n && n.tagName === "INPUT") patchTextAgent(n);
+            }
+          }
+        }).observe(document.body, { childList: true, subtree: true });
+      }
       const sync = () => {
         const vv = window.visualViewport;
         if (

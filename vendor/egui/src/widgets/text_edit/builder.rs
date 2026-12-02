@@ -92,7 +92,7 @@ pub struct TextEdit<'t> {
     char_limit: usize,
     return_key: Option<KeyboardShortcut>,
     background_color: Option<Color32>,
-    touch_scroll_priority: bool,
+    drag_to_select: Option<bool>,
 }
 
 impl WidgetWithState for TextEdit<'_> {
@@ -153,16 +153,19 @@ impl<'t> TextEdit<'t> {
             char_limit: usize::MAX,
             return_key: Some(KeyboardShortcut::new(Modifiers::NONE, Key::Enter)),
             background_color: None,
-            touch_scroll_priority: false,
+            drag_to_select: None,
         }
     }
 
-    /// rustudio patch: when `true`, never steal pointer drags for text selection
-    /// (even while focused) so an enclosing [`crate::ScrollArea`] can be swiped
-    /// smoothly on touch screens. Clean taps still place the caret and focus.
+    /// rustudio patch: explicitly override drag-to-select on touch screens:
+    /// - `Some(false)`: scroll-first mode — never steal pointer drags for text
+    ///   selection (even while focused) so an enclosing [`crate::ScrollArea`]
+    ///   scrolls smoothly on touch; clean taps still place the caret and focus.
+    /// - `Some(true)`: force drag-to-select even on touch screens before focus.
+    /// - `None`: default egui behavior.
     #[inline]
-    pub fn touch_scroll_priority(mut self, enabled: bool) -> Self {
-        self.touch_scroll_priority = enabled;
+    pub fn drag_to_select(mut self, enabled: Option<bool>) -> Self {
+        self.drag_to_select = enabled;
         self
     }
 
@@ -486,7 +489,7 @@ impl TextEdit<'_> {
             char_limit,
             return_key,
             background_color,
-            touch_scroll_priority,
+            drag_to_select,
         } = self;
 
         let text_color = text_color
@@ -547,8 +550,10 @@ impl TextEdit<'_> {
         // dragging select text, or scroll the enclosing [`ScrollArea`] (if any)?
         // Since currently copying selected text in not supported on `eframe` web,
         // we prioritize touch-scrolling:
-        let allow_drag_to_select = !touch_scroll_priority
-            && (ui.input(|i| !i.has_touch_screen()) || ui.memory(|mem| mem.has_focus(id)));
+        let allow_drag_to_select = match drag_to_select {
+            Some(v) => v,
+            None => ui.input(|i| !i.has_touch_screen()) || ui.memory(|mem| mem.has_focus(id)),
+        };
 
         let sense = if interactive {
             if allow_drag_to_select {

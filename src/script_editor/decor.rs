@@ -332,14 +332,20 @@ pub fn paint_editor_guides(
     char_w: f32,
     tab_width: usize,
     caret_line: Option<usize>,
+    caret_band_y: Option<(f32, f32)>,
 ) {
     let tab_w = tab_width.max(1) as f32;
-    // 1. Active-line highlight
-    if let Some(cl) = caret_line {
-        let y = galley_pos.y + cl.saturating_sub(1) as f32 * row_h;
+    // 1. Active-line highlight (prefer exact galley cursor row bounds to avoid
+    //    any cumulative subpixel row-height drift on lower lines).
+    if let Some((y0, y1)) = caret_band_y.or_else(|| {
+        caret_line.map(|cl| {
+            let y = galley_pos.y + cl.saturating_sub(1) as f32 * row_h;
+            (y, y + row_h)
+        })
+    }) {
         let band = Rect::from_min_max(
-            Pos2::new(editor_rect.min.x, y),
-            Pos2::new(editor_rect.max.x, y + row_h),
+            Pos2::new(editor_rect.min.x, y0),
+            Pos2::new(editor_rect.max.x, y1),
         );
         painter.rect_filled(band, 0.0, Color32::from_rgba_unmultiplied(255, 255, 255, 10));
     }
