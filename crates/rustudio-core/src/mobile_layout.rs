@@ -1315,7 +1315,7 @@ mod tests {
     fn share_code_round_trip_preserves_custom_dropdowns() {
         let mut cfg = LayoutPreset::MinimalDropdowns.build();
         cfg.name = "My Builder HUD".into();
-        cfg.author = "beebit".into();
+        cfg.author = "tester".into();
         let code = cfg.encode_share_code().expect("encode");
         assert!(code.starts_with(SHARE_PREFIX));
         let imported = MobileLayoutConfig::decode_import(&code).expect("decode");
