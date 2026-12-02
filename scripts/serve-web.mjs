@@ -11,6 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { attachUdpRelay } from "./tc-udp-relay.mjs";
+import { createMcpRelay } from "./mcp-relay.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DIST = path.resolve(process.env.DIST_DIR || path.join(ROOT, "dist"));
@@ -251,9 +252,28 @@ async function handleRbxProxy(req, res, rawUrl) {
   }
 }
 
+const mcpRelay = createMcpRelay({
+  publicOrigin: process.env.MCP_PUBLIC_ORIGIN || undefined,
+});
+
 function handle(req, res) {
   const rawUrl = req.url || "/";
   const urlPath = decodeURIComponent(rawUrl.split("?")[0]);
+  if (
+    urlPath.startsWith("/__mcp/") ||
+    urlPath === "/__mcp_health" ||
+    urlPath.startsWith("/__mcp_oauth/") ||
+    urlPath.startsWith("/.well-known/oauth-") ||
+    urlPath === "/.well-known/openid-configuration"
+  ) {
+    mcpRelay.handleHttp(req, res).catch((err) => {
+      if (!res.headersSent) {
+        res.writeHead(500, { "Content-Type": "text/plain" });
+        res.end(`MCP relay error: ${err?.message || err}`);
+      }
+    });
+    return;
+  }
   if (urlPath === "/__health" || urlPath === "/__rbx_health") {
     res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
     res.end("ok\n");
@@ -376,7 +396,10 @@ function handle(req, res) {
 for (const host of HOSTS) {
   const srv = http.createServer(handle);
   attachUdpRelay(srv);
+  srv.on("upgrade", (req, socket, head) => {
+    mcpRelay.handleUpgrade(req, socket, head);
+  });
   srv.listen(PORT, host, () => {
-    console.log(`[rustudio-web] serving ${DIST} on http://${host}:${PORT} (br/gzip + immutable cache + /__tc_udp relay)`);
+    console.log(`[rustudio-web] serving ${DIST} on http://${host}:${PORT} (br/gzip + immutable cache + /__tc_udp + /__mcp relay)`);
   });
 }

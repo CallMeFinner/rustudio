@@ -3896,6 +3896,18 @@ impl Editor {
                                                 close = true;
                                             }
                                         });
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = gap;
+                                            let mcp_label = if self.mcp.wanted() { "MCP Server (On)" } else { "MCP Server" };
+                                            if menu_tile(ui, col_w, th, "terminal", mcp_label) {
+                                                self.mcp.panel_open = true;
+                                                close = true;
+                                            }
+                                            if menu_tile(ui, col_w, th, "users", "Collaborate") {
+                                                self.cloud.live_collaborators_open = true;
+                                                close = true;
+                                            }
+                                        });
                                     }
                                     MobileMenuTab::Controls => {
                                         section_hdr(ui, "TOUCH");

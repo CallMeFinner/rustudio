@@ -7,6 +7,14 @@ use std::path::PathBuf;
 use rbx_dom_weak::types::{Ref, Variant};
 use crate::app::{Editor, Tab};
 
+pub(crate) struct WebLiveActivity {
+    pub joined: bool,
+    pub last_sent: Option<rustudio_core::time::Instant>,
+    pub pending_commits: usize,
+    pub unsynced: usize,
+    pub sync_failed: bool,
+}
+
 pub mod native_loop {
     use std::sync::atomic::AtomicBool;
     pub static NATIVE_FRAMES: AtomicBool = AtomicBool::new(false);
@@ -331,13 +339,6 @@ pub mod file_sync {
         pub fn connected(&self) -> bool {
             false
         }
-    }
-}
-
-pub mod mcp {
-    #[derive(Default)]
-    pub struct Mcp {
-        pub panel_open: bool,
     }
 }
 
@@ -2850,9 +2851,111 @@ impl Editor {
         }
     }
 
-    pub fn mcp_top_button(&mut self, _ui: &mut egui::Ui) {}
-    pub fn mcp_windows(&mut self, _ctx: &egui::Context) {}
-    pub fn mcp_tick(&mut self, _ctx: &egui::Context) {}
+    pub(crate) fn mcp_live_activity(&self) -> Option<WebLiveActivity> {
+        let live = self.cloud.live.as_ref()?;
+        Some(WebLiveActivity {
+            joined: live.document_id == Some(self.game.doc.id),
+            last_sent: Some(live.last_activity),
+            pending_commits: live.script_commits.len(),
+            unsynced: live.unsynced.len(),
+            sync_failed: live.sync_failed,
+        })
+    }
+
+    pub(crate) fn mcp_live_drafts(&self) -> Vec<Ref> {
+        let Some(live) = self.cloud.live.as_ref().filter(|l| l.document_id == Some(self.game.doc.id)) else {
+            return Vec::new();
+        };
+        self.game
+            .doc
+            .dom
+            .descendants()
+            .filter(|i| matches!(i.class.as_str(), "Script" | "LocalScript" | "ModuleScript"))
+            .map(|i| i.referent())
+            .filter(|r| live.model.server_id(*r).is_some_and(|id| live.drafts.get(id).is_some()))
+            .collect()
+    }
+
+    pub(crate) fn mcp_live_status(&self) -> serde_json::Value {
+        use serde_json::json;
+        let Some(live) = self.cloud.live.as_ref() else {
+            return json!({ "state": "none", "note": "This tab has no Team Create session (join_team_create opens one)." });
+        };
+        let joined = live.document_id == Some(self.game.doc.id);
+        let state = match live.document_id {
+            None => "joining",
+            Some(_) if joined => "connected",
+            Some(_) => "connected (another document is shown)",
+        };
+        let path = |r: Ref| crate::mcp::tree::path(&self.game.doc, r);
+        let drafts: Vec<serde_json::Value> = self
+            .mcp_live_drafts()
+            .into_iter()
+            .filter_map(|r| {
+                let id = live.model.server_id(r)?;
+                let d = live.drafts.get(id)?;
+                Some(json!({ "path": path(r), "submitted": d.submitted, "conflict": live.drafts.conflict(id), "rejected": d.rejected }))
+            })
+            .collect();
+        let commits: Vec<serde_json::Value> = live
+            .script_commits
+            .values()
+            .map(|(id, at, _)| {
+                json!({
+                    "script": live.labels.get(id).cloned().or_else(|| live.model.reference(*id).map(path)).unwrap_or_else(|| format!("server #{id}")),
+                    "seconds": at.elapsed().as_secs_f32()
+                })
+            })
+            .collect();
+        json!({
+            "state": state,
+            "universe_id": live.universe,
+            "place_id": live.place,
+            "place_name": live.origin.as_ref().map(|o| o.name.clone()),
+            "instances": live.model.instance_count(),
+            "sync_failed": live.sync_failed,
+            "unsynced": live.unsynced,
+            "drafts": drafts,
+            "pending_commits": commits,
+        })
+    }
+
+    pub(crate) fn mcp_commit_draft(&mut self, reference: Ref) -> Result<String, String> {
+        let Some(live) = self.cloud.live.as_ref().filter(|l| l.document_id == Some(self.game.doc.id)) else {
+            return Err("This tab isn't in a live Team Create session".into());
+        };
+        let Some(id) = live.model.server_id(reference) else {
+            return Err("That script isn't on the Team Create server yet".into());
+        };
+        let Some(d) = live.drafts.get(id) else {
+            return Err("That script has no draft".into());
+        };
+        if d.submitted {
+            return Ok("already sent".into());
+        }
+        if live.script_commits.values().any(|(script, _, _)| *script == id) {
+            return Ok("a commit is already waiting for the server".into());
+        }
+        self.live_commit_script_by_ref(reference, true);
+        Ok("commit sent; waiting for the server".into())
+    }
+
+    pub(crate) fn discard_live_draft(&mut self, reference: Ref) {
+        let Some(live) = self.cloud.live.as_mut().filter(|l| l.document_id == Some(self.game.doc.id)) else {
+            return;
+        };
+        let Some(id) = live.model.server_id(reference) else { return };
+        if let Some(base) = live.drafts.discard(id) {
+            self.game.doc.set_props(
+                "Discard live draft (MCP)",
+                vec![(reference, rbx_dom_weak::ustr("Source"), Variant::String(base.clone()))],
+                None,
+            );
+            if let Some(buf) = self.scripts.bufs.get_mut(&reference) {
+                buf.text = base;
+            }
+        }
+    }
 
     pub fn file_sync_top_button(&mut self, _ui: &mut egui::Ui) {}
     pub fn file_sync_panel_ui(&mut self, ui: &mut egui::Ui) {

@@ -70,7 +70,6 @@ pub mod icons;
 pub mod drafts_panel;
 pub mod live_drafts;
 pub mod live_sync;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod mcp;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod file_sync;
@@ -130,7 +129,7 @@ pub mod plugin_host {
 #[cfg(target_arch = "wasm32")]
 pub use wasm_stubs::{
     asset_manager, char_builder, cloud_ui, collaborate_ui, file_sync, frame_watchdog, game_settings_ui,
-    hypr, mcp, native_loop, plugin_store, project,
+    hypr, native_loop, plugin_store, project,
     project_config, project_export, project_sync, project_ui, selftest, studio_hooks,
     toolbox, ui_shots, update,
 };

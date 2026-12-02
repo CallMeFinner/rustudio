@@ -4133,6 +4133,76 @@ impl Renderer {
         Some((w, h, out))
     }
 
+    /// Non-blocking GPU readback of the last rendered frame (RGBA8, top row first).
+    /// Works on `wasm32` WebGPU/WebGL2 where synchronous `device.poll(Wait)` cannot block.
+    pub fn read_frame_async(
+        &self,
+        rs: &egui_wgpu::RenderState,
+    ) -> Option<std::sync::mpsc::Receiver<Result<(u32, u32, Vec<u8>), String>>> {
+        let target = self.target.as_ref()?;
+        let [w, h] = target.size;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let row = (w * 4).div_ceil(256) * 256;
+        let buf = std::sync::Arc::new(rs.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("read frame async"),
+            size: (row * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        }));
+        let mut enc = rs
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("read frame async"),
+            });
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target.display,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        rs.queue.submit([enc.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let buf_cb = buf.clone();
+        buf.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+            let outcome = res
+                .map_err(|e| format!("GPU readback map failed: {e:?}"))
+                .and_then(|()| {
+                    let slice = buf_cb.slice(..);
+                    let data = slice
+                        .get_mapped_range()
+                        .map_err(|e| format!("GPU readback range failed: {e:?}"))?;
+                    let mut out = Vec::with_capacity((w * h * 4) as usize);
+                    for y in 0..h {
+                        let o = (y * row) as usize;
+                        out.extend_from_slice(&data[o..o + (w * 4) as usize]);
+                    }
+                    drop(data);
+                    buf_cb.unmap();
+                    Ok((w, h, out))
+                });
+            let _ = tx.send(outcome);
+        });
+        let _ = rs.device.poll(wgpu::PollType::Poll);
+        Some(rx)
+    }
+
     /// Bumps whenever the static scene is rebuilt: the scene environment
     /// probe's world revision (env_probe.rs).
     pub fn static_gen(&self) -> u64 {
