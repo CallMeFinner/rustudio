@@ -82,6 +82,7 @@ pub mod props_layout;
 pub mod prop_slider;
 pub mod color_editors;
 pub mod number_sequence_editor;
+pub mod color_sequence_editor;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod plugin_host;
 #[cfg(not(target_arch = "wasm32"))]

@@ -938,6 +938,10 @@ impl Editor {
                 Do::Copy(s) => ctx.copy_text(s),
             }
         }
+        if self.game.doc.id != self.start.doc_id {
+            self.start.visible = false;
+            ctx.request_repaint();
+        }
         self.start_opening_modal(&ctx);
         if self.start.opening.is_some() {
             ctx.request_repaint();

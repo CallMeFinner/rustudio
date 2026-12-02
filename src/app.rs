@@ -228,6 +228,14 @@ pub struct Editor {
     /// selections turn to the nearest axis alignment of the target surface.
     pub align_dragged: bool,
     pub show_grid: bool,
+    /// View > Show Welds (`Alt+W`): draws weld links between rigidly joined parts.
+    pub show_welds: bool,
+    /// View > Show Constraint Details (`Alt+D`): draws all constraints, limits,
+    /// and attachment axes in the 3D viewport.
+    pub show_constraint_details: bool,
+    /// View > Draw On Top: renders constraint/attachment/weld adornments over
+    /// scene geometry (depth test skipped when true).
+    pub draw_constraints_on_top: bool,
     /// The scene alone in the 3D view, without the editor's own drawing (the
     /// ground grid, selection and hover boxes, handles, the drag box, the
     /// tool readout and axis compass): comparison captures (src/control.rs).
@@ -240,9 +248,10 @@ pub struct Editor {
     /// The selection when the box started (Shift / Ctrl add to it).
     pub marquee_base: Vec<Ref>,
     pub(crate) marquee_centres: crate::viewport::MarqueeCentres,
-    /// Attachments with Visible on, cached by document revision (the green
-    /// spheres Studio draws in the viewport).
+    /// Workspace attachments, bones, constraints, and welds cached by document revision.
     pub(crate) visible_attachments: crate::viewport::VisibleAttachments,
+    /// Currently drawn pickable 3D adornment targets (Attachment, Bone, Constraint, Weld).
+    pub(crate) adorn_picks: Vec<crate::viewport::AdornPick>,
     /// The Output panel's toolbar choices (src/output_panel.rs).
     pub output_view: crate::output_panel::OutputState,
     /// Dragging parts with the Select / Move tool (src/part_drag.rs).
@@ -351,6 +360,17 @@ pub struct Editor {
     /// In-flight yielding Command Bar evaluations `(play_side, eval_id)`.
     pub(crate) command_evals: Vec<(Option<rustudio_engine::runtime::Side>, u64)>,
     pub(crate) command_eval_seq: u64,
+    /// Background `.rbxm`/`.rbxmx` decode completions for `insert_model_file`.
+    model_imports_tx: std::sync::mpsc::Sender<PendingModelImport>,
+    model_imports_rx: std::sync::mpsc::Receiver<PendingModelImport>,
+    pending_model_imports: usize,
+}
+
+struct PendingModelImport {
+    path: PathBuf,
+    parent: Ref,
+    doc_id: u64,
+    result: Result<rbx_dom_weak::WeakDom, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -405,6 +425,128 @@ pub fn default_dock_for(choices: rustudio_core::rustudio_settings::BuiltinToolCh
     #[cfg(target_arch = "wasm32")]
     let _ = choices;
     dock
+}
+
+/// An allocated tree may contain empty slots, but a non-empty tree must have
+/// a live root, every leaf must hold at least one tab, every split needs two
+/// live children, and each live non-root node must belong to a split.
+fn valid_dock_tree<T>(dock: &DockState<T>) -> bool {
+    use egui_dock::{Node, NodeIndex, Surface};
+
+    if !matches!(dock.iter_surfaces().next(), Some(Surface::Main(_))) {
+        return false;
+    }
+    dock.iter_surfaces().filter_map(Surface::node_tree).all(|tree| {
+        if tree.root_node().is_some_and(Node::is_empty) {
+            return false;
+        }
+        tree.iter().enumerate().all(|(i, node)| {
+            if node.is_empty() {
+                return true;
+            }
+            if matches!(node, Node::Leaf(leaf) if leaf.tabs.is_empty()) {
+                return false;
+            }
+            let index = NodeIndex(i);
+            if index.parent().is_some_and(|p| !tree[p].is_parent()) {
+                return false;
+            }
+            !node.is_parent()
+                || (index.right().0 < tree.len()
+                    && !tree[index.left()].is_empty()
+                    && !tree[index.right()].is_empty())
+        })
+    })
+}
+
+fn discard_invalid_docks(layout: &mut crate::layout_store::Layout) {
+    use crate::layout_store::{SavedPopped, SavedTab};
+    use crate::panels::Home;
+
+    if layout.dock.as_ref().is_some_and(|dock| !valid_dock_tree(dock)) {
+        log::warn!("Ignoring an invalid saved dock tree; using the default panel layout");
+        layout.dock = None;
+    }
+    layout.popped.retain(|window| valid_dock_tree(&window.dock));
+    layout.homes.retain(|_, home| match home {
+        Home::Topology(json) => serde_json::from_str::<DockState<SavedTab>>(json)
+            .is_ok_and(|dock| valid_dock_tree(&dock)),
+        Home::Window(json) => serde_json::from_str::<SavedPopped>(json)
+            .is_ok_and(|window| valid_dock_tree(&window.dock)),
+        _ => true,
+    });
+}
+
+#[cfg(test)]
+mod saved_dock_tests {
+    use super::*;
+    use crate::layout_store::{Layout, SavedTab};
+    use crate::panels::Home;
+    use egui_dock::{Node, NodeIndex};
+
+    #[test]
+    fn loading_discards_disconnected_panels_and_their_saved_topology() {
+        let mut dock = DockState::new(vec![SavedTab::Viewport]);
+        let tree = dock.main_surface_mut();
+        let root = NodeIndex::root();
+        let [_, side] = tree.split_right(root, 0.7, vec![SavedTab::Explorer]);
+        tree.split_below(side, 0.5, vec![SavedTab::Properties]);
+        assert!(valid_dock_tree(&dock));
+        dock.main_surface_mut()[side] = Node::Empty;
+        assert!(dock.find_tab(&SavedTab::Properties).is_some());
+
+        let mut layout = Layout::default();
+        layout.homes.insert("__topology".into(), Home::Topology(serde_json::to_string(&dock).unwrap()));
+        layout.dock = Some(dock);
+        layout.zoom = Some(1.25);
+        discard_invalid_docks(&mut layout);
+        assert!(layout.dock.is_none());
+        assert!(!layout.homes.contains_key("__topology"));
+        assert_eq!(layout.zoom, Some(1.25));
+    }
+
+    #[test]
+    fn rejects_empty_leaf_and_empty_root_on_non_empty_tree() {
+        let empty_leaf = DockState::<SavedTab>::new(vec![]);
+        assert!(!valid_dock_tree(&empty_leaf));
+
+        let mut empty_root = DockState::new(vec![SavedTab::Viewport]);
+        empty_root.main_surface_mut()[NodeIndex::root()] = Node::Empty;
+        assert!(!valid_dock_tree(&empty_root));
+    }
+
+    #[test]
+    fn dock_tree_balance_promotes_subtree_trims_trailing_empty_and_clears_empty_root() {
+        use egui_dock::{Split, Tree};
+
+        for side in [Split::Left, Split::Right] {
+            let root = NodeIndex::root();
+            let mut initial = Tree::new(vec!["viewport"]);
+            let [viewport, _] = initial.split_tabs(root, side, 0.4, vec!["temporary"]);
+            initial.split_below(viewport, 0.6, vec!["output"]);
+            let (output_before, _) = initial.find_tab(&"output").unwrap();
+            initial.set_focused_node(output_before);
+
+            let mapped = initial.filter_map_tabs(|tab| (*tab != "temporary").then_some(*tab));
+            let mut retained = initial;
+            retained.retain_tabs(|tab| *tab != "temporary");
+
+            for mut tree in [mapped, retained] {
+                assert!(!tree.iter().last().is_some_and(Node::is_empty));
+                let (output, _) = tree.find_tab(&"output").unwrap();
+                assert_eq!(tree.focused_leaf(), Some(output));
+                tree.split_right(output, 0.5, vec!["properties"]);
+                assert_eq!(tree.find_tab(&"viewport").unwrap().0, root.left());
+                assert_eq!(tree.find_tab(&"properties").unwrap().0, root.right().right());
+            }
+        }
+
+        let mut clear_me = Tree::new(vec!["a"]);
+        clear_me.split_right(NodeIndex::root(), 0.5, vec!["b"]);
+        clear_me.retain_tabs(|_| false);
+        assert!(clear_me.is_empty());
+        assert_eq!(clear_me.focused_leaf(), None);
+    }
 }
 
 fn native_tab_enabled(tab: Tab, ed: &Editor) -> bool {
@@ -496,6 +638,7 @@ impl RustudioApp {
         } else {
             Tool::Select
         };
+        let (model_imports_tx, model_imports_rx) = std::sync::mpsc::channel();
         let mut ed = Editor {
             game: Game::new(render_state),
             dialogs: crate::file_dialog::Dialogs::new(egui_ctx.clone()),
@@ -507,6 +650,9 @@ impl RustudioApp {
             use_bounding_boxes: mech::USE_BOUNDING_BOXES_BY_DEFAULT,
             align_dragged: mech::ALIGN_DRAGGED_BY_DEFAULT,
             show_grid: false,
+            show_welds: false,
+            show_constraint_details: false,
+            draw_constraints_on_top: true,
             clean_view: false,
             clipboard: None,
             hover: None,
@@ -516,6 +662,7 @@ impl RustudioApp {
             marquee_base: Vec::new(),
             marquee_centres: Default::default(),
             visible_attachments: Default::default(),
+            adorn_picks: Vec::new(),
             output_view: Default::default(),
             part_drag: None,
             explorer: ExplorerState::default(),
@@ -577,6 +724,9 @@ impl RustudioApp {
             mobile_ui: crate::mobile_ui::MobileUiState::default(),
             command_evals: Vec::new(),
             command_eval_seq: 0,
+            model_imports_tx,
+            model_imports_rx,
+            pending_model_imports: 0,
         };
         ed.init_native_plugin_suite();
         ed.info(format!(
@@ -707,8 +857,9 @@ impl RustudioApp {
         let mut layout = None;
         let mut panels = crate::panels::Panels::default();
         if !ed.harness.run.no_ui && crate::layout_store::enabled(&ed.harness) {
-            let saved = crate::layout_store::load();
-            if let Some(l) = &saved {
+            let mut saved = crate::layout_store::load();
+            if let Some(l) = &mut saved {
+                discard_invalid_docks(l);
                 l.apply(&mut ed);
                 if ed.harness.run.show_core_gui_explicit {
                     ed.ui.show_core_gui_saved = Some(ed.ui.show_core_gui);
@@ -924,8 +1075,11 @@ impl Editor {
         self.project = None;
         crate::project_config::set_active(None);
         self.document_tabs_reset = true;
+        self.switch_to_viewport = true;
         self.ui.insert_popup = None;
         self.props.number_seq_editor = None;
+        self.props.color_seq_editor = None;
+        self.props.ref_pick = None;
         self.last_selection.clear();
         self.marquee_base.clear();
         self.ui.dock_moves.clear();
@@ -1305,18 +1459,46 @@ impl Editor {
     }
 
     pub(crate) fn insert_model_file(&mut self, path: PathBuf) {
-        match std::fs::read(&path) {
-            Ok(bytes) => {
-                let parent = self.paste_target(false);
-                let refs = self.game.doc.paste(&bytes, parent, "Insert from file");
-                self.info(format!(
-                    "Inserted {} object(s) from {}",
-                    refs.len(),
-                    path.display()
-                ));
-                self.select(refs);
+        let parent = self.paste_target(false);
+        let doc_id = self.game.doc.id;
+        let tx = self.model_imports_tx.clone();
+        self.info(format!("Importing {}…", path.display()));
+        match std::thread::Builder::new()
+            .name("model-import".into())
+            .spawn(move || {
+                let result = std::fs::read(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|bytes| rustudio_core::doc::Document::decode(&bytes));
+                let _ = tx.send(PendingModelImport { path, parent, doc_id, result });
+            })
+        {
+            Ok(_) => self.pending_model_imports += 1,
+            Err(e) => self.error(format!("Could not start model import: {e}")),
+        }
+    }
+
+    pub(crate) fn poll_model_imports(&mut self) {
+        while let Ok(done) = self.model_imports_rx.try_recv() {
+            self.pending_model_imports = self.pending_model_imports.saturating_sub(1);
+            if done.doc_id != self.game.doc.id {
+                continue;
             }
-            Err(e) => self.error(format!("{}: {e}", path.display())),
+            match done.result {
+                Ok(dom) => {
+                    let refs = self.game.doc.try_paste_dom(dom, done.parent, "Insert from file");
+                    if refs.is_empty() {
+                        self.warn(format!("{}: model file contained no objects", done.path.display()));
+                    } else {
+                        self.info(format!(
+                            "Inserted {} object(s) from {}",
+                            refs.len(),
+                            done.path.display()
+                        ));
+                        self.select(refs);
+                    }
+                }
+                Err(e) => self.error(format!("Failed to insert {}: {e}", done.path.display())),
+            }
         }
     }
 
@@ -1439,8 +1621,10 @@ impl Editor {
             return;
         };
         let parent = self.paste_target(into);
-        let refs = self.game.doc.paste(&bytes, parent, "Paste");
-        self.select(refs);
+        match self.game.doc.try_paste(&bytes, parent, "Paste") {
+            Ok(refs) => self.select(refs),
+            Err(e) => self.error(format!("Paste failed: {e}")),
+        }
     }
 
     pub fn duplicate(&mut self) {
@@ -1535,13 +1719,15 @@ impl Editor {
         };
         let ray = self.game.cam.ray(rect, rect.center());
         let mut best: Option<f32> = None;
-        for p in &self.game.scene.parts {
+        self.game.scene.raycast_candidates(ray.origin, ray.dir, 500.0, |_idx, p, max_t| {
             if let Some(t) = ray.hit_obb(&p.xf, p.size) {
-                if best.is_none_or(|b| t < b) {
+                if t < max_t {
                     best = Some(t);
+                    return t;
                 }
             }
-        }
+            max_t
+        });
         let hit = match best {
             Some(t) if t < 500.0 => ray.at(t),
             _ => ray
@@ -1704,7 +1890,8 @@ impl Editor {
     pub fn selection_bounds(&self) -> Option<(Vec3, Vec3)> {
         let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
         let mut found = false;
-        for p in self.selected_parts().iter().filter_map(|r| self.game.scene.get(*r)) {
+        let parts = self.selected_parts_shared();
+        for p in parts.iter().filter_map(|r| self.game.scene.get(*r)) {
             let (mn, mx) = crate::viewport::part_aabb(p);
             lo = lo.min(mn);
             hi = hi.max(mx);
@@ -1802,7 +1989,7 @@ impl Editor {
         let os_cut = self.ui.shortcuts.uses_os_clipboard_event("cut");
         let os_paste = self.ui.shortcuts.uses_os_clipboard_event("paste");
         let os_paste_into = self.ui.shortcuts.uses_os_clipboard_event("paste_into");
-        let block_delete = self.props.number_seq_editor.is_some();
+        let block_delete = self.props.number_seq_editor.is_some() || self.props.color_seq_editor.is_some();
 
         let mut dispatch_info: Vec<(bool, bool)> = Vec::with_capacity(non_global.len());
         for &(_, action) in &non_global {
@@ -2819,10 +3006,37 @@ impl RustudioApp {
             ed.request(PendingAction::Open(Some(p)));
         }
         ed.poll_file_dialogs();
+        ed.poll_model_imports();
+        if ed.pending_model_imports > 0 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        }
         #[cfg(target_arch = "wasm32")]
         {
             if let Some(file) = ctx.input(|i| i.raw.dropped_files.first().cloned()) {
                 ed.dialogs.start_dropped(file);
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let dropped: Vec<PathBuf> = ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .map(|f| f.path().to_path_buf())
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .collect()
+            });
+            for path in dropped {
+                match path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("rbxm" | "rbxmx") if !ed.start.visible => ed.insert_model_file(path),
+                    Some("rbxl" | "rbxlx") => ed.request(PendingAction::Open(Some(path))),
+                    _ => {}
+                }
             }
         }
         if let crate::update::Action::Restart = self.updater.show(&ctx) {
@@ -3198,6 +3412,7 @@ impl RustudioApp {
         }
         let ed = &mut self.ed;
         ed.number_sequence_editor_ui(&ctx);
+        ed.color_sequence_editor_ui(&ctx);
         ed.insert_popup_ui(&ctx);
         ed.script_global_find_ui(&ctx);
         ed.about_ui(&ctx);

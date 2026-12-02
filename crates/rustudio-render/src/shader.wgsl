@@ -58,7 +58,11 @@ struct Light {
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
+//#if STORAGE_LIGHTS
 @group(0) @binding(1) var<storage, read> lights: array<Light>;
+//#else
+@group(0) @binding(1) var<uniform> lights: array<Light, 64>;
+//#endif
 @group(0) @binding(2) var sky_tex: texture_cube<f32>;
 @group(0) @binding(3) var sky_sampler: sampler;
 // The sun's shadow cascades (sun_shadow.rs): EVSM moments, four tiles.
@@ -71,7 +75,7 @@ struct ShadowSlot {
     pos: vec4<f32>,            // light position, w 1 / Range
 };
 // (Bindings 14, 15, 17 and 21 are left out of the reduced binding set for
-// OpenGL's 16 texture units / WebGL2's zero storage buffers: render.rs REDUCED_BINDINGS.)
+// OpenGL's 16 texture units / WebGL2 & OpenGL 4.0 without storage buffers: render.rs REDUCED_BINDINGS.)
 //#if FULL_BINDINGS
 @group(0) @binding(15) var lshadow_tex: texture_2d<f32>;
 //#endif
@@ -108,11 +112,11 @@ fn glass_scene_at(world: vec3<f32>, normal: vec3<f32>, alpha: f32) -> vec4<f32> 
     for (var side = -1; side <= 1; side += 2) {
         let test_uv = clamp(refracted + f32(side) * bias, vec2<f32>(0.0), vec2<f32>(1.0));
         let pixel = clamp(vec2<i32>(test_uv * size), vec2<i32>(0), vec2<i32>(size) - vec2<i32>(1));
-        // Reversed-Z depth -> clip w (Studio's depth copy stores viewZ / 500).
+        // Reversed-Z infinite-far depth (near / view_z) -> linear view_z (matching projected.w).
         let z = textureLoad(glass_depth, pixel, 0).r;
-        let pos = g.inv_view_proj * vec4<f32>(test_uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), z, 1.0);
-        let clip = g.view_proj * vec4<f32>(pos.xyz / pos.w + g.cam_pos.xyz, 1.0);
-        behind = min(behind, select(clip.w, 1e9, z == 0.0));
+        if (z > 0.0) {
+            behind = min(behind, g.ssao.z / z);
+        }
     }
     return textureSampleLevel(glass_scene, sky_sampler, uv + offset * clamp(behind - projected.w, 0.0, 1.0), 0.0);
 }
@@ -499,8 +503,13 @@ fn unpack_part(in: PartOut) -> PartData {
 // Studio's PartMaterialConsts per material layer (render.rs MaterialArrays,
 // mech.rs PART_MATERIAL_FULL_*): five rows per layer; see render.rs.
 // Then the 32² detiling noise and packed 128² Wang indices.
+//#if FULL_MAT_PARAMS
 const MAT_PARAM_LAYERS: u32 = 256u;
 @group(0) @binding(18) var<uniform> mat_params: array<vec4<f32>, 2560>;
+//#else
+const MAT_PARAM_LAYERS: u32 = 128u;
+@group(0) @binding(18) var<uniform> mat_params: array<vec4<f32>, 896>;
+//#endif
 
 /// The detiling noise at `uv`, bilinear and wrapping like Studio's sampler.
 fn detile_noise(uv: vec2<f32>) -> f32 {
@@ -520,9 +529,14 @@ fn detile_noise(uv: vec2<f32>) -> f32 {
 fn wang_uv(uv: vec2<f32>) -> vec2<f32> {
     let tile = uv * WANG_CELLS;
     let cell = vec2<i32>(floor(tile)) & vec2<i32>(127);
+//#if FULL_MAT_PARAMS
     let n = u32(cell.y * 128 + cell.x);
     let packed = u32(mat_params[5u * MAT_PARAM_LAYERS + 256u + n / 16u][(n / 4u) % 4u]);
     let index = (packed >> ((n % 4u) * 4u)) & 15u;
+//#else
+    let h = u32(cell.x) * 374761393u + u32(cell.y) * 668265263u;
+    let index = ((h ^ (h >> 13u)) * 1274126177u) & 15u;
+//#endif
     return (vec2<f32>(f32(index & 3u), f32(index >> 2u)) + fract(tile)) / WANG_CELLS;
 }
 
@@ -930,7 +944,11 @@ fn local_lights(world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
         return local_grid_light(world, n);
     }
     var sum = vec3<f32>(0.0);
+//#if STORAGE_LIGHTS
     let count = u32(g.params.x);
+//#else
+    let count = min(u32(g.params.x), 64u);
+//#endif
     for (var i = 0u; i < count; i++) {
         let l = lights[i];
         var c = local_light(l, world, n);
@@ -972,7 +990,12 @@ fn local_pbr(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, rough: f32,
         result.diffuse = local_lights(world, n);
         return result;
     }
-    for (var i = 0u; i < u32(g.params.x); i++) {
+//#if STORAGE_LIGHTS
+    let count = u32(g.params.x);
+//#else
+    let count = min(u32(g.params.x), 64u);
+//#endif
+    for (var i = 0u; i < count; i++) {
         let light = lights[i];
         var radiance = local_light(light, world, n);
         if (!any(radiance > vec3<f32>(0.0))) { continue; }
@@ -2323,20 +2346,20 @@ fn vs_grass(v: TerrainIn) -> GrassOut {
     o.world = p;
     o.normal = v.normal.xyz;
     o.palette_x = f32(v.palette.x);
+    // Grass frame data.x = 2.2 + 1.7 * Lamp0Dir.y. Lamp0Dir points
+    // away from the sun; our sun_dir points toward it.
+    // Actual capture draw248 cb2[3]=(1.2,.6) on the tint path.
+    // Legacy recolor uses (1,0); attenuation is interpolated after VS.
+    let grass_tint = tp.p[v.palette.x * 4u + 2u].w > 0.5;
+    let grass_height = select(vec2<f32>(1.0, 0.0), vec2<f32>(1.2, 0.6), grass_tint);
+    let grass_ao = exp2((-select(1.0, 0.0, v.palette.w == 2u) * grass_height.x + grass_height.y) * (2.2 - 1.7 * g.sun_dir.y));
+    let grass_l = normalize(g.sun_dir.xyz);
+    let grass_nl = abs(dot(v.normal.xyz, grass_l));
+    o.grass_direct = g.sun_color.rgb * g.sun_dir.w * clamp((grass_nl + 0.9) / 1.9, 0.0, 1.0) * grass_ao;
     if (!TERRAIN_LOW) {
-        // Grass frame data.x = 2.2 + 1.7 * Lamp0Dir.y. Lamp0Dir points
-        // away from the sun; our sun_dir points toward it.
-        // Actual capture draw248 cb2[3]=(1.2,.6) on the tint path.
-        // Legacy recolor uses (1,0); attenuation is interpolated after VS.
-        let grass_tint = tp.p[v.palette.x * 4u + 2u].w > 0.5;
-        let grass_height = select(vec2<f32>(1.0, 0.0), vec2<f32>(1.2, 0.6), grass_tint);
-        let grass_ao = exp2((-select(1.0, 0.0, v.palette.w == 2u) * grass_height.x + grass_height.y) * (2.2 - 1.7 * g.sun_dir.y));
-        let grass_l = normalize(g.sun_dir.xyz);
         let grass_v = normalize(g.cam_pos.xyz - p);
         let grass_h = normalize(grass_l + grass_v);
-        let grass_nl = abs(dot(v.normal.xyz, grass_l));
         let grass_fade = 1.0 - clamp((length(g.cam_pos.xyz - p) - (GRASS_RADIUS) + 40.0) * 0.025, 0.0, 1.0);
-        o.grass_direct = g.sun_color.rgb * g.sun_dir.w * clamp((grass_nl + 0.9) / 1.9, 0.0, 1.0) * grass_ao;
         o.grass_view = vec4<f32>(grass_nl * 0.5 + 0.5, abs(dot(grass_h, v.normal.xyz)),
             dot(grass_v, -grass_l) * grass_fade * grass_ao,
             pow(clamp(grass_h.y, 0.0, 1.0), 8.0) * grass_fade * grass_ao);
@@ -2357,7 +2380,7 @@ fn grass_blade_albedo(pal: u32) -> vec3<f32> {
 }
 
 @fragment
-fn fs_grass(in: GrassOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+fn fs_grass(in: GrassOut) -> @location(0) vec4<f32> {
     if (TERRAIN_CAPTURE_ID) {
         return vec4<f32>(0.0, 1.0, 0.0, 1.0);
     }
@@ -2365,18 +2388,15 @@ fn fs_grass(in: GrassOut, @builtin(front_facing) front_facing: bool) -> @locatio
     let albedo = grass_blade_albedo(u32(round(in.palette_x)));
     let cheap = TERRAIN_LOW || (g.perf.w > 0.5 && g.perf.x < 1.5);
     if (cheap) {
-        let n_raw = normalize(in.normal);
-        let n0 = select(-n_raw, n_raw, front_facing);
-        let grid = light_grid_channels(in.world, n0);
-        let direct = max(dot(n0, normalize(g.sun_dir.xyz)), 0.0);
+        let grid_n = vec3<f32>(0.0, 1.0, 0.0);
+        let grid = light_grid_channels(in.world, grid_n);
         var shadow = grid.y;
-        if (g.bloom.z > 0.5 && direct > 0.0) {
+        if (g.bloom.z > 0.5) {
             let visibility = sun_shadow_map(in.world);
             shadow = select(shadow, visibility, visibility >= 0.0);
         }
-        let sun = g.sun_color.rgb * g.sun_dir.w * direct * shadow;
-        let light = g.ambient.rgb + g.outdoor.rgb * grid.x * sky_gain()
-            + local_grid_light(in.world, n0) + sun * sun_cover();
+        let light = g.low_ambient.rgb + g.low_outdoor.rgb * grid.x * sky_gain()
+            + local_grid_light(in.world, grid_n) + in.grass_direct * shadow * sun_cover();
         var c = albedo * albedo * light;
         if (g.fog.z > 0.5) {
             c = mix(c, fog_rgb_at(in.world), fog_amount(length(in.world - g.cam_pos.xyz)));

@@ -13,13 +13,10 @@ pub(crate) const DRAGGER_MENU_ID: &str = "dragger_menu";
 /// Model > Constraint drop-down's popup id (the `constraint_menu` action opens it).
 pub(crate) const CONSTRAINT_MENU_ID: &str = "constraint_menu";
 
-/// Model > Constraint's native menu, in Studio's order: two columns,
-/// `(class, label)`. The left column takes the extra entry so the one empty
-/// cell is at the bottom right, where a left-to-right reading ends (Studio's
-/// capture leaves it under Line Force instead). Weld is its own ribbon
-/// button and No Collision is not in Studio's menu.
-/// `rustudio_core::constraint` joins the two selected parts or attachments
-/// with the chosen class.
+/// Model > Constraint's native menu, in Studio's order: two 10-row columns,
+/// `(class, label)`. Weld is its own ribbon button; `rustudio_core::constraint`
+/// handles 1-attachment, 2-part (`NoCollisionConstraint`), and 2-attachment
+/// insertion from the current selection.
 const CONSTRAINT_MENU_LEFT: &[(&str, &str)] = &[
     ("AlignPosition", "Align Position"),
     ("AlignOrientation", "Align Orientation"),
@@ -33,6 +30,7 @@ const CONSTRAINT_MENU_LEFT: &[(&str, &str)] = &[
     ("VectorForce", "Vector Force"),
 ];
 const CONSTRAINT_MENU_RIGHT: &[(&str, &str)] = &[
+    ("NoCollisionConstraint", "No Collision"),
     ("PlaneConstraint", "Plane"),
     ("PrismaticConstraint", "Prismatic"),
     ("RigidConstraint", "Rigid Constraint"),
@@ -414,6 +412,9 @@ impl Editor {
                     self.constraint_button(ui, a);
                     let weld_on = self.action_state("weld").1 == Some(true);
                     self.rb(ui, "link-plus", "Weld", "weld", weld_on, a);
+                    self.rb(ui, "eye", "Details", "constraint_details", self.show_constraint_details, a);
+                    self.rb(ui, "link", "Welds", "show_welds", self.show_welds, a);
+                    self.rb(ui, "stack-2", "On Top", "draw_constraints_on_top", self.draw_constraints_on_top, a);
                     divider(ui);
                     self.material_quick_button(ui, a);
                     self.color_quick_button(ui);

@@ -90,6 +90,21 @@ impl Editor {
         (parts.len() >= 2).then(|| (parts[0], parts[1]))
     }
 
+    /// Single target for 1-attachment constraints (`VectorForce`, `Torque`,
+    /// `AngularVelocity`, `LinearVelocity`): first selected Attachment/Bone,
+    /// else first selected BasePart.
+    pub fn constraint_single_target(&self) -> Option<Ref> {
+        if let Some(att) = self.game.doc.selection.iter().copied().find(|r| {
+            self.game
+                .doc
+                .class_of(*r)
+                .is_some_and(|c| rustudio_core::doc::is_a(&c, "Attachment"))
+        }) {
+            return Some(att);
+        }
+        self.selected_parts().first().copied()
+    }
+
     /// (enabled, checked) of a menu / ribbon action.
     pub fn action_state(&self, a: &str) -> (bool, Option<bool>) {
         let sel = !self.game.doc.selection.is_empty();
@@ -265,6 +280,9 @@ impl Editor {
             }
             "show_grid" => (true, Some(self.show_grid)),
             "mobile_ui" => (true, Some(rustudio_core::rustudio_settings::mobile_ui())),
+            "show_welds" => (true, Some(self.show_welds)),
+            "constraint_details" => (true, Some(self.show_constraint_details)),
+            "draw_constraints_on_top" => (true, Some(self.draw_constraints_on_top)),
             "align_dragged" => (true, Some(self.align_dragged)),
             "dragger_menu" | "dragger_physical" | "dragger_geometric" => (true, None),
             "grid_2" => (self.show_grid, Some(self.ui.grid_size == 2.0)),
@@ -657,9 +675,63 @@ impl Editor {
                 let tb = &a["constraint:".len()..];
                 if self.builtin_tools.plugins_enabled {
                     self.trigger_builtin_plugin_button("ConstraintTool", Some(tb), Some("Place"));
+                } else if tb == "NoCollisionConstraint" {
+                    let parts = self.selected_parts();
+                    if parts.len() >= 2 {
+                        if let Some(c) = rustudio_core::constraint::insert_between(
+                            &mut self.game.doc,
+                            "NoCollisionConstraint",
+                            parts[0],
+                            parts[1],
+                        ) {
+                            self.select(vec![c]);
+                        }
+                    } else {
+                        let parent = self.insert_parent();
+                        self.insert_class(tb, parent);
+                    }
+                } else if tb == "WeldConstraint" {
+                    let sel = self.game.doc.selection.clone();
+                    let parts = self.selected_parts();
+                    if parts.len() >= 2 || sel.len() >= 2 {
+                        let made = rustudio_core::constraint::insert_constraint_for_selection(
+                            &mut self.game.doc,
+                            "WeldConstraint",
+                            if sel.is_empty() { &parts } else { &sel },
+                        );
+                        if !made.is_empty() {
+                            self.select(made);
+                        } else {
+                            self.warn("No touching parts found within 0.001 studs to weld");
+                        }
+                    } else {
+                        let parent = self.insert_parent();
+                        self.insert_class(tb, parent);
+                    }
+                } else if rustudio_core::constraint::is_one_attachment_constraint(tb) {
+                    if let Some(target) = self.constraint_single_target() {
+                        if let Some(c) = rustudio_core::constraint::insert_one_attachment(&mut self.game.doc, tb, target) {
+                            self.select(vec![c]);
+                        }
+                    } else {
+                        let parent = self.insert_parent();
+                        self.insert_class(tb, parent);
+                    }
+                } else if matches!(tb, "Attachment" | "Bone") {
+                    let parent = self.insert_parent();
+                    self.insert_class(tb, parent);
                 } else if let Some((a, b)) = self.constraint_targets() {
                     if let Some(c) = rustudio_core::constraint::insert_between(&mut self.game.doc, tb, a, b) {
                         self.select(vec![c]);
+                    }
+                } else if rustudio_core::constraint::allows_same_part(tb) {
+                    let sel = self.game.doc.selection.clone();
+                    let made = rustudio_core::constraint::insert_constraint_for_selection(&mut self.game.doc, tb, &sel);
+                    if !made.is_empty() {
+                        self.select(made);
+                    } else {
+                        let parent = self.insert_parent();
+                        self.insert_class(tb, parent);
                     }
                 } else {
                     // One object selected: the constraint goes into it; with
@@ -673,6 +745,9 @@ impl Editor {
                 let on = !rustudio_core::rustudio_settings::mobile_ui();
                 rustudio_core::rustudio_settings::set_mobile_ui(on);
             }
+            "show_welds" => self.show_welds = !self.show_welds,
+            "constraint_details" => self.show_constraint_details = !self.show_constraint_details,
+            "draw_constraints_on_top" => self.draw_constraints_on_top = !self.draw_constraints_on_top,
             "align_dragged" => self.align_dragged = !self.align_dragged,
             "dragger_menu" => egui::Popup::open_id(ctx, egui::Id::new(crate::studio_ribbon::DRAGGER_MENU_ID)),
             "dragger_physical" => self.physical_drag = true,
@@ -798,16 +873,20 @@ impl Editor {
                     && self.trigger_builtin_plugin_button("ConstraintTool", Some("WeldConstraint"), Some("Place"))
                 {
                 } else {
+                    let sel = self.game.doc.selection.clone();
                     let parts = self.selected_parts();
-                    let (p0, p1) = (parts[0], parts[1]);
-                    let builder = rbx_dom_weak::InstanceBuilder::new("WeldConstraint")
-                        .with_name("WeldConstraint")
-                        .with_property("Part0", Variant::Ref(p0))
-                        .with_property("Part1", Variant::Ref(p1))
-                        .with_property("Enabled", Variant::Bool(true))
-                        .with_property("State", Variant::Int32(3));
-                    let w = self.game.doc.insert(p0, builder);
-                    self.select(vec![w]);
+                    if parts.len() >= 2 || sel.len() >= 2 {
+                        let made = rustudio_core::constraint::insert_constraint_for_selection(
+                            &mut self.game.doc,
+                            "WeldConstraint",
+                            if sel.is_empty() { &parts } else { &sel },
+                        );
+                        if !made.is_empty() {
+                            self.select(made);
+                        } else {
+                            self.warn("No touching parts found within 0.001 studs to weld");
+                        }
+                    }
                 }
             }
             other => {

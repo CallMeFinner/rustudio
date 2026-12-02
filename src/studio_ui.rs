@@ -290,6 +290,7 @@ pub const VIEW: &[M] = &[
     S,
     I("Show Welds", "Alt+W", "show_welds"),
     I("Show Constraint Details", "Alt+D", "constraint_details"),
+    I("Draw On Top", "", "draw_constraints_on_top"),
     S,
     I("Expand Script Folds", "Ctrl+E", "expand_folds"),
     I("Collapse Script Folds", "Ctrl+Shift+E", "collapse_folds"),

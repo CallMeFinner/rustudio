@@ -135,7 +135,7 @@ impl PluginSource {
             }
             PluginSource::Native(id) => Err(format!("Native plugin {id} is hosted directly in Rust")),
             PluginSource::File(p) | PluginSource::Nested { path: p, .. } | PluginSource::Cloud { path: p, .. } => {
-                read_file(p).map(|dom| PluginModel { dom: Arc::new(dom), bytecode: Arc::new(HashMap::new()) })
+                read_file_model(p)
             }
             PluginSource::Tree { dom, .. } => Ok(PluginModel { dom: dom.clone(), bytecode: Arc::new(HashMap::new()) }),
         }
@@ -190,9 +190,19 @@ pub fn builtin_dir_order(dir: &Path, filter: Option<&[String]>) -> Result<Vec<Pl
     Ok(files.into_iter().map(|(_, p)| PluginSource::BuiltIn(p)).collect())
 }
 
-/// A plugin file as a model: a script file becomes one Script named
-/// "Script" (measured), a model file its top-level items.
-pub fn read_file(path: &Path) -> Result<WeakDom, String> {
+/// Decodes a binary or XML plugin model, stripping `HASH`/`SIGN` chunks and
+/// preserving any `ProtectedString` Luau bytecode in binary `.rbxm` files.
+fn decode_model_parts(bytes: &[u8]) -> Result<(WeakDom, HashMap<Ref, Bytecode>), String> {
+    if bytes.starts_with(b"<roblox!") {
+        if let Ok(patch) = rustudio_core::core_scripts::decode(bytes) {
+            return Ok((patch.dom, patch.bytecode));
+        }
+    }
+    let dom = rustudio_core::doc::Document::decode(bytes)?;
+    Ok((dom, HashMap::new()))
+}
+
+fn read_file_parts(path: &Path) -> Result<(WeakDom, HashMap<Ref, Bytecode>), String> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     match ext.as_str() {
@@ -201,11 +211,27 @@ pub fn read_file(path: &Path) -> Result<WeakDom, String> {
             let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
             let root = dom.root_ref();
             dom.insert(root, InstanceBuilder::new("Script").with_name("Script").with_property("Source", src));
-            Ok(dom)
+            Ok((dom, HashMap::new()))
         }
-        "rbxm" | "rbxmx" => rustudio_core::doc::Document::decode(&bytes).map_err(|e| format!("{}: {e}", path.display())),
+        "rbxm" | "rbxmx" => decode_model_parts(&bytes).map_err(|e| format!("{}: {e}", path.display())),
         _ => Err(format!("{}: not a plugin file (.lua, .luau, .rbxm or .rbxmx)", path.display())),
     }
+}
+
+/// Reads a local or cloud plugin file into a [`PluginModel`], preserving any
+/// `ProtectedString` Luau bytecode from binary `.rbxm` files.
+pub fn read_file_model(path: &Path) -> Result<PluginModel, String> {
+    let (dom, bytecode) = read_file_parts(path)?;
+    Ok(PluginModel {
+        dom: Arc::new(dom),
+        bytecode: Arc::new(bytecode),
+    })
+}
+
+/// A plugin file as a model: a script file becomes one Script named
+/// "Script" (measured), a model file its top-level items.
+pub fn read_file(path: &Path) -> Result<WeakDom, String> {
+    read_file_parts(path).map(|(dom, _)| dom)
 }
 
 /// Whether Studio would load this file as a local plugin.

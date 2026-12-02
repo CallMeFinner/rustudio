@@ -1315,6 +1315,12 @@ pub(super) fn prop_hidden_from_scripts(class: &str, name: &str) -> bool {
 }
 
 fn prop_desc(class: &str, name: &str) -> Option<(&'static str, DataType<'static>, bool)> {
+    // Decal.ColorMapContent is a non-serialized view of the stored texture.
+    // Route it through the real Content property, not the string-valued stub.
+    // The route cache uses this canonical name for both reads and writes.
+    if class == "Decal" && name == "ColorMapContent" {
+        return Some(("TextureContent", DataType::Value(VariantType::Content), false));
+    }
     // Sound.Pitch is a deprecated alias of PlaybackSpeed in Roblox, but the
     // reflection database lists it as its own property (RbxCharacterSounds sets it).
     if name == "Pitch" && class == "Sound" {
@@ -2472,7 +2478,12 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal)
         // keeping its turn; stored as its CFrame. Only when nothing hears
         // Changed (that path fires Position after CFrame).
         let FastVal::Vec3(v) = val else { return None };
-        if key != "Position" || w.listening.contains(&r) || w.item_changed || rustudio_core::telemetry::on() {
+        if key != "Position"
+            || w.listening.contains(&r)
+            || w.item_changed
+            || rustudio_core::telemetry::on()
+            || domains::world::part::with_graph(w.d(), |g| g.has_joints(r))
+        {
             return None;
         }
         static CFRAME: std::sync::LazyLock<rbx_dom_weak::Ustr> = std::sync::LazyLock::new(|| ustr("CFrame"));
@@ -2537,7 +2548,7 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal)
         return Some(Ok(no_dispatch));
     }
     // A part's CFrame carries its assembly (carry_assembly, after the store).
-    let carry = if canon == "CFrame" && w.mode != RunMode::Edit && doc::is_a(class, "BasePart") {
+    let carry = if canon == "CFrame" && doc::is_a(class, "BasePart") {
         match instance.properties.get(&info.canon) {
             Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(cf)),
             _ => return None,
@@ -2850,10 +2861,10 @@ fn prop_get_special(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<O
         match key {
             "Position" | "Orientation" | "Rotation" => {
                 let xf = part_xform(lua, r)?;
-                let v = if key == "Position" {
-                    xf.pos
-                } else {
-                    xf.orientation_deg()
+                let v = match key {
+                    "Position" => xf.pos,
+                    "Rotation" => xf.rotation_deg(),
+                    _ => xf.orientation_deg(),
                 };
                 return Ok(Some(LVector3(v).into_value()));
             }
@@ -3343,6 +3354,8 @@ fn set_weld_offset(d: &mut Document, j: Ref, rel: Option<Xform>) {
             i.properties.remove(&ustr("CFrame0"));
         }
     }
+    d.mark_prop(j, ustr("CFrame0"));
+    d.mark_prop(j, ustr("State"));
 }
 
 /// A script set a WeldConstraint's Part0, Part1 or Enabled: Studio takes the
@@ -3873,12 +3886,185 @@ fn fire_changed(lua: &Lua, r: Ref, key: &str) -> mlua::Result<()> {
 /// parts' current ones: a Motor6D.Transform set since the last step
 /// isn't in them yet (Studio's neither). Play / Run only; parts outside
 /// Workspace aren't joined (Studio leaves them where they are).
+/// Writes `Attachment.CFrame` and emits Studio's exact `Changed` property
+/// fan-out in order (verified Section 1 oracle):
+/// - `CFrame`/`WorldCFrame`: `[Axis, WorldAxis, SecondaryAxis, WorldSecondaryAxis, Orientation, WorldOrientation, Position, WorldPosition, CFrame, WorldCFrame]`
+/// - `Position`/`WorldPosition`: `[Position, WorldPosition, CFrame, WorldCFrame]`
+/// - `Orientation`/`WorldOrientation`/`Rotation`/`WorldRotation`/`Axis`/`WorldAxis`: `[Axis, WorldAxis, SecondaryAxis, WorldSecondaryAxis, Orientation, WorldOrientation, CFrame, WorldCFrame]`
+/// - `SecondaryAxis`/`WorldSecondaryAxis`: `[SecondaryAxis, WorldSecondaryAxis, Orientation, WorldOrientation, CFrame, WorldCFrame]`
+pub(crate) fn store_attachment_cframe(lua: &Lua, r: Ref, key: &str, new_local: Xform) -> mlua::Result<()> {
+    const FAN_CFRAME: &[&str] = &[
+        "Axis", "WorldAxis", "SecondaryAxis", "WorldSecondaryAxis",
+        "Orientation", "WorldOrientation", "Position", "WorldPosition",
+        "CFrame", "WorldCFrame",
+    ];
+    const FAN_POS: &[&str] = &["Position", "WorldPosition", "CFrame", "WorldCFrame"];
+    const FAN_ORI: &[&str] = &[
+        "Axis", "WorldAxis", "SecondaryAxis", "WorldSecondaryAxis",
+        "Orientation", "WorldOrientation", "CFrame", "WorldCFrame",
+    ];
+    const FAN_SEC: &[&str] = &[
+        "SecondaryAxis", "WorldSecondaryAxis", "Orientation", "WorldOrientation",
+        "CFrame", "WorldCFrame",
+    ];
+    let cf_key = ustr("CFrame");
+    let v = Variant::CFrame(new_local.to_cframe());
+    let mut w = world(lua)?;
+    let before = (w.mode == RunMode::Edit && w.d().records_change(r))
+        .then(|| w.d().dom.get_by_ref(r).map(|i| i.properties.clone()))
+        .flatten();
+    let changed = {
+        let Some(inst) = w.dm().dom.get_by_ref_mut(r) else {
+            return Err(rt_err("the Instance no longer exists"));
+        };
+        let old = inst.properties.insert(cf_key, v.clone());
+        let unset = old.is_none();
+        (old.as_ref() != Some(&v), unset)
+    };
+    let changed = match changed {
+        (true, true) => {
+            let ident = Variant::CFrame(rbx_dom_weak::types::CFrame::identity());
+            ident != v
+        }
+        (c, _) => c,
+    };
+    if let Some(before) = before {
+        note_prop_changes(&mut w, r, &before);
+    }
+    if !changed {
+        return Ok(());
+    }
+    w.dm().mark_prop(r, cf_key);
+    if w.side == Side::Server && w.has_peer {
+        w.record(RepOp::Prop(r, "CFrame".to_string()));
+    }
+    if !w.listening.contains(&r) && !w.item_changed && !rustudio_core::telemetry::on() {
+        return Ok(());
+    }
+    drop(w);
+    let fan = match key {
+        "Position" | "WorldPosition" => FAN_POS,
+        "SecondaryAxis" | "WorldSecondaryAxis" => FAN_SEC,
+        "Orientation" | "WorldOrientation" | "Rotation" | "WorldRotation" | "Axis" | "WorldAxis" => FAN_ORI,
+        _ => FAN_CFRAME,
+    };
+    let names: Vec<Value> = fan
+        .iter()
+        .map(|k| Ok(Value::String(lua.create_string(k)?)))
+        .collect::<mlua::Result<_>>()?;
+    let mut w = world(lua)?;
+    for (k, pname) in fan.iter().zip(names) {
+        w.fire(r, "Changed", vec![pname]);
+        w.fire(r, &format!("Changed:{k}"), vec![]);
+    }
+    Ok(())
+}
+
+/// After a script sets `BasePart.Position`, `Orientation`, or `Rotation` on `r`
+/// (which moves only `r`, without carrying its assembly):
+/// - Active `WeldConstraint`s update `CFrame0` so the new offset persists across physics steps.
+/// - Active rigid `JointInstance`s (`Weld`, `Snap`, `Glue`, `ManualWeld`, `ManualGlue`,
+///   `Motor`, `Motor6D`) update `C1` (if `r == Part1`) or `C0` (if `r == Part0`) so
+///   `Part0.CFrame * C0 == Part1.CFrame * C1` persists across physics steps.
+/// - Active `RigidConstraint`s snap non-root `r` back to its attachment alignment.
+fn adjust_joints_after_part_move(lua: &Lua, r: Ref) -> mlua::Result<()> {
+    let mut w = world(lua)?;
+    let d = w.d();
+    let Some(ws) = d.workspace() else { return Ok(()) };
+    if !d.is_ancestor(ws, r) {
+        return Ok(());
+    }
+    let cf = |d: &Document, x: Ref| match d.prop(x, "CFrame") {
+        Some(Variant::CFrame(c)) => Some(Xform::from_cframe(&c)),
+        _ => None,
+    };
+    let anchored = |d: &Document, p: Ref| {
+        matches!(d.prop(p, "Anchored"), Some(Variant::Bool(true)))
+            || d.class_of(p).is_some_and(|c| c == "Terrain")
+    };
+    let (weld_updates, joint_updates, rigid_snap) = domains::world::part::with_graph(d, |g| {
+        let mut weld_updates: Vec<(Ref, Xform)> = Vec::new();
+        let mut joint_updates: Vec<(Ref, &'static str, Xform)> = Vec::new();
+        let mut rigid_snap: Option<Xform> = None;
+        let root = g.root(d, r);
+        for j in g.joints_of(r) {
+            if !rustudio_core::body::joint_enabled(d, j) {
+                continue;
+            }
+            let Some(cls) = d.class_of(j) else { continue };
+            match cls.as_str() {
+                "WeldConstraint" => {
+                    if let Some((p0, p1)) = rustudio_core::body::joint_parts(d, j) {
+                        if p0 != p1 && d.is_ancestor(ws, p0) && d.is_ancestor(ws, p1) {
+                            if let (Some(xf0), Some(xf1)) = (cf(d, p0), cf(d, p1)) {
+                                weld_updates.push((j, compose(&xf0.inverse(), &xf1)));
+                            }
+                        }
+                    }
+                }
+                "Weld" | "ManualWeld" | "Snap" | "Glue" | "ManualGlue" | "Motor" | "Motor6D" => {
+                    if let Some((p0, p1, c0, c1)) = rustudio_core::body::joint_frames(d, j) {
+                        if p0 != p1 && d.is_ancestor(ws, p0) && d.is_ancestor(ws, p1) {
+                            if let (Some(xf0), Some(xf1)) = (cf(d, p0), cf(d, p1)) {
+                                if r == p1 {
+                                    let new_c1 = compose(&xf1.inverse(), &compose(&xf0, &c0)).orthonormalized();
+                                    joint_updates.push((j, "C1", new_c1));
+                                } else if r == p0 {
+                                    let new_c0 = compose(&xf0.inverse(), &compose(&xf1, &c1)).orthonormalized();
+                                    joint_updates.push((j, "C0", new_c0));
+                                }
+                            }
+                        }
+                    }
+                }
+                "RigidConstraint" if rigid_snap.is_none() => {
+                    if let Some((p0, p1, c0, c1)) = rustudio_core::body::joint_frames(d, j) {
+                        if p0 != p1
+                            && d.is_ancestor(ws, p0)
+                            && d.is_ancestor(ws, p1)
+                            && !(anchored(d, p0) && anchored(d, p1))
+                            && root != r
+                        {
+                            if r == p1 {
+                                if let Some(xf0) = cf(d, p0) {
+                                    rigid_snap = Some(compose(&compose(&xf0, &c0), &c1.inverse()).orthonormalized());
+                                }
+                            } else if r == p0 {
+                                if let Some(xf1) = cf(d, p1) {
+                                    rigid_snap = Some(compose(&compose(&xf1, &c1), &c0.inverse()).orthonormalized());
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        (weld_updates, joint_updates, rigid_snap)
+    });
+    for (j, rel) in weld_updates {
+        set_weld_offset(w.dm(), j, Some(rel));
+    }
+    for (j, prop, xf) in joint_updates {
+        let key = ustr(prop);
+        let val = Variant::CFrame(xf.to_cframe());
+        if let Some(inst) = w.dm().dom.get_by_ref_mut(j) {
+            inst.properties.insert(key, val);
+        }
+        w.dm().mark_prop(j, key);
+        if w.side == Side::Server && w.has_peer {
+            w.record(RepOp::Prop(j, prop.to_string()));
+        }
+    }
+    if let Some(snap) = rigid_snap {
+        apply_assembly_pose(&mut w, vec![(r, snap)]);
+    }
+    Ok(())
+}
+
 fn carry_assembly(lua: &Lua, r: Ref, before: Option<Xform>) -> mlua::Result<()> {
     let Some(before) = before else { return Ok(()) };
     let mut w = world(lua)?;
-    if w.mode == RunMode::Edit {
-        return Ok(());
-    }
     let moves = {
         let d = w.d();
         let after = match d.prop(r, "CFrame") {
@@ -4150,7 +4336,15 @@ fn newindex_routed(
         _ => {}
     }
     // Attachment world placement: stored as CFrame relative to the part (or
-    // as given while it isn't on a part, like Roblox).
+    // as given while it isn't on a part, like Roblox), with Studio's exact
+    // Changed property fan-out order.
+    if rt.set_attachment && key == "CFrame" {
+        let cf = opt_ud::<LCFrame>(&value)
+            .ok_or_else(|| bad_assign(key, "CFrame", &value))?
+            .0
+            .orthonormalized();
+        return store_attachment_cframe(lua, r, key, cf);
+    }
     if rt.set_attachment && key == "Position" {
         // (Only its own frame's turn is kept: the part's frame isn't needed.)
         let v = opt_ud::<LVector3>(&value).ok_or_else(|| bad_assign(key, "Vector3", &value))?.0;
@@ -4158,8 +4352,7 @@ fn newindex_routed(
             Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf).rot,
             _ => glam::Mat3::IDENTITY,
         };
-        store_prop(lua, r, "CFrame", Variant::CFrame(Xform { pos: v, rot }.to_cframe()))?;
-        return fire_changed(lua, r, key);
+        return store_attachment_cframe(lua, r, key, Xform { pos: v, rot });
     }
     if rt.set_attachment {
         let (local, part) = attachment_frames(lua, r)?;
@@ -4168,7 +4361,7 @@ fn newindex_routed(
             "WorldCFrame" => {
                 let cf =
                     opt_ud::<LCFrame>(&value).ok_or_else(|| bad_assign(key, "CFrame", &value))?;
-                compose(&part.inverse(), &cf.0)
+                compose(&part.inverse(), &cf.0).orthonormalized()
             }
             _ => {
                 let v = opt_ud::<LVector3>(&value)
@@ -4185,6 +4378,10 @@ fn newindex_routed(
                     "WorldOrientation" => {
                         compose(&part.inverse(), &Xform::from_orientation_deg(worldf.pos, v))
                     }
+                    "WorldRotation" => {
+                        compose(&part.inverse(), &Xform::from_rotation_deg(worldf.pos, v))
+                    }
+                    "Rotation" => Xform::from_rotation_deg(local.pos, v),
                     "Position" => Xform {
                         pos: v,
                         rot: local.rot,
@@ -4195,9 +4392,7 @@ fn newindex_routed(
                     // made perpendicular to it (the old Z axis kept when
                     // they are parallel); SecondaryAxis keeps X and takes
                     // its part perpendicular to X (ignored when parallel);
-                    // Z = X × Y. A zero vector changes nothing. They were
-                    // read as an Orientation here, so a PrismaticConstraint
-                    // a script aimed with Axis = (0, 1, 0) slid along X.
+                    // Z = X × Y. A zero vector changes nothing.
                     "Axis" | "WorldAxis" | "SecondaryAxis" | "WorldSecondaryAxis" => {
                         let world_key = key.starts_with("World");
                         let v = if world_key { part.rot.transpose() * v } else { v };
@@ -4225,8 +4420,7 @@ fn newindex_routed(
                 }
             }
         };
-        store_prop(lua, r, "CFrame", Variant::CFrame(new_local.to_cframe()))?;
-        return fire_changed(lua, r, key);
+        return store_attachment_cframe(lua, r, key, new_local);
     }
     if rt.set_part {
         match key {
@@ -4234,15 +4428,16 @@ fn newindex_routed(
                 let v =
                     opt_ud::<LVector3>(&value).ok_or_else(|| bad_assign(key, "Vector3", &value))?;
                 let xf = part_xform(lua, r)?;
-                let nx = if key == "Position" {
-                    Xform {
+                let nx = match key {
+                    "Position" => Xform {
                         pos: v.0,
                         rot: xf.rot,
-                    }
-                } else {
-                    Xform::from_orientation_deg(xf.pos, v.0)
+                    },
+                    "Rotation" => Xform::from_rotation_deg(xf.pos, v.0),
+                    _ => Xform::from_orientation_deg(xf.pos, v.0),
                 };
                 store_prop(lua, r, "CFrame", Variant::CFrame(nx.to_cframe()))?;
+                adjust_joints_after_part_move(lua, r)?;
                 return fire_changed(lua, r, key);
             }
             "BrickColor" => {
@@ -4892,7 +5087,7 @@ fn service_studio_only(lua: &Lua, class: &str) -> bool {
     // DataModel.)
     (matches!(
         class,
-        "DebuggerManager" | "StudioService" | "DraggerService" | "LiveSyncService" | "TestCoordinatorService"
+        "DebuggerManager" | "PluginDebugService" | "StudioService" | "DraggerService" | "LiveSyncService" | "TestCoordinatorService"
     ) && security::current(lua) == security::GAME)
     // Studio's edit DataModel hides StudioPublishService from user plugins and
     // game scripts, while
@@ -10765,15 +10960,17 @@ mod weld_offset_tests {
             assert(game:FindFirstChild("CoreGui") == nil, "CoreGui hidden")
             assert(game:FindFirstChild("StudioService") == nil, "StudioService hidden")
             assert(game:FindFirstChild("DebuggerManager") == nil, "DebuggerManager hidden")
+            assert(game:FindFirstChild("PluginDebugService") == nil, "PluginDebugService hidden")
             assert(game:FindFirstChild("ScriptEditorService") == nil, "ScriptEditorService hidden")
             assert(game:FindFirstChild("PluginGuiService") == nil, "PluginGuiService hidden")
             assert(game:FindFirstChild("DataStoreService") == nil, "DataStoreService on-demand")
             local ok_cg = pcall(function() return game.CoreGui end)
             local ok_ss = pcall(function() return game.StudioService end)
             local ok_dm = pcall(function() return game.DebuggerManager end)
+            local ok_pds = pcall(function() return game.PluginDebugService end)
             local ok_se = pcall(function() return game.ScriptEditorService end)
             local ok_ds = pcall(function() return game.DataStoreService end)
-            assert(not ok_cg and not ok_ss and not ok_dm and not ok_se and not ok_ds, "restricted/on-demand services not indexable")
+            assert(not ok_cg and not ok_ss and not ok_dm and not ok_pds and not ok_se and not ok_ds, "restricted/on-demand services not indexable")
             local folder = Instance.new("Folder")
             assert(folder:FindFirstChild("ContentProvider") == nil, "only on DataModel")
             local ok_f = pcall(function() return folder.ContentProvider end)

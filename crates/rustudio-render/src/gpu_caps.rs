@@ -123,13 +123,22 @@ impl GpuCaps {
         }
     }
 
+    /// Whether the adapter supports storage buffers in shaders (OpenGL 4.0 /
+    /// WebGL2 / Intel HD 4000 report 0; storage buffers require OpenGL 4.3+).
+    pub fn storage_buffers(&self) -> bool {
+        self.limits.max_storage_buffers_per_shader_stage > 0
+    }
+
     /// The renderer's main pass binds 13 + 3 + 2 textures in one stage; under
     /// 24 (OpenGL's 16) it drops the local light shadow atlas, the scene
     /// probe's blend target and the BRDF table (render.rs REDUCED_BINDINGS).
     /// OpenGL also numbers texture units across every group of a pipeline
-    /// layout, whatever the stage, with 16 in all.
+    /// layout, whatever the stage, with 16 in all. Adapters without storage
+    /// buffers (OpenGL 4.0) also use reduced bindings to drop `lshadow_slots`.
     pub fn reduced_bindings(&self) -> bool {
-        self.backend == wgpu::Backend::Gl || self.limits.max_sampled_textures_per_shader_stage < FULL_SAMPLED_TEXTURES
+        self.backend == wgpu::Backend::Gl
+            || self.limits.max_sampled_textures_per_shader_stage < FULL_SAMPLED_TEXTURES
+            || !self.storage_buffers()
     }
 
     /// Multisampled textures the shaders read (the 3D view's MSAA colour,
@@ -152,6 +161,7 @@ impl GpuCaps {
         self.downlevel.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
             && self.limits.max_compute_workgroups_per_dimension > 0
             && self.limits.max_compute_invocations_per_workgroup >= 64
+            && self.storage_buffers()
     }
 
 
@@ -513,35 +523,12 @@ pub fn shader_for(device: &wgpu::Device, src: &str) -> String {
     if device.limits().max_storage_buffers_per_shader_stage == 0 {
         out = out
             .replace(
-                "@group(0) @binding(1) var<storage, read> lights: array<Light>;",
-                "@group(0) @binding(1) var<uniform> lights: array<Light, 64>;",
-            )
-            .replace(
                 "f32(textureNumLevels(sky_tex))",
                 "(floor(log2(max(f32(textureDimensions(sky_tex).x), 1.0))) + 1.0)",
             )
             .replace(
                 "f32(textureNumLevels(indoor_tex))",
                 "(floor(log2(max(f32(textureDimensions(indoor_tex).x), 1.0))) + 1.0)",
-            );
-    }
-    if compact_mat_params(device) {
-        out = out
-            .replace(
-                "const MAT_PARAM_LAYERS: u32 = 256u;",
-                "const MAT_PARAM_LAYERS: u32 = 128u;",
-            )
-            .replace(
-                "@group(0) @binding(18) var<uniform> mat_params: array<vec4<f32>, 2560>;",
-                "@group(0) @binding(18) var<uniform> mat_params: array<vec4<f32>, 960>;",
-            )
-            .replace(
-                "let cell = vec2<i32>(floor(tile)) & vec2<i32>(127);",
-                "let cell = vec2<i32>(floor(tile)) & vec2<i32>(31);",
-            )
-            .replace(
-                "let n = u32(cell.y * 128 + cell.x);",
-                "let n = u32(cell.y * 32 + cell.x);",
             );
     }
     out
