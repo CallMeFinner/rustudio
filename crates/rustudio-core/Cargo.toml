@@ -42,6 +42,10 @@ windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_Foundatio
 # The Finder trash (platform.rs).
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSFileManager", "NSURL", "NSString", "NSError"] }
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+web-time = "1"
+wasm-bindgen-futures = "0.4"
+
 [dev-dependencies]
 # mesh.rs's tests encode a mesh (the root crate's dev-dependency).
 draco-core = { version = "2.3", default-features = false, features = ["decoder", "encoder"] }

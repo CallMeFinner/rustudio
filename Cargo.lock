@@ -4217,6 +4217,8 @@ dependencies = [
  "serde",
  "serde_json",
  "ureq",
+ "wasm-bindgen-futures",
+ "web-time",
  "windows-sys 0.61.2",
  "zstd",
 ]

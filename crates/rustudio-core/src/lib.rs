@@ -31,6 +31,8 @@ pub mod log;
 pub mod studio_content;
 pub mod paths;
 pub mod platform;
+pub mod time;
+pub mod task;
 pub mod assets;
 pub mod asset_work;
 pub mod bench;
