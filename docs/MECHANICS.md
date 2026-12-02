@@ -75,7 +75,7 @@
 | BindToRenderStep | bound functions run every frame in priority order (lowest first; Enum.RenderPriority values or numbers), each in its own thread so one that yields doesn't hold up the rest | Roblox docs (BindToRenderStep, RenderPriority) |
 | Attributes | a replicated attribute change fires AttributeChanged and GetAttributeChangedSignal on the client, as a local SetAttribute does | Roblox docs |
 | Buffers | a buffer passed through a remote arrives as a copy | Roblox docs (buffer, remote argument limits) |
-| Camera | every client has Workspace.CurrentCamera (made when the place has none) | Roblox docs |
+| Camera | every DataModel has Workspace.CurrentCamera; a Play client's own is made with its DataModel, before its plugins and first scripts run (a server's never replicates). At each Heartbeat a CurrentCamera that is nil, destroyed or outside Workspace is replaced by Workspace's first Camera child, else a new Camera | Studio 0.747 binary (`Workspace::onHeartbeat` → `replenishCamera`); user report (plugins index it as the client loads them) |
 | Output | every script line is tagged [Server] or [Client] while Play runs | person's request |
 | Explorer | Server / Client toggle at the top while Play runs; the viewport shows the side you pick | person's request |
 | Display pacing | with the gameplay step on its worker thread, each display frame waits for the step in flight, at most 66.7 ms (`PLAY_STEP_WAIT_MS`), so a frame shows a new state instead of the last one again | Studio draws the state its DataModel step left; the bound is estimated |

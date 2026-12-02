@@ -467,6 +467,13 @@ pub fn initial_client(server: &Document, title: String) -> (Document, RepMap) {
     let source = map.streaming().then_some(server);
     remap_refs(source, &mut dom, &created, &mut map);
     let mut doc = Document::from_play_dom(dom, title);
+    // The client's own Workspace.CurrentCamera, there before any of its
+    // scripts or plugins run: a server's never arrives (`NEVER_REPLICATED`).
+    // [user report: Studio's Play client has it as its plugins load, and
+    // installed plugins index it then; verified: Studio 0.747
+    // `Workspace::Workspace` makes the Camera that
+    // `Workspace::replenishCamera` parents and sets current]
+    doc.ensure_current_camera();
     doc.revision += 1;
     (doc, map)
 }
@@ -1943,7 +1950,11 @@ mod tests {
         };
         let (cd, mut map) = initial_client(&sd, "c".into());
         assert!(!map.s2c.contains_key(&server_cam));
-        assert!(!cd.dom.descendants_of(cd.dom.root_ref()).any(|i| i.class == "Camera"), "the join copy holds no Camera");
+        // Its one Camera is its own, made with it and current there.
+        let cams: Vec<Ref> = cd.dom.descendants_of(cd.dom.root_ref()).filter(|i| i.class == "Camera").map(|i| i.referent()).collect();
+        assert_eq!(cams.len(), 1, "the join copy holds only the client's own Camera");
+        assert!(!map.c2s.contains_key(&cams[0]));
+        assert_eq!(cd.prop(cd.workspace().unwrap(), "CurrentCamera"), Some(Variant::Ref(cams[0])));
         let s = Runtime::new().unwrap();
         let mut sw = World::new(sd, RunMode::Run);
         sw.has_peer = true;
@@ -1995,7 +2006,7 @@ mod tests {
             for _, d in game:GetDescendants() do if d:IsA("Camera") then n += 1 end end
             return n
         "#).eval().unwrap();
-        assert_eq!(cameras, 0);
+        assert_eq!(cameras, 1, "only the client's own");
     }
 
     /// A server Camera is unknown on the client, so what points at it reads

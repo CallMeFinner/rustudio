@@ -1539,22 +1539,47 @@ impl Document {
     /// DataModel (a Team Create server never sends one: the 2026-11-20 FTF
     /// [DEV] join has no Camera record). Made in place, not as an edit.
     pub fn ensure_current_camera(&mut self) -> Option<Ref> {
+        self.replenish_camera();
+        let ws = self.workspace()?;
+        match self.prop(ws, "CurrentCamera") {
+            Some(Variant::Ref(c)) if self.exists(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Studio's rule for a Workspace.CurrentCamera that is nil, destroyed or
+    /// moved out of Workspace: the first Camera child of Workspace becomes
+    /// it, else a new Camera parented to Workspace does. Returns the camera
+    /// it set and whether it made it; None when the current one stands.
+    /// [verified: Studio 0.747 `Workspace::replenishCamera` walks the current
+    /// camera's ancestors for the Workspace, else takes
+    /// `findConstFirstChildOfType<Camera>`, else clones the Workspace's own
+    /// unparented Camera (made by `Workspace::Workspace`), `setParent`s it
+    /// to the Workspace, then `WorkspaceProp::setCurrentCamera`]
+    pub fn replenish_camera(&mut self) -> Option<(Ref, bool)> {
         let ws = self.workspace()?;
         if let Some(Variant::Ref(c)) = self.prop(ws, "CurrentCamera") {
-            if self.exists(c) {
-                return Some(c);
+            if self.exists(c) && self.is_ancestor(ws, c) {
+                return None;
             }
         }
-        let cam = self.find_child(ws, "Camera").unwrap_or_else(|| {
-            self.dom.insert(
-                ws,
-                InstanceBuilder::new("Camera").with_name("Camera").with_property("FieldOfView", mech::FOV_DEG),
-            )
+        let first = self.dom.get_by_ref(ws).and_then(|w| {
+            w.children().iter().copied().find(|c| self.dom.get_by_ref(*c).is_some_and(|i| i.class == "Camera"))
         });
+        let (cam, made) = match first {
+            Some(c) => (c, false),
+            None => (
+                self.dom.insert(
+                    ws,
+                    InstanceBuilder::new("Camera").with_name("Camera").with_property("FieldOfView", mech::FOV_DEG),
+                ),
+                true,
+            ),
+        };
         if let Some(i) = self.dom.get_by_ref_mut(ws) {
             i.properties.insert(rbx_dom_weak::ustr("CurrentCamera"), Variant::Ref(cam));
         }
-        Some(cam)
+        Some((cam, made))
     }
 
     pub fn encode(&self, refs: &[Ref], xml: bool) -> Result<Vec<u8>, String> {

@@ -1660,22 +1660,11 @@ impl Game {
                 }
                 cdoc.mark_prop(players, ustr("LocalPlayer"));
             }
-            // Every client has a Workspace.CurrentCamera (Roblox makes one if the place has none).
+            // The client's Workspace.CurrentCamera, made with its DataModel
+            // (`replicate::initial_client`); made here only if its scripts
+            // left none since (Studio's next Heartbeat would).
             if let Some(ws) = cdoc.workspace() {
-                let has = matches!(cdoc.prop(ws, "CurrentCamera"), Some(Variant::Ref(c)) if cdoc.exists(c));
-                if !has {
-                    let cam = cdoc.find_child(ws, "Camera").unwrap_or_else(|| {
-                        cdoc.dom.insert(
-                            ws,
-                            InstanceBuilder::new("Camera")
-                                .with_name("Camera")
-                                .with_property("FieldOfView", mech::FOV_DEG),
-                        )
-                    });
-                    if let Some(i) = cdoc.dom.get_by_ref_mut(ws) {
-                        i.properties
-                            .insert(ustr("CurrentCamera"), Variant::Ref(cam));
-                    }
+                if let Some((cam, true)) = cdoc.replenish_camera() {
                     cdoc.mark_tree(cam);
                 }
                 // A joining client's camera is Custom (the PlayerModule's
@@ -5415,6 +5404,46 @@ mod client_start_order_tests {
             game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
         }
         assert_eq!(game.run_luau(Side::Client, r#"assert(_G.readyAtStart == true, tostring(_G.readyAtStart))"#), None);
+    }
+
+    /// The client's Workspace.CurrentCamera exists from the moment its
+    /// DataModel does, before the player joins (plugins and the first
+    /// client scripts index it then [user report: Moon Animator 2, Blender
+    /// Animations]), and the join keeps that one camera.
+    #[test]
+    fn the_client_camera_is_there_before_the_join() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Play, &mut (), false, None);
+        assert!(game.play.as_ref().unwrap().player.is_none(), "no player yet");
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local cam = workspace.CurrentCamera
+                assert(cam ~= nil and cam:IsA("Camera") and cam.Parent == workspace, tostring(cam))
+                _G.firstCamera = cam
+            "#),
+            None
+        );
+        let ctx = egui::Context::default();
+        let mut frames = 0;
+        while game.play.as_ref().unwrap().player.is_none() {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            frames += 1;
+            assert!(frames < 60, "the player never joined");
+        }
+        for _ in 0..3 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local n = 0
+                for _, d in workspace:GetDescendants() do
+                    if d:IsA("Camera") then n += 1 end
+                end
+                assert(n == 1, "cameras: " .. n)
+                assert(workspace.CurrentCamera == _G.firstCamera, "the join made another camera")
+            "#),
+            None
+        );
     }
 
     /// Studio Play: a ReplicatedFirst LocalScript runs before the
