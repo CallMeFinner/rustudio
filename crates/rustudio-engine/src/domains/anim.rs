@@ -1013,6 +1013,38 @@ print("anim-pass")
 "#, 60);
     }
 
+    /// A scaled Model plays its animations scaled: each pose's offset is
+    /// multiplied by the Model's scale, for Motor6Ds and Bones alike
+    /// (Roblox's Model Scale API: "the Animator instance will scale any
+    /// joint offsets in an animation by the scale factor of the Model the
+    /// rig is rooted under").
+    #[test]
+    fn a_scaled_model_scales_its_animation_offsets() {
+        run(r#"
+local model = Instance.new("Model", workspace)
+local animator = Instance.new("Animator", Instance.new("AnimationController", model))
+local root = Instance.new("Part", model); root.Name = "Root"; root.Anchored = true
+local limb = Instance.new("Part", model); limb.Name = "Limb"
+local motor = Instance.new("Motor6D", root); motor.Part0 = root; motor.Part1 = limb
+local bone = Instance.new("Bone", root); bone.Name = "Spine"
+model:ScaleTo(0.5)
+assert(model:GetScale() == 0.5)
+local seq = Instance.new("KeyframeSequence")
+local kf = Instance.new("Keyframe", seq); kf.Time = 0
+local p = Instance.new("Pose", kf); p.Name = "Root"
+local q = Instance.new("Pose", p); q.Name = "Limb"; q.CFrame = CFrame.new(2, 0, 0) * CFrame.Angles(0, math.rad(90), 0)
+local b = Instance.new("Pose", p); b.Name = "Spine"; b.CFrame = CFrame.new(0, 4, 0)
+local a = Instance.new("Animation")
+a.AnimationId = game:GetService("KeyframeSequenceProvider"):RegisterKeyframeSequence(seq)
+animator:LoadAnimation(a):Play(0)
+task.wait(0.2)
+assert(math.abs(motor.Transform.X - 1) < 1e-3, tostring(motor.Transform))
+assert(math.abs(motor.Transform.LookVector.X + 1) < 1e-3, tostring(motor.Transform))
+assert(math.abs(bone.Transform.Y - 2) < 1e-3, tostring(bone.Transform))
+print("anim-pass")
+"#, 30);
+    }
+
     #[test]
     fn humanoid_state_api_and_statuses() {
         run(r#"
