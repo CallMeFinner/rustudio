@@ -385,6 +385,29 @@ impl Game {
         next
     }
 
+    /// Whether the character's owner has it in its Workspace: its own copy
+    /// (the client's, when there is one) is a descendant of its Workspace.
+    /// Roblox simulates only Workspace's parts [documented: the Workspace
+    /// class reference], so a character a LocalScript moves elsewhere
+    /// neither moves nor falls, and its owner sends nothing of it. A game
+    /// parks its dead player's character in ReplicatedStorage at the
+    /// origin until the next round's respawn brings it back [verified:
+    /// its CharacterController and a probe]; stepped
+    /// there, it fell below FallenPartsDestroyHeight and died for good, and
+    /// every later round was lost at its start.
+    pub(super) fn owner_has_character(&self, model: Ref) -> bool {
+        let client = self.play.as_ref().and_then(|s| s.other_doc.as_ref().zip(s.map.s2c.get(&model).copied()));
+        let (doc, mut at) = client.unwrap_or((&self.doc, model));
+        let Some(workspace) = doc.workspace() else { return true };
+        while let Some(i) = doc.dom.get_by_ref(at) {
+            if at == workspace {
+                return true;
+            }
+            at = i.parent();
+        }
+        false
+    }
+
     /// Whether the character's root is Anchored, or (`joints`) rigidly joined
     /// to an Anchored part, read where the character is simulated: the owning
     /// client's copy when it has one. Studio 0.747 (a playtest, execute_luau on
@@ -544,6 +567,15 @@ impl Game {
         // replaces it here: nothing of it is stepped meanwhile
         // (descendants_of on the removed model panicked the gameplay thread).
         if [model, root, humanoid].iter().any(|r| self.doc.dom.get_by_ref(*r).is_none()) {
+            return out;
+        }
+        // Its owner moved its own copy out of its Workspace: the body holds
+        // where it was and nothing of it is stepped (`owner_has_character`).
+        if !self.owner_has_character(model) {
+            if let Some(s) = self.play.as_mut() {
+                let at = s.character.as_ref().and_then(|c| c.last_root);
+                s.physics.anchor_humanoid(model, at);
+            }
             return out;
         }
         out.humanoid = humanoid;
@@ -1116,6 +1148,10 @@ impl Game {
     /// After the world steps: the body's pose written to both DataModels,
     /// FloorMaterial, the Running / Climbing / Swimming speed events.
     pub(super) fn hum_post(&mut self, out: &mut HumFrameOut) {
+        let Some(model) = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model) else { return };
+        if !self.owner_has_character(model) {
+            return;
+        }
         let Some(s) = self.play.as_mut() else { return };
         let Some(ch) = s.character.as_mut() else { return };
         let model = ch.model;
@@ -1677,6 +1713,61 @@ mod script_moves_player_character_tests {
         for _ in 0..n {
             game.play_tick(ctx, 1.0 / 60.0, &mut (), true, false);
         }
+    }
+
+    /// A LocalScript that moves its own character out of Workspace (a game
+    /// parks a dead player's character in ReplicatedStorage until the
+    /// next round brings it back) takes it out of the simulation: it stays
+    /// where the script put it, below nothing, without falling past
+    /// FallenPartsDestroyHeight and dying. Back in Workspace it is stepped
+    /// again from where the script put it. It used to be stepped where it
+    /// was parked, fall, and die for good.
+    #[test]
+    fn a_character_its_client_parks_outside_workspace_is_not_stepped() {
+        let (mut game, ctx) = playing();
+        tick(&mut game, &ctx, 30);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local plr = game:GetService("Players"):GetPlayers()[1]
+                if not plr.Character then plr:LoadCharacter() end
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 60);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local ch = game:GetService("Players").LocalPlayer.Character
+                local parked = Instance.new("Folder")
+                parked.Name = "_DEAD_CHARACTERS"
+                parked.Parent = game:GetService("ReplicatedStorage")
+                ch.Parent = parked
+                ch:PivotTo(CFrame.new(0, -450, 0))
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 120);
+        let dead = |game: &Game| game.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.dead);
+        assert_eq!(dead(&game), Some(false), "a parked character doesn't fall and die");
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local ch = game:GetService("ReplicatedStorage")._DEAD_CHARACTERS:FindFirstChildOfClass("Model")
+                local y = ch.HumanoidRootPart.Position.Y
+                assert(math.abs(y + 450) < 0.5, "parked root at y " .. y)
+                assert(ch.Humanoid.Health > 0, "health " .. ch.Humanoid.Health)
+                ch.Parent = workspace
+                ch:PivotTo(CFrame.new(0, 50, 0))
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 30);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local y = game:GetService("Players").LocalPlayer.Character.HumanoidRootPart.Position.Y
+                assert(y < 49 and y > -400, "back in Workspace, root at y " .. y)
+            "#),
+            None
+        );
+        assert_eq!(dead(&game), Some(false));
     }
 
     /// Studio 0.748 (a test place): a server `HumanoidRootPart.CFrame =`
