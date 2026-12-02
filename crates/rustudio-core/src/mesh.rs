@@ -2478,9 +2478,66 @@ mod facs_tests {
 
 // ------------------------------------------------------------------ unions
 
-fn csg_dictionary_blob(doc: &Document, key: &[u8]) -> Option<Vec<u8>> {
+/// Recomputes per-corner normals on `mesh` by averaging geometric face normals
+/// of adjacent triangles sharing a vertex position whenever the angle between
+/// their face normals is at most `deg` degrees (Studio `PartOperation.SmoothingAngle`).
+pub fn apply_smoothing_angle(mesh: &mut MeshData, deg: f32) {
+    let deg = deg.clamp(0.0, 180.0);
+    if deg <= 0.0 || mesh.positions.len() < 3 {
+        return;
+    }
+    let tri_count = mesh.positions.len() / 3;
+    let cos_thresh = deg.to_radians().cos();
+    let mut face_nrm = Vec::with_capacity(tri_count);
+    let mut buckets: std::collections::HashMap<(i64, i64, i64), Vec<usize>> =
+        std::collections::HashMap::with_capacity(mesh.positions.len());
+    let key = |p: Vec3| -> (i64, i64, i64) {
+        (
+            (p.x as f64 * 1e4).round() as i64,
+            (p.y as f64 * 1e4).round() as i64,
+            (p.z as f64 * 1e4).round() as i64,
+        )
+    };
+    for t in 0..tri_count {
+        let a = mesh.positions[t * 3];
+        let b = mesh.positions[t * 3 + 1];
+        let c = mesh.positions[t * 3 + 2];
+        let n = (b - a).cross(c - a).normalize_or_zero();
+        face_nrm.push(n);
+        for k in 0..3 {
+            buckets.entry(key(mesh.positions[t * 3 + k])).or_default().push(t);
+        }
+    }
+    if mesh.normals.len() != mesh.positions.len() {
+        mesh.normals.resize(mesh.positions.len(), Vec3::Y);
+    }
+    for t in 0..tri_count {
+        let nt = face_nrm[t];
+        if nt.length_squared() < 1e-12 {
+            continue;
+        }
+        for k in 0..3 {
+            let idx = t * 3 + k;
+            let mut sum = nt;
+            if let Some(tris) = buckets.get(&key(mesh.positions[idx])) {
+                for &u in tris {
+                    if u == t {
+                        continue;
+                    }
+                    let nu = face_nrm[u];
+                    if nu.length_squared() >= 1e-12 && nt.dot(nu) >= cos_thresh {
+                        sum += nu;
+                    }
+                }
+            }
+            mesh.normals[idx] = sum.normalize_or(nt);
+        }
+    }
+}
+
+fn csg_dictionary_blob_in(doc: &Document, service: &str, key: &[u8]) -> Option<Vec<u8>> {
     let name = std::str::from_utf8(key).ok()?;
-    let dict = doc.find_child(doc.dom.root_ref(), "CSGDictionaryService")?;
+    let dict = doc.find_child(doc.dom.root_ref(), service)?;
     let entry = doc
         .dom
         .get_by_ref(dict)?
@@ -2496,6 +2553,33 @@ fn csg_dictionary_blob(doc: &Document, key: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+fn csg_dictionary_blob(doc: &Document, key: &[u8]) -> Option<Vec<u8>> {
+    csg_dictionary_blob_in(doc, "CSGDictionaryService", key)
+        .or_else(|| csg_dictionary_blob_in(doc, "NonReplicatedCSGDictionaryService", key))
+}
+
+/// Resolves a `PartOperation`'s stored source-part RBXM (`ChildData2`, else
+/// legacy `ChildData`, including `CSGK` dictionary keys in
+/// `NonReplicatedCSGDictionaryService` / `CSGDictionaryService`).
+pub fn csg_child_data(doc: &Document, r: Ref) -> Option<Vec<u8>> {
+    let raw_bytes = |prop: &str| -> Option<Vec<u8>> {
+        match doc.prop(r, prop) {
+            Some(Variant::SharedString(s)) if !s.data().is_empty() => Some(s.data().to_vec()),
+            Some(Variant::BinaryString(b)) if !AsRef::<[u8]>::as_ref(&b).is_empty() => {
+                Some(AsRef::<[u8]>::as_ref(&b).to_vec())
+            }
+            _ => None,
+        }
+    };
+    let bytes = raw_bytes("ChildData2").or_else(|| raw_bytes("ChildData"))?;
+    if bytes.starts_with(b"CSGK") && bytes.len() <= 64 {
+        csg_dictionary_blob_in(doc, "NonReplicatedCSGDictionaryService", &bytes)
+            .or_else(|| csg_dictionary_blob_in(doc, "CSGDictionaryService", &bytes))
+    } else {
+        Some(bytes)
+    }
+}
+
 /// A short content hash for a mesh blob without its own (MeshData).
 fn blake3_hex(data: &[u8]) -> String {
     use std::hash::{Hash, Hasher};
@@ -2504,10 +2588,28 @@ fn blake3_hex(data: &[u8]) -> String {
     format!("{:016x}{:08x}", h.finish(), data.len())
 }
 
+fn union_suffix(doc: &Document, r: Ref) -> String {
+    let mut s = String::new();
+    if matches!(doc.prop(r, "UsePartColor"), Some(Variant::Bool(true))) {
+        s.push_str("#partcolor");
+    }
+    let smooth = match doc.prop(r, "SmoothingAngle") {
+        Some(Variant::Float32(v)) if v.is_finite() => v.clamp(0.0, 180.0),
+        Some(Variant::Float64(v)) if v.is_finite() => (v as f32).clamp(0.0, 180.0),
+        _ => 0.0,
+    };
+    if smooth > 0.05 {
+        let tenths = (smooth * 10.0).round() as u32;
+        s.push_str(&format!("#smooth={tenths}"));
+    }
+    s
+}
+
 /// A union's solved geometry (its SolidMeshHolder: the implementation "Unions"),
 /// registered as generated content under an id from the blob's hash. With
-/// UsePartColor the id ends in `#partcolor` and the loader drops the child
-/// colours, so the union's own Color shows.
+/// UsePartColor the id includes `#partcolor` and the loader drops the child
+/// colours, so the union's own Color shows. With SmoothingAngle > 0 the id
+/// includes `#smooth=<tenths>` so normals smooth live.
 pub fn union_mesh(doc: &Document, r: Ref) -> Option<MeshAsset> {
     let v = doc.prop(r, "SolidMeshHolder");
     // The solved SolidMesh, else the legacy CSGMDL mesh (MeshData2 / MeshData).
@@ -2540,11 +2642,10 @@ pub fn union_mesh(doc: &Document, r: Ref) -> Option<MeshAsset> {
             },
         },
     };
+    let suffix = union_suffix(doc, r);
     let Some((bytes, hash)) = blob else {
         let mut id = content_string(doc.prop(r, "Content"))?;
-        if matches!(doc.prop(r, "UsePartColor"), Some(Variant::Bool(true))) {
-            id.push_str("#partcolor");
-        }
+        id.push_str(&suffix);
         return Some(MeshAsset { id, fit_to_part: true, scale: Vec3::ONE, offset: Vec3::ZERO, vertex_colors: true, origin: false });
     };
     if std::env::var_os("RUSTUDIO_UNION_DENSITY_TRACE").is_some() {
@@ -2559,15 +2660,14 @@ pub fn union_mesh(doc: &Document, r: Ref) -> Option<MeshAsset> {
     if crate::assets::generated(&base).is_none() {
         crate::assets::register_generated(&base, bytes.clone());
     }
-    let part_color = matches!(doc.prop(r, "UsePartColor"), Some(Variant::Bool(true)));
-    let id = if part_color {
-        let id = format!("{base}#partcolor");
+    let id = if suffix.is_empty() {
+        base
+    } else {
+        let id = format!("{base}{suffix}");
         if crate::assets::generated(&id).is_none() {
             crate::assets::register_generated(&id, bytes);
         }
         id
-    } else {
-        base
     };
     Some(MeshAsset {
         id,

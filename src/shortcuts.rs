@@ -133,6 +133,42 @@ const EDITOR_ACTIONS: &[BuiltinAction] = &[
         global: false,
         editor_action: true,
     },
+    BuiltinAction {
+        id: "union",
+        name: "Union",
+        description: "Combine selected parts into a UnionOperation",
+        default_shortcut: "Ctrl+Shift+G",
+        alt_defaults: &[],
+        global: false,
+        editor_action: false,
+    },
+    BuiltinAction {
+        id: "intersect",
+        name: "Intersect",
+        description: "Keep only the overlapping volume of selected parts",
+        default_shortcut: "Ctrl+Shift+I",
+        alt_defaults: &[],
+        global: false,
+        editor_action: false,
+    },
+    BuiltinAction {
+        id: "negate",
+        name: "Negate",
+        description: "Negate selected parts into cutters (or un-negate)",
+        default_shortcut: "Ctrl+Shift+N",
+        alt_defaults: &[],
+        global: false,
+        editor_action: false,
+    },
+    BuiltinAction {
+        id: "separate",
+        name: "Separate",
+        description: "Separate selected unions or negative parts back into source parts",
+        default_shortcut: "Ctrl+Shift+U",
+        alt_defaults: &[],
+        global: false,
+        editor_action: false,
+    },
 ];
 
 /// Full deduplicated catalog of built-in actions (editor/tool actions + all
@@ -1193,6 +1229,10 @@ mod tests {
             "delete",
             "group",
             "ungroup",
+            "union",
+            "intersect",
+            "negate",
+            "separate",
             "insert_object",
             "customize_shortcuts",
         ] {

@@ -1042,7 +1042,38 @@ impl Editor {
                 actions.push(RowAction::Action("ungroup"));
                 ui.close();
             }
-            ui.add_enabled_ui(false, |ui| ui.menu_button("Solid Modeling", |_| {}));
+            let csg_sel: &[Ref] = if selected { &self.game.doc.selection } else { std::slice::from_ref(&r) };
+            let edit_ok = !self.game.is_playing();
+            let can_union = edit_ok
+                && csg_sel.len() >= 2
+                && csg_sel.iter().all(|&x| rustudio_engine::runtime::domains::geometry::ops::is_csg_part(&self.game.doc, x));
+            let can_negate = edit_ok
+                && !csg_sel.is_empty()
+                && csg_sel.iter().all(|&x| rustudio_engine::runtime::domains::geometry::ops::is_csg_part(&self.game.doc, x));
+            let can_separate = edit_ok
+                && !csg_sel.is_empty()
+                && csg_sel.iter().all(|&x| rustudio_engine::runtime::domains::geometry::ops::is_part_operation(&self.game.doc, x));
+            let any_csg = can_union || can_negate || can_separate;
+            ui.add_enabled_ui(any_csg, |ui| {
+                ui.menu_button("Solid Modeling", |ui| {
+                    if item(ui, "Union", can_union) {
+                        actions.push(RowAction::Action("union"));
+                        ui.close();
+                    }
+                    if item(ui, "Intersect", can_union) {
+                        actions.push(RowAction::Action("intersect"));
+                        ui.close();
+                    }
+                    if item(ui, "Negate", can_negate) {
+                        actions.push(RowAction::Action("negate"));
+                        ui.close();
+                    }
+                    if item(ui, "Separate", can_separate) {
+                        actions.push(RowAction::Action("separate"));
+                        ui.close();
+                    }
+                });
+            });
             ui.menu_button("Insert", |ui| {
                 if item(ui, "Insert Part", true) {
                     actions.push(RowAction::Insert("Part", r));

@@ -202,6 +202,21 @@ impl Editor {
                     .any(|r| matches!(self.game.doc.class_of(*r).as_deref(), Some("Model" | "Folder"))),
                 None,
             ),
+            "union" | "intersect" => {
+                use rustudio_engine::runtime::domains::geometry::ops;
+                let s = &self.game.doc.selection;
+                (edit && s.len() >= 2 && s.iter().all(|&r| ops::is_csg_part(&self.game.doc, r)), None)
+            }
+            "negate" => {
+                use rustudio_engine::runtime::domains::geometry::ops;
+                let s = &self.game.doc.selection;
+                (edit && !s.is_empty() && s.iter().all(|&r| ops::is_csg_part(&self.game.doc, r)), None)
+            }
+            "separate" => {
+                use rustudio_engine::runtime::domains::geometry::ops;
+                let s = &self.game.doc.selection;
+                (edit && !s.is_empty() && s.iter().all(|&r| ops::is_part_operation(&self.game.doc, r)), None)
+            }
             "lock" | "anchor" => {
                 let any = !self.selected_parts_shared().is_empty();
                 let prop = if a == "lock" { "Locked" } else { "Anchored" };
@@ -544,7 +559,7 @@ impl Editor {
             "restart" => self.request(PendingAction::Restart),
             "exit" => self.request(PendingAction::Quit),
             "undo" | "redo" | "cut" | "copy" | "paste" | "paste_into" | "duplicate" | "delete" | "group"
-            | "ungroup" => {
+            | "ungroup" | "union" | "intersect" | "negate" | "separate" => {
                 self.run_action(a);
                 if matches!(a, "cut" | "copy") {
                     self.note_os_clipboard(ctx);

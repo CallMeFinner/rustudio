@@ -2434,6 +2434,51 @@ impl Document {
         out
     }
 
+    /// Atomically replaces `remove` with newly built instances (`builders`)
+    /// and/or transferred subtrees (`extra_doms`) as a single undoable step.
+    /// Returns the created/transferred root `Ref`s in order.
+    pub fn replace_instances(
+        &mut self,
+        label: &str,
+        remove: &[Ref],
+        builders: Vec<(Ref, InstanceBuilder)>,
+        extra_doms: Vec<(Ref, WeakDom)>,
+    ) -> Vec<Ref> {
+        let mut changes = Vec::new();
+        let mut created = Vec::new();
+        for (parent, builder) in builders {
+            if !self.exists(parent) {
+                continue;
+            }
+            let r = self.dom.insert(parent, builder);
+            changes.push(Change::Create { r, parent });
+            created.push(r);
+        }
+        for (parent, mut sub) in extra_doms {
+            if !self.exists(parent) {
+                continue;
+            }
+            let roots = sub.root().children().to_vec();
+            for c in roots {
+                sub.transfer(c, &mut self.dom, parent);
+                changes.push(Change::Create { r: c, parent });
+                created.push(c);
+            }
+        }
+        for r in self.top_level(remove) {
+            if !self.can_edit_structure(r) {
+                continue;
+            }
+            if let Some(parent) = self.dom.get_by_ref(r).map(|i| i.parent()) {
+                let lr = self.limbo.root_ref();
+                self.dom.transfer(r, &mut self.limbo, lr);
+                changes.push(Change::Remove { r, parent });
+            }
+        }
+        self.push(label, changes, None);
+        created
+    }
+
     /// Counts instances of a class (IsA) in the whole document.
     /// Sources of scripts whose full name contains `pattern`.
     /// (full name, source) of every script (development: --dump-scripts).

@@ -2463,10 +2463,22 @@ pub type TextureUpload<'a> = dyn FnMut(&Rgba, Option<u32>) -> u32 + 'a;
 /// upload, and whether it carries skinning data.
 type Parsed = Result<((Vec<Vec3>, Vec<Vec3>, Vec<Vec2>, Vec3, Vec<glam::Vec4>, Vec<glam::Vec4>, Vec3), mesh::MeshLods, bool), String>;
 
-fn parse_for_upload(bytes: &[u8]) -> Parsed {
+fn smooth_angle_from_id(id: &str) -> f32 {
+    let Some(pos) = id.find("#smooth=") else {
+        return 0.0;
+    };
+    let rest = &id[pos + "#smooth=".len()..];
+    let digits = rest.split('#').next().unwrap_or("");
+    digits.parse::<u32>().map(|t| (t as f32 * 0.1).clamp(0.0, 180.0)).unwrap_or(0.0)
+}
+
+fn parse_for_upload(bytes: &[u8], smooth_deg: f32) -> Parsed {
     mesh::parse_with_lods(bytes)
         .or_else(|_| mesh::parse(bytes).map(|mesh| (mesh, mesh::MeshLods::default())))
-        .and_then(|(mesh, lods)| {
+        .and_then(|(mut mesh, lods)| {
+            if smooth_deg > 0.0 {
+                mesh::apply_smoothing_angle(&mut mesh, smooth_deg);
+            }
             let is_skinned = mesh.skin.is_some();
             normalize_mesh(mesh).map(|geometry| (geometry, lods, is_skinned))
         })
@@ -2603,9 +2615,10 @@ impl MeshCache {
                     bump_mesh_generation();
                     return None;
                 }
-                Fetch::Ready(bytes) if sync_decode() => parse_for_upload(&bytes),
+                Fetch::Ready(bytes) if sync_decode() => parse_for_upload(&bytes, smooth_angle_from_id(id)),
                 Fetch::Ready(bytes) => {
-                    self.parses.start(key, move || parse_for_upload(&bytes));
+                    let smooth = smooth_angle_from_id(id);
+                    self.parses.start(key, move || parse_for_upload(&bytes, smooth));
                     return None;
                 }
             },
@@ -2618,7 +2631,7 @@ impl MeshCache {
         let loaded = match parsed {
             Ok(((pos, nrm, uv, extent, mut corner_colors, planes, center), lods, is_skinned)) => {
                 // A union with UsePartColor: its own Color, not its children's.
-                if !colors || id.ends_with("#partcolor") {
+                if !colors || id.contains("#partcolor") {
                     corner_colors.clear();
                 }
                 if uv.iter().all(|t| *t == Vec2::ZERO) {
@@ -4927,6 +4940,48 @@ pub fn mesh_triangles(id: &str) -> Option<Arc<Vec<[Vec3; 3]>>> {
         bump_mesh_generation();
     }
     tris
+}
+
+/// Normalized mesh triangles along with optional per-triangle sRGB color (from
+/// CSG vertex colors when `UsePartColor` is false). Used by CSG operations so
+/// nested unions preserve each source face's color.
+pub fn mesh_colored_triangles(id: &str) -> Option<Vec<([Vec3; 3], Option<[f32; 3]>)>> {
+    if !place_content_ok(id) {
+        return None;
+    }
+    let bytes: Vec<u8> = generated(id)
+        .map(|b| b.to_vec())
+        .or_else(|| crate::studio_vfs::read_uri(id).map(|b| (*b).clone()))
+        .or_else(|| match asset_ref(id) {
+            Some(a) => crate::studio_vfs::read_rbx_asset(a.id)
+                .map(|b| (*b).clone())
+                .or_else(|| local_asset(a.id))
+                .or_else(|| std::fs::read(cache_path(a)).ok()),
+            None => resolve(id, None).and_then(|p| std::fs::read(p).ok()),
+        })?;
+    let m = mesh::parse(&bytes).ok()?;
+    let ext = (m.max - m.min).max(Vec3::splat(1e-4));
+    let c = (m.max + m.min) * 0.5;
+    let use_vcol = !id.contains("#partcolor") && m.colors.len() == m.positions.len();
+    let mut out = Vec::with_capacity(m.positions.len() / 3);
+    for (ti, t) in m.positions.chunks_exact(3).enumerate() {
+        let tri = [(t[0] - c) / ext, (t[1] - c) / ext, (t[2] - c) / ext];
+        let col = if use_vcol {
+            let v0 = m.colors[ti * 3];
+            let v1 = m.colors[ti * 3 + 1];
+            let v2 = m.colors[ti * 3 + 2];
+            if v0.w > 0.0 || v1.w > 0.0 || v2.w > 0.0 {
+                let avg = (v0 + v1 + v2) / 3.0;
+                Some([avg.x.clamp(0.0, 1.0), avg.y.clamp(0.0, 1.0), avg.z.clamp(0.0, 1.0)])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        out.push((tri, col));
+    }
+    Some(out)
 }
 
 /// Nearest hit of a ray (origin, dir; dir's length is the unit) with

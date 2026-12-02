@@ -81,7 +81,8 @@ pub fn ribbon_button(ui: &mut egui::Ui, icon: &str, label: &str, active: bool, e
 /// Neutral tools retain Studio's cool white; disabled icons retain their hue at reduced brightness.
 fn ribbon_icon_color(icon: &str) -> Color32 {
     let rgb = match icon {
-        "cube" | "circle-dot" | "link" | "link-plus" | "sparkles" => [183, 135, 242],
+        "cube" | "circle-dot" | "link" | "link-plus" | "sparkles" | "squares-diagonal" | "squares-selected" | "squares" => [183, 135, 242],
+        "square-minus" => [240, 120, 120],
         "mountain" => [89, 210, 190],
         "user-plus" | "user-cog" | "accessible" | "hanger" | "shirt" | "checklist" |
         "movie" | "chart-line" => [255, 160, 35],
@@ -429,6 +430,11 @@ impl Editor {
                     divider(ui);
                     let align_on = self.action_state("align").1 == Some(true);
                     self.rb(ui, "layout-align-center", "Align", "align", align_on, a);
+                    divider(ui);
+                    self.rb(ui, "squares-diagonal", "Union", "union", false, a);
+                    self.rb(ui, "squares-selected", "Intersect", "intersect", false, a);
+                    self.rb(ui, "square-minus", "Negate", "negate", false, a);
+                    self.rb(ui, "squares", "Separate", "separate", false, a);
                 }
                 RibbonTab::Avatar => {
                     self.ribbon_tools(ui, a);
@@ -605,8 +611,27 @@ impl Editor {
             if resp.clicked() {
                 *act = Some(action.to_string());
             }
+            if let Some(desc) = match action {
+                "union" => Some(("Combine selected parts into a single UnionOperation", "Ctrl+Shift+G")),
+                "intersect" => Some(("Keep only the overlapping volume of selected parts", "Ctrl+Shift+I")),
+                "negate" => Some(("Negate selected parts into cutters (or un-negate)", "Ctrl+Shift+N")),
+                "separate" => Some(("Split selected unions or negative parts back into source parts", "Ctrl+Shift+U")),
+                _ => None,
+            } {
+                let sc = self.ui.shortcuts.menu_display_shortcut(action, desc.1);
+                let tip = if sc.is_empty() {
+                    format!("{label}: {}", desc.0)
+                } else {
+                    format!("{label} ({sc}): {}", desc.0)
+                };
+                resp.on_hover_text(tip);
+            }
         } else {
             let tip = match action {
+                "union" => "Union: select 2 or more parts to combine".to_string(),
+                "intersect" => "Intersect: select 2 or more parts to intersect".to_string(),
+                "negate" => "Negate: select 1 or more parts to negate".to_string(),
+                "separate" => "Separate: select a Union, Intersection, or NegativePart to separate".to_string(),
                 "toolbox" | "terrain_editor" | "character" | "material" | "tool_select" | "tool_move" | "tool_scale" | "tool_rotate"
                     if self.builtin_tools.plugins_enabled =>
                 {

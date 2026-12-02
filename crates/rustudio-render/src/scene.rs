@@ -1517,7 +1517,7 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
     let r = inst.referent();
     let xf = xform_of(doc, r)?;
     let size = vec3_of(doc.prop(r, "Size")).unwrap_or(Vec3::new(4.0, 1.0, 2.0));
-    let rgb = color_of(doc.prop(r, "Color"))
+    let mut rgb = color_of(doc.prop(r, "Color"))
         .or_else(|| color_of(doc.prop(r, "BrickColor")))
         .unwrap_or(mech::NEW_PART_COLOR);
     // LocalTransparencyModifier (client-side) fades the part further:
@@ -1921,7 +1921,13 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
         }
     }
     if class == "NegateOperation" {
+        // Studio draws NegateOperations as translucent pinkish-red cutters
+        // regardless of the source part's own Color / vertex colors.
+        rgb = [242, 64, 64];
         alpha = alpha.min(0.5);
+        if let Some(a) = &mut mesh_asset {
+            a.vertex_colors = false;
+        }
     }
     // Part balls and cylinders keep round ends (the shortest side wins);
     // mesh ellipsoids stretch to the size.

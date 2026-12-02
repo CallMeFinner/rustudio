@@ -1765,6 +1765,38 @@ impl Editor {
         }
     }
 
+    pub fn csg_union(&mut self) {
+        let sel = self.game.doc.selection.clone();
+        match rustudio_engine::runtime::domains::geometry::ops::doc_union(&mut self.game.doc, &sel) {
+            Ok(r) => self.select(vec![r]),
+            Err(e) => self.warn(e),
+        }
+    }
+
+    pub fn csg_intersect(&mut self) {
+        let sel = self.game.doc.selection.clone();
+        match rustudio_engine::runtime::domains::geometry::ops::doc_intersect(&mut self.game.doc, &sel) {
+            Ok(r) => self.select(vec![r]),
+            Err(e) => self.warn(e),
+        }
+    }
+
+    pub fn csg_negate(&mut self) {
+        let sel = self.game.doc.selection.clone();
+        match rustudio_engine::runtime::domains::geometry::ops::doc_negate(&mut self.game.doc, &sel) {
+            Ok(refs) => self.select(refs),
+            Err(e) => self.warn(e),
+        }
+    }
+
+    pub fn csg_separate(&mut self) {
+        let sel = self.game.doc.selection.clone();
+        match rustudio_engine::runtime::domains::geometry::ops::doc_separate(&mut self.game.doc, &sel) {
+            Ok(refs) => self.select(refs),
+            Err(e) => self.warn(e),
+        }
+    }
+
     /// Inserts a new part in front of the camera, on top of whatever is there.
     pub fn insert_part(&mut self, mesh: MeshKind) {
         let (class, shape) = match mesh {
@@ -2193,6 +2225,10 @@ impl Editor {
             "delete" => self.delete(),
             "group" => self.group(),
             "ungroup" => self.ungroup(),
+            "union" => self.csg_union(),
+            "intersect" => self.csg_intersect(),
+            "negate" => self.csg_negate(),
+            "separate" => self.csg_separate(),
             "save" => self.save(),
             "save_as" => self.save_as(),
             "open" => self.request(PendingAction::Open(None)),
@@ -3649,7 +3685,7 @@ impl RustudioApp {
             // Deactivation against them: src/plugin_host/ui_ribbon.rs).
             if matches!(
                 a.as_str(),
-                "undo" | "redo" | "delete" | "duplicate" | "group" | "ungroup" | "tool_select" | "tool_move" | "tool_scale" | "tool_rotate"
+                "undo" | "redo" | "delete" | "duplicate" | "group" | "ungroup" | "union" | "intersect" | "negate" | "separate" | "tool_select" | "tool_move" | "tool_scale" | "tool_rotate"
             ) {
                 ed.run_action(&a);
                 continue;
