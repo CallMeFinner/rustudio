@@ -8,7 +8,7 @@ use rbx_dom_weak::types::{Ref, Variant};
 
 use crate::app::{Editor, PendingAction, Tab, Tool};
 use rustudio_render::render::MeshKind;
-use crate::studio_ui::{menu_rect_key, menu_shortcuts, RunType, MENUS, M};
+use crate::studio_ui::{menu_rect_key, RunType, MENUS, M};
 use rustudio_engine::theme;
 
 /// Studio's File menu is 233 px wide (checks/ui/studio/menu-File.png);
@@ -42,16 +42,21 @@ pub(crate) fn menu_item_at(ui: &mut egui::Ui, label: &str, shortcut: &str, enabl
     resp
 }
 
-/// A menu's shortcut column and width, from its longest label and shortcut.
-fn menu_metrics(ui: &egui::Ui, items: &[M]) -> (f32, f32) {
+/// A menu's shortcut column and width, from its longest label and effective shortcut.
+fn menu_metrics(
+    ui: &egui::Ui,
+    items: &[M],
+    shortcuts: &mut crate::shortcuts::ShortcutBindings,
+) -> (f32, f32) {
     let font = egui::FontId::proportional(13.0);
     let width = |t: &str| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), theme::TEXT).size().x);
     let (mut label, mut sc) = (0.0f32, 0.0f32);
     for m in items {
         match m {
-            M::I(l, k, _) => {
+            M::I(l, k, a) => {
                 label = label.max(width(l));
-                sc = sc.max(width(&crate::studio_ui::shortcut_label(k)));
+                let eff = shortcuts.menu_display_shortcut(a, k);
+                sc = sc.max(width(&crate::studio_ui::shortcut_label(&eff)));
             }
             M::Sub(l, _) => label = label.max(width(l) + 16.0),
             M::S => {}
@@ -966,7 +971,7 @@ impl Editor {
     }
 
     fn menu_items(&mut self, ui: &mut egui::Ui, items: &'static [M], chosen: &mut Option<String>) {
-        let (col, w) = menu_metrics(ui, items);
+        let (col, w) = menu_metrics(ui, items, &mut self.ui.shortcuts);
         ui.set_width(w);
         for m in items {
             match m {
@@ -980,7 +985,8 @@ impl Editor {
                         *label
                     };
                     let (en, ck) = self.action_state(a);
-                    if menu_item_at(ui, label, sc, en, ck, col, w).clicked() {
+                    let eff_sc = self.ui.shortcuts.menu_display_shortcut(a, sc);
+                    if menu_item_at(ui, label, &eff_sc, en, ck, col, w).clicked() {
                         *chosen = Some(a.to_string());
                         ui.close();
                     }
@@ -1009,16 +1015,15 @@ impl Editor {
 
     /// The menus' own accelerators (Ctrl+Shift+V, Alt+A, F11…), as actions.
     pub fn menu_shortcut_actions(&mut self, ctx: &egui::Context) -> Vec<&'static str> {
+        let bindings = self.ui.shortcuts.non_global_bindings().to_vec();
         let mut out = Vec::new();
         ctx.input_mut(|i| {
             // (only a key press can match a shortcut)
             if !i.events.iter().any(|e| matches!(e, egui::Event::Key { .. })) {
                 return;
             }
-            for &(k, a) in menu_shortcuts() {
-                // Clipboard keys come as egui events; Del, F5, F8 and
-                // Shift+F5 go through the editor's own paths.
-                if matches!(a, "cut" | "copy" | "paste" | "test" | "run" | "stop" | "delete") {
+            for &(k, a) in &bindings {
+                if crate::shortcuts::lookup_builtin(a).is_some_and(|b| b.editor_action) {
                     continue;
                 }
                 if i.consume_shortcut(&k) {

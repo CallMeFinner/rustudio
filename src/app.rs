@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use rustudio_core::time::Instant;
 
-use egui::{Key, KeyboardShortcut, Modifiers, RichText};
+use egui::RichText;
 use egui_dock::{DockArea, DockState, TabViewer};
 use glam::Vec3;
 use rbx_dom_weak::types::Ref;
@@ -855,9 +855,11 @@ impl Editor {
         }
     }
 
-    /// Manage Plugins, permission prompts, Publish as Plugin.
+    /// Manage Plugins, permission prompts, Publish as Plugin (and Customize Shortcuts).
     #[cfg(target_arch = "wasm32")]
-    pub fn plugins_ui(&mut self, _ctx: &egui::Context) {}
+    pub fn plugins_ui(&mut self, ctx: &egui::Context) {
+        self.customize_shortcuts_window(ctx);
+    }
 
     /// Manage Plugins, permission prompts, Publish as Plugin.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1755,19 +1757,29 @@ impl Editor {
 
 impl Editor {
     fn shortcuts(&mut self, ctx: &egui::Context) {
+        // Don't fire editor/play shortcuts while the Customize Shortcuts dialog is open.
+        if self.plugin_bar.shortcuts.open {
+            return;
+        }
         // Test controls work even while typing in a script.
-        let (stop, play, run) = ctx.input_mut(|i| {
-            let stop = i.consume_shortcut(&KeyboardShortcut::new(Modifiers::SHIFT, Key::F5));
-            let play = i.consume_shortcut(&KeyboardShortcut::new(Modifiers::NONE, Key::F5));
-            let run = i.consume_shortcut(&KeyboardShortcut::new(Modifiers::NONE, Key::F8));
-            (stop, play, run)
+        let global_bindings = self.ui.shortcuts.global_bindings().to_vec();
+        let mut fired_global: Option<&'static str> = None;
+        ctx.input_mut(|i| {
+            if !i.events.iter().any(|e| matches!(e, egui::Event::Key { .. })) {
+                return;
+            }
+            for &(ks, action) in &global_bindings {
+                if i.consume_shortcut(&ks) {
+                    fired_global = Some(action);
+                    break;
+                }
+            }
         });
-        if stop {
-            self.stop_play();
-        } else if play {
-            self.start_run(crate::studio_ui::RunType::Test);
-        } else if run {
-            self.start_run(crate::studio_ui::RunType::Run);
+        match fired_global {
+            Some("stop") => self.stop_play(),
+            Some("test") => self.start_run(crate::studio_ui::RunType::Test),
+            Some("run") => self.start_run(crate::studio_ui::RunType::Run),
+            _ => {}
         }
         if ctx.egui_wants_keyboard_input() {
             return;
@@ -1779,75 +1791,84 @@ impl Editor {
         if self.game.play_game_input() && self.game.gui.focus.is_some() {
             return;
         }
-        // Studio's menu accelerators (Ctrl+Shift+V, Ctrl+Alt+G, Alt+A, F11…).
-        for a in self.menu_shortcut_actions(ctx) {
-            self.ui_action(ctx, a);
-        }
         for a in std::mem::take(&mut self.harness.ui_due) {
             self.ui_action(ctx, &a);
         }
-        let sc = |m: Modifiers, k: Key| KeyboardShortcut::new(m, k);
-        let cs = Modifiers::COMMAND | Modifiers::SHIFT;
-        let mut actions: Vec<&str> = Vec::new();
-        ctx.input_mut(|i| {
-            let mut check = |s: KeyboardShortcut, name: &'static str| {
-                if i.consume_shortcut(&s) {
-                    actions.push(name);
-                }
+
+        // Unified built-in shortcut pass (menus + viewport/editor/tools), ordered
+        // most-modifiers-first so custom multi-modifier bindings always win.
+        let non_global = self.ui.shortcuts.non_global_bindings().to_vec();
+        let os_copy = self.ui.shortcuts.uses_os_clipboard_event("copy");
+        let os_cut = self.ui.shortcuts.uses_os_clipboard_event("cut");
+        let os_paste = self.ui.shortcuts.uses_os_clipboard_event("paste");
+        let os_paste_into = self.ui.shortcuts.uses_os_clipboard_event("paste_into");
+        let block_delete = self.props.number_seq_editor.is_some();
+
+        let mut dispatch_info: Vec<(bool, bool)> = Vec::with_capacity(non_global.len());
+        for &(_, action) in &non_global {
+            let is_editor = crate::shortcuts::lookup_builtin(action).is_some_and(|a| a.editor_action);
+            let enabled = if is_editor {
+                !(action == "delete" && block_delete)
+            } else {
+                self.action_state(action).0
             };
-            check(sc(cs, Key::P), "focus_props_filter");
-            check(sc(cs, Key::Z), "redo");
-            check(sc(cs, Key::S), "save_as");
-            check(sc(cs, Key::V), "paste_into");
-            check(sc(Modifiers::COMMAND, Key::Z), "undo");
-            check(sc(Modifiers::COMMAND, Key::Y), "redo");
-            check(sc(Modifiers::COMMAND, Key::D), "duplicate");
-            check(sc(Modifiers::COMMAND, Key::G), "group");
-            check(sc(Modifiers::COMMAND, Key::U), "ungroup");
-            check(sc(Modifiers::COMMAND, Key::S), "save");
-            check(sc(Modifiers::COMMAND, Key::O), "open");
-            check(sc(Modifiers::COMMAND, Key::N), "new");
-            check(sc(Modifiers::COMMAND, Key::I), "insert_object");
-            check(sc(Modifiers::COMMAND, Key::L), "toggle_space");
-            check(sc(Modifiers::COMMAND, Key::R), "rotate_selection");
-            check(sc(Modifiers::COMMAND, Key::T), "tilt_selection");
-            check(sc(Modifiers::NONE, Key::Num1), "tool_select");
-            check(sc(Modifiers::NONE, Key::Num2), "tool_move");
-            check(sc(Modifiers::NONE, Key::Num3), "tool_scale");
-            check(sc(Modifiers::NONE, Key::Num4), "tool_rotate");
-            check(sc(Modifiers::COMMAND, Key::Num1), "tool_select");
-            check(sc(Modifiers::COMMAND, Key::Num2), "tool_move");
-            check(sc(Modifiers::COMMAND, Key::Num3), "tool_scale");
-            check(sc(Modifiers::COMMAND, Key::Num4), "tool_rotate");
-            if self.props.number_seq_editor.is_none() {
-                check(sc(Modifiers::NONE, Key::Delete), "delete");
-                // A Mac keyboard's delete key is Backspace (Studio for Mac
-                // deletes with it too).
-                if cfg!(target_os = "macos") {
-                    check(sc(Modifiers::NONE, Key::Backspace), "delete");
+            dispatch_info.push((is_editor, enabled));
+        }
+
+        let mut triggered_menu: Vec<&'static str> = Vec::new();
+        let mut triggered_editor: Vec<&'static str> = Vec::new();
+        ctx.input_mut(|i| {
+            let has_key = i.events.iter().any(|e| matches!(e, egui::Event::Key { .. }));
+            if has_key {
+                for (&(ks, action), &(is_editor, enabled)) in non_global.iter().zip(dispatch_info.iter()) {
+                    if !enabled {
+                        continue;
+                    }
+                    // When copy/cut/paste use their default OS shortcut, let egui's
+                    // clipboard events handle them so they never fire twice.
+                    if (action == "copy" && os_copy)
+                        || (action == "cut" && os_cut)
+                        || (action == "paste" && os_paste)
+                    {
+                        continue;
+                    }
+                    if i.consume_shortcut(&ks) {
+                        if is_editor {
+                            triggered_editor.push(action);
+                        } else {
+                            triggered_menu.push(action);
+                        }
+                    }
                 }
             }
-            check(sc(Modifiers::NONE, Key::F2), "rename");
-            check(sc(Modifiers::NONE, Key::F), "focus");
-            // egui turns Ctrl+C/X/V into clipboard events.
+            // egui turns default Ctrl+C/X/V into clipboard events.
             for ev in &i.events {
                 match ev {
-                    egui::Event::Copy => actions.push("copy"),
-                    egui::Event::Cut => actions.push("cut"),
+                    egui::Event::Copy if os_copy => triggered_editor.push("copy"),
+                    egui::Event::Cut if os_cut => triggered_editor.push("cut"),
                     // egui-winit sends Ctrl+V and Ctrl+Shift+V as Paste (only
                     // when the system clipboard holds text: copy puts a note
                     // there); Shift held means Paste Into.
-                    egui::Event::Paste(_) if i.modifiers.shift => actions.push("paste_into"),
-                    egui::Event::Paste(_) => actions.push("paste"),
+                    egui::Event::Paste(_) if i.modifiers.shift && os_paste_into => {
+                        if !triggered_editor.contains(&"paste_into") {
+                            triggered_editor.push("paste_into");
+                        }
+                    }
+                    egui::Event::Paste(_) if !i.modifiers.shift && os_paste => {
+                        triggered_editor.push("paste");
+                    }
                     _ => {}
                 }
             }
         });
-        if actions.contains(&"focus_props_filter") {
+        for a in triggered_menu {
+            self.ui_action(ctx, a);
+        }
+        if triggered_editor.contains(&"focus_props_filter") {
             ctx.memory_mut(|m| m.request_focus(egui::Id::new(crate::properties::PROPS_FILTER_ID)));
         }
-        let copied = actions.iter().any(|a| matches!(*a, "copy" | "cut"));
-        for a in actions {
+        let copied = triggered_editor.iter().any(|a| matches!(*a, "copy" | "cut"));
+        for a in triggered_editor {
             self.run_action(a);
         }
         if copied {

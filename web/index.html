@@ -1215,17 +1215,55 @@
     window.addEventListener("contextmenu", (e) => e.preventDefault());
 
     // Prevent browser default hotkeys (bookmark Ctrl+D, find Ctrl+F/G, view-source
-    // Ctrl+U, address bar Ctrl+L, history Ctrl+H, tab switch Ctrl+1..4/9, F5 Play)
-    // so Rustudio shortcuts reach egui cleanly, while keeping clipboard (Ctrl+C/V/X),
-    // reload (Ctrl+R), and DevTools (F12 / Ctrl+Shift+I/J/C) working.
+    // Ctrl+U, address bar Ctrl+L, history Ctrl+H, tab switch Ctrl+1..4/9, F5 Play,
+    // plus any custom user shortcuts) so Rustudio shortcuts reach egui cleanly,
+    // while keeping clipboard (Ctrl+C/V/X), reload (Ctrl+R), and DevTools
+    // (F12 / Ctrl+Shift+I/J/C) working.
+    let rswCustomShortcuts = [];
+    let rswShortcutRecording = false;
+    window.__rswSetCustomShortcuts = (list) => {
+      rswCustomShortcuts = Array.isArray(list) ? list : [];
+    };
+    window.__rswSetShortcutRecording = (active) => {
+      rswShortcutRecording = !!active;
+    };
     window.addEventListener("keydown", (e) => {
+      const k = (e.key || "").toLowerCase();
+      const hasCtrl = !!(e.ctrlKey || e.metaKey);
+      const isFnKey = /^f([1-9]|1[01])$/.test(k);
+      // Never block DevTools (F12 or Ctrl+Shift+I/J/C).
+      if (k === "f12" || (hasCtrl && e.shiftKey && (k === "i" || k === "j" || k === "c"))) {
+        return;
+      }
+      // While recording a keybind in Customize Shortcuts, keep browser combos
+      // (Ctrl+..., Alt+..., F1..F11) from opening browser menus/dialogs.
+      if (rswShortcutRecording) {
+        if (hasCtrl || e.altKey || isFnKey) {
+          e.preventDefault();
+        }
+        return;
+      }
+      // User-bound custom shortcuts (Ctrl/Alt/F1..F11) override browser defaults,
+      // while never breaking native browser clipboard (Ctrl+C/V/X) in text fields.
+      const isPlainClipboard = hasCtrl && !e.altKey && !e.shiftKey && (k === "c" || k === "v" || k === "x");
+      if (!isPlainClipboard && rswCustomShortcuts.length > 0 && (hasCtrl || e.altKey || isFnKey)) {
+        for (const sc of rswCustomShortcuts) {
+          if (
+            !!sc.ctrl === hasCtrl &&
+            !!sc.alt === !!e.altKey &&
+            !!sc.shift === !!e.shiftKey &&
+            sc.key === k
+          ) {
+            e.preventDefault();
+            return;
+          }
+        }
+      }
       if (e.key === "F5") {
         e.preventDefault();
         return;
       }
-      if (!(e.ctrlKey || e.metaKey)) return;
-      const k = (e.key || "").toLowerCase();
-      if (e.shiftKey && (k === "i" || k === "j" || k === "c")) return;
+      if (!hasCtrl) return;
       if (k === "c" || k === "v" || k === "x" || k === "r" || k === "t" || k === "w" || k === "n") return;
       if (
         k === "d" || k === "g" || k === "u" || k === "f" || k === "h" ||

@@ -98,6 +98,7 @@ pub mod project_sync;
 pub mod properties;
 pub mod save_to_roblox;
 pub mod script_editor;
+pub mod shortcuts;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod selftest;
 pub mod terrain_editor;
