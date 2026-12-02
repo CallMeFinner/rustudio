@@ -103,8 +103,8 @@ const MIME = {
 
 function cacheHeader(urlPath) {
   if (urlPath === "/" || urlPath === "/index.html") {
-    // Revalidate via ETag (304 Not Modified when unchanged, instant update when rebuilt)
-    return "no-cache";
+    // Always fetch fresh index.html so mobile Safari / PWAs never reload a stale WASM hash.
+    return "no-cache, no-store, must-revalidate";
   }
   if (urlPath.endsWith(".pack.gz") || urlPath === "/DataModelPatch.rbxm") {
     return process.env.PACKS_CACHE_CONTROL || "no-cache";

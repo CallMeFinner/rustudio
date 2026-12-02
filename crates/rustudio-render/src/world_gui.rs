@@ -1731,11 +1731,15 @@ impl WorldGuiPass {
         }
     }
 
-    /// Evicts least-recently-used mipmap copies (not used on the current frame)
-    /// until `need` bytes fit within `world_gui_mips_budget()`.
+    /// Evicts least-recently-used mipmap copies that have been idle for at
+    /// least ~2 seconds until `need` bytes fit within `world_gui_mips_budget()`.
+    /// Avoiding eviction of textures used in the last couple seconds prevents
+    /// frame-to-frame GPU allocation/destruction thrashing when the visible
+    /// working set exceeds the mip budget (overflow textures sample mip 0 directly).
     fn evict_mips_for(&mut self, need: usize) {
+        const LRU_MIN_IDLE_FRAMES: u64 = 120;
         let budget = crate::gpu_caps::world_gui_mips_budget();
-        if budget == usize::MAX || self.mips_vram_bytes().saturating_add(need) <= budget {
+        if budget == 0 || budget == usize::MAX || self.mips_vram_bytes().saturating_add(need) <= budget {
             return;
         }
         let target = budget.saturating_sub(need);
@@ -1743,7 +1747,7 @@ impl WorldGuiPass {
         let mut candidates: Vec<(u64, usize, wgpu::Texture)> = self
             .mips
             .iter()
-            .filter(|(_, (_, _, used, _))| *used < cur)
+            .filter(|(_, (_, _, used, _))| cur.saturating_sub(*used) >= LRU_MIN_IDLE_FRAMES)
             .map(|(k, (copy, _, used, _))| (*used, mip_tex_bytes(copy), k.clone()))
             .collect();
         candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
@@ -1774,6 +1778,9 @@ impl WorldGuiPass {
     }
 
     fn mipped(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, tex: &wgpu::Texture, revision: TextureRevision) -> wgpu::TextureView {
+        if crate::gpu_caps::world_gui_mips_budget() == 0 {
+            return tex.create_view(&Default::default());
+        }
         let frame = self.frame;
         let mut dirty = None;
         let reuse = if let Some((copy, view, used, last)) = self.mips.get_mut(tex) {
@@ -1940,7 +1947,8 @@ impl WorldGuiPass {
                     (t, Some(g))
                 }
             };
-            let mipped = tex.size().width.max(tex.size().height) > 1;
+            let mipped = tex.size().width.max(tex.size().height) > 1
+                && crate::gpu_caps::world_gui_mips_budget() > 0;
             let revision = if let Some(generation) = native_gen {
                 TextureRevision::Native(generation)
             } else if id == egui::TextureId::default() {

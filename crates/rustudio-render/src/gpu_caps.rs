@@ -242,7 +242,16 @@ pub(crate) fn texture_vram_budget_for(
             share.min(headroom).max(floor)
         }
         Some(v) => (v * 35 / 100).clamp(256 * MIB, 4096 * MIB),
-        None => if weak { 384 * MIB } else { 2048 * MIB },
+        None => {
+            #[cfg(target_arch = "wasm32")]
+            {
+                if weak { 96 * MIB } else { 512 * MIB }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if weak { 384 * MIB } else { 2048 * MIB }
+            }
+        }
     };
     bytes.min(usize::MAX as u64) as usize
 }
@@ -261,7 +270,16 @@ pub(crate) fn gui_vram_budget_for(
             (v / 8).clamp(128 * MIB, 2048 * MIB)
         }
         Some(v) => (v / 10).clamp(192 * MIB, 2048 * MIB),
-        None => if weak { 256 * MIB } else { 1024 * MIB },
+        None => {
+            #[cfg(target_arch = "wasm32")]
+            {
+                if weak { 64 * MIB } else { 256 * MIB }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if weak { 256 * MIB } else { 1024 * MIB }
+            }
+        }
     };
     bytes.min(usize::MAX as u64) as usize
 }
@@ -290,6 +308,13 @@ pub fn gui_vram_budget() -> usize {
 
 /// Process-wide GPU memory budget (bytes) for `WorldGuiPass` mipmap copies.
 pub fn world_gui_mips_budget() -> usize {
+    #[cfg(target_arch = "wasm32")]
+    if rustudio_core::rustudio_settings::weak_gpu() {
+        // Mobile browsers (especially iOS Safari) run under strict ~350–500 MB
+        // process Jetsam limits; skip duplicate mipmapped copies of world GUI /
+        // particle textures and sample the base textures directly instead.
+        return 0;
+    }
     let b = gui_vram_budget();
     if b == usize::MAX { usize::MAX } else { (b / 2).max(64 * 1024 * 1024) }
 }
