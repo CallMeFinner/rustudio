@@ -1236,15 +1236,26 @@
       }
     }, { capture: true });
 
-    // On 3x Retina iPhones/phones, WebGL2 swapchains at 2778x1284 + 3x font atlases push
-    // iOS Safari over its per-tab Jetsam memory limit. Cap DPR at 1.5x on mobile and remove
-    // ResizeObserverEntry.prototype.devicePixelContentBoxSize so eframe uses contentBoxSize * DPR.
+    // Cap devicePixelRatio so:
+    // 1. 3x mobile screens stay at <=1.5x (preventing iOS Safari / Android Jetsam OOM), and
+    // 2. Desktop-Site mode or tall viewports never exceed wgpu's 4096px Surface::configure limit.
     try {
-      if (window.__rswIsMobile() && (window.devicePixelRatio || 1) > 1.5) {
-        const capDpr = 1.5;
+      const rawDprDesc = Object.getOwnPropertyDescriptor(window, "devicePixelRatio");
+      const getRawDpr = rawDprDesc && rawDprDesc.get
+        ? () => rawDprDesc.get.call(window) || 1
+        : (() => { const v = window.devicePixelRatio || 1; return () => v; })();
+      const isMob = window.__rswIsMobile();
+      const maxDim = isMob ? 1920 : 3840;
+      const calcDpr = () => {
+        const raw = getRawDpr();
+        const capped = isMob ? Math.min(raw, 1.5) : raw;
+        const maxCss = Math.max(window.innerWidth || 0, window.innerHeight || 0, 1);
+        return Math.min(capped, maxDim / maxCss);
+      };
+      if (isMob || calcDpr() < getRawDpr()) {
         Object.defineProperty(window, "devicePixelRatio", {
           configurable: true,
-          get: () => capDpr,
+          get: calcDpr,
         });
         if (typeof ResizeObserverEntry !== "undefined") {
           delete ResizeObserverEntry.prototype.devicePixelContentBoxSize;
