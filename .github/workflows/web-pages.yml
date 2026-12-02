@@ -48,9 +48,7 @@ jobs:
       - name: Install trunk
         uses: jetli/trunk-action@v0.5.0
       - name: Build static Rustudio Web bundle (no Roblox assets)
-        env:
-          WASI_SDK_PATH: ${{ env.HOME }}/.local/wasi-sdk
-        run: trunk build --release --public-url ./
+        run: WASI_SDK_PATH="$HOME/.local/wasi-sdk" trunk build --release --public-url ./
       - name: Verify no Roblox Studio assets in dist/
         run: |
           ! ls dist/studio-*.pack.gz dist/DataModelPatch.rbxm 2>/dev/null
