@@ -190,6 +190,11 @@ fn local_name(wire: &str) -> &str {
         // TextSource.UserId is NotReplicated (api-dump.json); the
         // server's schema sends it as UserIdReplicated (int64).
         "UserIdReplicated" => "UserId",
+        // A Model's scale (GetScale) is the hidden ScaleFactor on the wire,
+        // as in files (rbx-dom: Model.Scale serializes as ScaleFactor)
+        // [verified: a captured stream: a server sent a rifle's `ScaleFactor = 0.042` and
+        // `StarterCharacter ScaleFactor = 2.0`]. Only Model replicates one.
+        "ScaleFactor" => "Scale",
         _ => wire,
     }
 }
@@ -1086,6 +1091,19 @@ mod tests {
         m.apply(RepOp::DeleteInstance { id: 3 });
         m.apply(RepOp::NewInstance { id: 4, class: "Part".into(), parent: Some(3), props: vec![] });
         assert!(m.dom.descendants().all(|i| i.class.as_str() != "Part"));
+    }
+
+    /// A Model's scale arrives as ScaleFactor and is kept as Model.Scale
+    /// (what Model:GetScale and the Animator read), as a file's is.
+    #[test]
+    fn model_scale_factor_is_kept_as_scale() {
+        let mut m = LiveModel::new();
+        m.apply(RepOp::NewInstance { id: 1, class: "DataModel".into(), parent: None, props: vec![] });
+        m.apply(RepOp::NewInstance { id: 2, class: "Model".into(), parent: Some(1), props: vec![("ScaleFactor".into(), PropValue::Float32(0.042))] });
+        let r = m.reference(2).unwrap();
+        let props = &m.dom.get_by_ref(r).unwrap().properties;
+        assert_eq!(props.get(&ustr("Scale")), Some(&Variant::Float32(0.042)));
+        assert!(props.get(&ustr("ScaleFactor")).is_none());
     }
 
     #[test]
