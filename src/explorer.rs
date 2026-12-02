@@ -1077,6 +1077,14 @@ impl Editor {
                     actions.push(RowAction::SaveSelectionToRoblox);
                     ui.close();
                 }
+                if item(ui, "Export as OBJ…", true) {
+                    actions.push(RowAction::ExportObj);
+                    ui.close();
+                }
+                if item(ui, "Export as glTF…", true) {
+                    actions.push(RowAction::ExportGltf);
+                    ui.close();
+                }
                 if item(ui, "Save to File…", true) {
                     actions.push(RowAction::SaveSelection);
                     ui.close();
@@ -1212,6 +1220,8 @@ impl Editor {
             }
             RowAction::SaveSelectionToRoblox => self.save_selection_to_roblox(),
             RowAction::SaveSelection => self.save_selection(),
+            RowAction::ExportObj => self.export_obj_selection(),
+            RowAction::ExportGltf => self.export_gltf_selection(),
             RowAction::PublishAsPlugin => self.publish_as_plugin(),
             RowAction::GroupFolder => {
                 let sel = self.game.doc.selection.clone();
@@ -1249,6 +1259,8 @@ enum RowAction {
     GroupFolder,
     SaveSelectionToRoblox,
     SaveSelection,
+    ExportObj,
+    ExportGltf,
     PublishAsPlugin,
     Action(&'static str),
     SelectChildren(Ref),

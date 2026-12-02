@@ -20,7 +20,9 @@ pub enum Purpose {
     SaveAs,
     InsertModel,
     /// The selection when the dialog opened.
-    SaveSelection(Vec<Ref>),
+    SaveSelection { selection: Vec<Ref>, document: u64 },
+    ExportObj { selection: Vec<Ref>, document: u64 },
+    ExportGltf { selection: Vec<Ref>, document: u64 },
     /// Plugins > Save as Local Plugin: the selection when the dialog opened.
     SaveLocalPlugin(Vec<Ref>),
     /// Save as Project Folder: the "Create in" folder.

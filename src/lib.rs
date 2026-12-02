@@ -92,6 +92,11 @@ pub mod project_config;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod project_export;
 #[cfg(not(target_arch = "wasm32"))]
+mod mesh_export;
+#[cfg(not(target_arch = "wasm32"))]
+mod export_progress;
+
+#[cfg(not(target_arch = "wasm32"))]
 pub mod project_ui;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod project_sync;
