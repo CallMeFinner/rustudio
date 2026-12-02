@@ -218,13 +218,7 @@ impl Editor {
             "path_editor" => self.capability_state("path_editor"),
             "texture_viewer" => self.capability_state("texture_viewer"),
             "localization_tools" => self.capability_state("localization_tools"),
-            "drafts" => {
-                if self.builtin_tools.plugins_enabled {
-                    self.builtin_button_state("DraftsWidget", Some("draftsToolbar"), Some("draftsButton"))
-                } else {
-                    (false, None)
-                }
-            }
+            "drafts" => (true, Some(self.ui.panels_open.contains("Drafts"))),
             "tag_editor" => self.capability_state("tag_editor"),
             "audio_discovery" => self.capability_state("audio_discovery"),
             "find_in_place" => self.capability_state("find_in_place"),
@@ -634,9 +628,7 @@ impl Editor {
             "localization_tools" => {
                 self.trigger_capability("localization_tools");
             }
-            "drafts" => {
-                self.trigger_builtin_plugin_button("DraftsWidget", Some("draftsToolbar"), Some("draftsButton"));
-            }
+            "drafts" => self.ui.panel_requests.push((Tab::Drafts, None)),
             "tag_editor" => {
                 self.trigger_capability("tag_editor");
             }

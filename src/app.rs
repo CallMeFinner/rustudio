@@ -55,6 +55,8 @@ pub enum Tab {
     Explorer,
     Properties,
     Output,
+    /// Native Team Create Script Drafts panel (Window > Script > Drafts).
+    Drafts,
     /// Studio's Avatar Settings (File > Avatar Settings).
     AvatarSettings,
     /// Studio's Terrain Editor (Home / View > Terrain Editor).
@@ -85,6 +87,7 @@ impl Tab {
             Tab::Explorer => "Explorer",
             Tab::Properties => "Properties",
             Tab::Output => "Output",
+            Tab::Drafts => "Drafts",
             Tab::AvatarSettings => "Avatar Settings",
             Tab::TerrainEditor => "Terrain Editor",
             Tab::Toolbox => "Toolbox",
@@ -339,6 +342,8 @@ pub struct Editor {
     pub game_settings: crate::game_settings_ui::GameSettingsState,
     /// Full Studio Collaborate window (src/collaborate_ui.rs).
     pub collaborate: crate::collaborate_ui::CollaborateState,
+    /// Native Team Create Drafts panel state (src/drafts_panel.rs).
+    pub drafts_panel: crate::drafts_panel::DraftsPanelState,
     /// Requests switching to the main viewport tab.
     pub switch_to_viewport: bool,
     /// Opt-in customizable touch-first Mobile Studio UI & Edit fly pad.
@@ -501,7 +506,7 @@ impl RustudioApp {
             part_snap: mech::PART_SNAP_ON_BY_DEFAULT,
             use_bounding_boxes: mech::USE_BOUNDING_BOXES_BY_DEFAULT,
             align_dragged: mech::ALIGN_DRAGGED_BY_DEFAULT,
-            show_grid: true,
+            show_grid: false,
             clean_view: false,
             clipboard: None,
             hover: None,
@@ -567,6 +572,7 @@ impl RustudioApp {
             start: Default::default(),
             game_settings: Default::default(),
             collaborate: Default::default(),
+            drafts_panel: Default::default(),
             switch_to_viewport: false,
             mobile_ui: crate::mobile_ui::MobileUiState::default(),
             command_evals: Vec::new(),
@@ -584,7 +590,8 @@ impl RustudioApp {
         if ed.game.renderer.is_none() && !ed.harness.run.no_render {
             ed.error("No wgpu renderer available; the 3D viewport is disabled.");
         }
-        let open_none = open.is_none();
+        let open_none =
+            open.is_none() && ed.harness.open_roblox.is_none() && ed.harness.team_create.is_none();
         if let Some(path) = open {
             ed.open_path(path);
         } else if demo {
@@ -1674,6 +1681,9 @@ impl Editor {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         for &r in &self.game.doc.selection {
+            if self.game.doc.dom.get_by_ref(r).is_none() {
+                continue;
+            }
             if self.game.scene.get(r).is_some() && seen.insert(r) {
                 out.push(r);
             }
@@ -1954,6 +1964,9 @@ impl Editor {
                 self.show_start_page();
             }
             PendingAction::Quit => {
+                // Cleanly close any live Team Create session (sends QUIC
+                // CONNECTION_CLOSE and flushes pending DraftStore files) before exit.
+                self.disconnect_live_session();
                 crate::studio_settings::flush();
                 rustudio_core::rustudio_settings::flush();
                 std::process::exit(0)
@@ -2029,10 +2042,14 @@ impl Editor {
     fn open_script_tabs(&mut self, dock: &mut DockState<Tab>, panels: &mut crate::panels::Panels) {
         // Open In Editor: File Sync's scripts go to the OS editor instead.
         self.file_sync_open_external();
+        if let Some(r) = self.scripts.close_requested.take() {
+            self.close_script.push(r);
+        }
         // Tabs plugins closed, then the open script tabs as
         // ScriptEditorService documents (a tab the person closed closes its
         // document; the front one is StudioService.ActiveScript).
         for r in std::mem::take(&mut self.close_script) {
+            self.live_script_closed(r);
             let tab = Tab::Script(r);
             if let Some(at) = dock.find_tab(&tab) {
                 dock.remove_tab(at);
@@ -2040,6 +2057,33 @@ impl Editor {
             for w in panels.popped.iter_mut() {
                 if let Some(at) = w.dock.find_tab(&tab) {
                     w.dock.remove_tab(at);
+                }
+            }
+        }
+        if std::mem::take(&mut self.scripts.next_tab_requested) {
+            let script_tabs: Vec<Tab> = dock
+                .iter_all_tabs()
+                .filter_map(|(_, t)| matches!(t, Tab::Script(_)).then_some(*t))
+                .collect();
+            if script_tabs.len() > 1 {
+                let cur = dock.find_active_focused().map(|(_, t)| *t);
+                let idx = cur
+                    .and_then(|c| script_tabs.iter().position(|t| *t == c))
+                    .map_or(0, |i| (i + 1) % script_tabs.len());
+                if let Some(at) = dock.find_tab(&script_tabs[idx]) {
+                    let _ = dock.set_active_tab(at);
+                }
+            }
+        }
+        if let Some(split_ref) = self.scripts.split_requested.take() {
+            let tab = Tab::Script(split_ref);
+            let tree = dock.main_surface_mut();
+            if let Some((node, tab_idx)) = tree.find_tab(&tab) {
+                let leaf_len = tree[node].tabs().map_or(0, |t| t.len());
+                if leaf_len > 1 {
+                    if let Some(removed) = tree.remove_tab((node, tab_idx)) {
+                        tree.split_right(node, 0.5, vec![removed]);
+                    }
                 }
             }
         }
@@ -2053,6 +2097,7 @@ impl Editor {
             crate::plugin_host::script_docs::set_active(Some(*r));
         }
         for r in std::mem::take(&mut self.open_script) {
+            self.live_script_opened(r);
             let tab = Tab::Script(r);
             if let Some(w) = panels.popped.iter_mut().find(|w| w.dock.find_tab(&tab).is_some()) {
                 if let Some(at) = w.dock.find_tab(&tab) {
@@ -2141,7 +2186,15 @@ impl TabViewer for Viewer<'_> {
 
     fn title(&mut self, tab: &mut Tab) -> egui::WidgetText {
         match tab {
-            Tab::Script(r) => format!("📜 {}", self.ed.script_title(*r)).into(),
+            Tab::Script(r) => {
+                let draft = self.ed.live_script_has_draft(*r) == Some(true);
+                let title = self.ed.script_title(*r);
+                if draft {
+                    RichText::new(format!("● {title}")).color(theme::ACCENT).into()
+                } else {
+                    title.into()
+                }
+            }
             // Studio's document tab: the place's name.
             Tab::Viewport => match self.ed.game.play_status() {
                 Some(s) => RichText::new(format!("{} — {s}", self.ed.game.doc.title))
@@ -2163,6 +2216,27 @@ impl TabViewer for Viewer<'_> {
         }
     }
 
+    fn tab_icon(&mut self, tab: &mut Tab) -> Option<f32> {
+        match tab {
+            Tab::Script(_) => Some(14.0),
+            _ => None,
+        }
+    }
+
+    fn paint_tab_icon(&mut self, ui: &mut egui::Ui, tab: &mut Tab, rect: egui::Rect) {
+        if let Tab::Script(r) = tab {
+            let class = self
+                .ed
+                .game
+                .doc
+                .dom
+                .get_by_ref(*r)
+                .map(|i| i.class.as_str())
+                .unwrap_or("Script");
+            crate::icons::paint_class_icon(ui.painter(), rect, class);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
         let _p = rustudio_core::bench::scope(match tab {
             Tab::Viewport => "viewport",
@@ -2180,6 +2254,7 @@ impl TabViewer for Viewer<'_> {
             Tab::Properties => self.ed.properties_ui(ui),
             Tab::Output if self.window.is_none() => self.ed.docked_panel(ui, *tab, Editor::output_ui),
             Tab::Output => self.ed.output_ui(ui),
+            Tab::Drafts => self.ed.drafts_panel_ui(ui),
             Tab::AvatarSettings => self.ed.avatar_settings_ui(ui),
             Tab::TerrainEditor => self.ed.terrain_editor_ui(ui),
             Tab::Plugin(n) => self.ed.plugin_widget_ui(ui, *n),
@@ -2293,6 +2368,9 @@ impl TabViewer for Viewer<'_> {
             // the panel goes when the widget is disabled.
             self.ed.plugin_widget_close(n);
             return egui_dock::tab_viewer::OnCloseResponse::Ignore;
+        }
+        if let Tab::Script(r) = *tab {
+            self.ed.live_script_closed(r);
         }
         egui_dock::tab_viewer::OnCloseResponse::Close
     }
@@ -3059,6 +3137,7 @@ impl RustudioApp {
             (Tab::Explorer, "Explorer"),
             (Tab::Properties, "Properties"),
             (Tab::Output, "Output"),
+            (Tab::Drafts, "Drafts"),
             (Tab::AvatarSettings, "Avatar Settings"),
             (Tab::TerrainEditor, "Terrain Editor"),
             (Tab::Toolbox, "Toolbox"),
@@ -3099,6 +3178,7 @@ impl RustudioApp {
         let ed = &mut self.ed;
         ed.number_sequence_editor_ui(&ctx);
         ed.insert_popup_ui(&ctx);
+        ed.script_global_find_ui(&ctx);
         ed.about_ui(&ctx);
         ed.plugins_ui(&ctx);
         ed.studio_settings_ui(&ctx);

@@ -400,31 +400,37 @@ struct PartIn {
     @location(13) tint: vec4<f32>,     // SurfaceAppearance.Color (sRGB, 0..1), w 1 = drawn with a SurfaceAppearance
 };
 
-fn pack4u8(v: vec4<f32>) -> u32 {
-    let c = vec4<u32>(clamp(v, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0 + 0.5);
-    return (c.x & 255u) | ((c.y & 255u) << 8u) | ((c.z & 255u) << 16u) | ((c.w & 255u) << 24u);
+// Pack three 0..1 channels into an exact 24-bit unsigned integer stored as f32.
+// Every integer in 0..=16,777,215 (2^24 - 1) is exact in IEEE-754 binary32,
+// avoiding Qualcomm Adreno 6xx's 16-bit truncation of `flat uvec4` varyings in
+// OpenGL ES 3.0 / WebGL2 as well as `bitcast<f32>` NaN hazards.
+fn pack3u8_f(v: vec3<f32>) -> f32 {
+    let c = vec3<u32>(clamp(v, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0 + 0.5);
+    return f32((c.x & 255u) | ((c.y & 255u) << 8u) | ((c.z & 255u) << 16u));
 }
 
-fn unpack4u8(p: u32) -> vec4<f32> {
-    return vec4<f32>(
-        f32(p & 255u),
-        f32((p >> 8u) & 255u),
-        f32((p >> 16u) & 255u),
-        f32((p >> 24u) & 255u),
+fn unpack3u8_f(p: f32) -> vec3<f32> {
+    let u = u32(round(p));
+    return vec3<f32>(
+        f32(u & 255u),
+        f32((u >> 8u) & 255u),
+        f32((u >> 16u) & 255u),
     ) * (1.0 / 255.0);
 }
 
-// Packed into 7 vec4 inter-stage locations (0..6) so WebGL2 contexts with
-// strict MAX_VARYING_VECTORS = 8 (e.g. Firefox/LibreWolf RFP) link cleanly.
+// Packed into 7 vec4<f32> inter-stage locations (0..6) with zero integer
+// varyings so WebGL2 contexts with strict MAX_VARYING_VECTORS = 8 (Firefox/
+// LibreWolf RFP) link cleanly and Adreno 6xx GLES drivers never truncate
+// flat integer varyings to 16 bits.
 struct PartOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) p0: vec4<f32>, // xyz = world, w = uv.x
     @location(1) p1: vec4<f32>, // xyz = normal, w = uv.y
-    @location(2) p2: vec4<f32>, // xyz = local, w = vcol_a
+    @location(2) p2: vec4<f32>, // xyz = local + half, w = vcol_a
     @location(3) p3: vec4<f32>, // xyz = objn, w = vcol_r
-    @location(4) p4: vec4<f32>, // x = vcol_g, y = vcol_b, zw = mscale.zw
-    @location(5) @interpolate(flat) f0: vec4<u32>,
-    @location(6) @interpolate(flat) f1: vec4<u32>,
+    @location(4) p4: vec4<f32>, // xy = vcol_gb (or oblique face_studs when oblique!=0), zw = mscale.zw
+    @location(5) @interpolate(flat) f0: vec4<f32>, // exact 24-bit int packs
+    @location(6) @interpolate(flat) f1: vec4<f32>, // x = packed(19b)|em_exp(5b), y = size.y, z = mscale.x, w = em_rgb(24b)
 };
 
 struct PartData {
@@ -432,14 +438,16 @@ struct PartData {
     normal: vec3<f32>,
     color: vec4<f32>,
     extra: vec4<f32>,
-    local: vec3<f32>,
+    corner: vec3<f32>,
     uv: vec2<f32>,
     emissive: vec3<f32>,
     emissive_albedo: f32,
-    half: vec3<f32>,
+    size_y: f32,
     objn: vec3<f32>,
     mscale: vec4<f32>,
     oblique: u32,
+    oblique_uv: vec2<f32>,
+    decal_clamp: bool,
     vtint: vec4<f32>,
     tint: vec4<f32>,
 };
@@ -449,30 +457,34 @@ fn unpack_part(in: PartOut) -> PartData {
     d.world = in.p0.xyz;
     d.normal = in.p1.xyz;
     d.uv = vec2<f32>(in.p0.w, in.p1.w);
-    d.local = in.p2.xyz;
+    d.corner = in.p2.xyz;
     d.objn = in.p3.xyz;
-    let inst_c = unpack4u8(in.f0.x);
-    let inst_lin = vec4<f32>(sq(inst_c.rgb), inst_c.a);
-    let vcol_kind = (in.f0.z >> 21u) & 3u;
+    let f0z = u32(round(in.f0.z));
+    let f0w = u32(round(in.f0.w));
+    let f1x = u32(round(in.f1.x));
+    let inst_rgb = unpack3u8_f(in.f0.x);
+    let inst_a = f32(f0z & 255u) * (1.0 / 255.0);
+    let inst_lin = vec4<f32>(sq(inst_rgb), inst_a);
+    let vcol_kind = (f0z >> 20u) & 3u;
     let vcol_rgb = vec3<f32>(in.p3.w, in.p4.x, in.p4.y);
     d.color = select(inst_lin, vec4<f32>(vcol_rgb, inst_lin.a), vcol_kind == 1u);
     d.vtint = select(vec4<f32>(1.0), vec4<f32>(vcol_rgb, in.p2.w), vcol_kind == 2u);
-    d.tint = unpack4u8(in.f0.y);
-    let code = in.f0.z & 0xFFFFu;
-    let mode = (in.f0.z >> 16u) & 0xFu;
-    d.oblique = (in.f0.z >> 20u) & 1u;
-    let hover = (in.f0.z >> 23u) & 1u;
-    let refl = f32((in.f0.z >> 24u) & 255u) * (1.0 / 255.0);
-    let packed = in.f0.w & 0xFFFFFu;
+    let tint_on = (f0z >> 22u) & 1u;
+    d.tint = vec4<f32>(unpack3u8_f(in.f0.y), f32(tint_on));
+    let code = f0w & 0x1FFFu;
+    let mode = (f0z >> 16u) & 0xFu;
+    d.oblique = (f0z >> 23u) & 1u;
+    d.oblique_uv = in.p4.xy;
+    let hover = (f0w >> 13u) & 1u;
+    d.decal_clamp = ((f0w >> 14u) & 1u) != 0u;
+    let refl = f32((f0z >> 8u) & 255u) * (1.0 / 255.0);
+    let packed = f1x & 0x7FFFFu;
     d.extra = vec4<f32>(f32(code), f32(packed), refl + select(0.0, 2.0, hover != 0u), f32(mode));
-    d.emissive_albedo = f32((in.f0.w >> 20u) & 0xFFFu) * (4.0 / 4095.0);
-    let em_xy = unpack2x16float(in.f1.x);
-    let emz_hz = unpack2x16float(in.f1.y);
-    let h_xy = unpack2x16float(in.f1.z);
-    let ms_xy = unpack2x16float(in.f1.w);
-    d.emissive = vec3<f32>(em_xy, emz_hz.x);
-    d.half = vec3<f32>(h_xy, emz_hz.y);
-    d.mscale = vec4<f32>(ms_xy, in.p4.zw);
+    d.emissive_albedo = f32((f0w >> 15u) & 0x1FFu) * (1.0 / 127.0);
+    let em_exp = f32((f1x >> 19u) & 31u) - 15.0;
+    d.emissive = unpack3u8_f(in.f1.w) * exp2(em_exp);
+    d.size_y = in.f1.y;
+    d.mscale = vec4<f32>(in.f1.z, in.f1.z, in.p4.zw);
     return d;
 }
 
@@ -590,30 +602,47 @@ fn part_out(v: PartIn) -> PartOut {
     }
 
     let half = v.size.xyz * 0.5;
-    let code = u32(v.extra.x + 0.5) & 0xFFFFu;
-    let packed = u32(v.extra.y + 0.5) & 0xFFFFFu;
+    let corner = local + half;
+    let code = u32(v.extra.x + 0.5) & 0x1FFFu;
+    let packed = u32(v.extra.y + 0.5) & 0x7FFFFu;
     let hover = select(0u, 1u, v.extra.z >= 1.5);
     let refl = clamp(v.extra.z - 2.0 * f32(hover), 0.0, 1.0);
     let refl_u8 = u32(refl * 255.0 + 0.5) & 255u;
     let mode = u32(v.extra.w + 0.5) & 0xFu;
     let oblique = select(0u, 1u, v.projection.x == -99.0);
-    let em_a = u32(clamp(v.emissive.w, 0.0, 4.0) * (4095.0 / 4.0) + 0.5) & 0xFFFu;
+    let tint_on = select(0u, 1u, v.tint.w > 0.5);
+    let decal_clamp = select(0u, 1u, mode == 2u && all(abs(v.uvt - vec4<f32>(1.0, 1.0, 0.0, 0.0)) < vec4<f32>(1e-4)));
+    let inst_a_u8 = u32(clamp(v.color.a, 0.0, 1.0) * 255.0 + 0.5) & 255u;
+    // 127 steps per unit (max 508 <= 511, 9 bits): 0, 1, 2, 3, 4 are exact.
+    let em_a = u32(clamp(v.emissive.w, 0.0, 4.0) * 127.0 + 0.5) & 0x1FFu;
+    let em = max(v.emissive.xyz, vec3<f32>(0.0));
+    let em_max = max(em.x, max(em.y, em.z));
+    let em_exp_i = select(-15, clamp(i32(ceil(log2(max(em_max, 1e-10)))), -15, 16), em_max > 0.0);
+    let em_exp_u = u32(em_exp_i + 15) & 31u;
+    let em_inv_scale = exp2(-f32(em_exp_i));
+    var p4_xy = vec2<f32>(vcol_rgb.g, vcol_rgb.b);
+    if (oblique != 0u) {
+        let n_ob = normalize(v.normal / max(half, vec3<f32>(0.0001)));
+        let u_ob = normalize(cross(n_ob, vec3<f32>(0.0, 1.0, 0.0)));
+        let v_ob = cross(u_ob, n_ob);
+        p4_xy = vec2<f32>(dot(corner, u_ob), dot(corner, v_ob));
+    }
     o.p0 = vec4<f32>(world, uv_out.x);
     o.p1 = vec4<f32>(normalize(n), uv_out.y);
-    o.p2 = vec4<f32>(local, vcol_a);
+    o.p2 = vec4<f32>(corner, vcol_a);
     o.p3 = vec4<f32>(v.normal, vcol_rgb.r);
-    o.p4 = vec4<f32>(vcol_rgb.g, vcol_rgb.b, v.uvt.z, v.uvt.w);
-    o.f0 = vec4<u32>(
-        pack4u8(vec4<f32>(sqrt(max(v.color.rgb, vec3<f32>(0.0))), v.color.a)),
-        pack4u8(v.tint),
-        code | (mode << 16u) | (oblique << 20u) | (vcol_kind << 21u) | (hover << 23u) | (refl_u8 << 24u),
-        packed | (em_a << 20u),
+    o.p4 = vec4<f32>(p4_xy, v.uvt.z, v.uvt.w);
+    o.f0 = vec4<f32>(
+        pack3u8_f(sqrt(max(v.color.rgb, vec3<f32>(0.0)))),
+        pack3u8_f(v.tint.rgb),
+        f32(inst_a_u8 | (refl_u8 << 8u) | (mode << 16u) | (vcol_kind << 20u) | (tint_on << 22u) | (oblique << 23u)),
+        f32(code | (hover << 13u) | (decal_clamp << 14u) | (em_a << 15u)),
     );
-    o.f1 = vec4<u32>(
-        pack2x16float(v.emissive.xy),
-        pack2x16float(vec2<f32>(v.emissive.z, half.z)),
-        pack2x16float(half.xy),
-        pack2x16float(v.uvt.xy),
+    o.f1 = vec4<f32>(
+        f32(packed | (em_exp_u << 19u)),
+        v.size.y,
+        v.uvt.x,
+        pack3u8_f(em * em_inv_scale),
     );
     return o;
 }
@@ -1070,13 +1099,12 @@ fn fs_light_shadow_cutout(i: LShadowCutoutOut) -> @location(0) vec4<f32> {
 /// counted from the face's corner. Its grey 0.5 leaves the colour as it is;
 /// lighter and darker texels (the studs' bevels) scale it, squared as Studio
 /// squares its inputs. `packed`: 3 bits per face, Enum.NormalId order.
-fn surface_shade(packed: u32, objn: vec3<f32>, local: vec3<f32>, half: vec3<f32>, ddx: vec3<f32>, ddy: vec3<f32>) -> vec3<f32> {
+fn surface_shade(packed: u32, objn: vec3<f32>, c: vec3<f32>, ddx: vec3<f32>, ddy: vec3<f32>) -> vec3<f32> {
     let a = abs(objn);
     var face = 0u;
     var uv = vec2<f32>(0.0);
     var gx = vec2<f32>(0.0);
     var gy = vec2<f32>(0.0);
-    let c = local + half;
     if (a.x >= a.y && a.x >= a.z) {
         face = select(3u, 0u, objn.x > 0.0);
         uv = c.zy;
@@ -1108,24 +1136,18 @@ fn surface_shade(packed: u32, objn: vec3<f32>, local: vec3<f32>, half: vec3<f32>
 /// A box face's material coordinate in studs from the face's corner
 /// (Studio's TEXCOORD0 × 8; v runs down the side faces so maps stand
 /// upright), the same faces as `surface_shade`.
-fn face_studs(objn: vec3<f32>, local: vec3<f32>, half: vec3<f32>, oblique: u32) -> vec2<f32> {
-    let a = abs(objn);
-    let c = local + half;
-    // Oblique primitive faces need distance along the face, not an axis
-    // projection. Transform the normal by inverse size before forming an
-    // orthonormal basis in object stud space (rotation does not change it).
+fn face_studs(objn: vec3<f32>, c: vec3<f32>, size_y: f32, oblique: u32, oblique_uv: vec2<f32>) -> vec2<f32> {
+    // Oblique primitive faces carry their pre-projected stud coordinates in oblique_uv.
     if (oblique != 0u) {
-        let n = normalize(objn / max(half, vec3<f32>(0.0001)));
-        let u = normalize(cross(n, vec3<f32>(0.0, 1.0, 0.0)));
-        let v = cross(u, n);
-        return vec2<f32>(dot(c, u), dot(c, v));
+        return oblique_uv;
     }
+    let a = abs(objn);
     if (a.x >= a.y && a.x >= a.z) {
-        return vec2<f32>(c.z, 2.0 * half.y - c.y);
+        return vec2<f32>(c.z, size_y - c.y);
     } else if (a.y >= a.z) {
         return c.xz;
     }
-    return vec2<f32>(c.x, 2.0 * half.y - c.y);
+    return vec2<f32>(c.x, size_y - c.y);
 }
 
 // Scene depth coverage for decals on any host (opaque texels), and for
@@ -1138,7 +1160,7 @@ fn fs_decal_depth(in: PartOut) -> @location(0) vec4<f32> {
     let pd = unpack_part(in);
     let in_uv = pd.uv;
     let mode = u32(pd.extra.w + 0.5);
-    let decal_clamp = mode == 2u && all(abs(pd.mscale - vec4<f32>(1.0, 1.0, 0.0, 0.0)) < vec4<f32>(1e-4));
+    let decal_clamp = pd.decal_clamp;
     let edge_px = 0.5 / vec2<f32>(textureDimensions(tex));
     let suv = select(in_uv, clamp(in_uv, edge_px, vec2<f32>(1.0) - edge_px), decal_clamp);
     let ta = textureSample(tex, tex_sampler, suv).a;
@@ -1250,8 +1272,8 @@ fn fs_see_decode(@builtin(position) p: vec4<f32>, @builtin(sample_index) s: u32)
 }
 
 /// Studio's 4×4-stud checkerboard placeholder for empty/unloaded MeshParts.
-fn placeholder_checker(base: vec3<f32>, objn: vec3<f32>, local: vec3<f32>, half: vec3<f32>, oblique: u32) -> vec3<f32> {
-    let cell = floor(face_studs(objn, local, half, oblique) * 0.25);
+fn placeholder_checker(base: vec3<f32>, objn: vec3<f32>, c: vec3<f32>, size_y: f32, oblique: u32, oblique_uv: vec2<f32>) -> vec3<f32> {
+    let cell = floor(face_studs(objn, c, size_y, oblique, oblique_uv) * 0.25);
     let odd = abs(fract(cell.x * 0.5) - fract(cell.y * 0.5)) > 0.25;
     return base * select(0.55, 0.95, odd);
 }
@@ -1319,21 +1341,21 @@ fn shade_opaque_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
     let in_world = pd.world;
     let in_normal = pd.normal;
     let in_uv = pd.uv;
-    let in_local = pd.local;
+    let in_corner = pd.corner;
     let in_emissive_albedo = pd.emissive_albedo;
     let code = u32(pd.extra.x + 0.5);
     let kind = f32(code & 7u);
     let layer = i32(code >> 4u) - 1;
     let mode = u32(pd.extra.w + 0.5);
     let mapped = (code & 8u) != 0u;
-    let projected = face_studs(pd.objn, in_local, pd.half, pd.oblique) * pd.mscale.xy + pd.mscale.zw;
+    let projected = face_studs(pd.objn, in_corner, pd.size_y, pd.oblique, pd.oblique_uv) * pd.mscale.xy + pd.mscale.zw;
     let mat_uv = select(projected, in_uv, mapped);
     let uv_dx = dpdx(in_uv);
     let uv_dy = dpdy(in_uv);
     let mat_dx = dpdx(mat_uv);
     let mat_dy = dpdy(mat_uv);
-    let local_dx = dpdx(in_local);
-    let local_dy = dpdy(in_local);
+    let local_dx = dpdx(in_corner);
+    let local_dy = dpdy(in_corner);
     let vertex_tint = sq(pd.vtint.rgb);
     var base = pd.color.rgb * vertex_tint;
     if (mode != 0u) {
@@ -1365,10 +1387,10 @@ fn shade_opaque_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
     let packed = u32(pd.extra.y + 0.5);
     let faces = (packed >> 1u) & 0x3FFFFu;
     if (faces != 0u) {
-        base *= surface_shade(faces, pd.objn, in_local, pd.half, local_dx, local_dy);
+        base *= surface_shade(faces, pd.objn, in_corner, local_dx, local_dy);
     }
     if ((packed & 1u) != 0u) {
-        base = placeholder_checker(base, pd.objn, in_local, pd.half, pd.oblique);
+        base = placeholder_checker(base, pd.objn, in_corner, pd.size_y, pd.oblique, pd.oblique_uv);
     }
     let n = normalize(in_normal);
     let grid = light_grid_channels(in_world, n);
@@ -1426,7 +1448,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     let in_world = pd.world;
     let in_normal = pd.normal;
     let in_uv = pd.uv;
-    let in_local = pd.local;
+    let in_corner = pd.corner;
     let in_oblique = pd.oblique;
     let in_emissive_albedo = pd.emissive_albedo;
     // extra.x: shading kind (0..7), + 8 mesh-UV mapping, + 16 × (layer + 1).
@@ -1438,7 +1460,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     let material_lq = layer >= 0 && !spec_pred(32u, g.env_spec.z > 0.5) && spec_pred(16u, g.sun_color.w > 0.5);
     // Material map coordinate and its screen gradients (taken here, in
     // uniform control flow): the mesh's UVs, or the box face in studs.
-    var muv = face_studs(pd.objn, in_local, pd.half, in_oblique) * pd.mscale.xy + pd.mscale.zw;
+    var muv = face_studs(pd.objn, in_corner, pd.size_y, in_oblique, pd.oblique_uv) * pd.mscale.xy + pd.mscale.zw;
     if ((code & 8u) != 0u) {
         muv = in_uv;
     }
@@ -1448,8 +1470,8 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     let wdy = dpdy(in_world);
     let udx = dpdx(in_uv);
     let udy = dpdy(in_uv);
-    let ddx = dpdx(in_local);
-    let ddy = dpdy(in_local);
+    let ddx = dpdx(in_corner);
+    let ddy = dpdy(in_corner);
     var geo_n = normalize(in_normal);
     // Two-sided meshes: light the side that faces the camera, whatever the
     // triangle winding (imported meshes wind either way).
@@ -1474,7 +1496,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     // its byte value, then squared. The part colour is squared already.
     // An untiled Decal clamps at the image's edges (a skinned mesh's
     // projection reaches past them: skin.rs decal_base); tiled Textures repeat.
-    let decal_clamp = select(0u, u32(pd.extra.w + 0.5), SPEC_TEXTURED) == 2u && all(abs(pd.mscale - vec4<f32>(1.0, 1.0, 0.0, 0.0)) < vec4<f32>(1e-4));
+    let decal_clamp = SPEC_TEXTURED && pd.decal_clamp;
     let edge_px = 0.5 / vec2<f32>(textureDimensions(tex));
     let suv = select(in_uv, clamp(in_uv, edge_px, vec2<f32>(1.0) - edge_px), decal_clamp);
     let t_s = textureSample(tex, tex_sampler, suv);
@@ -1686,11 +1708,11 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     // The six faces' surfaces (18 bits; bit 19 is CastShadow, vs_shadow's).
     let faces = (packed >> 1u) & 0x3FFFFu;
     if (faces != 0u) {
-        base *= surface_shade(faces, pd.objn, in_local, pd.half, ddx, ddy);
+        base *= surface_shade(faces, pd.objn, in_corner, ddx, ddy);
     }
     // Mesh placeholder: Studio's 4×4-stud checkerboard box.
     if ((packed & 1u) == 1u) {
-        base = placeholder_checker(base, pd.objn, in_local, pd.half, in_oblique);
+        base = placeholder_checker(base, pd.objn, in_corner, pd.size_y, in_oblique, pd.oblique_uv);
     }
     // Performance > Shading detail Low: the box faces' surfaces above still
     // draw (one texel); the lighting below is what costs.
@@ -2143,31 +2165,32 @@ struct TerrainIn {
 // MSAA can cover a blade sliver without covering the pixel center. Use a
 // covered interpolation point so thin triangles cannot extrapolate root/tip
 // lighting and world positions far outside their vertex ranges.
-// Packed into 5 inter-stage locations (0..4) for WebGL2 MAX_VARYING_VECTORS = 8.
+// Packed into 5 inter-stage f32 locations (0..4) with zero integer varyings.
 struct TerrainOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) @interpolate(perspective, centroid) t0: vec4<f32>, // xyz = world, w = uv2.x
     @location(1) @interpolate(perspective, centroid) t1: vec4<f32>, // xyz = normal, w = uv2.y
     @location(2) @interpolate(perspective, centroid) bary: vec2<f32>, // xy = bary.xy
     @location(3) @interpolate(perspective, centroid) uv01: vec4<f32>,
-    @location(4) @interpolate(flat) pal_axis_rnd: vec3<u32>,
+    @location(4) @interpolate(flat) pal_axis_rnd: vec3<f32>,
 };
 
 struct GrassOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) @interpolate(perspective, centroid) world: vec3<f32>,
     @location(1) @interpolate(perspective, centroid) normal: vec3<f32>,
-    @location(2) @interpolate(flat) palette_x: u32,
+    @location(2) @interpolate(flat) palette_x: f32,
     @location(3) @interpolate(perspective, centroid) grass_direct: vec3<f32>,
     @location(4) @interpolate(perspective, centroid) grass_view: vec4<f32>,
 };
 
-fn pack4u8_u(v: vec4<u32>) -> u32 {
-    return (v.x & 255u) | ((v.y & 255u) << 8u) | ((v.z & 255u) << 16u) | ((v.w & 255u) << 24u);
+fn pack3u8_u(v: vec3<u32>) -> f32 {
+    return f32((v.x & 255u) | ((v.y & 255u) << 8u) | ((v.z & 255u) << 16u));
 }
 
-fn unpack4u8_u(p: u32) -> vec4<u32> {
-    return vec4<u32>(p & 255u, (p >> 8u) & 255u, (p >> 16u) & 255u, (p >> 24u) & 255u);
+fn unpack3u8_u(p: f32) -> vec3<u32> {
+    let u = u32(round(p));
+    return vec3<u32>(u & 255u, (u >> 8u) & 255u, (u >> 16u) & 255u);
 }
 
 // Per palette entry (material × 3 + face), four vec4s:
@@ -2284,7 +2307,11 @@ fn vs_terrain(v: TerrainIn) -> TerrainOut {
     let uv2 = terrain_uv(v.pos, v.palette.z, v.axis.z, v.rnd.z);
     o.t0 = vec4<f32>(p, uv2.x);
     o.t1 = vec4<f32>(v.normal.xyz, uv2.y);
-    o.pal_axis_rnd = vec3<u32>(pack4u8_u(v.palette), pack4u8_u(v.axis), pack4u8_u(v.rnd));
+    o.pal_axis_rnd = vec3<f32>(
+        pack3u8_u(v.palette.xyz),
+        pack3u8_u(v.axis.xyz),
+        pack3u8_u(v.rnd.xyz),
+    );
     return o;
 }
 
@@ -2295,7 +2322,7 @@ fn vs_grass(v: TerrainIn) -> GrassOut {
     o.clip = g.view_proj * vec4<f32>(p, 1.0);
     o.world = p;
     o.normal = v.normal.xyz;
-    o.palette_x = v.palette.x;
+    o.palette_x = f32(v.palette.x);
     if (!TERRAIN_LOW) {
         // Grass frame data.x = 2.2 + 1.7 * Lamp0Dir.y. Lamp0Dir points
         // away from the sun; our sun_dir points toward it.
@@ -2335,7 +2362,7 @@ fn fs_grass(in: GrassOut, @builtin(front_facing) front_facing: bool) -> @locatio
         return vec4<f32>(0.0, 1.0, 0.0, 1.0);
     }
     if (g.perf.z > 0.5) { return vec4<f32>(0.02, 0.03, 0.02, 1.0); }
-    let albedo = grass_blade_albedo(in.palette_x);
+    let albedo = grass_blade_albedo(u32(round(in.palette_x)));
     let cheap = TERRAIN_LOW || (g.perf.w > 0.5 && g.perf.x < 1.5);
     if (cheap) {
         let n_raw = normalize(in.normal);
@@ -2458,9 +2485,9 @@ fn fs_terrain(in: TerrainOut) -> @location(0) vec4<f32> {
     let in_normal = in.t1.xyz;
     let in_uv2 = vec2<f32>(in.t0.w, in.t1.w);
     let in_bary = vec3<f32>(in.bary.x, in.bary.y, max(1.0 - in.bary.x - in.bary.y, 0.0));
-    let in_palette = unpack4u8_u(in.pal_axis_rnd.x);
-    let in_axis = unpack4u8_u(in.pal_axis_rnd.y);
-    let in_rnd = unpack4u8_u(in.pal_axis_rnd.z);
+    let in_palette = unpack3u8_u(in.pal_axis_rnd.x);
+    let in_axis = unpack3u8_u(in.pal_axis_rnd.y);
+    let in_rnd = unpack3u8_u(in.pal_axis_rnd.z);
     // Opt-in capture: same animated geometry, rasterizer and depth writes.
     // Red = exposed terrain, green = decoration blade. No lighting inference.
     if (TERRAIN_CAPTURE_ID) {

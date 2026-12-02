@@ -238,9 +238,13 @@ impl Editor {
     fn sync_hover_refs(&mut self, hover: Ref) {
         let key = (hover, self.game.doc.id, self.game.doc.journal_end());
         if self.hover_outline_refs.0 != Some(key) {
-            let refs = std::iter::once(hover)
-                .chain(self.game.doc.dom.descendants_of(hover).map(|i| i.referent()))
-                .collect();
+            let refs = if self.game.doc.dom.get_by_ref(hover).is_some() {
+                std::iter::once(hover)
+                    .chain(self.game.doc.dom.descendants_of(hover).map(|i| i.referent()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             self.hover_outline_refs = (Some(key), refs);
         }
     }
@@ -1008,7 +1012,7 @@ impl Editor {
         // background box, hidden when behind camera.
         if !self.cloud.collaborator_labels.is_empty() {
             let label_painter = painter.with_clip_rect(rect);
-            let font = egui::FontId::proportional(14.0);
+            let font = egui::FontId::new(14.0, egui::FontFamily::Name("bold".into()));
             for (world, name) in &self.cloud.collaborator_labels {
                 let Some(point) = self.game.cam.project(rect, *world) else { continue; };
                 if !rect.contains(point) {

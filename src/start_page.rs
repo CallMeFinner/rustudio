@@ -1313,11 +1313,30 @@ impl Editor {
                 let shown = self.capped(ui, "recent", recent.len());
                 grid(ui, shown, |ui, i, cs| {
                     let o = &recent[i].origin;
-                    let sub = format!("Opened {}", ago(now, recent[i].opened_at));
+                    let is_sub_place = o.root_place_id > 0 && o.place_id != o.root_place_id;
+                    let sub = if is_sub_place && !o.experience.is_empty() {
+                        format!("{} · Opened {}", o.experience, ago(now, recent[i].opened_at))
+                    } else {
+                        format!("Opened {}", ago(now, recent[i].opened_at))
+                    };
                     let icon = self.start.icons.get(&o.universe_id).map(|t| t.id());
-                    let r = card(ui, cs, &o.name, &sub, |p, rect| icon_thumb(p, rect, icon, &o.name));
+                    let r = card(ui, cs, &o.name, &sub, |p, rect| {
+                        icon_thumb(p, rect, icon, &o.name);
+                        if is_sub_place {
+                            let b = Rect::from_min_size(rect.min + Vec2::new(6.0, 6.0), Vec2::new(72.0, 18.0));
+                            p.rect_filled(b, CornerRadius::same(3), Color32::from_black_alpha(190));
+                            p.text(
+                                b.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "Sub-place",
+                                egui::FontId::proportional(11.0),
+                                Color32::WHITE,
+                            );
+                        }
+                    });
                     let r = r.on_hover_text(format!(
-                        "{} by {}\nplace {} · universe {}",
+                        "{}{} by {}\nplace {} · universe {}",
+                        if is_sub_place { "Sub-place of " } else { "" },
                         o.experience,
                         o.creator_label(),
                         o.place_id,
@@ -1329,6 +1348,10 @@ impl Editor {
                     r.context_menu(|ui| {
                         if ui.button("Open").clicked() {
                             todo.push(Do::Cloud(o.place_id, false));
+                            ui.close();
+                        }
+                        if is_sub_place && ui.button("Open start place").clicked() {
+                            todo.push(Do::Cloud(o.root_place_id, false));
                             ui.close();
                         }
                         if ui.button("Open a local copy").clicked() {

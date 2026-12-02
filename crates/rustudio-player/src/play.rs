@@ -3414,9 +3414,9 @@ impl Game {
             return true;
         };
         // An avatar that arrived after Play started (it wasn't waited for:
-        // CharacterAutoLoads off, or async fetch on wasm32) is applied right
-        // away on wasm32 (respawning the temporary default body) and used for
-        // the next LoadCharacter.
+        // CharacterAutoLoads off, or async fetch on wasm32) is stored on both
+        // worlds now and, on wasm32, respawns the temporary default body once
+        // `server_front()` swaps the server DataModel into `self.doc` below.
         let mut newly_arrived = false;
         if let (Some(look), Some(s)) = (self.account.avatar(), self.play.as_mut()) {
             for w in [s.server.as_mut().and_then(|server| server.world.as_mut()), s.client.as_mut().and_then(|c| c.world.as_mut())].into_iter().flatten() {
@@ -3425,13 +3425,6 @@ impl Game {
                     newly_arrived = true;
                 }
             }
-        }
-        #[cfg(target_arch = "wasm32")]
-        if newly_arrived
-            && self.character_auto_loads()
-            && self.play.as_ref().is_some_and(|s| s.character.is_some())
-        {
-            self.respawn();
         }
         #[cfg(not(target_arch = "wasm32"))]
         let _ = newly_arrived;
@@ -3485,6 +3478,16 @@ impl Game {
             }
         }
         self.server_front();
+        // Respawn into the newly arrived avatar only after `server_front()`,
+        // because `respawn()` / `spawn_character()` operate on the server
+        // DataModel (`self.doc`) and replicate to `other_doc` (client).
+        #[cfg(target_arch = "wasm32")]
+        if newly_arrived
+            && self.character_auto_loads()
+            && self.play.as_ref().is_some_and(|s| s.character.is_some())
+        {
+            self.respawn();
+        }
         if let Some(h) = self.play.as_mut().and_then(|s| {
             std::mem::take(&mut s.game.reset_request)
                 .then(|| s.character.as_ref().map(|c| c.humanoid))

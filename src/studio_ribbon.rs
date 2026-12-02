@@ -310,9 +310,17 @@ impl Editor {
                 top_icon(ui, "bell", theme::TEXT, false).on_hover_text("Notifications: not in rustudio yet");
                 let tc = match (&self.game.doc.cloud, &self.cloud.status) {
                     (Some(o), Some((u, s))) if *u == o.universe_id => s.describe(),
-                    _ => "Open a Team Create place to see its live collaborators".into(),
+                    _ => "Open Collaborate & Live Collaborators".into(),
                 };
-                if top_icon(ui, "users-group", theme::TEXT, false).on_hover_text(tc).clicked() {self.cloud.live_collaborators_open=true;}
+                let peer_count = self.live_peer_infos().into_iter().filter(|p| !p.is_self).count();
+                let users_resp = top_icon(ui, "users-group", theme::TEXT, true).on_hover_text(tc);
+                if peer_count > 0 {
+                    let badge_c = egui::pos2(users_resp.rect.max.x - 3.0, users_resp.rect.min.y + 4.0);
+                    ui.painter().circle_filled(badge_c, 4.0, egui::Color32::from_rgb(78, 201, 120));
+                }
+                if users_resp.clicked() {
+                    self.cloud.live_collaborators_open = true;
+                }
                 top_icon(ui, "share", theme::TEXT, false).on_hover_text("Share: not in rustudio yet");
                 if ui.button("Collaborate").clicked() {self.cloud.live_collaborators_open=true;}
                 // (right to left: the MCP button sits left of Collaborate)

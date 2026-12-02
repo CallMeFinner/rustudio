@@ -8985,24 +8985,294 @@ impl Runtime {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagSeverity {
+    Error,
+    Warning,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptDiag {
+    pub severity: DiagSeverity,
+    /// 1-based inclusive start line.
+    pub line: usize,
+    /// 1-based inclusive start column (byte offset within line + 1).
+    pub col: usize,
+    /// 1-based inclusive end line.
+    pub end_line: usize,
+    /// 1-based exclusive end column.
+    pub end_col: usize,
+    pub message: String,
+}
+
+#[repr(C)]
+struct LuauParseErrorItem {
+    begin_line: u32,
+    begin_column: u32,
+    end_line: u32,
+    end_column: u32,
+    message: *const std::ffi::c_char,
+}
+
+unsafe extern "C" {
+    fn luau_parse_errors(
+        source: *const std::ffi::c_char,
+        size: usize,
+        cb: extern "C" fn(*mut std::ffi::c_void, *const LuauParseErrorItem),
+        userdata: *mut std::ffi::c_void,
+    );
+}
+
+extern "C" fn collect_luau_parse_error(
+    userdata: *mut std::ffi::c_void,
+    item: *const LuauParseErrorItem,
+) {
+    if userdata.is_null() || item.is_null() {
+        return;
+    }
+    let out = unsafe { &mut *(userdata as *mut Vec<ScriptDiag>) };
+    let it = unsafe { &*item };
+    let message = if it.message.is_null() {
+        "Syntax error".to_string()
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(it.message) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let line = (it.begin_line as usize).max(1);
+    let col = (it.begin_column as usize).max(1);
+    let end_line = (it.end_line as usize).max(line);
+    let end_col = (it.end_column as usize).max(1);
+    if !out.iter().any(|d| d.line == line && d.col == col && d.message == message) {
+        out.push(ScriptDiag {
+            severity: DiagSeverity::Error,
+            line,
+            col,
+            end_line,
+            end_col,
+            message,
+        });
+    }
+}
+
+/// Scans for high-signal Luau deprecation warnings (e.g. bare `wait`, `spawn`,
+/// `delay` calls outside strings/comments) without false positives on member
+/// calls (`task.wait`) or declarations (`local function wait`).
+fn collect_static_warnings(source: &str, out: &mut Vec<ScriptDiag>) {
+    let b = source.as_bytes();
+    let n = b.len();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut line_start = 0usize;
+    let mut prev_word = String::new();
+    let mut prev_punct: Option<u8> = None;
+
+    let is_id_start = |c: u8| c.is_ascii_alphabetic() || c == b'_';
+    let is_id_cont = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+
+    while i < n {
+        let c = b[i];
+        if c == b'\n' {
+            i += 1;
+            line += 1;
+            line_start = i;
+            continue;
+        }
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Comments: `--[[...]]` or `-- ...`
+        if c == b'-' && i + 1 < n && b[i + 1] == b'-' {
+            i += 2;
+            if i < n && b[i] == b'[' {
+                let mut eq = 0usize;
+                let mut j = i + 1;
+                while j < n && b[j] == b'=' {
+                    eq += 1;
+                    j += 1;
+                }
+                if j < n && b[j] == b'[' {
+                    i = j + 1;
+                    while i < n {
+                        if b[i] == b'\n' {
+                            line += 1;
+                            line_start = i + 1;
+                        } else if b[i] == b']' {
+                            let mut k = i + 1;
+                            let mut close_eq = 0usize;
+                            while k < n && b[k] == b'=' && close_eq < eq {
+                                close_eq += 1;
+                                k += 1;
+                            }
+                            if close_eq == eq && k < n && b[k] == b']' {
+                                i = k + 1;
+                                break;
+                            }
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Quoted strings
+        if c == b'"' || c == b'\'' || c == b'`' {
+            let q = c;
+            i += 1;
+            while i < n {
+                if b[i] == b'\\' && i + 1 < n {
+                    if b[i + 1] == b'\n' {
+                        line += 1;
+                        line_start = i + 2;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if b[i] == b'\n' {
+                    line += 1;
+                    line_start = i + 1;
+                }
+                if b[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            prev_word.clear();
+            prev_punct = None;
+            continue;
+        }
+        // Long bracket strings `[[...]]`
+        if c == b'[' {
+            let mut eq = 0usize;
+            let mut j = i + 1;
+            while j < n && b[j] == b'=' {
+                eq += 1;
+                j += 1;
+            }
+            if j < n && b[j] == b'[' {
+                i = j + 1;
+                while i < n {
+                    if b[i] == b'\n' {
+                        line += 1;
+                        line_start = i + 1;
+                    } else if b[i] == b']' {
+                        let mut k = i + 1;
+                        let mut close_eq = 0usize;
+                        while k < n && b[k] == b'=' && close_eq < eq {
+                            close_eq += 1;
+                            k += 1;
+                        }
+                        if close_eq == eq && k < n && b[k] == b']' {
+                            i = k + 1;
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+                prev_word.clear();
+                prev_punct = None;
+                continue;
+            }
+        }
+        // Identifiers
+        if is_id_start(c) {
+            let start = i;
+            i += 1;
+            while i < n && is_id_cont(b[i]) {
+                i += 1;
+            }
+            let word = &source[start..i];
+            let mut look = i;
+            while look < n && (b[look] == b' ' || b[look] == b'\t') {
+                look += 1;
+            }
+            let is_call = look < n && b[look] == b'(';
+            let is_member_or_decl = matches!(prev_punct, Some(b'.' | b':'))
+                || matches!(prev_word.as_str(), "function" | "local");
+            if is_call && !is_member_or_decl {
+                let replacement = match word {
+                    "wait" => Some("task.wait"),
+                    "spawn" => Some("task.spawn"),
+                    "delay" => Some("task.delay"),
+                    _ => None,
+                };
+                if let Some(repl) = replacement {
+                    let col = start - line_start + 1;
+                    out.push(ScriptDiag {
+                        severity: DiagSeverity::Warning,
+                        line,
+                        col,
+                        end_line: line,
+                        end_col: col + word.len(),
+                        message: format!("Deprecated global '{word}'; use '{repl}' instead"),
+                    });
+                }
+            }
+            prev_word.clear();
+            prev_word.push_str(word);
+            prev_punct = None;
+            continue;
+        }
+        prev_word.clear();
+        prev_punct = Some(c);
+        i += 1;
+    }
+}
+
+/// Full script diagnostics for the script editor: every syntax error from
+/// Luau's recovering parser, compiler-only errors (when parsing succeeds),
+/// and static deprecation warnings.
+pub fn check_diagnostics(source: &str, name: &str) -> Vec<ScriptDiag> {
+    luau_flags();
+    let mut diags = Vec::new();
+    unsafe {
+        luau_parse_errors(
+            source.as_ptr() as *const std::ffi::c_char,
+            source.len(),
+            collect_luau_parse_error,
+            (&mut diags as *mut Vec<ScriptDiag>) as *mut std::ffi::c_void,
+        );
+    }
+    if diags.is_empty() {
+        let lua = Lua::new();
+        if let Err(err) = lua.load(source).set_name(format!("={name}")).into_function() {
+            let raw = describe_error(&err);
+            let (line, message) = if let Some(rest) = raw.strip_prefix(name).and_then(|r| r.strip_prefix(':')) {
+                let mut parts = rest.splitn(2, ':');
+                let ln = parts.next().and_then(|n| n.trim().parse::<usize>().ok()).unwrap_or(1);
+                let msg = parts.next().map(|s| s.trim()).filter(|s| !s.is_empty()).unwrap_or(&raw);
+                (ln, msg.to_string())
+            } else {
+                (1, raw)
+            };
+            diags.push(ScriptDiag {
+                severity: DiagSeverity::Error,
+                line,
+                col: 1,
+                end_line: line,
+                end_col: 1,
+                message,
+            });
+        }
+    }
+    collect_static_warnings(source, &mut diags);
+    diags.sort_by_key(|d| (d.line, d.col, matches!(d.severity, DiagSeverity::Warning)));
+    diags
+}
+
 /// Compile-only check for the script editor: (line, message) of the first
 /// syntax error.
 pub fn check_syntax(source: &str, name: &str) -> Option<(usize, String)> {
-    luau_flags();
-    let lua = Lua::new();
-    let err = lua
-        .load(source)
-        .set_name(format!("={name}"))
-        .into_function()
-        .err()?;
-    let msg = describe_error(&err);
-    let line = msg
-        .strip_prefix(name)
-        .and_then(|rest| rest.strip_prefix(':'))
-        .and_then(|rest| rest.split(':').next())
-        .and_then(|n| n.trim().parse::<usize>().ok())
-        .unwrap_or(1);
-    Some((line, msg))
+    check_diagnostics(source, name)
+        .into_iter()
+        .find(|d| d.severity == DiagSeverity::Error)
+        .map(|d| (d.line, format!("{name}:{}: {}", d.line, d.message)))
 }
 
 #[cfg(test)]
