@@ -1461,7 +1461,26 @@
     window.__rswSafeInsets = () => {
       const cs = getComputedStyle(document.documentElement);
       const px = (v) => { const n = parseFloat(cs.getPropertyValue(v)); return Number.isFinite(n) ? n : 0; };
-      return [px("--sal"), px("--sat"), px("--sar"), px("--sab")];
+      let l = px("--sal"), t = px("--sat"), r = px("--sar"), b = px("--sab");
+      // iOS Safari reports symmetrical horizontal safe-area insets in landscape
+      // (e.g. 47–59px on both left and right) even though the notch / Dynamic Island
+      // is only on one side, leaving a large empty gap on the opposite edge.
+      // Keep the full inset on the hardware-cutout side and trim the opposite side
+      // to a small corner margin so right-docked drawers and top pills sit flush.
+      if (l > 24 && r > 24 && Math.abs(l - r) < 4) {
+        const ang = typeof window.orientation === "number"
+          ? window.orientation
+          : (screen.orientation && typeof screen.orientation.angle === "number" ? screen.orientation.angle : null);
+        const otype = screen.orientation && typeof screen.orientation.type === "string"
+          ? screen.orientation.type
+          : "";
+        if (ang === 90 || (ang === null && otype === "landscape-primary")) {
+          r = Math.min(r, 8);
+        } else if (ang === -90 || ang === 270 || (ang === null && otype === "landscape-secondary")) {
+          l = Math.min(l, 8);
+        }
+      }
+      return [l, t, r, b];
     };
     window.__rswImeHeight = () => {
       try {

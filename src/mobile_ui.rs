@@ -1096,7 +1096,7 @@ impl Editor {
         // camera cutout on the exact same row as Roblox's top-left Unibar so
         // it never overlaps SettingsHub's tabs below.
         let top_y = screen.min.y + if portrait { 10.0 } else { insets[1].max(6.0) };
-        let right_pad = insets[2].max(8.0);
+        let right_pad = insets[2].max(if portrait { 8.0 } else { 16.0 });
         let mode = self.game.play.as_ref().map(|p| p.mode);
         let showing = self
             .game
