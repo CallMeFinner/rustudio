@@ -13,6 +13,7 @@ use crate::app::Editor;
 
 pub mod analysis;
 mod autocomplete;
+pub mod color_swatches;
 pub mod decor;
 pub mod edit_ops;
 mod indent;
@@ -248,6 +249,29 @@ pub fn highlight_with_overlays(
     active_match: Option<usize>,
     font: FontId,
 ) -> LayoutJob {
+    highlight_with_theme_and_swatches(
+        src,
+        diags,
+        bracket_pair,
+        search_matches,
+        active_match,
+        &[],
+        0.0,
+        font,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn highlight_with_theme_and_swatches(
+    src: &str,
+    diags: &[runtime::ScriptDiag],
+    bracket_pair: Option<&(std::ops::Range<usize>, std::ops::Range<usize>)>,
+    search_matches: &[std::ops::Range<usize>],
+    active_match: Option<usize>,
+    swatch_starts: &[usize],
+    swatch_slot_w: f32,
+    font: FontId,
+) -> LayoutJob {
     let mut job = LayoutJob::default();
     let starts = if diags.is_empty() { Vec::new() } else { line_starts(src) };
     let spans: Vec<(std::ops::Range<usize>, runtime::DiagSeverity)> = diags
@@ -350,7 +374,12 @@ pub fn highlight_with_overlays(
                 background,
                 ..Default::default()
             };
-            job.append(&src[a..z], 0.0, fmt);
+            let leading_space = if swatch_slot_w > 0.0 && swatch_starts.binary_search(&a).is_ok() {
+                swatch_slot_w
+            } else {
+                0.0
+            };
+            job.append(&src[a..z], leading_space, fmt);
         }
     }
     job
@@ -398,6 +427,9 @@ pub struct ScriptBuf {
     pub goto_line: edit_ops::GotoLineState,
     fn_spans: Vec<decor::FnSpan>,
     fn_spans_for: Option<String>,
+    color_swatches: Vec<color_swatches::ColorSwatch>,
+    color_swatches_for: Option<String>,
+    color_picker: Option<color_swatches::ColorPickerPopup>,
     diff_lines: HashMap<usize, decor::LineDiff>,
     diff_sig: Option<(usize, usize)>,
     pub(crate) last_cursor: (usize, usize),
@@ -481,6 +513,9 @@ impl Editor {
             goto_line: edit_ops::GotoLineState::default(),
             fn_spans: Vec::new(),
             fn_spans_for: None,
+            color_swatches: Vec::new(),
+            color_swatches_for: None,
+            color_picker: None,
             diff_lines: HashMap::new(),
             diff_sig: None,
             last_cursor: (1, 1),
@@ -666,6 +701,9 @@ impl Editor {
             goto_line: edit_ops::GotoLineState::default(),
             fn_spans: Vec::new(),
             fn_spans_for: None,
+            color_swatches: Vec::new(),
+            color_swatches_for: None,
+            color_picker: None,
             diff_lines: HashMap::new(),
             diff_sig: None,
             last_cursor: (1, 1),
@@ -683,6 +721,7 @@ impl Editor {
             buf.text = source.clone();
             buf.checked = None;
             buf.autocomplete.dismiss();
+            buf.color_picker = None;
         }
         // Full Luau + live DataModel static analysis once typing pauses (or when DOM changes).
         let need_analyze = buf.checked.as_deref() != Some(buf.text.as_str())
@@ -696,6 +735,10 @@ impl Editor {
         if buf.fn_spans_for.as_deref() != Some(buf.text.as_str()) {
             buf.fn_spans = decor::function_spans(&buf.text);
             buf.fn_spans_for = Some(buf.text.clone());
+        }
+        if buf.color_swatches_for.as_deref() != Some(buf.text.as_str()) {
+            buf.color_swatches = color_swatches::find_swatches(&buf.text);
+            buf.color_swatches_for = Some(buf.text.clone());
         }
         if let Some(base) = &base_source {
             let sig = (base.len(), buf.text.len());
@@ -940,6 +983,10 @@ impl Editor {
         let mut caret_rect: Option<egui::Rect> = None;
         let mut scroll_clip: Option<egui::Rect> = None;
         let mut hover_card_data: Option<(egui::Pos2, Option<analysis::HoverInfo>, Vec<runtime::ScriptDiag>)> = None;
+        let mut clicked_color_swatch: Option<(usize, egui::Rect)> = None;
+        let swatch_size = color_swatches::swatch_size_for_row(row_h);
+        let swatch_slot_w = color_swatches::swatch_slot_width(swatch_size);
+        let frame_nr = ui.ctx().cumulative_frame_nr();
 
         let mut code_ui = ui.new_child(egui::UiBuilder::new().max_rect(code_rect));
         // Hide ScrollArea's duplicate native vertical bar; the unified right-edge
@@ -1006,16 +1053,33 @@ impl Editor {
                         }
                     }
 
+                    if buf.color_swatches_for.as_deref() != Some(buf.text.as_str()) {
+                        buf.color_swatches = color_swatches::find_swatches(&buf.text);
+                        buf.color_swatches_for = Some(buf.text.clone());
+                    }
+                    let pre_layouter_text = buf.text.clone();
+                    let pre_swatch_starts: Vec<usize> =
+                        buf.color_swatches.iter().map(|s| s.range.start).collect();
                     let mut layouter = |ui: &egui::Ui,
                                         text: &dyn egui::TextBuffer,
                                         wrap_w: f32|
                      -> Arc<egui::Galley> {
-                        let mut job = highlight_with_overlays(
-                            text.as_str(),
+                        let s = text.as_str();
+                        let dynamic_starts;
+                        let starts: &[usize] = if s == pre_layouter_text {
+                            &pre_swatch_starts
+                        } else {
+                            dynamic_starts = color_swatches::find_swatch_starts(s);
+                            &dynamic_starts
+                        };
+                        let mut job = highlight_with_theme_and_swatches(
+                            s,
                             &all_diags,
                             bracket_pair.as_ref(),
                             &search_matches,
                             active_match,
+                            starts,
+                            swatch_slot_w,
                             font.clone(),
                         );
                         if wrap {
@@ -1169,8 +1233,30 @@ impl Editor {
                         }
                     }
 
+                    // Inline clickable Color3 swatches aligned directly inside each call's galley slot.
+                    if buf.color_swatches_for.as_deref() != Some(buf.text.as_str()) {
+                        buf.color_swatches = color_swatches::find_swatches(&buf.text);
+                        buf.color_swatches_for = Some(buf.text.clone());
+                    }
+                    let active_swatch_range = buf.color_picker.as_ref().map(|p| &p.range);
+                    let swatch_hit = color_swatches::paint_and_interact_swatches(
+                        ui,
+                        &out.galley,
+                        out.galley_pos,
+                        &buf.text,
+                        &buf.color_swatches,
+                        galley_row_h,
+                        swatch_size,
+                        bg,
+                        active_swatch_range,
+                        editor_id,
+                    );
+                    if swatch_hit.clicked.is_some() {
+                        clicked_color_swatch = swatch_hit.clicked;
+                    }
+
                     // Hover card (type + docs + diagnostics) and Ctrl+Click Go-to-Definition!
-                    if resp.hovered() {
+                    if resp.hovered() && !swatch_hit.hovered_any && buf.color_picker.is_none() {
                         if let Some(pos) = ui.ctx().pointer_hover_pos() {
                             let ccursor = out.galley.cursor_from_pos(pos - out.galley_pos);
                             let byte_idx = buf
@@ -1594,6 +1680,77 @@ impl Editor {
                 });
         }
 
+        // Open or toggle the inline Color3 picker popup when a swatch is clicked.
+        if let Some((idx, anchor)) = clicked_color_swatch {
+            if let Some(sw) = buf.color_swatches.get(idx).cloned() {
+                let toggling_same = buf
+                    .color_picker
+                    .as_ref()
+                    .is_some_and(|p| p.range == sw.range);
+                if let Some(prev) = buf.color_picker.take() {
+                    finalize_color_picker_undo(ui.ctx(), editor_id, &buf.text, &prev);
+                }
+                if !toggling_same {
+                    buf.autocomplete.dismiss();
+                    buf.color_picker = Some(color_swatches::ColorPickerPopup::open(
+                        &sw,
+                        &buf.text,
+                        anchor,
+                        frame_nr,
+                    ));
+                }
+                ui.ctx().request_repaint();
+            }
+        }
+
+        // Floating Color3 picker popup anchored to the clicked swatch.
+        let mut color_picker_changed = false;
+        if let Some(mut picker) = buf.color_picker.take() {
+            let valid_span = buf
+                .text
+                .get(picker.range.clone())
+                .is_some_and(|s| s == picker.last_literal);
+            if valid_span {
+                match color_swatches::draw_color_picker_popup(
+                    ui.ctx(),
+                    &mut picker,
+                    editor_id,
+                    frame_nr,
+                ) {
+                    color_swatches::PickerEvent::None => {
+                        buf.color_picker = Some(picker);
+                    }
+                    color_swatches::PickerEvent::Changed(new_literal) => {
+                        if apply_color_picker_edit(
+                            ui.ctx(),
+                            editor_id,
+                            &mut buf.text,
+                            &mut picker,
+                            &new_literal,
+                        ) {
+                            changed = true;
+                            color_picker_changed = true;
+                            buf.edited = Instant::now();
+                            buf.active_snippet = None;
+                            buf.color_swatches = color_swatches::find_swatches(&buf.text);
+                            buf.color_swatches_for = Some(buf.text.clone());
+                            ui.ctx().request_repaint();
+                        }
+                        buf.color_picker = Some(picker);
+                    }
+                    color_swatches::PickerEvent::Close { restore_focus } => {
+                        finalize_color_picker_undo(ui.ctx(), editor_id, &buf.text, &picker);
+                        if restore_focus {
+                            ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+                        }
+                        ui.ctx().request_repaint();
+                    }
+                }
+            } else {
+                finalize_color_picker_undo(ui.ctx(), editor_id, &buf.text, &picker);
+            }
+        }
+
         // Paint unified hover card (type + docs + diagnostics)
         if let Some((pos, hover, diags)) = &hover_card_data {
             let refs: Vec<&runtime::ScriptDiag> = diags.iter().collect();
@@ -1752,7 +1909,8 @@ impl Editor {
                     b.autocomplete.dismiss();
                 }
             } else if changed {
-                if ac_action == autocomplete::KeyAction::Accepted
+                if color_picker_changed
+                    || ac_action == autocomplete::KeyAction::Accepted
                     || !ac_cfg.enabled
                     || (!ac_cfg.on_type && !b.autocomplete.open)
                 {
@@ -1948,6 +2106,93 @@ impl Editor {
     }
 }
 
+fn finalize_color_picker_undo(
+    ctx: &egui::Context,
+    editor_id: egui::Id,
+    text: &str,
+    picker: &color_swatches::ColorPickerPopup,
+) {
+    if !picker.undo_pushed || text == picker.original_text {
+        return;
+    }
+    let mut st = egui::TextEdit::load_state(ctx, editor_id).unwrap_or_default();
+    let len = text.chars().count();
+    let cur = st
+        .cursor
+        .char_range()
+        .map(|cr| {
+            egui::text::CCursorRange::two(
+                egui::text::CCursor::new(cr.secondary.index.0.min(len)),
+                egui::text::CCursor::new(cr.primary.index.0.min(len)),
+            )
+        })
+        .unwrap_or_else(|| egui::text::CCursorRange::one(egui::text::CCursor::new(len)));
+    let mut undoer = st.undoer();
+    undoer.add_undo(&(cur, text.to_owned()));
+    st.set_undoer(undoer);
+    st.store(ctx, editor_id);
+}
+
+fn apply_color_picker_edit(
+    ctx: &egui::Context,
+    editor_id: egui::Id,
+    text: &mut String,
+    picker: &mut color_swatches::ColorPickerPopup,
+    new_literal: &str,
+) -> bool {
+    if picker.range.end > text.len()
+        || !text.is_char_boundary(picker.range.start)
+        || !text.is_char_boundary(picker.range.end)
+        || &text[picker.range.clone()] != picker.last_literal.as_str()
+    {
+        return false;
+    }
+    if picker.last_literal == new_literal {
+        return false;
+    }
+
+    let mut st = egui::TextEdit::load_state(ctx, editor_id).unwrap_or_default();
+    let old_char_len = text.chars().count();
+    let cur_range = st.cursor.char_range().unwrap_or_else(|| {
+        let at = text[..picker.range.start].chars().count();
+        egui::text::CCursorRange::one(egui::text::CCursor::new(at))
+    });
+
+    if !picker.undo_pushed {
+        let mut undoer = st.undoer();
+        undoer.add_undo(&(cur_range, text.clone()));
+        st.set_undoer(undoer);
+        picker.undo_pushed = true;
+    }
+
+    let start_char = text[..picker.range.start].chars().count();
+    let old_end_char = text[..picker.range.end].chars().count();
+    text.replace_range(picker.range.clone(), new_literal);
+    picker.range = picker.range.start..(picker.range.start + new_literal.len());
+    picker.last_literal = new_literal.to_string();
+
+    let new_end_char = text[..picker.range.end].chars().count();
+    let new_char_len = text.chars().count();
+    let delta = new_end_char as isize - old_end_char as isize;
+    let adjust = |idx: usize| -> usize {
+        let idx = idx.min(old_char_len);
+        if idx >= old_end_char {
+            ((idx as isize + delta).max(0) as usize).min(new_char_len)
+        } else if idx > start_char {
+            new_end_char.min(new_char_len)
+        } else {
+            idx.min(new_char_len)
+        }
+    };
+    let next_cur = egui::text::CCursorRange::two(
+        egui::text::CCursor::new(adjust(cur_range.secondary.index.0)),
+        egui::text::CCursor::new(adjust(cur_range.primary.index.0)),
+    );
+    st.cursor.set_char_range(Some(next_cur));
+    st.store(ctx, editor_id);
+    true
+}
+
 fn buf_needs_repaint(b: Option<&ScriptBuf>) -> bool {
     b.is_some_and(|b| b.checked.as_deref() != Some(b.text.as_str()))
 }
@@ -2114,4 +2359,106 @@ mod tests {
         assert_eq!(lo2, 0, "Shift+Click after focus loss must keep anchor at 0, got {cr2:?}");
         assert!(hi2 >= 25, "Shift+Click after focus loss must extend to ~30, got {cr2:?}");
     }
+
+    #[test]
+    fn color_swatch_leading_space_preserves_galley_caret_positions() {
+        let src = "local a, b = Color3.fromRGB(255, 0, 0), Color3.fromHex(\"#00FF00\")";
+        let swatches = color_swatches::find_swatches(src);
+        assert_eq!(swatches.len(), 2);
+        let starts: Vec<usize> = swatches.iter().map(|s| s.range.start).collect();
+        let slot_w = color_swatches::swatch_slot_width(11.0);
+
+        let job = highlight_with_theme_and_swatches(
+            src,
+            &[],
+            None,
+            &[],
+            None,
+            &starts,
+            slot_w,
+            FontId::monospace(14.0),
+        );
+        // Zero bytes inserted or removed: TextEdit byte/char offsets stay 1:1.
+        assert_eq!(job.text, src);
+
+        let ctx = egui::Context::default();
+        let mut galley_opt: Option<Arc<egui::Galley>> = None;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            galley_opt = Some(ui.fonts_mut(|f| f.layout_job(job.clone())));
+        })
+        .textures_delta
+        .clear();
+        let galley = galley_opt.expect("galley laid out");
+        let c0 = src[..swatches[0].range.start].chars().count();
+        let c1 = src[..swatches[1].range.start].chars().count();
+        let before_c0 = galley.pos_from_cursor(egui::text::CCursor::new(c0 - 1));
+        let at_c0 = galley.pos_from_cursor(egui::text::CCursor::new(c0));
+        let at_c1 = galley.pos_from_cursor(egui::text::CCursor::new(c1));
+        assert!(
+            at_c0.min.x - before_c0.min.x >= slot_w,
+            "first Color3 must have leading_space gap before 'C'"
+        );
+        assert!(
+            at_c1.min.x > at_c0.min.x + slot_w,
+            "second Color3 on same line must sit cleanly after first call"
+        );
+        // Round-trip cursor_from_pos at every character index in the line.
+        for ch_idx in 0..=src.chars().count() {
+            let p = galley.pos_from_cursor(egui::text::CCursor::new(ch_idx));
+            let back = galley.cursor_from_pos(egui::vec2(p.min.x + 0.2, p.center().y));
+            assert_eq!(
+                back.index.0, ch_idx,
+                "cursor_from_pos drifted at char index {ch_idx}"
+            );
+        }
+    }
+
+    #[test]
+    fn color_picker_live_edits_undo_in_single_step() {
+        let ctx = egui::Context::default();
+        let editor_id = egui::Id::new("test_color_picker_undo");
+        let mut text = "local c = Color3.fromRGB(255, 0, 0)\nprint(c)".to_string();
+        let orig = text.clone();
+        let sw = color_swatches::find_swatches(&text).remove(0);
+
+        let mut st = egui::text_edit::TextEditState::default();
+        let end_char = text.chars().count();
+        st.cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(end_char))));
+        st.store(&ctx, editor_id);
+
+        let mut picker = color_swatches::ColorPickerPopup::open(
+            &sw,
+            &text,
+            egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(11.0, 11.0)),
+            1,
+        );
+
+        // Simulate multiple live drag frames with varying literal lengths.
+        assert!(apply_color_picker_edit(&ctx, editor_id, &mut text, &mut picker, "Color3.fromRGB(1, 2, 3)"));
+        assert!(apply_color_picker_edit(&ctx, editor_id, &mut text, &mut picker, "Color3.fromRGB(12, 34, 56)"));
+        assert!(apply_color_picker_edit(&ctx, editor_id, &mut text, &mut picker, "Color3.fromRGB(128, 200, 255)"));
+        assert_eq!(text, "local c = Color3.fromRGB(128, 200, 255)\nprint(c)");
+        finalize_color_picker_undo(&ctx, editor_id, &text, &picker);
+
+        // One Ctrl+Z must revert the entire drag session back to the original script.
+        let mut st = egui::TextEdit::load_state(&ctx, editor_id).unwrap();
+        let cur = st.cursor.char_range().unwrap();
+        let mut undoer = st.undoer();
+        let undone = undoer
+            .undo(&(cur, text.clone()))
+            .cloned()
+            .expect("undo entry exists");
+        assert_eq!(undone.1, orig);
+
+        // One Redo must restore the final color.
+        let redone = undoer
+            .redo(&undone)
+            .cloned()
+            .expect("redo entry exists");
+        assert_eq!(redone.1, "local c = Color3.fromRGB(128, 200, 255)\nprint(c)");
+        st.set_undoer(undoer);
+        st.store(&ctx, editor_id);
+    }
+
 }
