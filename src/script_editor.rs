@@ -420,6 +420,8 @@ pub struct ScriptTabs {
 
 #[derive(Clone, Copy)]
 pub enum ScriptMobileAction<'a> {
+    Undo,
+    Redo,
     SelectAll,
     Copy,
     Cut,
@@ -430,8 +432,29 @@ pub enum ScriptMobileAction<'a> {
 }
 
 impl Editor {
-    /// Touch-friendly Select All / Copy / Cut / Paste / snippet insert that operates
-    /// directly on the active script's `TextEditState` without dropping cursor focus.
+    /// Returns `(can_undo, can_redo)` for the given script's local text undo stack
+    /// (completely isolated from the global scene/document undo stack).
+    pub fn script_undo_redo_state(&self, ctx: &egui::Context, r: Ref) -> (bool, bool) {
+        let Some(buf) = self.scripts.bufs.get(&r) else {
+            return (false, false);
+        };
+        let editor_id = egui::Id::new(("script_text", r));
+        let Some(st) = egui::TextEdit::load_state(ctx, editor_id) else {
+            return (false, false);
+        };
+        let len = buf.text.chars().count();
+        let cur_range = st
+            .cursor
+            .char_range()
+            .unwrap_or_else(|| egui::text::CCursorRange::one(egui::text::CCursor::new(len)));
+        let current = (cur_range, buf.text.clone());
+        let undoer = st.undoer();
+        (undoer.has_undo(&current), undoer.has_redo(&current))
+    }
+
+    /// Touch-friendly Undo / Redo / Select All / Copy / Cut / Paste / snippet insert
+    /// that operates strictly on the active script's `TextEditState` without touching
+    /// the global scene undo stack or dropping cursor focus.
     pub fn script_mobile_action(
         &mut self,
         ctx: &egui::Context,
@@ -468,17 +491,48 @@ impl Editor {
         let chars: Vec<char> = buf.text.chars().collect();
         let len = chars.len();
         let mut st = egui::TextEdit::load_state(ctx, editor_id).unwrap_or_default();
-        let (lo, hi) = st
+        let cur_range = st
             .cursor
             .char_range()
-            .map(|cr| {
-                let a = cr.primary.index.0.min(len);
-                let b = cr.secondary.index.0.min(len);
-                (a.min(b), a.max(b))
-            })
-            .unwrap_or((len, len));
+            .unwrap_or_else(|| egui::text::CCursorRange::one(egui::text::CCursor::new(len)));
+        let (lo, hi) = {
+            let a = cur_range.primary.index.0.min(len);
+            let b = cur_range.secondary.index.0.min(len);
+            (a.min(b), a.max(b))
+        };
 
         match action {
+            ScriptMobileAction::Undo | ScriptMobileAction::Redo => {
+                let before = buf.text.clone();
+                let current = (cur_range, before.clone());
+                let mut undoer = st.undoer();
+                let next_state = if matches!(action, ScriptMobileAction::Undo) {
+                    undoer.undo(&current).cloned()
+                } else {
+                    undoer.redo(&current).cloned()
+                };
+                if let Some((next_range, next_text)) = next_state {
+                    buf.text = next_text.clone();
+                    buf.edited = Instant::now();
+                    buf.checked = None;
+                    buf.autocomplete.dismiss();
+                    st.cursor.set_char_range(Some(next_range));
+                    st.set_undoer(undoer);
+                    st.store(ctx, editor_id);
+                    ctx.memory_mut(|m| m.request_focus(editor_id));
+                    if let Some(c) = crate::plugin_host::script_docs::diff(&before, &next_text) {
+                        crate::plugin_host::script_docs::changed(r, vec![c]);
+                    }
+                    self.game.doc.set_props(
+                        "Edit script",
+                        vec![(r, rbx_dom_weak::ustr("Source"), Variant::String(next_text))],
+                        Some(format!("source:{r:?}")),
+                    );
+                } else {
+                    ctx.memory_mut(|m| m.request_focus(editor_id));
+                }
+                None
+            }
             ScriptMobileAction::SelectAll => {
                 st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
                     egui::text::CCursor::new(0),
@@ -503,17 +557,24 @@ impl Editor {
                     ctx.memory_mut(|m| m.request_focus(editor_id));
                     return None;
                 }
+                let before = buf.text.clone();
+                let mut undoer = st.undoer();
+                undoer.add_undo(&(cur_range, before.clone()));
                 let copied: String = chars[cut_lo..cut_hi].iter().collect();
                 let mut next: String = chars[..cut_lo].iter().collect();
                 next.extend(&chars[cut_hi..]);
+                let next_range = egui::text::CCursorRange::one(egui::text::CCursor::new(cut_lo));
+                undoer.add_undo(&(next_range, next.clone()));
                 buf.text = next.clone();
                 buf.edited = Instant::now();
                 buf.checked = None;
-                st.cursor.set_char_range(Some(egui::text::CCursorRange::one(
-                    egui::text::CCursor::new(cut_lo),
-                )));
+                st.cursor.set_char_range(Some(next_range));
+                st.set_undoer(undoer);
                 st.store(ctx, editor_id);
                 ctx.memory_mut(|m| m.request_focus(editor_id));
+                if let Some(c) = crate::plugin_host::script_docs::diff(&before, &next) {
+                    crate::plugin_host::script_docs::changed(r, vec![c]);
+                }
                 self.game.doc.set_props(
                     "Edit script",
                     vec![(r, rbx_dom_weak::ustr("Source"), Variant::String(next))],
@@ -530,19 +591,26 @@ impl Editor {
                     ctx.memory_mut(|m| m.request_focus(editor_id));
                     return None;
                 }
+                let before = buf.text.clone();
+                let mut undoer = st.undoer();
+                undoer.add_undo(&(cur_range, before.clone()));
                 let ins_len = ins.chars().count();
                 let mut next: String = chars[..lo].iter().collect();
                 next.push_str(ins);
                 next.extend(&chars[hi..]);
                 let new_pos = (lo + ins_len).saturating_sub(back.min(ins_len));
+                let next_range = egui::text::CCursorRange::one(egui::text::CCursor::new(new_pos));
+                undoer.add_undo(&(next_range, next.clone()));
                 buf.text = next.clone();
                 buf.edited = Instant::now();
                 buf.checked = None;
-                st.cursor.set_char_range(Some(egui::text::CCursorRange::one(
-                    egui::text::CCursor::new(new_pos),
-                )));
+                st.cursor.set_char_range(Some(next_range));
+                st.set_undoer(undoer);
                 st.store(ctx, editor_id);
                 ctx.memory_mut(|m| m.request_focus(editor_id));
+                if let Some(c) = crate::plugin_host::script_docs::diff(&before, &next) {
+                    crate::plugin_host::script_docs::changed(r, vec![c]);
+                }
                 self.game.doc.set_props(
                     "Edit script",
                     vec![(r, rbx_dom_weak::ustr("Source"), Variant::String(next))],
@@ -849,7 +917,7 @@ impl Editor {
             full_avail.max,
         );
         ui.painter().rect_filled(canvas_rect, 0.0, bg);
-        let ruler_w = 13.0;
+        let ruler_w = if mobile { 15.0 } else { 14.0 };
         let code_rect = egui::Rect::from_min_max(
             canvas_rect.min,
             egui::pos2((canvas_rect.max.x - ruler_w).max(canvas_rect.min.x + 80.0), canvas_rect.max.y),
@@ -874,17 +942,11 @@ impl Editor {
         let mut hover_card_data: Option<(egui::Pos2, Option<analysis::HoverInfo>, Vec<runtime::ScriptDiag>)> = None;
 
         let mut code_ui = ui.new_child(egui::UiBuilder::new().max_rect(code_rect));
-        // Comfortably thick, always-visible vertical scrollbar.
-        {
-            let sc = &mut code_ui.style_mut().spacing.scroll;
-            sc.floating = false;
-            sc.bar_width = 12.0;
-            sc.bar_inner_margin = 2.0;
-            sc.bar_outer_margin = 1.0;
-            sc.handle_min_length = 32.0;
-        }
+        // Hide ScrollArea's duplicate native vertical bar; the unified right-edge
+        // overview scrollbar (`paint_overview_ruler`) handles thumb dragging + ticks.
         let mut scroll_area = egui::ScrollArea::both()
             .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .id_salt(("script_scroll", r));
         if touch_scroll_mode {
             scroll_area = scroll_area.scroll_source(egui::scroll_area::ScrollSource::ALL);
@@ -972,6 +1034,11 @@ impl Editor {
                         .layouter(&mut layouter)
                         .show(ui);
                     let resp = out.response.response;
+                    // While mobile Text Select mode is active, suppress IME output so
+                    // dragging to highlight code never pops up the soft keyboard mid-selection.
+                    if mobile && self.mobile_ui.script_touch_select {
+                        ui.ctx().output_mut(|o| o.ime = None);
+                    }
 
                     // Paint subtle active-line tint + vertical indent guides aligned to exact galley metrics.
                     let guide_rect = egui::Rect::from_min_max(
@@ -1177,10 +1244,9 @@ impl Editor {
                 })
                 .collect()
         };
-        let total_doc_h = (total_lines as f32 * row_h).max(code_rect.height()).max(1.0);
-        let vp_top = (buf.last_scroll_y / total_doc_h).clamp(0.0, 1.0);
-        let vp_bot = ((buf.last_scroll_y + code_rect.height()) / total_doc_h).clamp(vp_top, 1.0);
-        if let Some(clicked_line) = decor::paint_overview_ruler(
+        let content_h = scroll_out.content_size.y.max(total_lines as f32 * row_h);
+        let viewport_h = scroll_out.inner_rect.height().max(code_rect.height()).max(1.0);
+        if let Some(target_y) = decor::paint_overview_ruler(
             ui,
             ruler_rect,
             total_lines,
@@ -1188,9 +1254,10 @@ impl Editor {
             &search_lines,
             &buf.diff_lines,
             Some(buf.last_cursor.0),
-            Some((vp_top, vp_bot)),
+            buf.last_scroll_y,
+            content_h,
+            viewport_h,
         ) {
-            let target_y = center_y_for(clicked_line);
             buf.pending_scroll_y = Some(target_y);
             buf.last_scroll_y = target_y;
             ui.ctx().request_repaint();

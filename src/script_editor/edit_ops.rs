@@ -102,7 +102,8 @@ pub fn auto_close_block_keyword(src: &str, at: usize) -> Option<&'static str> {
     let mut line_opened: Option<&'static str> = None;
     let mut line_depth = 0i32;
     let mut prev_kw: Option<&str> = None;
-    let mut in_if_expr = false;
+    let mut line_expr_depth = 0i32;
+    let mut line_in_elseif = false;
     for (r, tok) in tokenize(line) {
         if tok == Tok::Comment {
             continue;
@@ -111,32 +112,53 @@ pub fn auto_close_block_keyword(src: &str, at: usize) -> Option<&'static str> {
         if tok == Tok::Plain && w.trim().is_empty() {
             continue;
         }
-        match (tok, w) {
-            (Tok::Keyword, "if") => {
-                in_if_expr = matches!(
-                    prev_kw,
-                    Some("=" | "return" | "and" | "or" | "not" | "(" | "," | "then" | "else")
-                );
-            }
-            (Tok::Keyword, "function" | "do") => {
-                line_depth += 1;
-                line_opened = Some("end");
-            }
-            (Tok::Keyword, "then") if !in_if_expr => {
-                line_depth += 1;
-                line_opened = Some("end");
-            }
-            (Tok::Keyword, "repeat") => {
-                line_depth += 1;
-                line_opened = Some("until ");
-            }
-            (Tok::Keyword, "end" | "until") => {
-                line_depth -= 1;
-                if line_depth <= 0 {
-                    line_opened = None;
+        let after_accessor = matches!(prev_kw, Some("." | ":"));
+        if !after_accessor {
+            match (tok, w) {
+                (Tok::Keyword, "if") => {
+                    let is_expr = matches!(
+                        prev_kw,
+                        Some("=" | "return" | "and" | "or" | "not" | "(" | "," | "{" | "[")
+                    ) || (line_expr_depth > 0
+                        && matches!(prev_kw, Some("then" | "else" | "elseif")));
+                    if is_expr {
+                        line_expr_depth += 1;
+                    } else {
+                        line_in_elseif = false;
+                    }
                 }
+                (Tok::Keyword, "elseif") if line_expr_depth == 0 => {
+                    line_in_elseif = true;
+                }
+                (Tok::Keyword, "else") if line_expr_depth > 0 => {
+                    line_expr_depth -= 1;
+                }
+                (Tok::Keyword, "function" | "do") => {
+                    line_depth += 1;
+                    line_opened = Some("end");
+                }
+                (Tok::Keyword, "then") => {
+                    if line_expr_depth == 0 {
+                        if line_in_elseif {
+                            line_in_elseif = false;
+                        } else {
+                            line_depth += 1;
+                            line_opened = Some("end");
+                        }
+                    }
+                }
+                (Tok::Keyword, "repeat") => {
+                    line_depth += 1;
+                    line_opened = Some("until ");
+                }
+                (Tok::Keyword, "end" | "until") => {
+                    line_depth -= 1;
+                    if line_depth <= 0 {
+                        line_opened = None;
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
         prev_kw = Some(w);
     }
@@ -150,6 +172,7 @@ pub fn auto_close_block_keyword(src: &str, at: usize) -> Option<&'static str> {
     let mut balance = 0i32;
     let mut prev: Option<&str> = None;
     let mut expr_depth = 0i32;
+    let mut in_elseif = false;
     for (r, tok) in tokenize(src) {
         if tok == Tok::Comment {
             continue;
@@ -158,29 +181,45 @@ pub fn auto_close_block_keyword(src: &str, at: usize) -> Option<&'static str> {
         if tok == Tok::Plain && w.trim().is_empty() {
             continue;
         }
-        match (tok, w) {
-            (Tok::Keyword, "if") => {
-                let is_expr = matches!(
-                    prev,
-                    Some("=" | "return" | "and" | "or" | "not" | "(" | "," | "{" | "then" | "else" | "elseif")
-                );
-                if is_expr {
-                    expr_depth += 1;
+        let after_accessor = matches!(prev, Some("." | ":"));
+        if !after_accessor {
+            match (tok, w) {
+                (Tok::Keyword, "if") => {
+                    // Only treat `if` after `then`/`else`/`elseif` as an `if`-expression
+                    // when already inside an `if`-expression; otherwise `if a then\n if b then`
+                    // and `else\n if b then` are normal statement blocks that need their own `end`.
+                    let is_expr = matches!(
+                        prev,
+                        Some("=" | "return" | "and" | "or" | "not" | "(" | "," | "{" | "[")
+                    ) || (expr_depth > 0
+                        && matches!(prev, Some("then" | "else" | "elseif")));
+                    if is_expr {
+                        expr_depth += 1;
+                    } else {
+                        in_elseif = false;
+                    }
                 }
-            }
-            (Tok::Keyword, "then") => {
-                if expr_depth == 0 {
-                    balance += 1;
+                (Tok::Keyword, "elseif") if expr_depth == 0 => {
+                    in_elseif = true;
                 }
-            }
-            (Tok::Keyword, "else") => {
-                if expr_depth > 0 {
-                    expr_depth -= 1;
+                (Tok::Keyword, "then") => {
+                    if expr_depth == 0 {
+                        if in_elseif {
+                            in_elseif = false;
+                        } else {
+                            balance += 1;
+                        }
+                    }
                 }
+                (Tok::Keyword, "else") => {
+                    if expr_depth > 0 {
+                        expr_depth -= 1;
+                    }
+                }
+                (Tok::Keyword, "function" | "do" | "repeat") => balance += 1,
+                (Tok::Keyword, "end" | "until") => balance -= 1,
+                _ => {}
             }
-            (Tok::Keyword, "function" | "do" | "repeat") => balance += 1,
-            (Tok::Keyword, "end" | "until") => balance -= 1,
-            _ => {}
         }
         prev = Some(w);
     }

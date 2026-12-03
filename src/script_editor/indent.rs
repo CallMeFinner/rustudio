@@ -937,8 +937,16 @@ mod tests {
             "if x == 1 then\n\t|\nend"
         );
         assert_eq!(
-            press_enter("if a then\n\tx()\nelseif b|", &auto),
+            press_enter("if a then\n\tx()\nelseif b|\nend", &auto),
             "if a then\n\tx()\nelseif b then\n\t|\nend"
+        );
+        // Nested `if` statements earlier/later in the file must not break block balance.
+        assert_eq!(
+            press_enter(
+                "function f()\n\tfor i, g in pairs(workspace:GetChildren())|\n\tif a then\n\t\tif b then\n\t\t\tx()\n\t\tend\n\tend\nend",
+                &auto
+            ),
+            "function f()\n\tfor i, g in pairs(workspace:GetChildren()) do\n\t\t|\n\tend\n\tif a then\n\t\tif b then\n\t\t\tx()\n\t\tend\n\tend\nend"
         );
         // Multiline condition ending with `and` or trailing comment does not auto-append `then`.
         assert_eq!(

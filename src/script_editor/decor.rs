@@ -439,6 +439,11 @@ pub fn paint_diff_gutter(
 /// Paints the overview scrollbar ruler showing the visible viewport band,
 /// errors, warnings, search hits, draft diff markers, and current caret line.
 /// Clicking or dragging returns the target 1-based line to center in view.
+/// Unified VS Code-style scrollbar + overview ruler on the right edge of the
+/// script editor: renders a draggable rounded scroll thumb together with draft
+/// diff, search hit, diagnostic, and caret ticks in a single vertical track.
+/// Returns the new target vertical scroll offset (`0.0..=max_scroll`) while
+/// clicked or dragged.
 pub fn paint_overview_ruler(
     ui: &mut egui::Ui,
     rect: Rect,
@@ -447,26 +452,54 @@ pub fn paint_overview_ruler(
     search_lines: &[usize],
     diff: &HashMap<usize, LineDiff>,
     caret_line: Option<usize>,
-    viewport_frac: Option<(f32, f32)>,
-) -> Option<usize> {
-    let resp = ui.interact(rect, ui.id().with("script_overview_ruler"), Sense::click_and_drag());
+    scroll_y: f32,
+    content_h: f32,
+    viewport_h: f32,
+) -> Option<f32> {
+    let id = ui.id().with("script_overview_ruler");
+    let resp = ui.interact(rect, id, Sense::click_and_drag());
     let p = ui.painter();
     p.rect_filled(rect, 0.0, theme::PANEL_DARK);
     p.line_segment(
         [Pos2::new(rect.min.x + 0.5, rect.min.y), Pos2::new(rect.min.x + 0.5, rect.max.y)],
         Stroke::new(1.0, theme::DIVIDER),
     );
-    if let Some((top_f, bot_f)) = viewport_frac {
-        let y0 = rect.min.y + top_f.clamp(0.0, 1.0) * rect.height();
-        let y1 = (rect.min.y + bot_f.clamp(0.0, 1.0) * rect.height()).max(y0 + 12.0).min(rect.max.y);
-        let band = Rect::from_min_max(Pos2::new(rect.min.x + 1.0, y0), Pos2::new(rect.max.x, y1));
-        let alpha = if resp.hovered() || resp.dragged() { 42 } else { 24 };
-        p.rect_filled(band, 1.0, Color32::from_rgba_unmultiplied(180, 195, 225, alpha));
+
+    let track_h = rect.height().max(1.0);
+    let content_h = content_h.max(viewport_h).max(1.0);
+    let max_scroll = (content_h - viewport_h).max(0.0);
+    let visible_frac = (viewport_h / content_h).clamp(0.0, 1.0);
+    let thumb_h = (visible_frac * track_h).clamp(26.0_f32.min(track_h), track_h);
+    let travel = (track_h - thumb_h).max(0.0);
+    let scroll_frac = if max_scroll > 0.5 {
+        (scroll_y / max_scroll).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let thumb_y0 = rect.min.y + scroll_frac * travel;
+    let thumb_rect = Rect::from_min_max(
+        Pos2::new(rect.min.x + 2.5, thumb_y0 + 1.0),
+        Pos2::new(rect.max.x - 1.5, (thumb_y0 + thumb_h - 1.0).max(thumb_y0 + 6.0)),
+    );
+    if max_scroll > 0.5 {
+        let alpha = if resp.dragged() || resp.is_pointer_button_down_on() {
+            148
+        } else if resp.hovered() {
+            108
+        } else {
+            68
+        };
+        p.rect_filled(
+            thumb_rect,
+            3.5,
+            Color32::from_rgba_unmultiplied(185, 200, 230, alpha),
+        );
     }
+
     let denom = total_lines.max(1) as f32;
     let y_of = |line: usize| -> f32 {
         let frac = line.saturating_sub(1) as f32 / denom;
-        rect.min.y + frac * rect.height()
+        rect.min.y + frac * track_h
     };
 
     // Draft diff markers (left 3px)
@@ -510,21 +543,38 @@ pub fn paint_overview_ruler(
     if let Some(cl) = caret_line {
         let y = y_of(cl);
         p.rect_filled(
-            Rect::from_min_size(Pos2::new(rect.min.x + 1.0, y), Vec2::new(rect.width() - 2.0, 2.0)),
+            Rect::from_min_size(Pos2::new(rect.min.x + 1.5, y), Vec2::new(rect.width() - 3.0, 2.0)),
             0.5,
-            Color32::from_rgba_unmultiplied(235, 240, 255, 200),
+            Color32::from_rgba_unmultiplied(235, 240, 255, 210),
         );
     }
 
     if resp.hovered() || resp.dragged() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    if (resp.clicked() || resp.dragged() || resp.is_pointer_button_down_on()) && rect.height() > 1.0 {
+    let grab_id = id.with("grab");
+    if max_scroll > 0.5 && travel > 0.5 {
         if let Some(pos) = resp.interact_pointer_pos() {
-            let frac = ((pos.y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
-            let target = ((frac * total_lines as f32).floor() as usize + 1).clamp(1, total_lines.max(1));
-            return Some(target);
+            if resp.drag_started() || (resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed())) {
+                let grab = if pos.y >= thumb_y0 && pos.y <= thumb_y0 + thumb_h {
+                    pos.y - thumb_y0
+                } else {
+                    thumb_h * 0.5
+                };
+                ui.ctx().data_mut(|d| d.insert_temp(grab_id, grab));
+            }
+            if resp.clicked() || resp.dragged() || resp.is_pointer_button_down_on() {
+                let grab = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<f32>(grab_id))
+                    .unwrap_or(thumb_h * 0.5);
+                let target_frac = ((pos.y - grab - rect.min.y) / travel).clamp(0.0, 1.0);
+                return Some(target_frac * max_scroll);
+            }
         }
+    }
+    if !resp.is_pointer_button_down_on() && !resp.dragged() {
+        ui.ctx().data_mut(|d| d.remove::<f32>(grab_id));
     }
     None
 }

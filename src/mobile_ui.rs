@@ -3052,6 +3052,9 @@ impl Editor {
                                         {
                                             android_bridge::haptic(HapticKind::Tick);
                                             self.mobile_ui.script_touch_select = !self.mobile_ui.script_touch_select;
+                                            if self.mobile_ui.script_touch_select {
+                                                android_bridge::hide_keyboard_now();
+                                            }
                                         }
                                     }
                                     if !self.mobile_ui.open_scripts.is_empty() {
@@ -3963,6 +3966,176 @@ impl Editor {
         }
     }
 
+    fn mobile_script_toolbar_strip(
+        &mut self,
+        ui: &mut egui::Ui,
+        compact_chrome: bool,
+        max_width: Option<f32>,
+    ) -> bool {
+        let mut toolbar_touched = false;
+        let active = self.mobile_ui.active_script;
+        let (can_undo, can_redo) = active
+            .map(|r| self.script_undo_redo_state(ui.ctx(), r))
+            .unwrap_or((false, false));
+        let btn_font = if compact_chrome { 10.5 } else { 11.0 };
+        let btn_pad = if compact_chrome { Vec2::new(5.0, 1.5) } else { Vec2::new(6.0, 2.5) };
+        let icon_sz = if compact_chrome { 20.0 } else { 22.0 };
+        let mut area = egui::ScrollArea::horizontal()
+            .id_salt("mobile_script_toolbar")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+        if let Some(mw) = max_width {
+            area = area.max_width(mw.max(40.0));
+        }
+        area.show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(3.0, 1.0);
+                ui.spacing_mut().button_padding = btn_pad;
+
+                let undo_col = if can_undo { theme::TEXT } else { theme::TEXT_DIM };
+                let undo_resp = icon_pill(
+                    ui,
+                    "arrow-back-up",
+                    icon_sz,
+                    false,
+                    undo_col,
+                    "Undo in Script",
+                );
+                if undo_resp.is_pointer_button_down_on() || undo_resp.clicked() {
+                    toolbar_touched = true;
+                }
+                if undo_resp.clicked() && can_undo {
+                    if let Some(r) = active {
+                        android_bridge::haptic(HapticKind::Tick);
+                        self.script_mobile_action(
+                            ui.ctx(),
+                            r,
+                            crate::script_editor::ScriptMobileAction::Undo,
+                        );
+                    }
+                }
+
+                let redo_col = if can_redo { theme::TEXT } else { theme::TEXT_DIM };
+                let redo_resp = icon_pill(
+                    ui,
+                    "arrow-forward-up",
+                    icon_sz,
+                    false,
+                    redo_col,
+                    "Redo in Script",
+                );
+                if redo_resp.is_pointer_button_down_on() || redo_resp.clicked() {
+                    toolbar_touched = true;
+                }
+                if redo_resp.clicked() && can_redo {
+                    if let Some(r) = active {
+                        android_bridge::haptic(HapticKind::Tick);
+                        self.script_mobile_action(
+                            ui.ctx(),
+                            r,
+                            crate::script_editor::ScriptMobileAction::Redo,
+                        );
+                    }
+                }
+
+                ui.separator();
+
+                let mut clip_btn = |ui: &mut egui::Ui, lbl: &str| {
+                    let resp = ui.add(
+                        egui::Button::new(RichText::new(lbl).size(btn_font).color(theme::TEXT).strong())
+                            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 18))
+                            .corner_radius(5.0),
+                    );
+                    if resp.is_pointer_button_down_on() || resp.clicked() {
+                        toolbar_touched = true;
+                    }
+                    resp.clicked()
+                };
+                if clip_btn(ui, "All") {
+                    if let Some(r) = active {
+                        android_bridge::haptic(HapticKind::Tick);
+                        self.script_mobile_action(
+                            ui.ctx(),
+                            r,
+                            crate::script_editor::ScriptMobileAction::SelectAll,
+                        );
+                    }
+                }
+                if clip_btn(ui, "Copy") {
+                    if let Some(r) = active {
+                        if let Some(txt) = self.script_mobile_action(
+                            ui.ctx(),
+                            r,
+                            crate::script_editor::ScriptMobileAction::Copy,
+                        ) {
+                            android_bridge::haptic(HapticKind::Click);
+                            android_bridge::clipboard_set(&txt);
+                            ui.ctx().copy_text(txt);
+                        }
+                    }
+                }
+                if clip_btn(ui, "Cut") {
+                    if let Some(r) = active {
+                        if let Some(txt) = self.script_mobile_action(
+                            ui.ctx(),
+                            r,
+                            crate::script_editor::ScriptMobileAction::Cut,
+                        ) {
+                            android_bridge::haptic(HapticKind::Click);
+                            android_bridge::clipboard_set(&txt);
+                            ui.ctx().copy_text(txt);
+                        }
+                    }
+                }
+                if clip_btn(ui, "Paste") {
+                    if let Some(r) = active {
+                        if let Some(clip) = android_bridge::clipboard_get() {
+                            if !clip.is_empty() {
+                                android_bridge::haptic(HapticKind::Click);
+                                self.script_mobile_action(
+                                    ui.ctx(),
+                                    r,
+                                    crate::script_editor::ScriptMobileAction::Insert(&clip),
+                                );
+                            }
+                        }
+                    }
+                }
+                ui.separator();
+                for (lbl, txt, back) in [
+                    ("Tab", "\t", 0usize),
+                    ("()", "()", 1),
+                    ("{}", "{}", 1),
+                    ("\"\"", "\"\"", 1),
+                    ("=", " = ", 0),
+                    (":", ":", 0),
+                    ("local", "local ", 0),
+                    ("end", "end\n", 0),
+                ] {
+                    let resp = ui.add(
+                        egui::Button::new(RichText::new(lbl).size(btn_font).color(theme::TEXT))
+                            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
+                            .corner_radius(5.0),
+                    );
+                    if resp.is_pointer_button_down_on() || resp.clicked() {
+                        toolbar_touched = true;
+                    }
+                    if resp.clicked() {
+                        if let Some(r) = active {
+                            self.script_mobile_action(
+                                ui.ctx(),
+                                r,
+                                crate::script_editor::ScriptMobileAction::InsertWithOffset(txt, back),
+                            );
+                        } else {
+                            android_bridge::push_ime_text(txt.to_string());
+                        }
+                    }
+                }
+            });
+        });
+        toolbar_touched
+    }
+
     fn mobile_scripts_body(&mut self, ui: &mut egui::Ui, compact_chrome: bool) {
         if self.mobile_ui.open_scripts.is_empty() || self.mobile_ui.scripts_browser_open {
             self.mobile_scripts_browser(ui);
@@ -3971,10 +4144,13 @@ impl Editor {
 
         let mut close_one = None;
         let mut toolbar_touched = false;
+        let total_w = ui.available_width();
+        let inline_toolbar = total_w >= 480.0;
 
         if compact_chrome {
-            // Single combined 24px bar (Browse + scrollable tabs + Select/Fullscreen/Close)
-            // so typing above a landscape phone keyboard keeps maximum code lines visible.
+            // Single combined 24px bar (Browse + scrollable tabs + inline quick toolbar
+            // when wide enough + Select/Fullscreen/Close) so typing above a landscape
+            // phone keyboard keeps maximum code lines visible.
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
                 let browse_btn = icon_pill(ui, "list-tree", 22.0, false, theme::TEXT, "Browse Scripts");
@@ -3983,10 +4159,15 @@ impl Editor {
                     self.mobile_ui.scripts_browser_open = true;
                 }
                 let controls_w = 78.0;
-                let tabs_w = (ui.available_width() - controls_w).max(60.0);
+                let tabs_max_w = if inline_toolbar {
+                    (total_w * 0.25).clamp(105.0, 200.0)
+                } else {
+                    (ui.available_width() - controls_w).max(60.0)
+                };
                 egui::ScrollArea::horizontal()
                     .id_salt("mobile_script_tabs_compact")
-                    .max_width(tabs_w)
+                    .auto_shrink([inline_toolbar, true])
+                    .max_width(tabs_max_w)
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -4042,6 +4223,13 @@ impl Editor {
                             }
                         });
                     });
+                if inline_toolbar {
+                    ui.separator();
+                    let mid_w = (ui.available_width() - controls_w).max(60.0);
+                    if self.mobile_script_toolbar_strip(ui, true, Some(mid_w)) {
+                        toolbar_touched = true;
+                    }
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
                     if icon_pill(ui, "x", 22.0, false, theme::TEXT, "Close").clicked() {
@@ -4064,6 +4252,9 @@ impl Editor {
                     {
                         android_bridge::haptic(HapticKind::Tick);
                         self.mobile_ui.script_touch_select = !self.mobile_ui.script_touch_select;
+                        if self.mobile_ui.script_touch_select {
+                            android_bridge::hide_keyboard_now();
+                        }
                     }
                     let fs_icon = if self.mobile_ui.scripts_fullscreen { "minimize" } else { "maximize" };
                     if icon_pill(ui, fs_icon, 22.0, self.mobile_ui.scripts_fullscreen, theme::TEXT, "Toggle Fullscreen").clicked() {
@@ -4071,6 +4262,73 @@ impl Editor {
                         self.mobile_ui.scripts_fullscreen = !self.mobile_ui.scripts_fullscreen;
                     }
                 });
+            });
+        } else if inline_toolbar {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let tabs_max_w = (total_w * 0.30).clamp(120.0, 240.0);
+                egui::ScrollArea::horizontal()
+                    .id_salt("mobile_script_tabs")
+                    .auto_shrink([true, true])
+                    .max_width(tabs_max_w)
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let open_list = self.mobile_ui.open_scripts.clone();
+                            for r in open_list {
+                                let (name, cls) = self
+                                    .game
+                                    .doc
+                                    .dom
+                                    .get_by_ref(r)
+                                    .map(|i| (i.name.clone(), i.class.as_str().to_string()))
+                                    .unwrap_or_else(|| ("Script".into(), "Script".into()));
+                                let (ic, ic_col) = crate::class_icons::icon_for(&cls);
+                                let sel = self.mobile_ui.active_script == Some(r);
+                                let mut job = egui::text::LayoutJob::default();
+                                if let Some((ch, fam)) = rustudio_engine::ti::glyph(ic) {
+                                    job.append(
+                                        &ch.to_string(),
+                                        0.0,
+                                        egui::TextFormat {
+                                            font_id: FontId::new(13.0, fam),
+                                            color: ic_col,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    job.append(
+                                        " ",
+                                        0.0,
+                                        egui::TextFormat {
+                                            font_id: FontId::proportional(12.5),
+                                            color: if sel { Color32::WHITE } else { theme::TEXT },
+                                            ..Default::default()
+                                        },
+                                    );
+                                }
+                                job.append(
+                                    &name,
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: FontId::proportional(12.5),
+                                        color: if sel { Color32::WHITE } else { theme::TEXT },
+                                        ..Default::default()
+                                    },
+                                );
+                                if ui.selectable_label(sel, job).clicked() {
+                                    self.mobile_ui.active_script = Some(r);
+                                }
+                                if icon_pill(ui, "x", 20.0, false, theme::TEXT_DIM, "Close Script").clicked() {
+                                    close_one = Some(r);
+                                }
+                            }
+                        });
+                    });
+                ui.separator();
+                let rem_w = ui.available_width();
+                if self.mobile_script_toolbar_strip(ui, false, Some(rem_w)) {
+                    toolbar_touched = true;
+                }
             });
         } else {
             egui::ScrollArea::horizontal()
@@ -4138,109 +4396,11 @@ impl Editor {
         }
 
         let active = self.mobile_ui.active_script;
-        let btn_font = if compact_chrome { 10.5 } else { 11.0 };
-        let btn_pad = if compact_chrome { Vec2::new(5.0, 1.5) } else { Vec2::new(6.0, 2.5) };
-        egui::ScrollArea::horizontal()
-            .id_salt("mobile_script_toolbar")
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(3.0, 1.0);
-                    ui.spacing_mut().button_padding = btn_pad;
-                    let mut clip_btn = |ui: &mut egui::Ui, lbl: &str| {
-                        let resp = ui.add(
-                            egui::Button::new(RichText::new(lbl).size(btn_font).color(theme::TEXT).strong())
-                                .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 18))
-                                .corner_radius(5.0),
-                        );
-                        if resp.is_pointer_button_down_on() || resp.clicked() {
-                            toolbar_touched = true;
-                        }
-                        resp.clicked()
-                    };
-                    if clip_btn(ui, "All") {
-                        if let Some(r) = active {
-                            android_bridge::haptic(HapticKind::Tick);
-                            self.script_mobile_action(
-                                ui.ctx(),
-                                r,
-                                crate::script_editor::ScriptMobileAction::SelectAll,
-                            );
-                        }
-                    }
-                    if clip_btn(ui, "Copy") {
-                        if let Some(r) = active {
-                            if let Some(txt) = self.script_mobile_action(
-                                ui.ctx(),
-                                r,
-                                crate::script_editor::ScriptMobileAction::Copy,
-                            ) {
-                                android_bridge::haptic(HapticKind::Click);
-                                android_bridge::clipboard_set(&txt);
-                                ui.ctx().copy_text(txt);
-                            }
-                        }
-                    }
-                    if clip_btn(ui, "Cut") {
-                        if let Some(r) = active {
-                            if let Some(txt) = self.script_mobile_action(
-                                ui.ctx(),
-                                r,
-                                crate::script_editor::ScriptMobileAction::Cut,
-                            ) {
-                                android_bridge::haptic(HapticKind::Click);
-                                android_bridge::clipboard_set(&txt);
-                                ui.ctx().copy_text(txt);
-                            }
-                        }
-                    }
-                    if clip_btn(ui, "Paste") {
-                        if let Some(r) = active {
-                            if let Some(clip) = android_bridge::clipboard_get() {
-                                if !clip.is_empty() {
-                                    android_bridge::haptic(HapticKind::Click);
-                                    self.script_mobile_action(
-                                        ui.ctx(),
-                                        r,
-                                        crate::script_editor::ScriptMobileAction::Insert(&clip),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    ui.separator();
-                    for (lbl, txt, back) in [
-                        ("Tab", "\t", 0usize),
-                        ("()", "()", 1),
-                        ("{}", "{}", 1),
-                        ("\"\"", "\"\"", 1),
-                        ("=", " = ", 0),
-                        (":", ":", 0),
-                        ("local", "local ", 0),
-                        ("end", "end\n", 0),
-                    ] {
-                        let resp = ui.add(
-                            egui::Button::new(RichText::new(lbl).size(btn_font).color(theme::TEXT))
-                                .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
-                                .corner_radius(5.0),
-                        );
-                        if resp.is_pointer_button_down_on() || resp.clicked() {
-                            toolbar_touched = true;
-                        }
-                        if resp.clicked() {
-                            if let Some(r) = active {
-                                self.script_mobile_action(
-                                    ui.ctx(),
-                                    r,
-                                    crate::script_editor::ScriptMobileAction::InsertWithOffset(txt, back),
-                                );
-                            } else {
-                                android_bridge::push_ime_text(txt.to_string());
-                            }
-                        }
-                    }
-                });
-            });
+        if !inline_toolbar {
+            if self.mobile_script_toolbar_strip(ui, compact_chrome, None) {
+                toolbar_touched = true;
+            }
+        }
         if !compact_chrome {
             ui.separator();
         } else {
@@ -4253,21 +4413,25 @@ impl Editor {
         // Re-assert focus AFTER `script_tab_ui` so `TextEdit`'s own
         // `clicked_elsewhere()` on pointer-down/up over the snippet/clipboard
         // toolbar cannot surrender focus and dismiss the soft keyboard.
+        // Skip restoring IME while Text Select mode is active so selecting/copying
+        // never pops up the keyboard.
         if toolbar_touched {
-            android_bridge::keep_keyboard_alive();
             if let Some(r) = active {
                 ui.ctx().memory_mut(|m| m.request_focus(egui::Id::new(("script_text", r))));
-                let ime_r = ui.max_rect();
-                ui.ctx().output_mut(|o| {
-                    if o.ime.is_none() {
-                        o.ime = Some(egui::output::IMEOutput {
-                            rect: ime_r,
-                            cursor_rect: ime_r,
-                            should_interrupt_composition: false,
-                            purpose: egui::IMEPurpose::Normal,
-                        });
-                    }
-                });
+                if !self.mobile_ui.script_touch_select {
+                    android_bridge::keep_keyboard_alive();
+                    let ime_r = ui.max_rect();
+                    ui.ctx().output_mut(|o| {
+                        if o.ime.is_none() {
+                            o.ime = Some(egui::output::IMEOutput {
+                                rect: ime_r,
+                                cursor_rect: ime_r,
+                                should_interrupt_composition: false,
+                                purpose: egui::IMEPurpose::Normal,
+                            });
+                        }
+                    });
+                }
             }
         }
     }
