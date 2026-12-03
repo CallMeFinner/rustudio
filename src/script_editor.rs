@@ -1394,13 +1394,15 @@ impl Editor {
                                 Stroke::new(1.0, theme::DIVIDER),
                             );
 
-                            if decor::crisp_icon_btn(ui, "search", buf.find.open, "Find & Replace (Ctrl+F / Ctrl+H)") {
+                            let find_tip = if mobile { "Find & Replace" } else { "Find & Replace (Ctrl+F / Ctrl+H)" };
+                            if decor::crisp_icon_btn(ui, "search", buf.find.open, find_tip) {
                                 buf.find.open = !buf.find.open;
                                 if buf.find.open {
                                     buf.find.focus_query = true;
                                 }
                             }
-                            if decor::crisp_icon_btn(ui, "file-search", false, "Find in All Scripts (Ctrl+Shift+F)") {
+                            let gfind_tip = if mobile { "Find in All Scripts" } else { "Find in All Scripts (Ctrl+Shift+F)" };
+                            if decor::crisp_icon_btn(ui, "file-search", false, gfind_tip) {
                                 open_global_find = true;
                             }
                         });
@@ -1498,7 +1500,7 @@ impl Editor {
                         .stroke(Stroke::NONE)
                         .corner_radius(3.0),
                     )
-                    .on_hover_text("Go to Line (Ctrl+G)");
+                    .on_hover_text(if mobile { "Go to Line" } else { "Go to Line (Ctrl+G)" });
                 if ln_btn.clicked() {
                     buf.goto_line.open = true;
                     buf.goto_line.focus = true;

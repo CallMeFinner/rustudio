@@ -958,6 +958,7 @@
     (() => {
       const params = new URLSearchParams(location.search);
       if (!params.has("debug")) return;
+      window.__rswDebug = true;
       const rawTag = (params.get("debug") || "").trim().replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 20);
       const rand = Math.floor(Math.random() * 0xffff).toString(16).padStart(4, "0");
       const sid = rawTag && rawTag !== "1" && rawTag.toLowerCase() !== "true" ? `${rawTag}-${rand}` : rand;
@@ -1057,6 +1058,44 @@
       window.addEventListener("unhandledrejection", (e) => {
         record("unhandledrejection", fmtArg(e.reason), true);
       });
+      // Log non-move pointer/touch transitions and viewport resizes when ?debug=
+      // is active so iOS Safari tap/cancel/focus/hit-test issues show up clearly.
+      try {
+        const elTag = (el) => {
+          if (!el) return "none";
+          return el.id ? `${el.tagName}#${el.id}` : el.tagName;
+        };
+        let lastEvtMs = performance.now();
+        const logPtr = (type, x, y, extra) => {
+          const now = performance.now();
+          const dt = Math.round(now - lastEvtMs);
+          lastEvtMs = now;
+          let hit = "none";
+          try { hit = elTag(document.elementFromPoint(x, y)); } catch {}
+          const act = elTag(document.activeElement);
+          record("ptr", `${type} dt=${dt}ms (${Math.round(x)},${Math.round(y)}) hit=${hit} act=${act} ${extra} vp=${innerWidth}x${innerHeight}`, type.includes("cancel"));
+        };
+        for (const evName of ["pointerdown", "pointerup", "pointercancel"]) {
+          window.addEventListener(evName, (e) => {
+            logPtr(evName, e.clientX, e.clientY, `pt=${e.pointerType} id=${e.pointerId} btn=${e.button} tgt=${elTag(e.target)}`);
+          }, { capture: true, passive: true });
+        }
+        for (const evName of ["touchstart", "touchend", "touchcancel"]) {
+          window.addEventListener(evName, (e) => {
+            const t = (e.changedTouches && e.changedTouches[0]) || (e.touches && e.touches[0]);
+            if (t) {
+              logPtr(evName, t.clientX, t.clientY, `n=${e.touches ? e.touches.length : 0} id=${t.identifier} tgt=${elTag(e.target)}`);
+            }
+          }, { capture: true, passive: true });
+        }
+        const logVp = (evName) => {
+          const vv = window.visualViewport;
+          const vvs = vv ? `vv=${Math.round(vv.width)}x${Math.round(vv.height)}@${Math.round(vv.offsetLeft)},${Math.round(vv.offsetTop)}` : "vv=none";
+          record("vp", `${evName} inner=${innerWidth}x${innerHeight} ${vvs}`, false);
+        };
+        window.addEventListener("resize", () => logVp("resize"), { passive: true });
+        window.addEventListener("orientationchange", () => logVp("orientationchange"), { passive: true });
+      } catch {}
       // Capture WebGPU validation/OOM/internal errors directly on WebGPU
       // prototypes when `?debug=` is active (wasm-bindgen calls prototype
       // methods directly rather than instance properties).

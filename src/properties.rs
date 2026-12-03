@@ -696,10 +696,15 @@ impl Editor {
         let _p = rustudio_core::bench::scope("properties_build");
         // Studio: the filter field always, its shortcut in the hint; the
         // selection's class and name are in the panel's title.
+        let filter_hint = if cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui() {
+            "Filter Properties".to_string()
+        } else {
+            format!("Filter Properties ({})", crate::studio_ui::shortcut_label("Ctrl+Shift+P"))
+        };
         let filter_resp = ui.add(
             egui::TextEdit::singleline(&mut self.props.filter)
                 .id(egui::Id::new(PROPS_FILTER_ID))
-                .hint_text(format!("Filter Properties ({})", crate::studio_ui::shortcut_label("Ctrl+Shift+P")))
+                .hint_text(filter_hint)
                 .desired_width(f32::INFINITY),
         );
         if filter_resp.clicked() || filter_resp.gained_focus() {

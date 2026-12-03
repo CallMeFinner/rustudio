@@ -1602,10 +1602,14 @@ impl Editor {
             self.draw_selection(&painter, rect);
         }
         if let Some(pick) = self.props.ref_pick.as_ref() {
-            let msg = format!(
-                "Pick {} for {} — click in Explorer or Viewport (Esc to cancel)",
-                pick.expected_class, pick.prop
-            );
+            let msg = if cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui() {
+                format!("Pick {} for {} — tap in Explorer or Viewport", pick.expected_class, pick.prop)
+            } else {
+                format!(
+                    "Pick {} for {} — click in Explorer or Viewport (Esc to cancel)",
+                    pick.expected_class, pick.prop
+                )
+            };
             let font = egui::FontId::proportional(12.0);
             let gal = painter.layout_no_wrap(msg, font, Color32::WHITE);
             let pill = Rect::from_center_size(

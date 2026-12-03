@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 pub const SHARE_PREFIX: &str = "RSTUI1:";
 
 /// Current schema version.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 5;
 
 /// Safety caps enforced during import & sanitization.
 pub const MAX_SHARE_INPUT_BYTES: usize = 64 * 1024;
@@ -49,6 +49,7 @@ pub const ALLOWED_CUSTOM_ICONS: &[&str] = &[
     "sliders",
     "puzzle",
     "plug",
+    "squares-diagonal",
 ];
 
 /// Closed allowlist of actions that can be placed in any Mobile UI bar or
@@ -81,6 +82,10 @@ pub enum MobileAction {
     Lock,
     Group,
     Ungroup,
+    Union,
+    Intersect,
+    Negate,
+    Separate,
     // Drawers / panels
     DrawerExplorer,
     DrawerProps,
@@ -123,6 +128,10 @@ impl MobileAction {
         Self::Lock,
         Self::Group,
         Self::Ungroup,
+        Self::Union,
+        Self::Intersect,
+        Self::Negate,
+        Self::Separate,
         Self::DrawerExplorer,
         Self::DrawerProps,
         Self::DrawerOutput,
@@ -163,6 +172,10 @@ impl MobileAction {
             Self::Lock => "Lock",
             Self::Group => "Group",
             Self::Ungroup => "Ungroup",
+            Self::Union => "Union",
+            Self::Intersect => "Intersect",
+            Self::Negate => "Negate",
+            Self::Separate => "Separate",
             Self::DrawerExplorer => "Explorer",
             Self::DrawerProps => "Properties",
             Self::DrawerOutput => "Output",
@@ -189,6 +202,8 @@ impl MobileAction {
             Self::CycleSnapStep => "Step",
             Self::ToggleFlyPad => "Fly",
             Self::Duplicate => "Dupe",
+            Self::Intersect => "Isect",
+            Self::Separate => "Split",
             Self::DrawerExplorer => "Explorer",
             Self::DrawerProps => "Props",
             Self::DrawerOutput => "Output",
@@ -230,6 +245,10 @@ impl MobileAction {
             Self::Lock => "lock",
             Self::Group => "folder-plus",
             Self::Ungroup => "folder-minus",
+            Self::Union => "squares-diagonal",
+            Self::Intersect => "squares-selected",
+            Self::Negate => "square-minus",
+            Self::Separate => "squares",
             Self::DrawerExplorer => "list-tree",
             Self::DrawerProps => "list-details",
             Self::DrawerOutput => "terminal",
@@ -264,6 +283,10 @@ impl MobileAction {
             | Self::Lock
             | Self::Group
             | Self::Ungroup
+            | Self::Union
+            | Self::Intersect
+            | Self::Negate
+            | Self::Separate
             | Self::Undo
             | Self::Redo
             | Self::Insert => "Edit",
@@ -687,7 +710,17 @@ impl MobileLayoutConfig {
                             MenuItem::Action { action: MobileAction::Anchor },
                             MenuItem::Action { action: MobileAction::Lock },
                             MenuItem::Action { action: MobileAction::Group },
-                            MenuItem::Action { action: MobileAction::DrawerProps },
+                            MenuItem::Dropdown {
+                                id: "dd_solid".into(),
+                                label: "Solid Modeling".into(),
+                                icon: "squares-diagonal".into(),
+                                items: vec![
+                                    MobileAction::Union,
+                                    MobileAction::Intersect,
+                                    MobileAction::Negate,
+                                    MobileAction::Separate,
+                                ],
+                            },
                             MenuItem::Action { action: MobileAction::Delete },
                         ],
                     },
@@ -825,6 +858,11 @@ impl MobileLayoutConfig {
                     MenuItem::Action { action: MobileAction::Duplicate },
                     MenuItem::Action { action: MobileAction::Group },
                     MenuItem::Action { action: MobileAction::Ungroup },
+                    MenuItem::Separator,
+                    MenuItem::Action { action: MobileAction::Union },
+                    MenuItem::Action { action: MobileAction::Negate },
+                    MenuItem::Action { action: MobileAction::Separate },
+                    MenuItem::Separator,
                     MenuItem::Action { action: MobileAction::CycleSnapStep },
                     MenuItem::Action { action: MobileAction::ToggleGrid },
                 ],
@@ -1087,6 +1125,55 @@ impl MobileLayoutConfig {
                 {
                     alt.landscape.offset_x = 80.0;
                     changed = true;
+                }
+            }
+        }
+        // v3 -> v4 upgrade: add Solid Modeling dropdown (Union / Intersect / Negate / Separate)
+        // to the Selection Quick Bar if the saved layout doesn't already include any CSG actions.
+        let has_any_csg = self.widgets.iter().any(|w| {
+            bar_contains_action(w, MobileAction::Union)
+                || bar_contains_action(w, MobileAction::Intersect)
+                || bar_contains_action(w, MobileAction::Negate)
+                || bar_contains_action(w, MobileAction::Separate)
+        });
+        if saved_version < 4 && !has_any_csg {
+            if let Some(sel_bar) = self.widget_mut("selection_bar") {
+                if let WidgetKind::Bar { items, .. } = &mut sel_bar.kind {
+                    if items.len() < MAX_ITEMS_PER_BAR {
+                        let insert_at = items
+                            .iter()
+                            .position(|it| matches!(it, MenuItem::Action { action: MobileAction::Group }))
+                            .map(|i| i + 1)
+                            .unwrap_or(items.len());
+                        items.insert(
+                            insert_at,
+                            MenuItem::Dropdown {
+                                id: "dd_solid".into(),
+                                label: "Solid Modeling".into(),
+                                icon: "squares-diagonal".into(),
+                                items: vec![
+                                    MobileAction::Union,
+                                    MobileAction::Intersect,
+                                    MobileAction::Negate,
+                                    MobileAction::Separate,
+                                ],
+                            },
+                        );
+                        changed = true;
+                    }
+                }
+            }
+        }
+        // v4 -> v5 upgrade: remove duplicate Props shortcut from the bottom Selection Quick Bar
+        // (Properties is already in the right-side Panels Dock).
+        if saved_version < 5 {
+            if let Some(sel_bar) = self.widget_mut("selection_bar") {
+                if let WidgetKind::Bar { items, .. } = &mut sel_bar.kind {
+                    let before = items.len();
+                    items.retain(|it| !matches!(it, MenuItem::Action { action: MobileAction::DrawerProps }));
+                    if items.len() != before {
+                        changed = true;
+                    }
                 }
             }
         }
@@ -1372,5 +1459,22 @@ mod tests {
             let back = MobileLayoutConfig::decode_import(&code).unwrap();
             assert_eq!(back.layout, cfg);
         }
+    }
+
+    #[test]
+    fn selection_bar_excludes_props_and_migrates_v4() {
+        let cfg = MobileLayoutConfig::default_ergonomic();
+        let sel = cfg.widget("selection_bar").expect("selection_bar");
+        assert!(!bar_contains_action(sel, MobileAction::DrawerProps));
+
+        let mut legacy = cfg.clone();
+        if let Some(sb) = legacy.widget_mut("selection_bar") {
+            if let WidgetKind::Bar { items, .. } = &mut sb.kind {
+                items.push(MenuItem::Action { action: MobileAction::DrawerProps });
+            }
+        }
+        assert!(legacy.migrate_saved(4));
+        let sel_after = legacy.widget("selection_bar").expect("selection_bar");
+        assert!(!bar_contains_action(sel_after, MobileAction::DrawerProps));
     }
 }

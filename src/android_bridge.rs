@@ -94,8 +94,15 @@ pub fn hide_keyboard_now() {
         if let Some(win) = web_sys::window() {
             if let Some(doc) = win.document() {
                 if let Some(el) = doc.active_element() {
-                    if let Ok(html) = wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(el) {
-                        let _ = html.blur();
+                    let tag = el.tag_name();
+                    let is_text_input = tag.eq_ignore_ascii_case("INPUT")
+                        || tag.eq_ignore_ascii_case("TEXTAREA")
+                        || wasm_bindgen::JsCast::dyn_ref::<web_sys::HtmlElement>(&el)
+                            .is_some_and(|h| h.is_content_editable());
+                    if is_text_input {
+                        if let Ok(html) = wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(el) {
+                            let _ = html.blur();
+                        }
                     }
                 }
             }
