@@ -1336,8 +1336,15 @@ end
 -- ProjectionType Orthographic (Studio with SupportOrthoCameraApi): half the
 -- view's width and height in studs from OrthographicSize / Mode and
 -- ViewStretch; rays start on the camera plane and run along LookVector.
+-- Without that flag (a client's scripts outside Studio) Enum.ProjectionType doesn't
+-- exist and every camera is perspective: the item is looked up once.
+local ORTHO
 local function ortho_half(cam, vs)
-    if cam.ProjectionType ~= Enum.ProjectionType.Orthographic then return nil end
+    if ORTHO == nil then
+        local ok, item = pcall(function() return Enum.ProjectionType.Orthographic end)
+        ORTHO = ok and item or false
+    end
+    if not ORTHO or cam.ProjectionType ~= ORTHO then return nil end
     local a = vs.X / math.max(vs.Y, 1)
     local s = cam.OrthographicSize / 2
     local m = cam.OrthographicMode
