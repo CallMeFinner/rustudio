@@ -28,6 +28,9 @@ pub(crate) const ROW_H: f32 = 21.0;
 pub(crate) const CAT_H: f32 = 25.0;
 pub(crate) const INDENT: f32 = 25.0;
 pub(crate) const DIVIDER: f32 = 0.48;
+pub(crate) const TEXT: Color32 = Color32::from_rgb(188, 190, 200);
+pub(crate) const READ_ONLY: Color32 = Color32::from_rgb(73, 77, 90);
+pub(crate) const BAND: Color32 = rustudio_engine::theme::PANEL_DARK;
 #[inline]
 fn is_dark_theme() -> bool {
     true

@@ -1731,7 +1731,6 @@ impl Editor {
                             changed = true;
                             color_picker_changed = true;
                             buf.edited = Instant::now();
-                            buf.active_snippet = None;
                             buf.color_swatches = color_swatches::find_swatches(&buf.text);
                             buf.color_swatches_for = Some(buf.text.clone());
                             ui.ctx().request_repaint();

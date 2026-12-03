@@ -218,29 +218,16 @@ fn line_at(text: &str, c: TextPos) -> (TextPos, TextPos) {
 }
 
 fn print_color() -> Color32 {
-    if theme::is_dark() && theme::panel() == theme::defaults::PANEL {
-        PRINT
-    } else {
-        theme::text()
-    }
+    PRINT
 }
 
 pub fn kind_color(k: Kind) -> Color32 {
-    if theme::is_dark() {
-        return match k {
-            Kind::Print => print_color(),
-            Kind::Info => INFO,
-            Kind::Warn => WARN,
-            Kind::Error => ERROR,
-            Kind::System => SYSTEM,
-        };
-    }
     match k {
-        Kind::Print => theme::text(),
-        Kind::Info => theme::accent(),
-        Kind::Warn => theme::warn(),
-        Kind::Error => theme::error(),
-        Kind::System => Color32::from_rgb(154, 48, 178),
+        Kind::Print => PRINT,
+        Kind::Info => INFO,
+        Kind::Warn => WARN,
+        Kind::Error => ERROR,
+        Kind::System => SYSTEM,
     }
 }
 
@@ -1063,7 +1050,7 @@ pub fn log_view(ui: &mut egui::Ui, st: &mut OutputState, log: &[LogLine]) -> usi
                         let guide_x = content.min.x + text_indent + caret_size * 0.5;
                         ui.painter().line_segment(
                             [egui::pos2(guide_x, top), egui::pos2(guide_x, top + row_h)],
-                            egui::Stroke::new(1.0, theme::divider()),
+                            egui::Stroke::new(1.0, theme::DIVIDER),
                         );
                     } else {
                         // One monospace space wide, then one more space.
@@ -1111,7 +1098,7 @@ pub fn log_view(ui: &mut egui::Ui, st: &mut OutputState, log: &[LogLine]) -> usi
                     );
                     let row_hovered = resp.hovered() && hover_pos.is_some_and(|p| row_rect.contains(p));
                     if row_hovered {
-                        ui.painter().rect_filled(row_rect, egui::CornerRadius::same(2), theme::hover_bg());
+                        ui.painter().rect_filled(row_rect, egui::CornerRadius::same(2), theme::HOVER_BG);
                     }
                     let slot = ui.painter().add(egui::Shape::Noop);
                     let caret_cx = content.min.x + text_indent + caret_size * 0.5;
@@ -1120,7 +1107,7 @@ pub fn log_view(ui: &mut egui::Ui, st: &mut OutputState, log: &[LogLine]) -> usi
                         Vec2::splat(caret_size),
                     );
                     let glyph = if *expanded { "caret-down-filled" } else { "caret-right-filled" };
-                    let caret_color = if row_hovered { kind_color(Kind::Info) } else { theme::text_dim() };
+                    let caret_color = if row_hovered { kind_color(Kind::Info) } else { theme::TEXT_DIM };
                     rustudio_engine::ti::paint(ui.painter(), tri_rect, glyph, caret_color);
                     let mut job = group_header_job(st, &log[first_log_idx], &log[last_log_idx], *downloaded, *downloading);
                     if let Some(w) = header_wrap_width {
