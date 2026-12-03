@@ -124,6 +124,8 @@ pub struct GameState {
     /// Whether the cursor is over something clickable (hand cursor).
     pub clickable: bool,
     equipped: Option<Equipped>,
+    active_server_tool: Option<Ref>,
+    active_client_tool: Option<Ref>,
     /// A Tool only the client has, equipped by a client script (client refs): Studio's
     /// client welds it to its own character's hand and the server never hears of it
     /// (a game's script hands out its tools that way).
@@ -976,30 +978,67 @@ impl Game {
         }
 
         // Mouse buttons: the equipped tool activates; the Mouse object fires.
-        let equipped = self
-            .play
-            .as_ref()
-            .and_then(|s| s.game.equipped.as_ref().map(|e| e.tool));
         let mouse = self
             .play
             .as_ref()
             .and_then(|s| s.client.as_ref())
             .and_then(|c| c.world.as_ref())
             .and_then(|w| w.input.mouse);
-        let client_tool = self.play.as_ref().and_then(|s| s.game.client_tool.as_ref().map(|e| e.tool));
         for (button, down) in input.buttons {
             if button == 1 {
-                if let Some(t) = equipped {
-                    self.fire_both(t, if down { "Activated" } else { "Deactivated" });
-                }
-                if let Some(t) = client_tool {
-                    self.with_side(Side::Client, |rt, _, _| rt.fire(t, if down { "Activated" } else { "Deactivated" }, vec![]));
+                if down {
+                    self.activate_pointer_tools();
+                } else {
+                    self.release_server_tool();
+                    self.release_client_tool();
                 }
             }
             if let Some(m) = mouse {
                 let ev = format!("Button{button}{}", if down { "Down" } else { "Up" });
                 self.with_side(Side::Client, |rt, _, _| rt.fire(m, &ev, vec![]));
             }
+        }
+    }
+
+    fn pointer_tool_allowed(d: &Document, tool: Ref, model: Ref) -> bool {
+        d.dom.get_by_ref(tool).is_some_and(|i| i.parent() == model)
+            && !matches!(d.prop(tool, "Enabled"), Some(Variant::Bool(false)))
+            && !matches!(d.prop(tool, "ManualActivationOnly"), Some(Variant::Bool(true)))
+    }
+
+    fn activate_pointer_tools(&mut self) {
+        // Resolve on each edge: callbacks and slot changes can alter the equipment.
+        let Some(model) = self.character_model() else { return };
+        let Some(s) = self.play.as_ref() else { return };
+        let server = s.game.equipped.as_ref().map(|e| e.tool)
+            .filter(|t| s.game.active_server_tool.is_none() && Self::pointer_tool_allowed(&self.doc, *t, model));
+        let client = s.game.client_tool.as_ref().map(|e| e.tool)
+            .filter(|t| s.game.active_client_tool.is_none() &&
+                s.other_doc.as_ref().zip(s.map.s2c.get(&model).copied())
+                    .is_some_and(|(d, m)| Self::pointer_tool_allowed(d, *t, m)));
+        if let Some(s) = self.play.as_mut() {
+            if server.is_some() { s.game.active_server_tool = server; }
+            if client.is_some() { s.game.active_client_tool = client; }
+        }
+        if let Some(t) = server { self.fire_both(t, "Activated"); }
+        if let Some(t) = client {
+            self.with_side(Side::Client, |rt, _, _| rt.fire(t, "Activated", vec![]));
+        }
+    }
+
+    // Clear ownership before invoking callbacks. Do not release the unrelated side
+    // when a client-only or a server-backed tool is independently unequipped.
+    fn release_server_tool(&mut self) {
+        let tool = self.play.as_mut().and_then(|s| s.game.active_server_tool.take());
+        if let Some(t) = tool.filter(|t| self.doc.exists(*t)) {
+            self.fire_both(t, "Deactivated");
+        }
+    }
+
+    fn release_client_tool(&mut self) {
+        let tool = self.play.as_mut().and_then(|s| s.game.active_client_tool.take());
+        if let Some(t) = tool.filter(|t| self.play.as_ref().and_then(|s| s.other_doc.as_ref()).is_some_and(|d| d.exists(*t))) {
+            self.with_side(Side::Client, |rt, _, _| rt.fire(t, "Deactivated", vec![]));
         }
     }
 
@@ -1341,6 +1380,7 @@ impl Game {
     /// Lets go of the client-only Tool: back into the client's Backpack (`to_backpack`,
     /// an UnequipTools) or left where a script put it.
     fn unequip_client_tool(&mut self, to_backpack: bool) {
+        self.release_client_tool();
         let Some(s) = self.play.as_mut() else { return };
         let Some(e) = s.game.client_tool.take() else { return };
         let parts: Vec<Ref> = e.offsets.iter().map(|(r, _)| *r).collect();
@@ -1480,6 +1520,7 @@ impl Game {
     /// Forgets the equipped tool without putting it back in the Backpack
     /// (its character is going, and the tool with it).
     pub(super) fn drop_equipped(&mut self) {
+        self.release_server_tool();
         let Some(e) = self.play.as_mut().and_then(|s| s.game.equipped.take()) else {
             return;
         };
@@ -1490,6 +1531,7 @@ impl Game {
     }
 
     fn unequip_tool(&mut self) {
+        self.release_server_tool();
         let Some(e) = self.play.as_mut().and_then(|s| s.game.equipped.take()) else {
             return;
         };
@@ -3001,6 +3043,77 @@ mod tool_tests {
         let handle = d.dom.insert(tool, InstanceBuilder::new("Part").with_name("Handle"));
         assert_eq!(tool_handle(&d, tool), Some(handle));
         assert_eq!(tool_handle(&d, Ref::new()), None);
+    }
+
+    #[test]
+    fn pointer_tool_guard_checks_parent_enabled_and_manual_only() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        let other = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        let tool = d.dom.insert(model, InstanceBuilder::new("Tool")
+            .with_property("Enabled", true)
+            .with_property("ManualActivationOnly", false));
+        assert!(Game::pointer_tool_allowed(&d, tool, model));
+        assert!(!Game::pointer_tool_allowed(&d, tool, other));
+        assert!(!Game::pointer_tool_allowed(&d, Ref::new(), model));
+        let props = &mut d.dom.get_by_ref_mut(tool).unwrap().properties;
+        props.insert(rbx_dom_weak::ustr("Enabled"), Variant::Bool(false));
+        assert!(!Game::pointer_tool_allowed(&d, tool, model));
+        let props = &mut d.dom.get_by_ref_mut(tool).unwrap().properties;
+        props.insert(rbx_dom_weak::ustr("Enabled"), Variant::Bool(true));
+        props.insert(rbx_dom_weak::ustr("ManualActivationOnly"), Variant::Bool(true));
+        assert!(!Game::pointer_tool_allowed(&d, tool, model));
+    }
+
+    #[test]
+    fn pointer_tool_switch_closes_original_press() {
+        let mut game = Game::new(None);
+        let pack = game.doc.find_child(game.doc.dom.root_ref(), "StarterPack").unwrap();
+        for name in ["First", "Second"] {
+            let tool = game.doc.dom.insert(pack, InstanceBuilder::new("Tool").with_name(name));
+            game.doc.dom.insert(tool, InstanceBuilder::new("Part").with_name("Handle"));
+        }
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 120);
+        let bp = game.backpack().unwrap();
+        let first = game.doc.find_named(bp, "First").unwrap();
+        let second = game.doc.find_named(bp, "Second").unwrap();
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local bp = game:GetService("Players"):GetPlayers()[1].Backpack
+            _G.pointerToolEvents = {}
+            for _, name in {"First", "Second"} do
+                local tool = bp:FindFirstChild(name)
+                tool.Activated:Connect(function()
+                    table.insert(_G.pointerToolEvents, name .. ":down")
+                end)
+                tool.Deactivated:Connect(function()
+                    table.insert(_G.pointerToolEvents, name .. ":up")
+                end)
+            end
+        "#), None);
+        game.equip_tool(first);
+        game.activate_pointer_tools();
+        assert_eq!(game.play.as_ref().unwrap().game.active_server_tool, Some(first));
+        game.equip_tool(second);
+        assert_eq!(game.play.as_ref().unwrap().game.active_server_tool, None);
+        game.release_server_tool();
+        assert_eq!(game.play.as_ref().unwrap().game.active_server_tool, None);
+        game.activate_pointer_tools();
+        assert_eq!(game.play.as_ref().unwrap().game.active_server_tool, Some(second));
+        game.release_server_tool();
+        assert_eq!(game.play.as_ref().unwrap().game.active_server_tool, None);
+        tick(&mut game, 3);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local seen = table.concat(_G.pointerToolEvents, ",")
+            assert(seen == "First:down,First:up,Second:down,Second:up", seen)
+        "#), None);
     }
 
     /// Roblox's Backpack CoreScript (what RUSTUDIO_CORE_SCRIPTS=1 runs)

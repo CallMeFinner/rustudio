@@ -7598,6 +7598,19 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             none()
         }
         "Activate" | "Deactivate" => {
+            if name == "Activate" {
+                let w = world(lua)?;
+                let d = w.d();
+                let equipped = d.dom.get_by_ref(this)
+                    .and_then(|i| d.dom.get_by_ref(i.parent()))
+                    .is_some_and(|i| {
+                        rustudio_core::doc::is_a(&i.class, "Model")
+                            && i.children().iter().any(|c| d.class_of(*c).is_some_and(|k| k == "Humanoid"))
+                    });
+                if !equipped || matches!(d.prop(this, "Enabled"), Some(Variant::Bool(false))) {
+                    return none();
+                }
+            }
             let ev = if name == "Activate" {
                 "Activated"
             } else {
