@@ -111,6 +111,13 @@ pub fn sun_direction(clock: f32, latitude: f32) -> Vec3 {
     Vec3::new(th.cos() * ph.cos(), th.sin() * ph.cos(), ph.sin())
 }
 
+/// The moon's direction (toward the moon) corresponding to `sun_direction`:
+/// opposite in the east-west / up-down orbital plane while preserving the
+/// latitude tilt along Z (`(-sun.x, -sun.y, sun.z)`).
+pub fn moon_direction(sun: Vec3) -> Vec3 {
+    Vec3::new(-sun.x, -sun.y, sun.z)
+}
+
 /// Lighting.LightingStyle is Soft (enum 1; Realistic 0). Without a stored
 /// one (old places, live joins) it is what Studio has then
 /// (`doc::lighting_style_default`: the constructor's Realistic once the place
@@ -395,8 +402,8 @@ pub fn globals(
     // The sun / moon (Lamp0) and the back light (Lamp1), as Studio builds
     // them: the sky level k² shifted
     // toward ColorShift_Top² / _Bottom² by EnvironmentDiffuseScale, ×
-    // Brightness × 0.9 / 0.36. Lamp0 comes from the moon (−sun) once the sun
-    // is below LAMP_MOON_BELOW_SUN_Y.
+    // Brightness × 0.9 / 0.36. Lamp0 switches to the moon (-x, -y, +z) once
+    // the sun is below LAMP_MOON_BELOW_SUN_Y.
     let lamp_mix = |a: Vec3, b: Vec3, c: Vec3| -> Vec3 {
         let la = a.length();
         let mean = (c.x + c.y + c.z) * mech::LAMP_COLOR_MEAN;
@@ -410,7 +417,11 @@ pub fn globals(
     let b = brightness.max(0.0);
     let lamp0 = lamp_mix(k2, k2, sq(shift)) * (mech::LAMP0_GAIN * b);
     let lamp1 = lamp_mix(k2, Vec3::ZERO, sq(shift_bottom)) * (mech::LAMP1_GAIN * b);
-    let light_dir = if sun.y >= mech::LAMP_MOON_BELOW_SUN_Y { sun } else { -sun };
+    let light_dir = if sun.y >= mech::LAMP_MOON_BELOW_SUN_Y {
+        sun
+    } else {
+        moon_direction(sun)
+    };
     let light_irr = ((lamp0.x + lamp0.y + lamp0.z) / 3.0).max(0.0);
     let sun_color = if light_irr > 1e-6 { lamp0 / light_irr } else { Vec3::ONE };
     let day = ((sun.y - mech::SKY_NIGHT_SUN_Y) / (mech::SKY_DAY_SUN_Y - mech::SKY_NIGHT_SUN_Y))
@@ -487,11 +498,15 @@ pub fn globals(
         cube.map(|c| c * tint)
     });
     let (celestial_shown, sun_angular_size, sun_tex_id) = sky_sun_props(d);
-    let stars = celestial_shown
-        && d.find_child(d.dom.root_ref(), "Lighting")
+    let star_count = if celestial_shown {
+        d.find_child(d.dom.root_ref(), "Lighting")
             .and_then(|l| sky_child(d, l))
-            .map(|s| f32_of(d.prop(s, "StarCount")).unwrap_or(3000.0) > 0.0)
-            .unwrap_or(true);
+            .and_then(|s| f32_of(d.prop(s, "StarCount")))
+            .unwrap_or(3000.0)
+            .clamp(0.0, 5000.0)
+    } else {
+        0.0
+    };
 
     // Without a BloomEffect Studio still glows what is over-bright (Neon):
     // tools/fidelity control shots show a ~12 px halo around a 1-stud Neon bar
@@ -575,9 +590,9 @@ pub fn globals(
         sun_casc: [[[0.0; 4]; 4]; 4],
         sun_sphere: [[0.0; 4]; 4],
         sun_rect: [[0.0; 4]; 4],
-        // z: RUSTUDIO_SHADE_DEBUG=normals|albedo shows those instead of light.
+        // x: Sky.StarCount (0 when hidden or 0); z: RUSTUDIO_SHADE_DEBUG.
         sky_rot: [
-            if stars { 1.0 } else { 0.0 },
+            star_count,
             fx.blur,
             match shade_debug().as_deref() {
                 Some("normals") => 1.0,
@@ -1635,6 +1650,129 @@ mod tests {
         let fl_night = eval(&d_night);
         assert!(fl_night.globals.sun_dir[1] > 0.0, "moon light direction points above horizon");
         assert_eq!(fl_night.globals.sun_disc[3], 0.0, "sun disc must not appear at moon position");
+    }
+
+    #[test]
+    fn moon_direction_preserves_z_tilt_across_latitudes_and_hours() {
+        let build = |clock: f32, lat: f32| {
+            let mut dom = rbx_dom_weak::WeakDom::new(InstanceBuilder::new("DataModel"));
+            let root = dom.root_ref();
+            dom.insert(
+                root,
+                InstanceBuilder::new("Lighting")
+                    .with_name("Lighting")
+                    .with_property("ClockTime", Variant::Float32(clock))
+                    .with_property("GeographicLatitude", Variant::Float32(lat))
+                    .with_property("Brightness", Variant::Float32(2.5)),
+            );
+            Document::from_play_dom(dom, "moon_test".into())
+        };
+        let eval = |d: &Document| {
+            let cam = Camera::default();
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(800.0, 600.0));
+            globals(d, &cam, rect, 0, true, &[Vec3::ZERO; 6], &[Vec3::ZERO; 6])
+        };
+
+        for lat in [0.0_f32, 34.0, 41.733, 60.0] {
+            for clock in [0.0_f32, 2.0, 3.0, 21.0, 23.0] {
+                let sun = sun_direction(clock, lat);
+                let moon = moon_direction(sun);
+                assert!((moon.x + sun.x).abs() < 1e-6, "lat={lat} clock={clock}");
+                assert!((moon.y + sun.y).abs() < 1e-6, "lat={lat} clock={clock}");
+                assert!(
+                    (moon.z - sun.z).abs() < 1e-6,
+                    "moon_direction must preserve Z latitude tilt (lat={lat}, clock={clock}): sun={sun:?} moon={moon:?}"
+                );
+                assert!((moon.length() - 1.0).abs() < 1e-5);
+            }
+        }
+
+        // At ClockTime = 0, lat = 34°: sun is (0, -0.9833, +0.1822),
+        // so active directional light flips to moon = (0, +0.9833, +0.1822).
+        let fl_midnight = eval(&build(0.0, 34.0));
+        assert!(fl_midnight.globals.sun_dir[0].abs() < 1e-5);
+        assert!((fl_midnight.globals.sun_dir[1] - 0.9832549).abs() < 1e-4);
+        assert!(
+            (fl_midnight.globals.sun_dir[2] - 0.1822355).abs() < 1e-4,
+            "midnight moon Z must stay positive at lat=34, got {:?}",
+            fl_midnight.globals.sun_dir
+        );
+        assert!(fl_midnight.globals.sun_dir[3] > 0.0, "moonlight irradiance must be active at midnight");
+
+        // Daytime (14:00, lat=34°) still uses sun_direction directly.
+        let fl_day = eval(&build(14.0, 34.0));
+        let expected_sun = sun_direction(14.0, 34.0);
+        assert!((Vec3::from_slice(&fl_day.globals.sun_dir[..3]) - expected_sun).length() < 1e-5);
+    }
+
+    #[test]
+    fn night_star_count_follows_sky_properties() {
+        let eval_sky = |clock: f32, sky: Option<InstanceBuilder>| {
+            let mut dom = rbx_dom_weak::WeakDom::new(InstanceBuilder::new("DataModel"));
+            let root = dom.root_ref();
+            let mut l = InstanceBuilder::new("Lighting")
+                .with_name("Lighting")
+                .with_property("ClockTime", Variant::Float32(clock));
+            if let Some(s) = sky {
+                l = l.with_child(s);
+            }
+            dom.insert(root, l);
+            let d = Document::from_play_dom(dom, "star_test".into());
+            let cam = Camera::default();
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(800.0, 600.0));
+            globals(&d, &cam, rect, 0, true, &[Vec3::ZERO; 6], &[Vec3::ZERO; 6])
+        };
+
+        // Default Sky (no StarCount specified) uses 3000 stars; night has day-factor 0.
+        let fl_default = eval_sky(0.0, Some(InstanceBuilder::new("Sky").with_name("Sky")));
+        assert_eq!(fl_default.globals.sky_rot[0], 3000.0);
+        assert_eq!(fl_default.globals.fog[3], 0.0);
+
+        // Custom StarCount is passed through and clamped at 5000.
+        let fl_custom = eval_sky(
+            0.0,
+            Some(
+                InstanceBuilder::new("Sky")
+                    .with_name("Sky")
+                    .with_property("StarCount", Variant::Int32(1200)),
+            ),
+        );
+        assert_eq!(fl_custom.globals.sky_rot[0], 1200.0);
+
+        let fl_clamped = eval_sky(
+            0.0,
+            Some(
+                InstanceBuilder::new("Sky")
+                    .with_name("Sky")
+                    .with_property("StarCount", Variant::Int32(9000)),
+            ),
+        );
+        assert_eq!(fl_clamped.globals.sky_rot[0], 5000.0);
+
+        // StarCount = 0 or CelestialBodiesShown = false disables stars.
+        let fl_zero = eval_sky(
+            0.0,
+            Some(
+                InstanceBuilder::new("Sky")
+                    .with_name("Sky")
+                    .with_property("StarCount", Variant::Int32(0)),
+            ),
+        );
+        assert_eq!(fl_zero.globals.sky_rot[0], 0.0);
+
+        let fl_hidden = eval_sky(
+            0.0,
+            Some(
+                InstanceBuilder::new("Sky")
+                    .with_name("Sky")
+                    .with_property("CelestialBodiesShown", Variant::Bool(false)),
+            ),
+        );
+        assert_eq!(fl_hidden.globals.sky_rot[0], 0.0);
+
+        // Midday sets day-factor = 1.0 (suppressing stars in shader).
+        let fl_noon = eval_sky(12.0, Some(InstanceBuilder::new("Sky").with_name("Sky")));
+        assert_eq!(fl_noon.globals.fog[3], 1.0);
     }
 }
 

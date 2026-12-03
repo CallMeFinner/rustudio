@@ -799,7 +799,7 @@ pub const SSAO_UPSAMPLE_DEPTH: f32 = 0.0008; // composite: neighbours within thi
 pub const LAMP0_GAIN: f32 = 0.9; // Lamp0 = this × Brightness × mix(k², k², ColorShift_Top²); k = the sky level (SKY_LEVELS)
 pub const LAMP1_GAIN: f32 = 0.36; // Lamp1 = this × Brightness × mix(k², 0, ColorShift_Bottom²): lights faces turned away from Lamp0
 pub const LAMP_COLOR_MEAN: f32 = 0.3333; // the colour mix's channel mean factor
-pub const LAMP_MOON_BELOW_SUN_Y: f32 = -0.3; // Lamp0 comes from the moon (−sun) once the sun is lower than this
+pub const LAMP_MOON_BELOW_SUN_Y: f32 = -0.3; // Lamp0 switches from sun to moon (-x, -y, +z) once sun.y drops below this
 
 // Local light shadows (Future / Realistic), as Studio (2026-11-05;
 // Studio measurements "Local light shadows"): its tiled part shading and a

@@ -4120,7 +4120,7 @@ impl Renderer {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
-        let studs_view = Self::studs_texture(device, queue, 1, 1, &[128, 128, 128, 255]);
+        let studs_view = Self::studs_texture(device, queue, 1, 1, &[128, 128, 128, 128]);
         let materials = MaterialArrays::new(device, 1, 1, full_mat);
         let studs_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("studs"),
@@ -5473,15 +5473,36 @@ impl Renderer {
         );
     }
 
-    /// The legacy surface atlas (RGBA8, kept as data: the shader reads its
-    /// grey 0.5 as "no change"), with mips averaged in linear light.
-    fn studs_texture(
+    /// The legacy surface atlas (RGBA8 data: R = diffuse AO, G/B = normal xy,
+    /// A = legacy baked-albedo diffuse; neutral `[128, 128, 128, 128]`), using
+    /// pre-authored DDS mip levels when provided so far-distance mips fade to
+    /// flat neutral without cross-band bleeding.
+    fn studs_texture_mips(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        w: u32,
-        h: u32,
-        rgba: &[u8],
+        mips: &[rustudio_core::texture::Rgba],
     ) -> wgpu::TextureView {
+        let top = &mips[0];
+        let (w, h) = (top.width, top.height);
+        let levels = mip_levels(w, h) as usize;
+        let mut data = Vec::new();
+        let (mut ew, mut eh) = (w, h);
+        let mut used = 0usize;
+        for mip in mips.iter().take(levels) {
+            if mip.width != ew || mip.height != eh || mip.pixels.len() != (ew * eh * 4) as usize {
+                break;
+            }
+            data.extend_from_slice(&mip.pixels);
+            used += 1;
+            ew = (ew / 2).max(1);
+            eh = (eh / 2).max(1);
+        }
+        if used < levels {
+            let last = &mips[used.saturating_sub(1)];
+            let tail = rustudio_core::texture::data_mip_chain(last.width, last.height, &last.pixels);
+            // Skip `last` itself since it was already appended above.
+            data.extend_from_slice(&tail[last.pixels.len()..]);
+        }
         device
             .create_texture_with_data(
                 queue,
@@ -5492,7 +5513,7 @@ impl Renderer {
                         height: h,
                         depth_or_array_layers: 1,
                     },
-                    mip_level_count: mip_levels(w, h),
+                    mip_level_count: levels as u32,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
                     format: wgpu::TextureFormat::Rgba8Unorm,
@@ -5500,13 +5521,42 @@ impl Renderer {
                     view_formats: &[],
                 },
                 wgpu::util::TextureDataOrder::LayerMajor,
-                &rustudio_core::texture::mip_chain(w, h, rgba),
+                &data,
             )
             .create_view(&Default::default())
     }
 
-    /// Studio's studs.dds (PlatformContent/pc/textures): 128 px wide, four
-    /// 512 px bands (studs, weld, inlet, universal), 2 × 8 studs each.
+    fn studs_texture(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+    ) -> wgpu::TextureView {
+        let top = rustudio_core::texture::Rgba {
+            width: w,
+            height: h,
+            pixels: rgba.to_vec(),
+        };
+        Self::studs_texture_mips(device, queue, &[top])
+    }
+
+    /// Legacy surface atlas (128 px wide, four 512 px bands: studs, weld,
+    /// inlet, universal; 2 × 8 studs each), with pre-authored mip levels.
+    pub fn set_studs_mips(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mips: &[rustudio_core::texture::Rgba],
+    ) {
+        if mips.is_empty() {
+            return;
+        }
+        self.studs_view = Self::studs_texture_mips(device, queue, mips);
+        self.rebind_globals(device);
+    }
+
+    /// Uploads a single top-level legacy surface atlas (generates mip tail).
     pub fn set_studs(
         &mut self,
         device: &wgpu::Device,

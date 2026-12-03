@@ -3815,27 +3815,61 @@ impl Game {
         }
     }
 
-    /// Studio's legacy surface atlas, read once from the Studio install
-    /// (PlatformContent/pc/textures/studs.dds, read only). Without it surfaces
+    /// Legacy surface atlas (studs, weld, inlet, universal), packed with its
+    /// pre-authored DDS mipmaps: R = plastic/diffuse AO, G/B = plastic/normal
+    /// bevel xy (DXT5nm A/G), A = legacy studs.dds baked diffuse (also used as
+    /// fallback when plastic/*.dds are absent). Without any atlas, surfaces
     /// draw smooth.
     fn sync_studs(&mut self) {
         if std::mem::replace(&mut self.lighting.studs_tried, true) {
             return;
         }
-        let Some(bytes) = rustudio_core::assets::read_studio_file("PlatformContent/pc/textures/studs.dds") else {
+        let decode_opt = |rel: &str| {
+            rustudio_core::assets::read_studio_file(rel).and_then(|bytes| {
+                rustudio_core::texture::decode_dds_mips(&bytes)
+                    .ok()
+                    .filter(|m| !m.is_empty())
+            })
+        };
+        let plastic_diff = decode_opt("PlatformContent/pc/textures/plastic/diffuse.dds");
+        let plastic_norm = decode_opt("PlatformContent/pc/textures/plastic/normal.dds");
+        let legacy_studs = decode_opt("PlatformContent/pc/textures/studs.dds");
+        let Some(base_mips) = plastic_diff.as_ref().or(legacy_studs.as_ref()) else {
             return;
         };
-        let img = match rustudio_core::texture::decode(&bytes) {
-            Ok(img) => img,
-            Err(e) => {
-                self.warn(format!(
-                    "Legacy surfaces drawn smooth: PlatformContent/pc/textures/studs.dds: {e}"
-                ));
-                return;
+        let mut packed = Vec::with_capacity(base_mips.len());
+        for (lvl, base) in base_mips.iter().enumerate() {
+            let n = (base.width * base.height) as usize;
+            let norm = plastic_norm
+                .as_ref()
+                .and_then(|m| m.get(lvl))
+                .filter(|m| m.width == base.width && m.height == base.height);
+            let leg = legacy_studs
+                .as_ref()
+                .and_then(|m| m.get(lvl))
+                .filter(|m| m.width == base.width && m.height == base.height);
+            let mut pixels = vec![128u8; n * 4];
+            for i in 0..n {
+                let o = i * 4;
+                let r = base.pixels[o];
+                let (nx, ny) = match norm {
+                    Some(nm) => (nm.pixels[o + 3], nm.pixels[o + 1]),
+                    None => (128, 128),
+                };
+                let a = leg.map_or(r, |lg| lg.pixels[o]);
+                pixels[o] = r;
+                pixels[o + 1] = nx;
+                pixels[o + 2] = ny;
+                pixels[o + 3] = a;
             }
-        };
+            packed.push(rustudio_core::texture::Rgba {
+                width: base.width,
+                height: base.height,
+                pixels,
+            });
+        }
         if let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
-            renderer.set_studs(&rs.device, &rs.queue, img.width, img.height, &img.pixels);
+            renderer.set_studs_mips(&rs.device, &rs.queue, &packed);
         }
     }
 

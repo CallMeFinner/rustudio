@@ -466,24 +466,88 @@ fn add_sun_disc(c: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
     return e_out * e_out / k;
 }
 
+/// Night starfield (Sky.StarCount in g.sky_rot.x): jittered cube-face grid
+/// weighted by exact cube-to-sphere solid angle so density is uniform across
+/// the sky, with resolution-independent ~1 px anti-aliased points and natural
+/// stellar brightness/color variation, attenuated by horizon haze.
+fn night_stars(dir: vec3<f32>, px_ang: f32) -> vec3<f32> {
+    if (g.sky_rot.x <= 0.5 || dir.y <= 0.0 || g.fog.w >= 0.999) {
+        return vec3<f32>(0.0);
+    }
+    let a = abs(dir);
+    var face = 0.0;
+    var uv = vec2<f32>(0.0);
+    if (a.x >= a.y && a.x >= a.z) {
+        face = select(1.0, 0.0, dir.x >= 0.0);
+        uv = dir.zy / a.x;
+    } else if (a.y >= a.z) {
+        face = select(3.0, 2.0, dir.y >= 0.0);
+        uv = dir.xz / a.y;
+    } else {
+        face = select(5.0, 4.0, dir.z >= 0.0);
+        uv = dir.xy / a.z;
+    }
+    let grid_n = 48.0;
+    let cell = floor((uv * 0.5 + vec2<f32>(0.5)) * grid_n);
+    let cell_uv = ((cell + vec2<f32>(0.5)) / grid_n) * 2.0 - vec2<f32>(1.0);
+    // Exact solid angle of this cube-face cell: (2 / N)^2 * (1 + u^2 + v^2)^(-3/2).
+    let cell_sr = (4.0 / (grid_n * grid_n)) * pow(1.0 + dot(cell_uv, cell_uv), -1.5);
+    let seed = vec3<f32>(cell, face * 19.37 + 1.0);
+    let prob = clamp(g.sky_rot.x * cell_sr * (1.0 / 12.5663706), 0.0, 0.95);
+    if (hash3(seed) >= prob) {
+        return vec3<f32>(0.0);
+    }
+    let jitter = vec2<f32>(
+        hash3(seed + vec3<f32>(11.7, 3.1, 5.9)),
+        hash3(seed + vec3<f32>(2.3, 17.3, 9.7)),
+    ) * 0.70 + vec2<f32>(0.15);
+    let star_uv = ((cell + jitter) / grid_n) * 2.0 - vec2<f32>(1.0);
+    var star_raw: vec3<f32>;
+    if (face < 0.5) {
+        star_raw = vec3<f32>(1.0, star_uv.y, star_uv.x);
+    } else if (face < 1.5) {
+        star_raw = vec3<f32>(-1.0, star_uv.y, star_uv.x);
+    } else if (face < 2.5) {
+        star_raw = vec3<f32>(star_uv.x, 1.0, star_uv.y);
+    } else if (face < 3.5) {
+        star_raw = vec3<f32>(star_uv.x, -1.0, star_uv.y);
+    } else if (face < 4.5) {
+        star_raw = vec3<f32>(star_uv.x, star_uv.y, 1.0);
+    } else {
+        star_raw = vec3<f32>(star_uv.x, star_uv.y, -1.0);
+    }
+    let star_dir = normalize(star_raw);
+    let dist_px = length(dir - star_dir) / max(px_ang, 1e-5);
+    let falloff = clamp(1.0 - dist_px / 1.05, 0.0, 1.0);
+    let shape = pow(falloff, 1.6);
+    if (shape <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let h_mag = hash3(seed + vec3<f32>(7.31, 1.7, 3.9));
+    let mag = 0.015 + 0.175 * pow(h_mag, 3.4);
+    let h_col = hash3(seed + vec3<f32>(23.1, 13.7, 7.1));
+    var tint = vec3<f32>(1.0, 0.99, 0.97);
+    if (h_col < 0.30) {
+        tint = vec3<f32>(1.0, 0.78, 0.62);
+    } else if (h_col > 0.65) {
+        tint = vec3<f32>(0.68, 0.82, 1.0);
+    }
+    let horizon = smoothstep(0.0, 0.06, dir.y);
+    return tint * (mag * shape * horizon * (1.0 - g.fog.w) * atmos_t(dir));
+}
+
 @fragment
 fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     // inv_view_proj is camera-relative, so the far point is the direction
     // (subtracting a far-out cam_pos here made the sky wobble as it moved).
     let far = g.inv_view_proj * vec4<f32>(in.ndc, 1.0, 1.0);
     let dir = normalize(far.xyz / far.w);
+    let px_ang = max(length(dpdx(dir)), length(dpdy(dir)));
     var c = sky_color_lod_k(dir, 0.0, sky_level(dir));
     if (under_water()) {
         return vec4<f32>(fog_rgb(), 1.0);
     }
-    // Stars on a night sky (Sky.StarCount > 0): each its own brightness,
-    // most faint (round 26: Studio's stars read 28 on screen at the median,
-    // a few up to ~190; they were all 200 here), under the haze band.
-    if (g.sky_rot.x > 0.5 && dir.y > 0.0) {
-        let cell = floor(dir * 300.0);
-        let s = step(0.9985, hash3(cell)) * pow(hash3(cell + vec3<f32>(7.31, 1.7, 3.9)), 4.0);
-        c += vec3<f32>(s * 0.6) * (1.0 - g.fog.w) * atmos_t(dir);
-    }
+    c += night_stars(dir, px_ang);
     c = add_sun_disc(c, dir);
     return vec4<f32>(c, 1.0);
 }
@@ -1214,12 +1278,21 @@ fn fs_light_shadow_cutout(i: LShadowCutoutOut) -> @location(0) vec4<f32> {
     return vec4<f32>(ep, ep * ep, en, en * en);
 }
 
-/// Legacy surfaces (Studs, Weld / Glue, Inlet, Universal) from Studio's
-/// studs.dds: four 512 px bands of a 128 px wide atlas, each 2 × 8 studs,
-/// counted from the face's corner. Its grey 0.5 leaves the colour as it is;
-/// lighter and darker texels (the studs' bevels) scale it, squared as Studio
-/// squares its inputs. `packed`: 3 bits per face, Enum.NormalId order.
-fn surface_shade(packed: u32, objn: vec3<f32>, c: vec3<f32>, ddx: vec3<f32>, ddy: vec3<f32>) -> vec3<f32> {
+struct SurfaceSample {
+    albedo: vec3<f32>,
+    legacy_albedo: vec3<f32>,
+    normal_xy: vec2<f32>,
+    gx: vec2<f32>,
+    gy: vec2<f32>,
+    has_surface: bool,
+};
+
+/// Legacy surfaces (Studs, Weld / Glue, Inlet, Universal) from the packed
+/// surface atlas (four 512 px bands in a 128 px wide atlas, 2 × 8 studs each):
+/// R = subtle plastic diffuse AO, G/B = bevel normal xy, A = legacy baked
+/// diffuse for low-detail paths without normal mapping. Neutral grey 0.5 leaves
+/// colour and normal unchanged. `packed`: 3 bits per face, Enum.NormalId order.
+fn surface_sample(packed: u32, objn: vec3<f32>, c: vec3<f32>, ddx: vec3<f32>, ddy: vec3<f32>) -> SurfaceSample {
     let a = abs(objn);
     var face = 0u;
     var uv = vec2<f32>(0.0);
@@ -1243,14 +1316,25 @@ fn surface_shade(packed: u32, objn: vec3<f32>, c: vec3<f32>, ddx: vec3<f32>, ddy
     }
     let band = (packed >> (3u * face)) & 7u;
     if (band == 0u) {
-        return vec3<f32>(1.0);
+        return SurfaceSample(
+            vec3<f32>(1.0),
+            vec3<f32>(1.0),
+            vec2<f32>(0.0),
+            vec2<f32>(0.0),
+            vec2<f32>(0.0),
+            false,
+        );
     }
     // Continuous coordinates for the gradients, the band picked by fract.
     let k = vec2<f32>(0.5, 1.0 / 32.0);
     let at = vec2<f32>(uv.x * 0.5, (f32(band - 1u) + fract(uv.y / 8.0)) * 0.25);
-    // Studio's part shader: colour × StudsMapTexture.r × 2, then squared.
-    let t = textureSampleGrad(studs_tex, studs_sampler, at, gx * k, gy * k).r;
-    return sq(vec3<f32>(t * 2.0));
+    let t = textureSampleGrad(studs_tex, studs_sampler, at, gx * k, gy * k);
+    let nxy = t.gb * 2.0 - vec2<f32>(1.0);
+    return SurfaceSample(sq(vec3<f32>(t.r * 2.0)), sq(vec3<f32>(t.a * 2.0)), nxy, gx, gy, true);
+}
+
+fn surface_shade(packed: u32, objn: vec3<f32>, c: vec3<f32>, ddx: vec3<f32>, ddy: vec3<f32>) -> vec3<f32> {
+    return surface_sample(packed, objn, c, ddx, ddy).legacy_albedo;
 }
 
 /// A box face's material coordinate in studs from the face's corner
@@ -1903,7 +1987,26 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     // The six faces' surfaces (18 bits; bit 19 is CastShadow, vs_shadow's).
     let faces = (packed >> 1u) & 0x3FFFFu;
     if (faces != 0u) {
-        base *= surface_shade(faces, pd.objn, in_corner, ddx, ddy);
+        let ss = surface_sample(faces, pd.objn, in_corner, ddx, ddy);
+        if (ss.has_surface) {
+            if (low_part || cheap_material) {
+                base *= ss.legacy_albedo;
+            } else {
+                base *= ss.albedo;
+                let stud_depth = 1.0 / in.clip.w;
+                let stud_fade = clamp(1.0 - stud_depth * ENV_SPEC_FADE, 0.0, 1.0);
+                let sdet = ss.gx.x * ss.gy.y - ss.gx.y * ss.gy.x;
+                if (stud_fade > 0.0 && abs(sdet) > 1e-20) {
+                    let st = (wdx * ss.gy.y - wdy * ss.gx.y) / sdet;
+                    let sb = (wdy * ss.gx.x - wdx * ss.gy.x) / sdet;
+                    let stt = normalize(st - n * dot(n, st));
+                    let sbb = normalize(sb - n * dot(n, sb));
+                    let sxy = ss.normal_xy * stud_fade;
+                    let sz = sqrt(max(1.0 - dot(sxy, sxy), 0.0001));
+                    n = normalize(stt * sxy.x - sbb * sxy.y + n * sz);
+                }
+            }
+        }
     }
     // Mesh placeholder: Studio's 4×4-stud checkerboard box.
     if ((packed & 1u) == 1u) {

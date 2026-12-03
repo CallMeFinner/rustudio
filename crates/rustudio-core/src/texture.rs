@@ -101,7 +101,8 @@ const DDPF_FOURCC: u32 = 0x4;
 const DDPF_RGB: u32 = 0x40;
 const DDPF_LUMINANCE: u32 = 0x20000;
 
-/// Pixel layout of the top mip level.
+/// Pixel layout of a DDS surface.
+#[derive(Clone, Copy)]
 enum DdsFormat {
     Bc1,
     Bc2,
@@ -114,21 +115,23 @@ enum DdsFormat {
     },
 }
 
+const DDSD_MIPMAPCOUNT: u32 = 0x20000;
+
 fn le32(b: &[u8], off: usize) -> Result<u32, String> {
     b.get(off..off + 4)
         .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
         .ok_or_else(|| "dds: truncated header".to_string())
 }
 
-/// Parses the `DDS ` magic, 124-byte header and optional DX10 header, then
-/// decodes the first mip level.
-fn decode_dds(bytes: &[u8]) -> Result<Rgba, String> {
+fn parse_dds_header(bytes: &[u8]) -> Result<(u32, u32, u32, DdsFormat, usize), String> {
     // Offsets below are relative to the file start (header begins at 4).
     if le32(bytes, 4)? != 124 {
         return Err("dds: bad header size".into());
     }
+    let flags = le32(bytes, 8)?;
     let height = le32(bytes, 12)?;
     let width = le32(bytes, 16)?;
+    let raw_mips = le32(bytes, 28)?;
     let pf_flags = le32(bytes, 80)?;
     let four_cc = bytes.get(84..88).ok_or("dds: truncated header")?;
     let bit_count = le32(bytes, 88)?;
@@ -204,8 +207,35 @@ fn decode_dds(bytes: &[u8]) -> Result<Rgba, String> {
         return Err(format!("dds: unsupported pixel format flags {pf_flags:#x}"));
     };
 
-    let data = &bytes[data_off.min(bytes.len())..];
-    let (w, h) = (width as usize, height as usize);
+    let max_mips = 32 - width.max(height).leading_zeros();
+    let mip_count = if flags & DDSD_MIPMAPCOUNT != 0 && raw_mips > 1 {
+        raw_mips.min(max_mips)
+    } else {
+        1
+    };
+    Ok((width, height, mip_count, format, data_off))
+}
+
+fn dds_level_bytes(format: DdsFormat, w: usize, h: usize) -> Result<usize, String> {
+    match format {
+        DdsFormat::Bc1 => w
+            .div_ceil(4)
+            .checked_mul(h.div_ceil(4))
+            .and_then(|n| n.checked_mul(8))
+            .ok_or_else(|| "dds: image too large".to_string()),
+        DdsFormat::Bc2 | DdsFormat::Bc3 => w
+            .div_ceil(4)
+            .checked_mul(h.div_ceil(4))
+            .and_then(|n| n.checked_mul(16))
+            .ok_or_else(|| "dds: image too large".to_string()),
+        DdsFormat::Masked { bytes: bpp, .. } => w
+            .checked_mul(h)
+            .and_then(|n| n.checked_mul(bpp))
+            .ok_or_else(|| "dds: image too large".to_string()),
+    }
+}
+
+fn decode_dds_level(format: DdsFormat, data: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
     match format {
         DdsFormat::Bc1 => decode_bc(data, w, h, 8, |b, out| decode_bc1_color(b, out, true)),
         DdsFormat::Bc2 => decode_bc(data, w, h, 16, |b, out| {
@@ -225,11 +255,49 @@ fn decode_dds(bytes: &[u8]) -> Result<Rgba, String> {
             luminance,
         } => decode_masked(data, w, h, bpp, masks, luminance),
     }
-    .map(|pixels| Rgba {
+}
+
+/// Parses the `DDS ` magic, 124-byte header and optional DX10 header, then
+/// decodes the first mip level.
+fn decode_dds(bytes: &[u8]) -> Result<Rgba, String> {
+    let (width, height, _, format, data_off) = parse_dds_header(bytes)?;
+    let data = &bytes[data_off.min(bytes.len())..];
+    decode_dds_level(format, data, width as usize, height as usize).map(|pixels| Rgba {
         width,
         height,
         pixels,
     })
+}
+
+/// Decodes all pre-authored mip levels present in a DDS file (top level first).
+pub fn decode_dds_mips(bytes: &[u8]) -> Result<Vec<Rgba>, String> {
+    if !bytes.starts_with(b"DDS ") {
+        return Err("dds: missing magic".into());
+    }
+    let (mut w, mut h, mip_count, format, mut off) = parse_dds_header(bytes)?;
+    let mut out = Vec::with_capacity(mip_count as usize);
+    for level in 0..mip_count {
+        let need = dds_level_bytes(format, w as usize, h as usize)?;
+        let Some(slice) = bytes.get(off..off + need) else {
+            if level > 0 {
+                break;
+            }
+            return Err(format!(
+                "dds: truncated pixel data ({} of {need} bytes)",
+                bytes.len().saturating_sub(off)
+            ));
+        };
+        let pixels = decode_dds_level(format, slice, w as usize, h as usize)?;
+        out.push(Rgba {
+            width: w,
+            height: h,
+            pixels,
+        });
+        off += need;
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+    }
+    Ok(out)
 }
 
 /// Decodes a block-compressed image: `block_bytes` per 4x4 block, rows of
@@ -607,6 +675,41 @@ mod tests {
             }
             let _ = decode(&data);
         }
+    }
+
+    #[test]
+    fn decode_dds_mips_reads_all_preauthored_levels() {
+        // 8x8 -> 4x4 -> 2x2 -> 1x1 DXT1 with distinct solid RGB565 colors per mip:
+        // mip 0 = red (0xF800), mip 1 = green (0x07E0), mip 2 = blue (0x001F), mip 3 = grey (0x8410).
+        let solid_bc1 = |rgb565: u16| -> [u8; 8] {
+            let c = rgb565.to_le_bytes();
+            [c[0], c[1], c[0], c[1], 0, 0, 0, 0]
+        };
+        let mut data = Vec::new();
+        for _ in 0..4 {
+            data.extend_from_slice(&solid_bc1(0xF800)); // 8x8 = 2x2 blocks
+        }
+        data.extend_from_slice(&solid_bc1(0x07E0)); // 4x4 = 1x1 block
+        data.extend_from_slice(&solid_bc1(0x001F)); // 2x2 = 1x1 block
+        data.extend_from_slice(&solid_bc1(0x8410)); // 1x1 = 1x1 block
+
+        let mut bytes = fourcc(8, 8, b"DXT1", &data);
+        // Set DDSD_MIPMAPCOUNT flag (offset 8) and dwMipMapCount = 4 (offset 28).
+        let flags = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) | DDSD_MIPMAPCOUNT;
+        bytes[8..12].copy_from_slice(&flags.to_le_bytes());
+        bytes[28..32].copy_from_slice(&4u32.to_le_bytes());
+
+        let mips = decode_dds_mips(&bytes).expect("decode_dds_mips");
+        assert_eq!(mips.len(), 4);
+        assert_eq!((mips[0].width, mips[0].height), (8, 8));
+        assert_eq!((mips[1].width, mips[1].height), (4, 4));
+        assert_eq!((mips[2].width, mips[2].height), (2, 2));
+        assert_eq!((mips[3].width, mips[3].height), (1, 1));
+        // Pre-authored mip colors are preserved verbatim (not regenerated from mip 0).
+        assert_eq!(&mips[0].pixels[..3], &[255, 0, 0]);
+        assert_eq!(&mips[1].pixels[..3], &[0, 255, 0]);
+        assert_eq!(&mips[2].pixels[..3], &[0, 0, 255]);
+        assert!(mips[3].pixels[0] >= 120 && mips[3].pixels[0] <= 140);
     }
 }
 

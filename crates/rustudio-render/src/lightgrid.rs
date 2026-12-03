@@ -725,7 +725,7 @@ pub fn sunlight(occ: &Occupancy, grid: &mut LightGrid, sun: Vec3) {
 /// The sun sweep's weights: (q, attenuation, sx, sz), None when the sun
 /// gives no direction (the channel stays as it is).
 fn sun_params(sun: Vec3) -> Option<([i32; 3], [i32; 3], i32, i32)> {
-    let sun = if sun.y < 0.0 { Vec3::new(-sun.x, -sun.y, sun.z) } else { sun };
+    let sun = if sun.y < 0.0 { crate::lighting::moon_direction(sun) } else { sun };
     let a = sun.abs().to_array();
     let major = if a[2] >= a[1] && a[2] >= a[0] { 2 }
         else if a[1] >= a[2] && a[1] >= a[0] { 1 } else { 0 };
@@ -1293,7 +1293,7 @@ mod tests {
     }
 
     fn ref_sunlight(occ: &Occupancy, grid: &mut LightGrid, sun: Vec3) {
-        let sun = if sun.y < 0.0 { Vec3::new(-sun.x, -sun.y, sun.z) } else { sun };
+        let sun = if sun.y < 0.0 { crate::lighting::moon_direction(sun) } else { sun };
         let a = sun.abs().to_array();
         let major = if a[2] >= a[1] && a[2] >= a[0] { 2 }
             else if a[1] >= a[2] && a[1] >= a[0] { 1 } else { 0 };

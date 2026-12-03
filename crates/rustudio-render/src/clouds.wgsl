@@ -312,10 +312,11 @@ fn fs_clouds_up(in: ClOut) -> @location(0) vec4<f32> {
 /// sky in Studio's stored form sqrt(c × Exposure), skipped below w 0.12.
 @fragment
 fn fs_clouds_sky(in: ClOut) -> @location(0) vec4<f32> {
+    let dir = cl_ray(in.pos.xy, cu.full.xy);
+    let px_ang = max(length(dpdx(dir)), length(dpdy(dir)));
     if (under_water()) {
         discard;
     }
-    let dir = cl_ray(in.pos.xy, cu.full.xy);
     if (dir.y < -0.01) {
         discard;
     }
@@ -325,11 +326,7 @@ fn fs_clouds_sky(in: ClOut) -> @location(0) vec4<f32> {
         discard;
     }
     var dst = sky_color_lod_k(dir, 0.0, sky_level(dir));
-    if (g.sky_rot.x > 0.5 && dir.y > 0.0) {
-        let cell = floor(dir * 300.0);
-        let s = step(0.9985, hash3(cell)) * pow(hash3(cell + vec3<f32>(7.31, 1.7, 3.9)), 4.0);
-        dst += vec3<f32>(s * 0.6) * (1.0 - g.fog.w) * atmos_t(dir);
-    }
+    dst += night_stars(dir, px_ang);
     let e = g.params.y * 0.25;
     let ec = sqrt(clamp(c.rgb * e, vec3<f32>(0.0), vec3<f32>(1.0)));
     let a = c.w * c.w;
