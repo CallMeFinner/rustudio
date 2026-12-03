@@ -7655,6 +7655,7 @@ impl Runtime {
     }
 
     pub fn leave(&self) -> World {
+        ext::flush_terrain(&self.lua);
         domains::services::on_leave(&self.lua);
         self.lua.remove_app_data::<World>().expect("world entered")
     }

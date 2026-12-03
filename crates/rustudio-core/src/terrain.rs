@@ -874,43 +874,88 @@ impl Voxels {
             for z in a[2]..=b[2] {
                 for x in a[0]..=b[0] {
                     let share = (0.5 - inside(voxel_center([x, y, z])) / VOXEL).clamp(0.0, 1.0);
-                    if occupancy_to_byte(share).is_none() {
+                    let Some(new_byte) = occupancy_to_byte(share) else {
                         continue;
-                    }
-                    let v = [x, y, z];
-                    let (old, occ) = self.get(x, y, z);
-                    let (m, o) = if mat == 0 {
-                        let left = occ.min(1.0 - share);
-                        if old == 0 || left < 1.0 / 256.0 {
-                            (0, 0.0)
-                        } else {
-                            (old, left)
-                        }
-                    } else {
-                        (mat, if old == 0 { share } else { occ.max(share) })
                     };
-                    self.write_one(v, m, o);
+                    let v = [x, y, z];
+                    let (old, old_byte, old_water) = self.get_raw(v);
+                    if mat == 0 {
+                        if old == 0 {
+                            continue;
+                        }
+                        let occ = occupancy_from_byte(old_byte);
+                        let left = 1.0 - share;
+                        if left >= occ {
+                            continue;
+                        }
+                        match occupancy_to_byte(left) {
+                            Some(b) => self.chunk_mut(chunk_key(v)).write(local_index(v), 1, old, b, 0),
+                            None => self.chunk_mut(chunk_key(v)).write(local_index(v), 1, 0, 0, 0),
+                        }
+                    } else if old == 0 {
+                        self.chunk_mut(chunk_key(v)).write(local_index(v), 1, mat, new_byte, 0);
+                    } else if new_byte > old_byte {
+                        self.chunk_mut(chunk_key(v)).write(local_index(v), 1, mat, new_byte, 0);
+                    } else if old != mat {
+                        let w = if mat == WATER || old_byte == 255 { 0 } else { old_water };
+                        self.chunk_mut(chunk_key(v)).write(local_index(v), 1, mat, old_byte, w);
+                    }
                 }
             }
         }
         self.finish();
     }
 
-    /// Terrain:ReplaceMaterial: `from` becomes `to` inside the voxel box.
-    pub fn replace(&mut self, a: [i32; 3], b: [i32; 3], from: u8, to: u8) {
+    /// Terrain:FillRegion: fills every cell in the half-open voxel box `a..b`
+    /// with full occupancy (or clears to Air when `mat == 0`).
+    pub fn fill_box(&mut self, a: [i32; 3], b: [i32; 3], mat: u8) {
+        if a[0] >= b[0] || a[1] >= b[1] || a[2] >= b[2] {
+            return;
+        }
         for y in a[1]..b[1] {
             for z in a[2]..b[2] {
                 for x in a[0]..b[0] {
-                    let (m, o) = self.get(x, y, z);
+                    let v = [x, y, z];
+                    let key = chunk_key(v);
+                    if mat == 0 {
+                        if let Some(c) = self.chunks.get_mut(&key) {
+                            c.write(local_index(v), 1, 0, 0, 0);
+                        }
+                    } else {
+                        self.chunk_mut(key).write(local_index(v), 1, mat, 255, 0);
+                    }
+                }
+            }
+        }
+        self.finish();
+    }
+
+    /// Terrain:ReplaceMaterial: `from` becomes `to` inside the half-open voxel
+    /// box `a..b`, preserving each replaced cell's exact raw occupancy byte.
+    pub fn replace(&mut self, a: [i32; 3], b: [i32; 3], from: u8, to: u8) {
+        if from == to || a[0] >= b[0] || a[1] >= b[1] || a[2] >= b[2] {
+            return;
+        }
+        for y in a[1]..b[1] {
+            for z in a[2]..b[2] {
+                for x in a[0]..b[0] {
+                    let v = [x, y, z];
+                    if from != 0 && !self.chunk_has_voxels(v) {
+                        continue;
+                    }
+                    let (m, occ_b, water) = self.get_raw(v);
                     if m == from {
-                        let new_o = if to == 0 {
-                            0.0
+                        let key = chunk_key(v);
+                        if to == 0 {
+                            if let Some(c) = self.chunks.get_mut(&key) {
+                                c.write(local_index(v), 1, 0, 0, 0);
+                            }
                         } else if from == 0 {
-                            1.0
+                            self.chunk_mut(key).write(local_index(v), 1, to, 255, 0);
                         } else {
-                            o
-                        };
-                        self.write_one([x, y, z], to, new_o);
+                            let w = if to == WATER || occ_b == 255 { 0 } else { water };
+                            self.chunk_mut(key).write(local_index(v), 1, to, occ_b, w);
+                        }
                     }
                 }
             }
@@ -922,6 +967,95 @@ impl Voxels {
     pub fn clear(&mut self) {
         self.chunks.clear();
         self.count = 0;
+    }
+
+    /// Terrain:WorldToCell: converts a world position in studs to its 4-stud
+    /// voxel cell coordinate using floor division.
+    #[inline]
+    pub fn world_to_cell(p: [f32; 3]) -> [i32; 3] {
+        p.map(|x| (x / VOXEL).floor() as i32)
+    }
+
+    /// Terrain:CellCenterToWorld: world-space center of cell `c` in studs.
+    #[inline]
+    pub fn cell_center_to_world(c: [i32; 3]) -> [f32; 3] {
+        voxel_center(c)
+    }
+
+    /// Terrain:CellCornerToWorld: world-space minimum corner of cell `c` in studs.
+    #[inline]
+    pub fn cell_corner_to_world(c: [i32; 3]) -> [f32; 3] {
+        c.map(|x| x as f32 * VOXEL)
+    }
+
+    /// Terrain:WorldToCellPreferSolid: converts a world position to cell
+    /// coordinates, preferring an occupied neighbor when the point lies on or
+    /// very close to a cell boundary.
+    pub fn world_to_cell_prefer_solid(&self, p: [f32; 3]) -> [i32; 3] {
+        self.world_to_cell_prefer(p, true)
+    }
+
+    /// Terrain:WorldToCellPreferEmpty: converts a world position to cell
+    /// coordinates, preferring an empty (Air) neighbor when the point lies on
+    /// or very close to a cell boundary.
+    pub fn world_to_cell_prefer_empty(&self, p: [f32; 3]) -> [i32; 3] {
+        self.world_to_cell_prefer(p, false)
+    }
+
+    fn world_to_cell_prefer(&self, p: [f32; 3], prefer_solid: bool) -> [i32; 3] {
+        // Tolerance in voxel units (~0.04 studs) to handle exact boundaries and
+        // floating-point surface hit coordinates without jumping from interior points.
+        const BOUNDARY_EPS: f32 = 1e-2;
+        let c0 = Self::world_to_cell(p);
+        let matches = |c: [i32; 3]| (self.get(c[0], c[1], c[2]).0 != 0) == prefer_solid;
+        if matches(c0) {
+            return c0;
+        }
+        let mut offsets = [[0i32; 2]; 3];
+        let mut counts = [1usize; 3];
+        for k in 0..3 {
+            let u = p[k] / VOXEL;
+            let frac = u - u.floor();
+            if frac <= BOUNDARY_EPS {
+                offsets[k][1] = -1;
+                counts[k] = 2;
+            } else if frac >= 1.0 - BOUNDARY_EPS {
+                offsets[k][1] = 1;
+                counts[k] = 2;
+            }
+        }
+        if counts == [1, 1, 1] {
+            return c0;
+        }
+        let mut best: Option<([i32; 3], f32, u8)> = None;
+        for &dx in &offsets[0][..counts[0]] {
+            for &dy in &offsets[1][..counts[1]] {
+                for &dz in &offsets[2][..counts[2]] {
+                    if dx == 0 && dy == 0 && dz == 0 {
+                        continue;
+                    }
+                    let cand = [c0[0] + dx, c0[1] + dy, c0[2] + dz];
+                    if !matches(cand) {
+                        continue;
+                    }
+                    let center = voxel_center(cand);
+                    let d2 = (center[0] - p[0]).powi(2)
+                        + (center[1] - p[1]).powi(2)
+                        + (center[2] - p[2]).powi(2);
+                    let steps = u8::from(dx != 0) + u8::from(dy != 0) + u8::from(dz != 0);
+                    let better = match best {
+                        None => true,
+                        Some((_, bd2, bsteps)) => {
+                            d2 + 1e-5 < bd2 || ((d2 - bd2).abs() <= 1e-5 && steps < bsteps)
+                        }
+                    };
+                    if better {
+                        best = Some((cand, d2, steps));
+                    }
+                }
+            }
+        }
+        best.map_or(c0, |(c, _, _)| c)
     }
 
     fn write_one(&mut self, v: [i32; 3], mat: u8, occupancy: f32) {
@@ -3730,6 +3864,107 @@ mod tests {
             v.count(),
             bytes.len()
         );
+    }
+
+    #[test]
+    fn fill_box_replace_preserves_exact_occupancy_and_clear() {
+        let grass = material_index("Grass").unwrap();
+        let rock = material_index("Rock").unwrap();
+        let sand = material_index("Sand").unwrap();
+
+        // Fill a box with full Grass, verify exact cell count and Air clearing.
+        let mut v = Voxels::empty();
+        v.fill_box([-2, 0, -1], [2, 2, 1], grass);
+        assert_eq!(v.count(), 4 * 2 * 2);
+        assert_eq!(v.get_raw([-2, 0, -1]), (grass, 255, 0));
+        assert_eq!(v.get_raw([1, 1, 0]), (grass, 255, 0));
+        assert_eq!(v.get_raw([2, 0, 0]), (0, 0, 0));
+
+        // Air fill_box clears only inside the target range and frees empty chunks.
+        v.fill_box([-2, 0, -1], [0, 2, 1], 0);
+        assert_eq!(v.count(), 2 * 2 * 2);
+        assert_eq!(v.get_raw([-1, 0, 0]), (0, 0, 0));
+        assert_eq!(v.get_raw([0, 0, 0]), (grass, 255, 0));
+
+        // ReplaceMaterial must preserve every single raw occupancy byte (1..=255)
+        // and shoreline water with zero rounding drift.
+        v.clear();
+        assert_eq!(v.count(), 0);
+        assert_eq!(v.chunk_count(), 0);
+        for b in 1u8..=255 {
+            let w = if b < 255 && b % 2 == 0 { 128u16 } else { 0u16 };
+            v.set_raw_many([([b as i32, 0, 0], (grass, b, w))]);
+        }
+        v.set_raw_many([([0, 1, 0], (sand, 200, 0))]);
+        v.replace([0, 0, 0], [256, 2, 1], grass, rock);
+        for b in 1u8..=255 {
+            let expected_w = if b < 255 && b % 2 == 0 { 128u16 } else { 0u16 };
+            assert_eq!(
+                v.get_raw([b as i32, 0, 0]),
+                (rock, b, expected_w),
+                "occupancy byte {b} must not drift on replace"
+            );
+        }
+        // Unmatched material stays untouched.
+        assert_eq!(v.get_raw([0, 1, 0]), (sand, 200, 0));
+
+        // Replacing with Air clears matching cells.
+        v.replace([1, 0, 0], [11, 1, 1], rock, 0);
+        for b in 1..=10 {
+            assert_eq!(v.get_raw([b, 0, 0]), (0, 0, 0));
+        }
+        assert_eq!(v.get_raw([11, 0, 0]), (rock, 11, 0));
+
+        // Replacing Air with a solid material fills empty cells at full occupancy.
+        v.replace([1, 0, 0], [4, 1, 1], 0, sand);
+        for b in 1..=3 {
+            assert_eq!(v.get_raw([b, 0, 0]), (sand, 255, 0));
+        }
+
+        // Carving Air via `fill` over an untouched partial voxel must not drift its byte.
+        v.clear();
+        v.set_raw_many([([0, 0, 0], (rock, 64, 0))]);
+        // Carve centered at x = 6 (dist to cell 0 center x = 2 is 4 -> share = 0.5 - (4 - 3)/4 = 0.25 -> left = 0.75 > 65/256).
+        v.fill([3.0, 0.0, 0.0], [9.0, 4.0, 4.0], 0, |c| (c[0] - 6.0).abs() - 3.0);
+        assert_eq!(v.get_raw([0, 0, 0]), (rock, 64, 0));
+    }
+
+    #[test]
+    fn world_to_cell_and_prefer_boundary_tie_breaking() {
+        let grass = material_index("Grass").unwrap();
+        // Pure coordinate conversions, including negative coordinates.
+        assert_eq!(Voxels::world_to_cell([0.0, 0.0, 0.0]), [0, 0, 0]);
+        assert_eq!(Voxels::world_to_cell([3.99, 4.0, 7.99]), [0, 1, 1]);
+        assert_eq!(Voxels::world_to_cell([-0.01, -4.0, -4.01]), [-1, -1, -2]);
+        assert_eq!(Voxels::cell_corner_to_world([-1, -2, 3]), [-4.0, -8.0, 12.0]);
+        assert_eq!(Voxels::cell_center_to_world([-1, -2, 3]), [-2.0, -6.0, 14.0]);
+
+        let mut v = Voxels::empty();
+        v.set([0, 0, 0], grass, 1.0);
+        v.set([-2, 0, 0], grass, 1.0);
+
+        // Upper Y face boundary of solid cell [0,0,0] at y = 4.0 (default cell [0,1,0] is Air).
+        assert_eq!(v.world_to_cell_prefer_solid([2.0, 4.0, 2.0]), [0, 0, 0]);
+        assert_eq!(v.world_to_cell_prefer_empty([2.0, 4.0, 2.0]), [0, 1, 0]);
+        // Slight floating-point jitter just above/below the face.
+        assert_eq!(v.world_to_cell_prefer_solid([2.0, 4.005, 2.0]), [0, 0, 0]);
+        assert_eq!(v.world_to_cell_prefer_empty([2.0, 3.995, 2.0]), [0, 1, 0]);
+
+        // Lower Y face boundary of solid cell [0,0,0] at y = 0.0 (default cell [0,0,0] is Solid).
+        assert_eq!(v.world_to_cell_prefer_solid([2.0, 0.0, 2.0]), [0, 0, 0]);
+        assert_eq!(v.world_to_cell_prefer_empty([2.0, 0.0, 2.0]), [0, -1, 0]);
+
+        // Negative boundary x = -4.0 between solid [-2,0,0] and empty [-1,0,0].
+        assert_eq!(v.world_to_cell_prefer_solid([-4.0, 2.0, 2.0]), [-2, 0, 0]);
+        assert_eq!(v.world_to_cell_prefer_empty([-4.0, 2.0, 2.0]), [-1, 0, 0]);
+
+        // 8-cell corner at (4.0, 4.0, 4.0): only [0,0,0] is solid.
+        assert_eq!(v.world_to_cell_prefer_solid([4.0, 4.0, 4.0]), [0, 0, 0]);
+        assert_eq!(v.world_to_cell_prefer_empty([4.0, 4.0, 4.0]), [1, 1, 1]);
+
+        // Interior point well away from boundaries always returns its own cell.
+        assert_eq!(v.world_to_cell_prefer_solid([2.0, 6.0, 2.0]), [0, 1, 0]);
+        assert_eq!(v.world_to_cell_prefer_empty([2.0, 2.0, 2.0]), [0, 0, 0]);
     }
 }
 

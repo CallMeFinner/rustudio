@@ -375,9 +375,10 @@ pub const METHODS: &[(&str, &str)] = &[
     ("WorldToCell", "Terrain"),
     ("WorldToCellPreferSolid", "Terrain"),
     ("WorldToCellPreferEmpty", "Terrain"),
-    ("SetCell", "Terrain"),
     ("SetMaterialColor", "Terrain"),
     ("GetMaterialColor", "Terrain"),
+    ("ConvertToSmooth", "Terrain"),
+    ("ConvertToSmooth", "TerrainRegion"),
 ];
 
 /// Methods written in Lua (library.luau).
@@ -541,28 +542,54 @@ fn num_arg(args: &MultiValue, i: usize) -> Option<f32> {
 /// A terrain material argument: its SmoothGrid slot (Air 0, Water 1, …).
 fn terrain_material(args: &MultiValue, i: usize, call: &str) -> mlua::Result<u8> {
     let e = opt_ud::<LEnumItem>(&arg(args, i))
+        .filter(|e| e.enum_type == "Material")
         .ok_or_else(|| rt_err(&format!("Terrain:{call}: Enum.Material expected")))?;
     rustudio_core::terrain::material_index(&e.name)
         .ok_or_else(|| rt_err(&format!("Terrain:{call}: Enum.Material.{} is not a terrain material", e.name)))
 }
 
+/// Converts a world-space Region3 to half-open voxel cell bounds `[a, b)`,
+/// matching Region3:ExpandToGrid(4) while tolerating tiny float noise on grid-aligned faces.
+fn region_cell_bounds(rg: &crate::ltypes::LRegion3) -> (glam::IVec3, glam::IVec3) {
+    let a = ((rg.min / rustudio_core::terrain::VOXEL) + Vec3::splat(1e-5))
+        .floor()
+        .as_ivec3();
+    let b = ((rg.max / rustudio_core::terrain::VOXEL) - Vec3::splat(1e-5))
+        .ceil()
+        .as_ivec3();
+    (a, b)
+}
+
+fn require_resolution_4(args: &MultiValue, i: usize, call: &str) -> mlua::Result<()> {
+    let res = num_arg(args, i)
+        .ok_or_else(|| rt_err(format!("Terrain:{call}: resolution number expected")))?;
+    if !res.is_finite() || (res - rustudio_core::terrain::VOXEL).abs() > 1e-6 {
+        return Err(rt_err(format!("Terrain:{call}: resolution must be 4")));
+    }
+    Ok(())
+}
+
 /// FillBlock's distance to a box of half size `h` (local coordinates): the
 /// largest per-axis distance, inside and out (so a voxel's share is the
-/// smallest per-axis share). Studio fills a 2-stud cube's four voxels at
-/// 0.254 each, which a Euclidean distance (0.146) doesn't give (round 21,
-/// ReadVoxels in an offline Studio).
+/// smallest per-axis share).
 fn box_distance(p: Vec3, h: Vec3) -> f32 {
     (p.abs() - h).max_element()
 }
 
-/// Terrain editing (Roblox's Terrain:Fill…, Clear, ReplaceMaterial and the
-/// material colours), round 19: Place C builds its planet surfaces with
-/// FillBlock, Place B its water. Edits go to a decoded copy of the voxels
-/// that `flush_terrain` writes back to SmoothGrid once a step.
+/// Scriptable Terrain API (Fill*, Clear, ReplaceMaterial, Read/WriteVoxels,
+/// Read/WriteVoxelChannels, Copy/PasteRegion, cell coordinate helpers, and
+/// material colors). Voxel edits accumulate in `World::terrain_edit` and are
+/// written back to SmoothGrid by `flush_terrain`.
 fn terrain_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
     use rustudio_core::terrain::{self, Voxels};
     if name == "SetMaterialColor" || name == "GetMaterialColor" {
         let slot = terrain_material(args, 1, name)? as usize;
+        if slot < 2 {
+            return Err(rt_err(format!(
+                "Terrain:{name}: Enum.Material.{} does not support custom material colors",
+                terrain::material_name(slot as u8)
+            )));
+        }
         let mut w = world(lua)?;
         let mut blob: Vec<u8> = w
             .d()
@@ -589,28 +616,33 @@ fn terrain_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Re
         w.record(RepOp::Prop(this, "MaterialColors".into()));
         return none();
     }
-    // Cell ↔ world (round 25): cells are 4-stud voxels from the origin.
+    // Pure cell ↔ world conversions that do not inspect the voxel grid.
     match name {
         "CellCenterToWorld" | "CellCornerToWorld" => {
-            let c = Vec3::new(
-                num_arg(args, 1).unwrap_or(0.0).floor(),
-                num_arg(args, 2).unwrap_or(0.0).floor(),
-                num_arg(args, 3).unwrap_or(0.0).floor(),
-            );
-            let half = if name == "CellCenterToWorld" { 0.5 } else { 0.0 };
-            return one(vec3_value(lua, (c + half) * terrain::VOXEL)?);
+            let coord = |i: usize| -> mlua::Result<i32> {
+                num_arg(args, i)
+                    .map(|n| n.floor() as i32)
+                    .ok_or_else(|| rt_err(format!("Terrain:{name}: number expected for argument {i}")))
+            };
+            let c = [coord(1)?, coord(2)?, coord(3)?];
+            let p = if name == "CellCenterToWorld" {
+                Voxels::cell_center_to_world(c)
+            } else {
+                Voxels::cell_corner_to_world(c)
+            };
+            return one(vec3_value(lua, Vec3::from(p))?);
         }
-        "WorldToCell" | "WorldToCellPreferSolid" | "WorldToCellPreferEmpty" => {
+        "WorldToCell" => {
             let p = vec3_arg(args, 1, &format!("Terrain:{name}"))?;
-            return one(vec3_value(lua, (p / terrain::VOXEL).floor())?);
+            let c = Voxels::world_to_cell(p.to_array());
+            return one(vec3_value(lua, Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32))?);
         }
         _ => {}
     }
-    // The voxels being edited: this frame's copy, else the saved grid.
-    // `pending`: the copy holds unflushed edits. A read (ReadVoxels,
-    // ReadVoxelChannels, CopyRegion) puts back only such a copy: one made
-    // from the saved grid would be flushed as an edit of SmoothGrid, which
-    // a Team Create session sends to the server (and it refuses it).
+    // The voxels being edited: this frame's pending copy, else the saved grid.
+    // `pending`: the copy holds unflushed edits. Read-only calls and failed
+    // calls restore `terrain_edit` only when `pending` is true, so reads never
+    // dirty SmoothGrid and errors never drop earlier edits from the same step.
     let (mut voxels, pending) = {
         let mut w = world(lua)?;
         match w.terrain_edit.take() {
@@ -623,12 +655,6 @@ fn terrain_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Re
                 }
             }
         }
-    };
-    let keep_read = |lua: &Lua, voxels: Voxels| -> mlua::Result<()> {
-        if pending {
-            world(lua)?.terrain_edit = Some((this, voxels));
-        }
-        Ok(())
     };
     let corners = |xf: &Xform, h: Vec3| {
         let e = xf.rot.x_axis.abs() * h.x + xf.rot.y_axis.abs() * h.y + xf.rot.z_axis.abs() * h.z;
@@ -643,302 +669,445 @@ fn terrain_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Re
         opt_ud::<crate::ltypes::LRegion3>(&arg(args, i))
             .ok_or_else(|| rt_err(&format!("Terrain:{name}: Region3 expected")))
     };
-    match name {
-        "FillBlock" | "FillWedge" => {
-            let xf = cframe(1)?;
-            let h = vec3_arg(args, 2, name)?.abs() * 0.5;
-            let mat = terrain_material(args, 3, name)?;
-            let (lo, hi) = corners(&xf, h);
-            let wedge = name == "FillWedge";
-            voxels.fill(lo, hi, mat, |c| {
-                let p = xf.rot.transpose() * (Vec3::from(c) - xf.pos);
-                let d = box_distance(p, h);
-                if wedge {
-                    // A WedgePart: full height at the back (+Z), none at the front.
-                    let n = Vec3::new(0.0, h.z, -h.y).normalize_or_zero();
-                    d.max(n.dot(p))
+    let res = (|| -> mlua::Result<(bool, MultiValue)> {
+        match name {
+            "WorldToCellPreferSolid" | "WorldToCellPreferEmpty" => {
+                let p = vec3_arg(args, 1, &format!("Terrain:{name}"))?;
+                let c = if name == "WorldToCellPreferSolid" {
+                    voxels.world_to_cell_prefer_solid(p.to_array())
                 } else {
-                    d
-                }
-            });
-        }
-        "FillBall" => {
-            let c0 = vec3_arg(args, 1, name)?;
-            let r = num_arg(args, 2).unwrap_or(0.0).abs();
-            let mat = terrain_material(args, 3, name)?;
-            voxels.fill((c0 - r).to_array(), (c0 + r).to_array(), mat, |c| {
-                (Vec3::from(c) - c0).length() - r
-            });
-        }
-        "FillCylinder" => {
-            let xf = cframe(1)?;
-            let height = num_arg(args, 2).unwrap_or(0.0).abs();
-            let r = num_arg(args, 3).unwrap_or(0.0).abs();
-            let mat = terrain_material(args, 4, name)?;
-            let (lo, hi) = corners(&xf, Vec3::new(r, height * 0.5, r));
-            voxels.fill(lo, hi, mat, |c| {
-                let p = xf.rot.transpose() * (Vec3::from(c) - xf.pos);
-                let q = glam::Vec2::new(glam::Vec2::new(p.x, p.z).length() - r, p.y.abs() - height * 0.5);
-                q.max(glam::Vec2::ZERO).length() + q.max_element().min(0.0)
-            });
-        }
-        "FillRegion" => {
-            let rg = region(1)?;
-            let mat = terrain_material(args, 3, name)?;
-            let (lo, hi) = (rg.min, rg.max);
-            // Whole voxels whose centres are inside the region.
-            voxels.fill(lo.to_array(), hi.to_array(), mat, |c| {
-                let c = Vec3::from(c);
-                if c.cmpge(lo).all() && c.cmple(hi).all() {
-                    -terrain::VOXEL
-                } else {
-                    terrain::VOXEL
-                }
-            });
-        }
-        "ReplaceMaterial" => {
-            let rg = region(1)?;
-            let from = terrain_material(args, 3, name)?;
-            let to = terrain_material(args, 4, name)?;
-            let a = (rg.min / terrain::VOXEL).round().as_ivec3().to_array();
-            let b = (rg.max / terrain::VOXEL).round().as_ivec3().to_array();
-            voxels.replace(a, b, from, to);
-        }
-        "Clear" => voxels.clear(),
-        // CopyRegion(Region3int16 of cells, Max inclusive) → a TerrainRegion
-        // (ExtentsMin / ExtentsMax, saved only, its cells in SmoothGrid at
-        // their world cells); PasteRegion(region, corner cell,
-        // pasteEmptyCells). Round 25; Max and the saved form measured in
-        // round 26 (region_probe.luau: (10, 1, 20) .. (13, 2, 23) holds 4 × 2
-        // × 4 cells, and saves those extents and world cells).
-        "CopyRegion" => {
-            let rg = opt_ud::<crate::ltypes::LRegion3int16>(&arg(args, 1))
-                .ok_or_else(|| rt_err("Terrain:CopyRegion: Region3int16 expected"))?;
-            let (lo, hi) = (rg.min.0.map(i32::from), rg.max.0.map(i32::from));
-            let size = [0, 1, 2].map(|k| (hi[k] - lo[k] + 1).max(0));
-            let region = rustudio_core::terrain_region::Region::copy(&voxels, lo, size);
-            keep_read(lua, voxels)?;
-            let r = create_any(lua, "TerrainRegion")?;
-            let v3 = |c: [i32; 3]| Variant::Vector3int16(rbx_dom_weak::types::Vector3int16::new(c[0] as i16, c[1] as i16, c[2] as i16));
-            if let Some(i) = world(lua)?.dm().dom.get_by_ref_mut(r) {
-                i.properties.insert(ustr("ExtentsMin"), v3(lo));
-                i.properties.insert(ustr("ExtentsMax"), v3([0, 1, 2].map(|k| lo[k] + size[k] - 1)));
-                i.properties.insert(ustr("SmoothGrid"), Variant::BinaryString(region.to_smooth_grid(lo).into()));
-            }
-            return one(inst_value(lua, r)?);
-        }
-        "PasteRegion" => {
-            let src = opt_inst(&arg(args, 1))
-                .filter(|r| inst_meta(lua, *r).is_ok_and(|m| m.0 == "TerrainRegion"))
-                .ok_or_else(|| rt_err("Terrain:PasteRegion: region has to be a TerrainRegion"))?;
-            let corner = opt_ud::<crate::ltypes::LVector3int16>(&arg(args, 2))
-                .ok_or_else(|| rt_err("Terrain:PasteRegion: Vector3int16 expected"))?
-                .0
-                .map(i32::from);
-            let paste_empty = matches!(arg(args, 3), Value::Boolean(true));
-            let region = {
-                let w = world(lua)?;
-                let d = w.d();
-                let ext = |k: &str| match d.prop(src, k) {
-                    Some(Variant::Vector3int16(v)) => [v.x as i32, v.y as i32, v.z as i32],
-                    _ => [0; 3],
+                    voxels.world_to_cell_prefer_empty(p.to_array())
                 };
-                let (min, max) = (ext("ExtentsMin"), ext("ExtentsMax"));
-                let grid = match d.prop(src, "SmoothGrid") {
-                    Some(Variant::BinaryString(b)) => AsRef::<[u8]>::as_ref(&b).to_vec(),
-                    _ => Vec::new(),
-                };
-                rustudio_core::terrain_region::Region::from_smooth_grid(&grid, min, max)
-            };
-            match region {
-                Ok(region) => region.paste(&mut voxels, corner, paste_empty),
-                Err(e) => {
-                    keep_read(lua, voxels)?;
-                    return Err(rt_err(format!("Terrain:PasteRegion: {e}")));
-                }
+                return Ok((false, one(vec3_value(lua, Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32))?)?));
             }
-        }
-        // ReadVoxelChannels(region, 4, {names}) → {Name = [x][y][z], Size}
-        // and WriteVoxelChannels(region, 4, {Name = [x][y][z]}): SolidMaterial,
-        // SolidOccupancy and LiquidOccupancy, the grid's two layers (a Water
-        // voxel is Air with liquid; a part-full solid may hold shoreline water).
-        "ReadVoxelChannels" | "WriteVoxelChannels" => {
-            let rg = region(1)?;
-            let res = num_arg(args, 2).unwrap_or(4.0);
-            if (res - terrain::VOXEL).abs() > 1e-6 {
-                return Err(rt_err("Terrain:".to_string() + name + ": resolution must be 4"));
-            }
-            let a = (rg.min / terrain::VOXEL).round().as_ivec3();
-            let n = ((rg.max / terrain::VOXEL).round().as_ivec3() - a).max(glam::IVec3::ZERO);
-            const CHANNELS: [&str; 3] = ["SolidMaterial", "SolidOccupancy", "LiquidOccupancy"];
-            // (solid material, solid occupancy, liquid occupancy) of a cell.
-            let read = |v: glam::IVec3| -> (u8, f32, f32) {
-                let (m, o) = voxels.get(v.x, v.y, v.z);
-                if m == terrain::WATER {
-                    // LiquidOccupancy reads (byte + 1) / 255 where ReadVoxels
-                    // reads (byte + 1) / 256 (round 26, region_probe.luau:
-                    // WriteVoxels Water 0.1 reads 0.101562 and 0.101961;
-                    // Place B's lake one step over rustudio's above half).
-                    (0, 0.0, (o * 256.0 / 255.0).min(1.0))
-                } else {
-                    (m, o, voxels.water(v.x, v.y, v.z))
+            "FillBlock" | "FillWedge" => {
+                let xf = cframe(1)?;
+                let size = vec3_arg(args, 2, name)?;
+                let mat = terrain_material(args, 3, name)?;
+                let h = size.abs() * 0.5;
+                if !h.is_finite() || h.x <= 0.0 || h.y <= 0.0 || h.z <= 0.0 {
+                    return Ok((false, MultiValue::new()));
                 }
-            };
-            if name == "ReadVoxelChannels" {
-                let wanted: Vec<String> = match arg(args, 3) {
-                    Value::Table(t) => t.sequence_values::<String>().flatten().collect(),
-                    _ => return Err(rt_err("Terrain:ReadVoxelChannels: channel names expected")),
-                };
-                let out = lua.create_table()?;
-                for ch in CHANNELS.iter().filter(|c| wanted.iter().any(|w| w == *c)) {
-                    let t = lua.create_table()?;
-                    for x in 0..n.x {
-                        let tx = lua.create_table()?;
-                        for y in 0..n.y {
-                            let ty = lua.create_table()?;
-                            for z in 0..n.z {
-                                let (m, so, lo) = read(a + glam::IVec3::new(x, y, z));
-                                let item = match *ch {
-                                    "SolidMaterial" => LEnumItem::from_name("Material", terrain::material_name(m))
-                                        .map(|e| crate::ltypes::enum_value(lua, e))
-                                        .transpose()?
-                                        .unwrap_or(Value::Nil),
-                                    "SolidOccupancy" => Value::Number(so as f64),
-                                    _ => Value::Number(lo as f64),
-                                };
-                                ty.raw_set(z + 1, item)?;
-                            }
-                            tx.raw_set(y + 1, ty)?;
-                        }
-                        t.raw_set(x + 1, tx)?;
+                let (lo, hi) = corners(&xf, h);
+                let wedge = name == "FillWedge";
+                voxels.fill(lo, hi, mat, |c| {
+                    let p = xf.rot.transpose() * (Vec3::from(c) - xf.pos);
+                    let d = box_distance(p, h);
+                    if wedge {
+                        // Matches WedgePart: high face at +Z, low edge at -Z, slope normal facing -Z/+Y.
+                        let n = Vec3::new(0.0, h.z, -h.y).normalize_or_zero();
+                        d.max(n.dot(p))
+                    } else {
+                        d
                     }
-                    out.raw_set(*ch, t)?;
-                }
-                out.raw_set("Size", vec3_value(lua, n.as_vec3())?)?;
-                keep_read(lua, voxels)?;
-                return one(Value::Table(out));
+                });
             }
-            let Value::Table(chans) = arg(args, 3) else {
-                return Err(rt_err("Terrain:WriteVoxelChannels: channel table expected"));
-            };
-            let given: Vec<(usize, Table)> = CHANNELS
-                .iter()
-                .enumerate()
-                .filter_map(|(i, c)| chans.get::<Option<Table>>(*c).ok().flatten().map(|t| (i, t)))
-                .collect();
-            let mut out = Vec::new();
-            for x in 0..n.x {
-                for y in 0..n.y {
-                    for z in 0..n.z {
-                        let v = a + glam::IVec3::new(x, y, z);
-                        let (mut m, mut so, mut lq) = read(v);
-                        for (i, t) in &given {
-                            let cell: Value = t.get::<Option<Table>>(x + 1)?
-                                .and_then(|tx| tx.get::<Option<Table>>(y + 1).ok().flatten())
-                                .map(|ty| ty.get::<Value>(z + 1))
-                                .transpose()?
-                                .unwrap_or(Value::Nil);
-                            match i {
-                                0 => {
-                                    m = opt_ud::<LEnumItem>(&cell)
-                                        .and_then(|e| terrain::material_index(&e.name))
-                                        .ok_or_else(|| rt_err("Terrain:WriteVoxelChannels: Enum.Material expected"))?;
-                                    if m == terrain::WATER {
-                                        m = 0;
-                                    }
-                                }
-                                1 => so = num(&cell).unwrap_or(0.0).clamp(0.0, 1.0) as f32,
-                                _ => lq = num(&cell).unwrap_or(0.0).clamp(0.0, 1.0) as f32,
-                            }
-                        }
-                        let solid = terrain::occupancy_to_byte(so).filter(|_| m != 0);
-                        let water = (lq > 0.0).then(|| ((lq * 256.0).round() as u16).clamp(1, 256));
-                        let cell = match (solid, water) {
-                            (Some(b), w) => (m, b, if b == 255 { 0 } else { w.unwrap_or(0) }),
-                            (None, Some(_)) => match terrain::occupancy_to_byte(lq) {
-                                Some(b) => (terrain::WATER, b, 0),
-                                None => (0, 0, 0),
-                            },
-                            (None, None) => (0, 0, 0),
+            "FillBall" => {
+                let c0 = vec3_arg(args, 1, name)?;
+                let r = num_arg(args, 2)
+                    .ok_or_else(|| rt_err("Terrain:FillBall: radius number expected"))?;
+                let mat = terrain_material(args, 3, name)?;
+                if !r.is_finite() || r <= 0.0 {
+                    return Ok((false, MultiValue::new()));
+                }
+                voxels.fill((c0 - r).to_array(), (c0 + r).to_array(), mat, |c| {
+                    (Vec3::from(c) - c0).length() - r
+                });
+            }
+            "FillCylinder" => {
+                let xf = cframe(1)?;
+                let height = num_arg(args, 2)
+                    .ok_or_else(|| rt_err("Terrain:FillCylinder: height number expected"))?;
+                let r = num_arg(args, 3)
+                    .ok_or_else(|| rt_err("Terrain:FillCylinder: radius number expected"))?;
+                let mat = terrain_material(args, 4, name)?;
+                if !height.is_finite() || !r.is_finite() || height <= 0.0 || r <= 0.0 {
+                    return Ok((false, MultiValue::new()));
+                }
+                // Cylinder axis is local Y.
+                let half_h = height * 0.5;
+                let (lo, hi) = corners(&xf, Vec3::new(r, half_h, r));
+                voxels.fill(lo, hi, mat, |c| {
+                    let p = xf.rot.transpose() * (Vec3::from(c) - xf.pos);
+                    let q = glam::Vec2::new(glam::Vec2::new(p.x, p.z).length() - r, p.y.abs() - half_h);
+                    q.max(glam::Vec2::ZERO).length() + q.max_element().min(0.0)
+                });
+            }
+            "FillRegion" => {
+                let rg = region(1)?;
+                require_resolution_4(args, 2, name)?;
+                let mat = terrain_material(args, 3, name)?;
+                let (a, b) = region_cell_bounds(&rg);
+                voxels.fill_box(a.to_array(), b.to_array(), mat);
+            }
+            "ReplaceMaterial" => {
+                let rg = region(1)?;
+                require_resolution_4(args, 2, name)?;
+                let from = terrain_material(args, 3, name)?;
+                let to = terrain_material(args, 4, name)?;
+                let (a, b) = region_cell_bounds(&rg);
+                voxels.replace(a.to_array(), b.to_array(), from, to);
+            }
+            "Clear" => voxels.clear(),
+            // CopyRegion(Region3int16 of cells, Max inclusive) → a TerrainRegion
+            // storing inclusive ExtentsMin / ExtentsMax and world-cell SmoothGrid.
+            "CopyRegion" => {
+                let rg = opt_ud::<crate::ltypes::LRegion3int16>(&arg(args, 1))
+                    .ok_or_else(|| rt_err("Terrain:CopyRegion: Region3int16 expected"))?;
+                let (lo, hi) = (rg.min.0.map(i32::from), rg.max.0.map(i32::from));
+                let size = [0, 1, 2].map(|k| (hi[k] - lo[k] + 1).max(0));
+                let region = rustudio_core::terrain_region::Region::copy(&voxels, lo, size);
+                let r = create_any(lua, "TerrainRegion")?;
+                let v3 = |c: [i32; 3]| {
+                    Variant::Vector3int16(rbx_dom_weak::types::Vector3int16::new(
+                        c[0].clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                        c[1].clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                        c[2].clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                    ))
+                };
+                if let Some(i) = world(lua)?.dm().dom.get_by_ref_mut(r) {
+                    if size.iter().all(|&s| s > 0) {
+                        i.properties.insert(ustr("ExtentsMin"), v3(lo));
+                        i.properties.insert(ustr("ExtentsMax"), v3([0, 1, 2].map(|k| lo[k] + size[k] - 1)));
+                    }
+                    i.properties.insert(ustr("SmoothGrid"), Variant::BinaryString(region.to_smooth_grid(lo).into()));
+                }
+                return Ok((false, one(inst_value(lua, r)?)?));
+            }
+            "PasteRegion" => {
+                let src = opt_inst(&arg(args, 1))
+                    .filter(|r| inst_meta(lua, *r).is_ok_and(|m| m.0 == "TerrainRegion"))
+                    .ok_or_else(|| rt_err("Terrain:PasteRegion: region has to be a TerrainRegion"))?;
+                let corner = opt_ud::<crate::ltypes::LVector3int16>(&arg(args, 2))
+                    .ok_or_else(|| rt_err("Terrain:PasteRegion: Vector3int16 expected"))?
+                    .0
+                    .map(i32::from);
+                let paste_empty = matches!(arg(args, 3), Value::Boolean(true));
+                let region = {
+                    let w = world(lua)?;
+                    let d = w.d();
+                    let has_extents = d
+                        .dom
+                        .get_by_ref(src)
+                        .is_some_and(|i| i.properties.contains_key(&ustr("ExtentsMax")));
+                    if !has_extents {
+                        Ok(rustudio_core::terrain_region::Region::empty([0; 3]))
+                    } else {
+                        let ext = |k: &str| match d.prop(src, k) {
+                            Some(Variant::Vector3int16(v)) => [v.x as i32, v.y as i32, v.z as i32],
+                            _ => [0; 3],
                         };
-                        out.push((v.to_array(), cell));
+                        let (min, max) = (ext("ExtentsMin"), ext("ExtentsMax"));
+                        let grid = match d.prop(src, "SmoothGrid") {
+                            Some(Variant::BinaryString(b)) => AsRef::<[u8]>::as_ref(&b).to_vec(),
+                            Some(Variant::SharedString(s)) => s.data().to_vec(),
+                            _ => Vec::new(),
+                        };
+                        rustudio_core::terrain_region::Region::from_smooth_grid(&grid, min, max)
                     }
+                };
+                match region {
+                    Ok(region) => region.paste(&mut voxels, corner, paste_empty),
+                    Err(e) => return Err(rt_err(format!("Terrain:PasteRegion: {e}"))),
                 }
             }
-            voxels.set_raw_many(out);
-        }
-        // WriteVoxels(region, 4, materials[x][y][z], occupancies[x][y][z]) and
-        // ReadVoxels(region, 4) → (materials, occupancies), each with a Size:
-        // the voxels whose cells lie in the (4-stud aligned) region.
-        "WriteVoxels" | "ReadVoxels" => {
-            let rg = region(1)?;
-            let res = num_arg(args, 2).unwrap_or(4.0);
-            if (res - terrain::VOXEL).abs() > 1e-6 {
-                return Err(rt_err("Terrain:".to_string() + name + ": resolution must be 4"));
-            }
-            let a = (rg.min / terrain::VOXEL).round().as_ivec3();
-            let b = (rg.max / terrain::VOXEL).round().as_ivec3();
-            let n = (b - a).max(glam::IVec3::ZERO);
-            if name == "ReadVoxels" {
-                let mats = lua.create_table()?;
-                let occs = lua.create_table()?;
+            // ReadVoxelChannels(region, 4, {names}) → {Name = [x][y][z], Size}
+            // and WriteVoxelChannels(region, 4, {Name = [x][y][z]}): SolidMaterial,
+            // SolidOccupancy, LiquidMaterial, LiquidOccupancy, SolidMaterialIndex.
+            "ReadVoxelChannels" | "WriteVoxelChannels" => {
+                let rg = region(1)?;
+                require_resolution_4(args, 2, name)?;
+                let (a, b) = region_cell_bounds(&rg);
+                let n = (b - a).max(glam::IVec3::ZERO);
+                const CHANNELS: [&str; 5] = [
+                    "SolidMaterial",
+                    "SolidOccupancy",
+                    "LiquidMaterial",
+                    "LiquidOccupancy",
+                    "SolidMaterialIndex",
+                ];
+                // (solid material, solid occupancy, liquid occupancy) of a cell.
+                let read = |v: glam::IVec3| -> (u8, f32, f32) {
+                    let (m, o) = voxels.get(v.x, v.y, v.z);
+                    if m == terrain::WATER {
+                        // LiquidOccupancy reads (byte + 1) / 255 where ReadVoxels
+                        // reads (byte + 1) / 256.
+                        (0, 0.0, (o * 256.0 / 255.0).min(1.0))
+                    } else {
+                        (m, o, voxels.water(v.x, v.y, v.z))
+                    }
+                };
+                if name == "ReadVoxelChannels" {
+                    let Value::Table(t) = arg(args, 3) else {
+                        return Err(rt_err("Terrain:ReadVoxelChannels: channel names expected"));
+                    };
+                    let mut wanted = Vec::new();
+                    for item in t.sequence_values::<Value>() {
+                        let Value::String(s) = item? else {
+                            return Err(rt_err("Terrain:ReadVoxelChannels: channel name string expected"));
+                        };
+                        let name_str = s.to_str()?.to_string();
+                        if !CHANNELS.contains(&name_str.as_str()) {
+                            return Err(rt_err(format!(
+                                "Terrain:ReadVoxelChannels: invalid channel \"{name_str}\""
+                            )));
+                        }
+                        if !wanted.contains(&name_str) {
+                            wanted.push(name_str);
+                        }
+                    }
+                    let out = lua.create_table()?;
+                    for ch in &wanted {
+                        let tbl = lua.create_table()?;
+                        for x in 0..n.x {
+                            let tx = lua.create_table()?;
+                            for y in 0..n.y {
+                                let ty = lua.create_table()?;
+                                for z in 0..n.z {
+                                    let (m, so, lo) = read(a + glam::IVec3::new(x, y, z));
+                                    let item = match ch.as_str() {
+                                        "SolidMaterial" => LEnumItem::from_name("Material", terrain::material_name(m))
+                                            .map(|e| crate::ltypes::enum_value(lua, e))
+                                            .transpose()?
+                                            .unwrap_or(Value::Nil),
+                                        "SolidMaterialIndex" => Value::Integer(m as i64),
+                                        "SolidOccupancy" => Value::Number(so as f64),
+                                        "LiquidMaterial" => {
+                                            let lm = if lo > 0.0 { "Water" } else { "Air" };
+                                            LEnumItem::from_name("Material", lm)
+                                                .map(|e| crate::ltypes::enum_value(lua, e))
+                                                .transpose()?
+                                                .unwrap_or(Value::Nil)
+                                        }
+                                        _ => Value::Number(lo as f64),
+                                    };
+                                    ty.raw_set(z + 1, item)?;
+                                }
+                                tx.raw_set(y + 1, ty)?;
+                            }
+                            tbl.raw_set(x + 1, tx)?;
+                        }
+                        out.raw_set(ch.as_str(), tbl)?;
+                    }
+                    out.raw_set("Size", vec3_value(lua, n.as_vec3())?)?;
+                    return Ok((false, one(Value::Table(out))?));
+                }
+                let Value::Table(chans) = arg(args, 3) else {
+                    return Err(rt_err("Terrain:WriteVoxelChannels: channel table expected"));
+                };
+                if let Ok(v) = chans.get::<Value>("Size") {
+                    if let Some(sz) = opt_ud::<LVector3>(&v) {
+                        let got = sz.0.round().as_ivec3();
+                        if got != n {
+                            return Err(rt_err(format!(
+                                "Terrain:WriteVoxelChannels: channels.Size ({}, {}, {}) does not match region size ({}, {}, {})",
+                                got.x, got.y, got.z, n.x, n.y, n.z
+                            )));
+                        }
+                    }
+                }
+                let mut given: Vec<(usize, Table)> = Vec::new();
+                for (i, c) in CHANNELS.iter().enumerate() {
+                    let v: Value = chans.get(*c)?;
+                    match v {
+                        Value::Nil => {}
+                        Value::Table(t) => given.push((i, t)),
+                        _ => {
+                            return Err(rt_err(format!(
+                                "Terrain:WriteVoxelChannels: channel \"{c}\" must be a 3D table"
+                            )));
+                        }
+                    }
+                }
+                let mut out = Vec::new();
                 for x in 0..n.x {
-                    let (mx, ox) = (lua.create_table()?, lua.create_table()?);
                     for y in 0..n.y {
-                        let (my, oy) = (lua.create_table()?, lua.create_table()?);
                         for z in 0..n.z {
                             let v = a + glam::IVec3::new(x, y, z);
-                            let (m, o) = voxels.get(v.x, v.y, v.z);
-                            let w = voxels.water(v.x, v.y, v.z);
-                            let (m, o) = if m == 0 && w > 0.0 { (terrain::WATER, w) } else { (m, o) };
-                            let item = LEnumItem::from_name("Material", terrain::material_name(m))
-                                .map(|e| crate::ltypes::enum_value(lua, e))
-                                .transpose()?
-                                .unwrap_or(Value::Nil);
-                            my.raw_set(z + 1, item)?;
-                            oy.raw_set(z + 1, o as f64)?;
+                            let (mut m, mut so, mut lq) = read(v);
+                            let mut liquid_cleared = false;
+                            for (i, t) in &given {
+                                let ch_name = CHANNELS[*i];
+                                let tx = t
+                                    .get::<Option<Table>>(x + 1)?
+                                    .ok_or_else(|| rt_err(format!("Terrain:WriteVoxelChannels: {ch_name}[{}] table expected", x + 1)))?;
+                                let ty = tx
+                                    .get::<Option<Table>>(y + 1)?
+                                    .ok_or_else(|| rt_err(format!("Terrain:WriteVoxelChannels: {ch_name}[{}][{}] table expected", x + 1, y + 1)))?;
+                                let cell: Value = ty.get(z + 1)?;
+                                match i {
+                                    0 => {
+                                        let e = opt_ud::<LEnumItem>(&cell)
+                                            .filter(|e| e.enum_type == "Material")
+                                            .ok_or_else(|| rt_err("Terrain:WriteVoxelChannels: Enum.Material expected for SolidMaterial"))?;
+                                        m = terrain::material_index(&e.name)
+                                            .ok_or_else(|| rt_err(format!("Terrain:WriteVoxelChannels: Enum.Material.{} is not a terrain material", e.name)))?;
+                                        if m == terrain::WATER {
+                                            m = 0;
+                                        }
+                                    }
+                                    1 => {
+                                        let o = num(&cell).unwrap_or(0.0);
+                                        so = if o.is_finite() { o.clamp(0.0, 1.0) as f32 } else { 0.0 };
+                                    }
+                                    2 => {
+                                        let e = opt_ud::<LEnumItem>(&cell)
+                                            .filter(|e| e.enum_type == "Material")
+                                            .ok_or_else(|| rt_err("Terrain:WriteVoxelChannels: Enum.Material expected for LiquidMaterial"))?;
+                                        match e.name.as_str() {
+                                            "Air" => liquid_cleared = true,
+                                            "Water" => {}
+                                            other => {
+                                                return Err(rt_err(format!(
+                                                    "Terrain:WriteVoxelChannels: Enum.Material.{other} is not a valid LiquidMaterial (expected Water or Air)"
+                                                )));
+                                            }
+                                        }
+                                    }
+                                    3 => {
+                                        let o = num(&cell).unwrap_or(0.0);
+                                        lq = if o.is_finite() { o.clamp(0.0, 1.0) as f32 } else { 0.0 };
+                                    }
+                                    _ => {
+                                        let idx = num(&cell)
+                                            .ok_or_else(|| rt_err("Terrain:WriteVoxelChannels: number expected for SolidMaterialIndex"))? as i32;
+                                        m = if (0..23).contains(&idx) && idx as u8 != terrain::WATER {
+                                            idx as u8
+                                        } else {
+                                            0
+                                        };
+                                    }
+                                }
+                            }
+                            if liquid_cleared {
+                                lq = 0.0;
+                            }
+                            let solid = terrain::occupancy_to_byte(so).filter(|_| m != 0);
+                            let water = (lq > 0.0).then(|| ((lq * 256.0).round() as u16).clamp(1, 256));
+                            let cell = match (solid, water) {
+                                (Some(b), w) => (m, b, if b == 255 { 0 } else { w.unwrap_or(0) }),
+                                (None, Some(_)) => match terrain::occupancy_to_byte(lq) {
+                                    Some(b) => (terrain::WATER, b, 0),
+                                    None => (0, 0, 0),
+                                },
+                                (None, None) => (0, 0, 0),
+                            };
+                            out.push((v.to_array(), cell));
                         }
-                        mx.raw_set(y + 1, my)?;
-                        ox.raw_set(y + 1, oy)?;
-                    }
-                    mats.raw_set(x + 1, mx)?;
-                    occs.raw_set(x + 1, ox)?;
-                }
-                let size = LVector3(n.as_vec3()).into_value();
-                mats.raw_set("Size", size.clone())?;
-                occs.raw_set("Size", size)?;
-                keep_read(lua, voxels)?;
-                return Ok(MultiValue::from_iter([Value::Table(mats), Value::Table(occs)]));
-            }
-            let (Value::Table(mats), Value::Table(occs)) = (arg(args, 3), arg(args, 4)) else {
-                return Err(rt_err("Terrain:WriteVoxels: material and occupancy arrays expected"));
-            };
-            let mut out = Vec::new();
-            for x in 0..n.x {
-                let (mx, ox): (Table, Table) = (mats.get(x + 1)?, occs.get(x + 1)?);
-                for y in 0..n.y {
-                    let (my, oy): (Table, Table) = (mx.get(y + 1)?, ox.get(y + 1)?);
-                    for z in 0..n.z {
-                        let m = opt_ud::<LEnumItem>(&my.get::<Value>(z + 1)?)
-                            .and_then(|e| terrain::material_index(&e.name))
-                            .ok_or_else(|| rt_err("Terrain:WriteVoxels: Enum.Material expected"))?;
-                        let o: f64 = oy.get::<Option<f64>>(z + 1)?.unwrap_or(0.0);
-                        let v = a + glam::IVec3::new(x, y, z);
-                        // WriteVoxels truncates to the byte (FillBlock rounds):
-                        // 0.1 / 0.25 / 0.3 / 0.5 / 0.7 / 0.9 read back as
-                        // 26 / 64 / 77 / 128 / 179 / 230 ÷ 256 in Studio (round
-                        // 26, region_probe.luau), bytes floor(share × 255).
-                        let o = (o.clamp(0.0, 1.0) * 255.0).floor() / 255.0;
-                        out.push((v.to_array(), m, o as f32));
                     }
                 }
+                voxels.set_raw_many(out);
             }
-            voxels.set_many(out);
+            // WriteVoxels(region, 4, materials[x][y][z], occupancies[x][y][z]) and
+            // ReadVoxels(region, 4) → (materials, occupancies), each with a Size:
+            // the voxels whose cells lie in the (4-stud aligned) region.
+            "WriteVoxels" | "ReadVoxels" => {
+                let rg = region(1)?;
+                require_resolution_4(args, 2, name)?;
+                let (a, b) = region_cell_bounds(&rg);
+                let n = (b - a).max(glam::IVec3::ZERO);
+                if name == "ReadVoxels" {
+                    let mats = lua.create_table()?;
+                    let occs = lua.create_table()?;
+                    for x in 0..n.x {
+                        let (mx, ox) = (lua.create_table()?, lua.create_table()?);
+                        for y in 0..n.y {
+                            let (my, oy) = (lua.create_table()?, lua.create_table()?);
+                            for z in 0..n.z {
+                                let v = a + glam::IVec3::new(x, y, z);
+                                let (m, o) = voxels.get(v.x, v.y, v.z);
+                                let w = voxels.water(v.x, v.y, v.z);
+                                let (m, o) = if m == 0 && w > 0.0 { (terrain::WATER, w) } else { (m, o) };
+                                let item = LEnumItem::from_name("Material", terrain::material_name(m))
+                                    .map(|e| crate::ltypes::enum_value(lua, e))
+                                    .transpose()?
+                                    .unwrap_or(Value::Nil);
+                                my.raw_set(z + 1, item)?;
+                                oy.raw_set(z + 1, o as f64)?;
+                            }
+                            mx.raw_set(y + 1, my)?;
+                            ox.raw_set(y + 1, oy)?;
+                        }
+                        mats.raw_set(x + 1, mx)?;
+                        occs.raw_set(x + 1, ox)?;
+                    }
+                    let size = LVector3(n.as_vec3()).into_value();
+                    mats.raw_set("Size", size.clone())?;
+                    occs.raw_set("Size", size)?;
+                    return Ok((false, MultiValue::from_iter([Value::Table(mats), Value::Table(occs)])));
+                }
+                let (Value::Table(mats), Value::Table(occs)) = (arg(args, 3), arg(args, 4)) else {
+                    return Err(rt_err("Terrain:WriteVoxels: material and occupancy arrays expected"));
+                };
+                for (tbl, label) in [(&mats, "materials"), (&occs, "occupancies")] {
+                    if let Ok(v) = tbl.get::<Value>("Size") {
+                        if let Some(sz) = opt_ud::<LVector3>(&v) {
+                            let got = sz.0.round().as_ivec3();
+                            if got != n {
+                                return Err(rt_err(format!(
+                                    "Terrain:WriteVoxels: {label}.Size ({}, {}, {}) does not match region size ({}, {}, {})",
+                                    got.x, got.y, got.z, n.x, n.y, n.z
+                                )));
+                            }
+                        }
+                    }
+                }
+                let mut out = Vec::new();
+                for x in 0..n.x {
+                    let mx = mats
+                        .get::<Option<Table>>(x + 1)?
+                        .ok_or_else(|| rt_err(format!("Terrain:WriteVoxels: materials[{}] table expected", x + 1)))?;
+                    let ox = occs
+                        .get::<Option<Table>>(x + 1)?
+                        .ok_or_else(|| rt_err(format!("Terrain:WriteVoxels: occupancies[{}] table expected", x + 1)))?;
+                    for y in 0..n.y {
+                        let my = mx
+                            .get::<Option<Table>>(y + 1)?
+                            .ok_or_else(|| rt_err(format!("Terrain:WriteVoxels: materials[{}][{}] table expected", x + 1, y + 1)))?;
+                        let oy = ox
+                            .get::<Option<Table>>(y + 1)?
+                            .ok_or_else(|| rt_err(format!("Terrain:WriteVoxels: occupancies[{}][{}] table expected", x + 1, y + 1)))?;
+                        for z in 0..n.z {
+                            let e = opt_ud::<LEnumItem>(&my.get::<Value>(z + 1)?)
+                                .filter(|e| e.enum_type == "Material")
+                                .ok_or_else(|| rt_err("Terrain:WriteVoxels: Enum.Material expected"))?;
+                            let m = terrain::material_index(&e.name)
+                                .ok_or_else(|| rt_err(format!("Terrain:WriteVoxels: Enum.Material.{} is not a terrain material", e.name)))?;
+                            let o: f64 = oy.get::<Option<f64>>(z + 1)?.unwrap_or(0.0);
+                            let o = if o.is_finite() { o.clamp(0.0, 1.0) } else { 0.0 };
+                            // WriteVoxels truncates to byte floor(share * 255), which is
+                            // the exact inverse of ReadVoxels' (byte + 1) / 256 over 1..=255.
+                            let byte = (o * 255.0).floor() as i32;
+                            let cell = if m == 0 || byte <= 0 {
+                                (0u8, 0u8, 0u16)
+                            } else {
+                                (m, byte.min(255) as u8, 0u16)
+                            };
+                            let v = a + glam::IVec3::new(x, y, z);
+                            out.push((v.to_array(), cell));
+                        }
+                    }
+                }
+                voxels.set_raw_many(out);
+            }
+            _ => return Ok((false, MultiValue::new())),
         }
-        _ => {}
+        Ok((true, MultiValue::new()))
+    })();
+    match res {
+        Ok((mutated, val)) => {
+            if mutated || pending {
+                world(lua)?.terrain_edit = Some((this, voxels));
+            }
+            Ok(val)
+        }
+        Err(e) => {
+            if pending {
+                world(lua)?.terrain_edit = Some((this, voxels));
+            }
+            Err(e)
+        }
     }
-    world(lua)?.terrain_edit = Some((this, voxels));
-    none()
 }
 
 /// Writes scripts' terrain edits back to Terrain.SmoothGrid (and
@@ -5930,8 +6099,12 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
                 Some(Variant::Vector3int16(v)) => Vec3::new(v.x as f32, v.y as f32, v.z as f32),
                 _ => Vec3::ZERO,
             };
-            // (Max inclusive; a TerrainRegion with no extents holds nothing)
-            let has = w.d().prop(r, "ExtentsMax").is_some();
+            // (Max inclusive; a freshly created TerrainRegion with no stored extents holds nothing)
+            let has = w
+                .d()
+                .dom
+                .get_by_ref(r)
+                .is_some_and(|i| i.properties.contains_key(&ustr("ExtentsMax")));
             let size = if has { (ext("ExtentsMax") - ext("ExtentsMin") + Vec3::ONE).max(Vec3::ZERO) } else { Vec3::ZERO };
             drop(w);
             Ok(Some(vec3_value(lua, size)?))
@@ -7011,7 +7184,12 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 )
             };
             let s = rustudio_render::lighting::sun_direction(clock, lat);
-            one(vec3_value(lua, if name == "GetSunDirection" { s } else { -s })?)
+            let dir = if name == "GetSunDirection" {
+                s
+            } else {
+                rustudio_render::lighting::moon_direction(s)
+            };
+            one(vec3_value(lua, dir)?)
         }
         "GetMoonPhase" => one(Value::Number(mech::MOON_PHASE as f64)),
         "players" => {
@@ -7931,16 +8109,10 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         {
             terrain_call(lua, name, this, args)
         }
-        "SetCell" => {
-            // (no behaviour: counted against scripting_api's coverage)
-            crate::lua_bridge::gap(lua, "call-unimplemented", "Terrain", name);
-            let first = !world(lua)?
-                .output
-                .iter()
-                .any(|(_, t)| t.starts_with("Terrain editing"));
-            if first {
-                world(lua)?.output.push((Level::Warn, format!("Terrain editing from scripts (Terrain:{name}) isn't supported in rustudio yet; the terrain stays as saved")));
-            }
+        "ConvertToSmooth"
+            if matches!(inst_meta(lua, this)?.0.as_str(), "Terrain" | "TerrainRegion") =>
+        {
+            // Terrain and TerrainRegion are natively smooth (IsSmooth = true).
             none()
         }
         // StudioTestService:GetTestArgs: the arguments of a test run started
@@ -9424,6 +9596,287 @@ print("max", tostring(all.SizeInCells))
         assert_eq!(v.get(11, 1, 1).0, rock);
         assert_eq!(v.get(0, 10, 0).0, rustudio_core::terrain::WATER);
         assert!((v.water(1, 10, 0) - 0.5).abs() < 0.01, "shoreline water {}", v.water(1, 10, 0));
+    }
+
+    #[test]
+    fn terrain_scriptable_api_parity() {
+        let (out, v) = run(r#"
+local T = workspace.Terrain
+local M = Enum.Material
+local V = Vector3.new
+local C16 = Vector3int16.new
+T:Clear()
+
+-- 1. FillBlock + Air carving + CountCells
+T:FillBlock(CFrame.new(8, 8, 8), V(16, 16, 16), M.Grass)
+print("block_count", T:CountCells())
+T:FillBlock(CFrame.new(8, 8, 8), V(8, 8, 8), M.Air)
+print("block_carved_count", T:CountCells())
+
+-- 2. FillBall + radius 0 no-op
+T:Clear()
+T:FillBall(V(100, 10, 0), 0, M.Rock)
+print("ball_zero", T:CountCells())
+T:FillBall(V(0, 0, 0), 8, M.Rock)
+local bm, bo = T:ReadVoxels(Region3.new(V(-8, -8, -8), V(8, 8, 8)), 4)
+print("ball_center", bm[3][3][3].Name, math.round(bo[3][3][3] * 100), tostring(bm.Size), tostring(bo.Size))
+
+-- 3. FillCylinder: local Y axis (tall along Y, narrow along X/Z) and rotated along X
+T:Clear()
+T:FillCylinder(CFrame.new(8, 16, 8), 32, 4, M.Slate)
+local cm, _ = T:ReadVoxels(Region3.new(V(0, 0, 0), V(16, 32, 16)), 4)
+-- Center column x=2..3, z=2..3 is solid from y=1..8; far X (x=1, y=4, z=2) is Air.
+print("cyl_y", cm[2][4][2].Name, cm[2][8][2].Name, cm[1][4][2].Name)
+T:Clear()
+T:FillCylinder(CFrame.new(16, 8, 8) * CFrame.Angles(0, 0, math.pi / 2), 32, 4, M.Brick)
+local rcm, _ = T:ReadVoxels(Region3.new(V(0, 0, 0), V(32, 16, 16)), 4)
+-- Rotated cylinder extends along X (x=1..8 at y=2..3, z=2..3), not Y (y=4 is Air).
+print("cyl_rot_x", rcm[2][2][2].Name, rcm[7][2][2].Name, rcm[4][4][2].Name)
+
+-- 4. FillWedge: matches WedgePart (high face at +Z, low edge at -Z, sloped face -Z/+Y)
+T:Clear()
+T:FillWedge(CFrame.new(8, 8, 8), V(16, 16, 16), M.Sandstone)
+local wm, wo = T:ReadVoxels(Region3.new(V(0, 0, 0), V(16, 16, 16)), 4)
+-- z=4 (+Z, back): bottom y=1 full, top y=4 on slope (~0.5).
+-- z=1 (-Z, front): bottom y=1 on slope (~0.5), top y=4 Air (0).
+print("wedge_orient", wm[2][1][4].Name, math.round(wo[2][1][4] * 100), wm[2][4][1].Name, math.round(wo[2][4][1] * 100), math.round(wo[2][1][1] * 100), math.round(wo[2][4][4] * 100))
+
+-- 5. FillRegion: resolution validation (non-4 errors), unaligned ExpandToGrid, and Air clear
+local ok_bad_res = pcall(function()
+	T:FillRegion(Region3.new(V(0, 0, 0), V(8, 8, 8)), 2, M.Grass)
+end)
+print("fillregion_bad_res", ok_bad_res)
+T:Clear()
+T:FillRegion(Region3.new(V(0.5, 0.5, 0.5), V(7.5, 7.5, 7.5)), 4, M.Mud)
+print("fillregion_count", T:CountCells())
+T:FillRegion(Region3.new(V(0, 0, 0), V(4, 8, 8)), 4, M.Air)
+print("fillregion_cleared", T:CountCells())
+
+-- 6. ReplaceMaterial: resolution validation + exact occupancy preservation
+local ok_rep_res = pcall(function()
+	T:ReplaceMaterial(Region3.new(V(0, 0, 0), V(8, 8, 8)), 8, M.Mud, M.Snow)
+end)
+print("replace_bad_res", ok_rep_res)
+T:Clear()
+local reg_rep = Region3.new(V(0, 0, 0), V(12, 4, 4))
+T:WriteVoxels(reg_rep, 4,
+	{{{M.Grass}}, {{M.Grass}}, {{M.Rock}}},
+	{{{0.25}}, {{0.75}}, {{0.5}}}
+)
+local _, occ_before = T:ReadVoxels(reg_rep, 4)
+T:ReplaceMaterial(reg_rep, 4, M.Grass, M.Snow)
+local mat_after, occ_after = T:ReadVoxels(reg_rep, 4)
+local occ_exact = occ_before[1][1][1] == occ_after[1][1][1] and occ_before[2][1][1] == occ_after[2][1][1]
+print("replace_exact", mat_after[1][1][1].Name, mat_after[2][1][1].Name, mat_after[3][1][1].Name, occ_exact)
+
+-- 7. ReadVoxels / WriteVoxels round-trip, .Size validation, Air / occ<=0 clearing, and error preservation
+local ok_bad_size = pcall(function()
+	local bad_m = {{{M.Grass}}}
+	bad_m.Size = V(2, 2, 2)
+	T:WriteVoxels(Region3.new(V(0, 0, 0), V(4, 4, 4)), 4, bad_m, {{{1}}})
+end)
+print("write_bad_size", ok_bad_size)
+local ok_read_bad_res = pcall(function()
+	return T:ReadVoxels(reg_rep, 2)
+end)
+-- Previous terrain edits must survive a failed pcall in the same step!
+print("read_bad_res_kept", ok_read_bad_res, T:CountCells())
+local rm, ro = T:ReadVoxels(reg_rep, 4)
+T:WriteVoxels(reg_rep, 4, rm, ro)
+local rm2, ro2 = T:ReadVoxels(reg_rep, 4)
+print("rw_roundtrip", rm2[1][1][1] == rm[1][1][1], ro2[1][1][1] == ro[1][1][1], ro2[2][1][1] == ro[2][1][1], tostring(rm2.Size))
+-- Zero occupancy / Air clears cell
+T:WriteVoxels(Region3.new(V(0, 0, 0), V(8, 4, 4)), 4, {{{M.Air}}, {{M.Snow}}}, {{{1}}, {{0}}})
+local cm_clear, co_clear = T:ReadVoxels(Region3.new(V(0, 0, 0), V(8, 4, 4)), 4)
+print("write_air_zero", cm_clear[1][1][1].Name, co_clear[1][1][1], cm_clear[2][1][1].Name, co_clear[2][1][1])
+
+-- 8. ReadVoxelChannels / WriteVoxelChannels including LiquidMaterial
+T:Clear()
+local reg_ch = Region3.new(V(0, 0, 0), V(8, 4, 4))
+T:WriteVoxelChannels(reg_ch, 4, {
+	SolidMaterial = {{{M.Air}}, {{M.Sand}}},
+	SolidOccupancy = {{{0}}, {{0.5}}},
+	LiquidMaterial = {{{M.Water}}, {{M.Water}}},
+	LiquidOccupancy = {{{1}}, {{0.5}}},
+})
+local ch1 = T:ReadVoxelChannels(reg_ch, 4, {"SolidMaterial", "SolidOccupancy", "LiquidMaterial", "LiquidOccupancy"})
+print("ch_liquid", ch1.LiquidMaterial[1][1][1].Name, ch1.LiquidMaterial[2][1][1].Name, ch1.SolidMaterial[2][1][1].Name, tostring(ch1.Size))
+-- Clearing liquid via LiquidMaterial = Air leaves solid intact.
+T:WriteVoxelChannels(reg_ch, 4, {
+	LiquidMaterial = {{{M.Air}}, {{M.Air}}},
+})
+local ch2 = T:ReadVoxelChannels(reg_ch, 4, {"SolidMaterial", "LiquidMaterial", "LiquidOccupancy"})
+print("ch_liquid_cleared", ch2.SolidMaterial[1][1][1].Name, ch2.SolidMaterial[2][1][1].Name, ch2.LiquidMaterial[1][1][1].Name, ch2.LiquidMaterial[2][1][1].Name, ch2.LiquidOccupancy[2][1][1])
+local ok_bad_lm = pcall(function()
+	T:WriteVoxelChannels(reg_ch, 4, { LiquidMaterial = {{{M.Grass}}, {{M.Water}}} })
+end)
+print("ch_bad_lm", ok_bad_lm)
+
+-- 9. CopyRegion / PasteRegion (pasteEmptyCells true/false) + empty TerrainRegion + ConvertToSmooth security
+T:Clear()
+T:FillRegion(Region3.new(V(0, 0, 0), V(4, 4, 4)), 4, M.Grass)
+-- Region (0..1, 0..0, 0..0): cell (0,0,0) = Grass, cell (1,0,0) = Air.
+local copied = T:CopyRegion(Region3int16.new(C16(0, 0, 0), C16(1, 0, 0)))
+local ok_conv_script = pcall(function() copied:ConvertToSmooth() end)
+print("convert_script_denied", ok_conv_script)
+print("region_props", tostring(copied.SizeInCells), copied.IsSmooth, T.IsSmooth, tostring(T.MaxExtents.Min), tostring(T.MaxExtents.Max))
+T:FillRegion(Region3.new(V(40, 0, 0), V(48, 4, 4)), 4, M.Rock)
+-- pasteEmptyCells = false preserves Rock at cell (11, 0, 0)
+T:PasteRegion(copied, C16(10, 0, 0), false)
+local pm1, _ = T:ReadVoxels(Region3.new(V(40, 0, 0), V(48, 4, 4)), 4)
+print("paste_keep_empty", pm1[1][1][1].Name, pm1[2][1][1].Name)
+-- pasteEmptyCells = true overwrites cell (11, 0, 0) with Air
+T:PasteRegion(copied, C16(10, 0, 0), true)
+local pm2, _ = T:ReadVoxels(Region3.new(V(40, 0, 0), V(48, 4, 4)), 4)
+print("paste_clear_empty", pm2[1][1][1].Name, pm2[2][1][1].Name)
+-- Pasting a freshly created empty TerrainRegion does not erase target cells.
+local blank = Instance.new("TerrainRegion")
+T:PasteRegion(blank, C16(10, 0, 0), true)
+local pm3, _ = T:ReadVoxels(Region3.new(V(40, 0, 0), V(44, 4, 4)), 4)
+print("paste_blank", tostring(blank.SizeInCells), pm3[1][1][1].Name)
+
+-- 10. WorldToCell* (negative coords + prefer solid / empty on boundaries)
+T:Clear()
+T:FillRegion(Region3.new(V(0, 0, 0), V(4, 4, 4)), 4, M.Grass)
+T:FillRegion(Region3.new(V(-8, 0, 0), V(-4, 4, 4)), 4, M.Rock)
+print("wtc_neg", tostring(T:WorldToCell(V(-0.1, -4, -4.1))), tostring(T:CellCenterToWorld(-1, -2, -3)), tostring(T:CellCornerToWorld(-1, -2, -3)))
+print("wtc_prefer_pos", tostring(T:WorldToCellPreferSolid(V(2, 4, 2))), tostring(T:WorldToCellPreferEmpty(V(2, 4, 2))))
+print("wtc_prefer_low", tostring(T:WorldToCellPreferSolid(V(2, 0, 2))), tostring(T:WorldToCellPreferEmpty(V(2, 0, 2))))
+print("wtc_prefer_neg", tostring(T:WorldToCellPreferSolid(V(-4, 2, 2))), tostring(T:WorldToCellPreferEmpty(V(-4, 2, 2))))
+
+-- 11. Legacy SetCell / GetCell / GetWaterCell
+T:SetCell(5, 0, 0, Enum.CellMaterial.Granite, Enum.CellBlock.Solid, Enum.CellOrientation.NegZ)
+local gcm, gcb, gco = T:GetCell(5, 0, 0)
+print("legacy_cell", gcm.Name, gcb.Name, gco.Name)
+T:FillRegion(Region3.new(V(24, 0, 0), V(28, 4, 4)), 4, M.Water)
+local is_w, wf, wd = T:GetWaterCell(6, 0, 0)
+local not_w = T:GetWaterCell(5, 0, 0)
+print("legacy_water", is_w, wf.Name, wd.Name, not_w)
+
+-- 12. SetMaterialColor / GetMaterialColor (valid + reject Air/Water)
+local custom = Color3.fromRGB(12, 34, 56)
+T:SetMaterialColor(M.Grass, custom)
+local got = T:GetMaterialColor(M.Grass)
+print("mat_color", math.round(got.R * 255), math.round(got.G * 255), math.round(got.B * 255))
+local ok_air_col = pcall(function() return T:GetMaterialColor(M.Air) end)
+local ok_water_col = pcall(function() T:SetMaterialColor(M.Water, custom) end)
+print("mat_color_reject", ok_air_col, ok_water_col)
+"#);
+        let lines: Vec<&str> = out
+            .iter()
+            .map(|l| l.split("  —  ").next().unwrap_or_default())
+            .collect();
+        let text = lines.join("\n");
+        for want in [
+            "block_count 64",
+            "block_carved_count 56",
+            "ball_zero 0",
+            "ball_center Rock 100 4, 4, 4 4, 4, 4",
+            "cyl_y Slate Slate Air",
+            "cyl_rot_x Brick Brick Air",
+            "wedge_orient Sandstone 100 Air 0 50 50",
+            "fillregion_bad_res false",
+            "fillregion_count 8",
+            "fillregion_cleared 4",
+            "replace_bad_res false",
+            "replace_exact Snow Snow Rock true",
+            "write_bad_size false",
+            "read_bad_res_kept false 3",
+            "rw_roundtrip true true true 3, 1, 1",
+            "write_air_zero Air 0 Air 0",
+            "ch_liquid Water Water Sand 2, 1, 1",
+            "ch_liquid_cleared Air Sand Air Air 0",
+            "ch_bad_lm false",
+            "convert_script_denied false",
+            "region_props 2, 1, 1 true true -32000, -32000, -32000 32000, 32000, 32000",
+            "paste_keep_empty Grass Rock",
+            "paste_clear_empty Grass Air",
+            "paste_blank 0, 0, 0 Grass",
+            "wtc_neg -1, -1, -2 -2, -6, -10 -4, -8, -12",
+            "wtc_prefer_pos 0, 0, 0 0, 1, 0",
+            "wtc_prefer_low 0, 0, 0 0, -1, 0",
+            "wtc_prefer_neg -2, 0, 0 -1, 0, 0",
+            "legacy_cell Granite Solid NegZ",
+            "legacy_water true None NegX false",
+            "mat_color 12 34 56",
+            "mat_color_reject false false",
+        ] {
+            assert!(lines.iter().any(|l| *l == want), "missing `{want}` in:\n{text}");
+        }
+        // Final flushed SmoothGrid reflects cell (5,0,0) = Slate and (6,0,0) = Water.
+        assert_eq!(v.get(5, 0, 0).0, rustudio_core::terrain::material_index("Slate").unwrap());
+        assert_eq!(v.get(6, 0, 0).0, rustudio_core::terrain::WATER);
+        assert!(!text.contains("isn't supported"), "unexpected unimplemented warning:\n{text}");
+
+        // Under Plugin identity, Terrain:ConvertToSmooth() and TerrainRegion:ConvertToSmooth() succeed.
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("P").with_property(
+                "Source",
+                r#"
+local T = workspace.Terrain
+local r = T:CopyRegion(Region3int16.new(Vector3int16.new(0, 0, 0), Vector3int16.new(1, 1, 1)))
+local r1 = r:ConvertToSmooth()
+local r2 = T:ConvertToSmooth()
+print("plugin_convert", r1 == nil, r2 == nil, r.IsSmooth, T.IsSmooth)
+"#.to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Edit));
+        rt.bind_globals().unwrap();
+        rt.run_script_as(s, 5);
+        let pout: Vec<String> = rt
+            .leave()
+            .output
+            .into_iter()
+            .map(|(_, t)| t.split("  —  ").next().unwrap_or_default().to_string())
+            .collect();
+        assert!(pout.iter().any(|l| l == "plugin_convert true true true true"), "{pout:?}");
+    }
+
+    #[test]
+    fn terrain_flush_marks_smooth_grid_and_material_colors_dirty() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let terrain = d.find_child(ws, "Terrain").unwrap();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("T").with_property(
+                "Source",
+                r#"
+workspace.Terrain:FillRegion(Region3.new(Vector3.new(0, 0, 0), Vector3.new(8, 4, 4)), 4, Enum.Material.Grass)
+workspace.Terrain:SetMaterialColor(Enum.Material.Grass, Color3.fromRGB(50, 100, 150))
+"#.to_string(),
+            ),
+        );
+        // Snapshot journal cursor before running so we observe only the script's marks.
+        let cursor = d.journal_end();
+
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        // Leave without stepping: Runtime::leave must flush SmoothGrid too.
+        let w = rt.leave();
+        let list = w.d().marks_since(cursor).expect("journal marks available");
+        let smooth_u = ustr("SmoothGrid");
+        let colors_u = ustr("MaterialColors");
+        assert!(
+            list.iter().any(|m| matches!(m, doc::Mark::Prop(r, k) if *r == terrain && *k == smooth_u)),
+            "expected Mark::Prop(terrain, SmoothGrid) in {list:?}"
+        );
+        assert!(
+            list.iter().any(|m| matches!(m, doc::Mark::Prop(r, k) if *r == terrain && *k == colors_u)),
+            "expected Mark::Prop(terrain, MaterialColors) in {list:?}"
+        );
+        let v = rustudio_core::terrain::Voxels::from_dom(&w.d().dom).unwrap().unwrap();
+        assert_eq!(v.count(), 2);
+        assert_eq!(v.get(0, 0, 0).0, rustudio_core::terrain::material_index("Grass").unwrap());
+        assert_eq!(v.get(1, 0, 0).0, rustudio_core::terrain::material_index("Grass").unwrap());
     }
 
     /// Runs `src` as a Script for `steps` frames on an empty place (no
