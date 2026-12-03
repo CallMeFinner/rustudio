@@ -2626,6 +2626,8 @@ struct ViewportPipelines {
     /// non-glass/water/ForceField parts in a frame without a debug view:
     /// [cull back, two-sided].
     opaque_plain: Option<[wgpu::RenderPipeline; 2]>,
+    /// Depth-only opaque parts (fs_depth_prepass), [cull back, two-sided].
+    depth_prepass: [wgpu::RenderPipeline; 2],
     /// opaque_plain further specialised to a frame's globals (shader.wgsl
     /// SPEC_GLOBALS, render.rs spec_mask), made on a worker the first time a
     /// mask is seen (None while it compiles: opaque_plain draws meanwhile).
@@ -2773,7 +2775,7 @@ impl ViewportPipelines {
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         blend,
-                        write_mask: if fs == "fs_decal_depth" { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL },
+                        write_mask: if fs == "fs_decal_depth" || fs == "fs_depth_prepass" { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL },
                     })],
                 }),
                 multiview_mask: None,
@@ -2875,6 +2877,15 @@ impl ViewportPipelines {
             None,
             Default::default(),
         );
+        // Depth prepass: a few depth ulps farther than the surface (reversed
+        // Z), so the opaque draws' own Greater test still passes for the
+        // nearest surface and picks it exactly as without the prepass.
+        let depth_prepass = [Some(wgpu::Face::Back), None].map(|cull| make_c(
+            "depth prepass", "vs_part", "fs_depth_prepass",
+            &[Some(vertex_layout.clone()), Some(instance_layout.clone())],
+            T::TriangleList, cull, true, C::Greater, None, &[],
+            wgpu::DepthBiasState { constant: rustudio_core::mech::SCENE_PREPASS_DEPTH_BIAS, slope_scale: 0.0, clamp: 0.0 },
+        ));
         let make_cutout = |label: &str, cull: Option<wgpu::Face>| {
             let fs = if samples > 1 { "fs_part_cutout" } else { "fs_part_cutout_test" };
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -3256,6 +3267,7 @@ impl ViewportPipelines {
             opaque_two_sided,
             opaque_low,
             opaque_plain,
+            depth_prepass,
             plain_spec: Default::default(),
             plain_src: (spec_base.clone(), part_layout.clone(), ms),
             transparent_culled,
@@ -7137,6 +7149,7 @@ impl Renderer {
         }
         // The lights per world cell around the camera (light_cells.rs).
         {
+            let _cells_scope = rustudio_core::bench::scope("r_light_cells");
             let mut cells = std::mem::take(&mut self.light_cells);
             let before = cells.clone();
             let cam = frame.globals.cam_pos;
@@ -8281,6 +8294,29 @@ impl Renderer {
                 }
             };
 
+            // Depth prepass (Studio's DepthPrePass scope and DefaultDepthFS
+            // shader): every opaque part's depth first (see
+            // ViewportPipelines::depth_prepass), so the shading below runs
+            // about once per covered sample instead of once per layer drawn.
+            // (Low profiles' parts use vs_part_opaque_low; water may discard.)
+            if low_opaque.is_none() {
+                let water = |inst: &[InstanceRaw]| inst.iter().any(|p| (p.extra[0] as u32 & 7) == 5);
+                unbind();
+                pass.set_vertex_buffer(1, self.static_buf.slice(..));
+                for r in static_ranges.iter().filter(|r| r.0 == Pass::Opaque) {
+                    if !water(&self.st.raw[r.2 as usize..r.3 as usize]) {
+                        pass.set_pipeline(&viewport.depth_prepass[usize::from(!self.culls_back(r.1 .0))]);
+                        draw_uncounted(&mut pass, r.1, r.2..r.3, r.4);
+                    }
+                }
+                pass.set_vertex_buffer(1, self.instance_buf.slice(..));
+                for r in &opaque_runs {
+                    if !water(&raw[r.1 as usize..r.2 as usize]) {
+                        pass.set_pipeline(&viewport.depth_prepass[usize::from(!self.culls_back(r.0 .0))]);
+                        draw_dynamic_uncounted(&mut pass, r.0, r.1..r.2);
+                    }
+                }
+            }
             unbind();
             pass.set_vertex_buffer(1, self.static_buf.slice(..));
             for r in static_ranges.iter().filter(|r| r.0 == Pass::Opaque) {
