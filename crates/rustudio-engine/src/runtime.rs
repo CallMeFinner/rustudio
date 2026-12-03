@@ -784,6 +784,10 @@ pub(crate) fn fire_filtered(lua: &Lua, r: Ref, name: &str, args: &[Value], core_
     signal_timing::deliver_filtered(lua, r, name, args, core_only);
 }
 
+pub(crate) fn has_any_handler(lua: &Lua, r: Ref, names: &[&str]) -> bool {
+    signal_timing::has_any_handler(lua, r, names)
+}
+
 /// Fixed-step runs (a World that is not `realtime`, i.e. RUSTUDIO_FIXED_DT Play):
 /// a wall-clock epoch time (tick(), GetServerTimeNow) as a fixed epoch plus game
 /// time, so scripts that read it behave the same on every run. None otherwise.

@@ -108,13 +108,14 @@ pub struct FxGlass {
     pub pos: [f32; 4],
 }
 
-/// Which pipeline draws an `FxDraw` (strips, standard ParticleEmitter, or
-/// legacy Sparkles using ParticleCurveCrazySparklesFS).
+/// Which pipeline draws an `FxDraw` (strips, standard ParticleEmitter,
+/// legacy Sparkles, or legacy additive curve particles such as ForceField).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FxKind {
     Strip,
     Particles,
     Sparkles,
+    CurveAdd,
 }
 
 /// One draw of effects, far to near: a texture and a range of `FxFrame`'s
@@ -184,6 +185,14 @@ impl FxFrame {
         let start = self.particles.len() as u32;
         self.particles.extend_from_slice(particles);
         self.join(FxDraw { texture, wrap: false, kind: FxKind::Sparkles, start, end: self.particles.len() as u32 });
+    }
+
+    /// Appends legacy additive curve particles (texture RGB + curve color,
+    /// additive alpha blending).
+    pub fn push_curve_add(&mut self, texture: egui::TextureId, particles: &[FxParticle]) {
+        let start = self.particles.len() as u32;
+        self.particles.extend_from_slice(particles);
+        self.join(FxDraw { texture, wrap: false, kind: FxKind::CurveAdd, start, end: self.particles.len() as u32 });
     }
 
     fn join(&mut self, d: FxDraw) {
@@ -1039,6 +1048,23 @@ fn fs_fx_sparkles(in: VOut) -> @location(0) vec4<f32> {
     return vec4<f32>(f15 * f19, (in.alpha_mul * f2) * (in.color.a * f19));
 }
 
+// Legacy additive curve particles (ForceField vortex & sparkles): adds the
+// lifetime curve color (in.light) to the straight-RGBA texture RGB and blends
+// additively with squared alpha (SrcAlpha, One on premultiplied output maps to
+// (enc * a * a, 0) under One / OneMinusSrcAlpha).
+@fragment
+fn fs_fx_curve_add(in: VOut) -> @location(0) vec4<f32> {
+    let f0 = textureSample(tex, samp, in.uv);
+    let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
+    let a = f0.a * in.color.a * (1.0 - fog_amount(in.dist));
+    if (a <= 0.0 || in.pos.z < s * (1.0 - 0.0015)) {
+        discard;
+    }
+    let col = f0.rgb + in.light;
+    let enc = sqrt(clamp((col * col) * tone.fog_rgb.w, vec3<f32>(0.0), vec3<f32>(1.0)));
+    return vec4<f32>(enc * (a * a), 0.0);
+}
+
 // Direct-to-HDR fallback entry points used when VRAM is too tight to allocate
 // the intermediate R10G10B10A2 sqrt-blend target: keeps all particles, beams,
 // trails, sparkles, and world GUIs rendering with zero extra target VRAM.
@@ -1111,6 +1137,20 @@ fn fs_hdr_sparkles(in: VOut) -> @location(0) vec4<f32> {
     let out_c = clamp(f11 * f11, vec3<f32>(0.0), vec3<f32>(cap));
     let f19 = 1.0 - fog_amount(in.dist);
     return vec4<f32>(out_c * f19, (in.alpha_mul * f2) * (in.color.a * f19));
+}
+
+@fragment
+fn fs_hdr_curve_add(in: VOut) -> @location(0) vec4<f32> {
+    let f0 = textureSample(tex, samp, in.uv);
+    let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
+    let a = f0.a * in.color.a * (1.0 - fog_amount(in.dist));
+    if (a <= 0.0 || in.pos.z < s * (1.0 - 0.0015)) {
+        discard;
+    }
+    let col = f0.rgb + in.light;
+    let cap = 1.0 / max(tone.fog_rgb.w, 1e-6);
+    let out_c = clamp(col * col, vec3<f32>(0.0), vec3<f32>(cap));
+    return vec4<f32>(out_c * (a * a), 0.0);
 }
 "#;
 
@@ -1197,15 +1237,17 @@ pub struct WorldGuiPass {
     /// Effects (`effects`): their pipeline into the square-root buffer,
     /// the fill / square-back passes, and the buffer sized to the view.
     fx_pipeline: wgpu::RenderPipeline,
-    /// Effects (FxFrame): beams / trails, particles, and legacy sparkles.
+    /// Effects (FxFrame): beams / trails, particles, legacy sparkles, and additive curve particles.
     strip_pipeline: wgpu::RenderPipeline,
     particle_pipeline: wgpu::RenderPipeline,
     sparkles_pipeline: wgpu::RenderPipeline,
+    curve_add_pipeline: wgpu::RenderPipeline,
     /// Direct-to-HDR fallback pipelines when `fx_tex` cannot be allocated.
     hdr_fx_pipeline: wgpu::RenderPipeline,
     hdr_strip_pipeline: wgpu::RenderPipeline,
     hdr_particle_pipeline: wgpu::RenderPipeline,
     hdr_sparkles_pipeline: wgpu::RenderPipeline,
+    hdr_curve_add_pipeline: wgpu::RenderPipeline,
     /// SurfaceGuis kept on the GPU (`SurfaceRun`): their pipelines into the
     /// shown view (`draw`), the effects buffer and the HDR fallback; the
     /// kept meshes; and the frame's placements (a storage binding: never
@@ -1295,6 +1337,7 @@ enum Kind {
     Strip,
     Particles,
     Sparkles,
+    CurveAdd,
     Surface,
 }
 
@@ -1843,10 +1886,12 @@ impl WorldGuiPass {
         let strip_pipeline = fx_into("effects strips", FX_BUF_FORMAT, "vs_strip", "fs_fx_strip", std::mem::size_of::<FxVertex>(), wgpu::VertexStepMode::Vertex, &strip_attrs);
         let particle_pipeline = fx_into("effects particles", FX_BUF_FORMAT, "vs_particle", "fs_fx_particle", std::mem::size_of::<FxParticle>(), wgpu::VertexStepMode::Instance, &particle_attrs);
         let sparkles_pipeline = fx_into("effects sparkles", FX_BUF_FORMAT, "vs_sparkles", "fs_fx_sparkles", std::mem::size_of::<FxParticle>(), wgpu::VertexStepMode::Instance, &particle_attrs);
+        let curve_add_pipeline = fx_into("effects curve add", FX_BUF_FORMAT, "vs_sparkles", "fs_fx_curve_add", std::mem::size_of::<FxParticle>(), wgpu::VertexStepMode::Instance, &particle_attrs);
         let hdr_fx_pipeline = fx_into("world gui effects hdr", HDR_FORMAT, "vs", "fs_hdr_gui", std::mem::size_of::<GuiVertex>(), wgpu::VertexStepMode::Vertex, &attrs);
         let hdr_strip_pipeline = fx_into("effects strips hdr", HDR_FORMAT, "vs_strip", "fs_hdr_strip", std::mem::size_of::<FxVertex>(), wgpu::VertexStepMode::Vertex, &strip_attrs);
         let hdr_particle_pipeline = fx_into("effects particles hdr", HDR_FORMAT, "vs_particle", "fs_hdr_particle", std::mem::size_of::<FxParticle>(), wgpu::VertexStepMode::Instance, &particle_attrs);
         let hdr_sparkles_pipeline = fx_into("effects sparkles hdr", HDR_FORMAT, "vs_sparkles", "fs_hdr_sparkles", std::mem::size_of::<FxParticle>(), wgpu::VertexStepMode::Instance, &particle_attrs);
+        let hdr_curve_add_pipeline = fx_into("effects curve add hdr", HDR_FORMAT, "vs_sparkles", "fs_hdr_curve_add", std::mem::size_of::<FxParticle>(), wgpu::VertexStepMode::Instance, &particle_attrs);
         let surface_pipelines = [
             surface_pipeline,
             fx_into("world gui surfaces effects", FX_BUF_FORMAT, "vs_surface", "fs_fx_gui", std::mem::size_of::<SurfaceVertex>(), wgpu::VertexStepMode::Vertex, &surface_attrs),
@@ -1958,10 +2003,12 @@ impl WorldGuiPass {
             strip_pipeline,
             particle_pipeline,
             sparkles_pipeline,
+            curve_add_pipeline,
             hdr_fx_pipeline,
             hdr_strip_pipeline,
             hdr_particle_pipeline,
             hdr_sparkles_pipeline,
+            hdr_curve_add_pipeline,
             surface_pipelines,
             surface: SurfaceStore { slot_cap: (!storage_buffers).then_some(UNIFORM_MAX_PLACES), ..Default::default() },
             places: device.create_buffer(&wgpu::BufferDescriptor {
@@ -2435,6 +2482,7 @@ impl WorldGuiPass {
                 FxKind::Strip => Kind::Strip,
                 FxKind::Particles => Kind::Particles,
                 FxKind::Sparkles => Kind::Sparkles,
+                FxKind::CurveAdd => Kind::CurveAdd,
             };
             draws.push((kind, bg, d.start, d.end));
         }
@@ -2549,7 +2597,7 @@ impl WorldGuiPass {
                     true
                 }
             }
-            Kind::Particles | Kind::Sparkles => {
+            Kind::Particles | Kind::Sparkles | Kind::CurveAdd => {
                 *end = (*end).min(part_count as u32);
                 *start < *end
             }
@@ -2645,7 +2693,7 @@ impl WorldGuiPass {
         Some(Upload { depth_bg, draws })
     }
 
-    fn record(&self, pass: &mut wgpu::RenderPass<'_>, pipes: [&wgpu::RenderPipeline; 5], up: &Upload) {
+    fn record(&self, pass: &mut wgpu::RenderPass<'_>, pipes: [&wgpu::RenderPipeline; 6], up: &Upload) {
         pass.set_bind_group(0, &up.depth_bg, &[]);
         let mut bound = None;
         for (kind, bg, start, end) in &up.draws {
@@ -2680,17 +2728,22 @@ impl WorldGuiPass {
                         pass.set_pipeline(pipes[3]);
                         pass.set_vertex_buffer(0, vb.slice(..));
                     }
+                    Kind::CurveAdd => {
+                        let Some(vb) = b4 else { continue };
+                        pass.set_pipeline(pipes[5]);
+                        pass.set_vertex_buffer(0, vb.slice(..));
+                    }
                 }
                 bound = Some(*kind);
             }
             pass.set_bind_group(1, bg, &[]);
             let tris = match kind {
-                Kind::Particles | Kind::Sparkles => 2 * (end - start),
+                Kind::Particles | Kind::Sparkles | Kind::CurveAdd => 2 * (end - start),
                 _ => (end - start) / 3,
             };
             rustudio_core::bench::perf::draw(rustudio_core::bench::perf::UI3D, 1, tris as u64);
             match kind {
-                Kind::Particles | Kind::Sparkles => pass.draw(0..6, *start..*end),
+                Kind::Particles | Kind::Sparkles | Kind::CurveAdd => pass.draw(0..6, *start..*end),
                 _ => pass.draw_indexed(*start..*end, 0, 0..1),
             }
         }
@@ -2727,7 +2780,7 @@ impl WorldGuiPass {
             });
             self.record(
                 &mut pass,
-                [&self.pipeline, &self.strip_pipeline, &self.particle_pipeline, &self.sparkles_pipeline, &self.surface_pipelines[0]],
+                [&self.pipeline, &self.strip_pipeline, &self.particle_pipeline, &self.sparkles_pipeline, &self.surface_pipelines[0], &self.curve_add_pipeline],
                 &up,
             );
         }
@@ -2845,7 +2898,7 @@ impl WorldGuiPass {
             step("effects", buf, &mut |p| {
                 self.record(
                     p,
-                    [&self.fx_pipeline, &self.strip_pipeline, &self.particle_pipeline, &self.sparkles_pipeline, &self.surface_pipelines[1]],
+                    [&self.fx_pipeline, &self.strip_pipeline, &self.particle_pipeline, &self.sparkles_pipeline, &self.surface_pipelines[1], &self.curve_add_pipeline],
                     &up,
                 )
             });
@@ -2866,6 +2919,7 @@ impl WorldGuiPass {
                         &self.hdr_particle_pipeline,
                         &self.hdr_sparkles_pipeline,
                         &self.surface_pipelines[2],
+                        &self.hdr_curve_add_pipeline,
                     ],
                     &up,
                 )
@@ -2988,5 +3042,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn curve_add_shader_validates() {
+        use egui_wgpu::wgpu;
+        let base = super::SHADER.replace("texture_depth_multisampled_2d", "texture_depth_2d");
+        let src = format!(
+            "const EVSM_POS_EXP: f32 = {:?};\nconst EVSM_NEG_EXP: f32 = {:?};\nconst EVSM_SHADOW_BIAS: f32 = {:?};\nconst EVSM_BLEED_CUT: f32 = {:?};\n{}{base}",
+            rustudio_core::mech::EVSM_POS_EXP,
+            rustudio_core::mech::EVSM_NEG_EXP,
+            rustudio_core::mech::EVSM_SHADOW_BIAS,
+            rustudio_core::mech::EVSM_BLEED_CUT,
+            super::fx_constants(),
+        );
+        let module = wgpu::naga::front::wgsl::parse_str(&src)
+            .unwrap_or_else(|e| panic!("world_gui WGSL parse failed: {}", e.emit_to_string(&src)));
+        let _info = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("world_gui WGSL validation failed");
+        assert!(module.entry_points.iter().any(|e| e.name == "fs_fx_curve_add"));
+        assert!(module.entry_points.iter().any(|e| e.name == "fs_hdr_curve_add"));
     }
 }

@@ -7,6 +7,7 @@ local R, API = ...
 local svc = setmetatable({}, { __index = function(_, k) return game:GetService(k) end })
 
 local ui_ready = false
+local uis_input_conn = nil
 local root_gui = nil       -- CoreGui.ExperienceChat
 local topbar_gui = nil     -- CoreGui.RobloxChatTopBar
 local topbar_enabled = true
@@ -1288,7 +1289,7 @@ local function build_ui()
 
 	-- 4. Keyboard shortcuts via UserInputService
 	local UIS = svc.UserInputService
-	UIS.InputBegan:Connect(function(input, gpe)
+	uis_input_conn = UIS.InputBegan:Connect(function(input, gpe)
 		if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
 		local kc = input.KeyCode
 		local tcs = is_tcs_mode()
@@ -2210,8 +2211,26 @@ local function get_core(key)
 	return nil
 end
 
+local function destroy_ui()
+	if uis_input_conn then
+		pcall(function() uis_input_conn:Disconnect() end)
+		uis_input_conn = nil
+	end
+	for _, c in custom_textbox_conns do
+		pcall(function() c:Disconnect() end)
+	end
+	custom_textbox_conns = {}
+	custom_textbox_bound = nil
+	if root_gui then pcall(function() root_gui:Destroy() end) root_gui = nil end
+	if topbar_gui then pcall(function() topbar_gui:Destroy() end) topbar_gui = nil end
+	if legacy_gui then pcall(function() legacy_gui:Destroy() end) legacy_gui = nil end
+	bubble_gui = nil
+	ui_ready = false
+end
+
 return {
 	build = build_ui,
+	destroy = destroy_ui,
 	step = step_ui,
 	add_line = add_window_line,
 	clear_lines = clear_window_lines,

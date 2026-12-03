@@ -233,6 +233,17 @@ fn has_handlers(lua: &Lua, key: &(Ref, String), seq: u64) -> bool {
     })
 }
 
+/// Whether any event in `names` has a live connection or waiter on `r`.
+pub(crate) fn has_any_handler(lua: &Lua, r: Ref, names: &[&str]) -> bool {
+    signals(lua).is_ok_and(|s| {
+        names.iter().any(|&name| {
+            let key = (r, name.to_string());
+            s.conns.get(&key).is_some_and(|v| !v.is_empty())
+                || s.waiters.get(&key).is_some_and(|v| !v.is_empty())
+        })
+    })
+}
+
 /// Delivers an event immediately to either non-CORE (`core_only = false`) or
 /// CORE (`core_only = true`) connections. Used by TextChatService so game
 /// listeners on MessageReceived / BubbleDisplayed run in Studio's exact order

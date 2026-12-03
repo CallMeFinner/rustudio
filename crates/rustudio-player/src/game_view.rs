@@ -82,7 +82,14 @@ impl Game {
     /// This frame's visible `ForceField` instances under Workspace, maintained
     /// incrementally from the document change journal so adding, removing, or
     /// toggling `ForceField.Visible` updates live in both Edit and Play modes.
+    ///
+    /// Only collects draws when [`rustudio_render::forcefield::ForceFieldStyle::Enhanced`]
+    /// is active; the default [`ForceFieldStyle::Studio`] renders solely through
+    /// the particle pipeline in `effects.rs`.
     fn forcefield_draws(&mut self) -> Vec<rustudio_render::forcefield::ForceFieldDraw> {
+        if rustudio_render::forcefield::style() != rustudio_render::forcefield::ForceFieldStyle::Enhanced {
+            return Vec::new();
+        }
         let refs = {
             let index = self
                 .forcefield_index
@@ -1922,6 +1929,79 @@ impl Game {
             // Material texture packs (matpack.rs) on untextured parts.
             if d.texture.is_none() && !d.placeholder && !sp.variant && d.material < 0.5 {
                 if let Some(e) = rustudio_render::matpack::entry(d.material_id, use2022) {
+                    if e.pack == 0 && e.detail != 0 {
+                        // Detail-only materials (e.g. Plastic's micro-grain normal map):
+                        // load the detail normal pack directly as a shader_type=0 layer,
+                        // falling back to local plastic/normaldetail.dds when offline.
+                        let (lookup, c_use2022) = match rustudio_render::matpack::pack_maps(e.detail, e.color) {
+                            rustudio_render::matpack::Lookup::Unavailable(_)
+                                if e.detail != rustudio_render::matpack::PLASTIC_LOCAL_DETAIL_PACK =>
+                            {
+                                (
+                                    rustudio_render::matpack::pack_maps(
+                                        rustudio_render::matpack::PLASTIC_LOCAL_DETAIL_PACK,
+                                        e.color,
+                                    ),
+                                    false,
+                                )
+                            }
+                            other => (other, use2022),
+                        };
+                        match lookup {
+                            rustudio_render::matpack::Lookup::Ready(m)
+                                if renderer.material_layer(&device, &queue, &m) < 0 =>
+                            {
+                                waiting = true;
+                            }
+                            rustudio_render::matpack::Lookup::Ready(m) => {
+                                d.mat_layer = renderer.material_layer(&device, &queue, &m);
+                                let c = rustudio_render::matpack::consts(d.material_id, c_use2022);
+                                let union_projection = self.doc.class_of(sp.r).is_some_and(|c| {
+                                    matches!(
+                                        c.as_str(),
+                                        "UnionOperation" | "IntersectOperation" | "NegateOperation" | "PartOperation"
+                                    )
+                                });
+                                let meshpart_projection =
+                                    d.custom_mesh.is_some() && self.doc.class_of(sp.r).is_some_and(|c| c == "MeshPart");
+                                let union_authored = union_projection
+                                    && mesh_uvs
+                                    && match self.doc.prop(sp.r, "InitialSize") {
+                                        Some(rbx_dom_weak::types::Variant::Vector3(v)) => {
+                                            d.size == glam::Vec3::new(v.x, v.y, v.z)
+                                        }
+                                        _ => false,
+                                    };
+                                let stud_projection = union_projection || meshpart_projection;
+                                let k = if d.custom_mesh.is_some() && !stud_projection {
+                                    m.tiling
+                                } else {
+                                    m.tiling / c[5]
+                                };
+                                d.uvt = [
+                                    k,
+                                    k,
+                                    0.0,
+                                    if union_authored {
+                                        -3.0
+                                    } else if meshpart_projection {
+                                        -2.0
+                                    } else if union_projection {
+                                        -1.0
+                                    } else {
+                                        0.0
+                                    },
+                                ];
+                                renderer.set_material_params(
+                                    &queue,
+                                    d.mat_layer,
+                                    [[-1.0, c[1], c[2], c[0]], [c[3], c[4], 0.0, 0.0]],
+                                );
+                            }
+                            rustudio_render::matpack::Lookup::Pending => waiting = true,
+                            rustudio_render::matpack::Lookup::Unavailable(_) => {}
+                        }
+                    } else {
                     match rustudio_render::matpack::maps(e) {
                         // (a pack whose maps were released comes back like a loading one)
                         rustudio_render::matpack::Lookup::Ready(m) if renderer.material_layer(&device, &queue, &m) < 0 => waiting = true,
@@ -1996,6 +2076,7 @@ impl Game {
                         }
                         rustudio_render::matpack::Lookup::Pending => waiting = true,
                         rustudio_render::matpack::Lookup::Unavailable(_) => {}
+                    }
                     }
                 }
             }
@@ -3483,7 +3564,50 @@ impl Game {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        let place = rustudio_render::lightgrid::follow(st.lightgrid_place, self.cam.pos);
+        // Anchor the 3D lightgrid over scene geometry instead of flying it into
+        // empty sky when the camera zooms high above (or below) the world: keep
+        // `cam.pos` unchanged when inside the world's vertical span, and clamp
+        // `y` to `[world_min_y, world_max_y]` (projecting XZ along the view ray
+        // toward the looked-at surface) when outside so Soft local lights stay
+        // lit at Studio-comparable zoom distances.
+        let mut anchor = self.cam.pos;
+        let (mut wy_min, mut wy_max) = (f32::INFINITY, f32::NEG_INFINITY);
+        for sp in &self.scene.parts {
+            let xf = &sp.draw.xf;
+            let s = sp.draw.size.abs();
+            let hy = (xf.rot.x_axis.y.abs() * s.x
+                + xf.rot.y_axis.y.abs() * s.y
+                + xf.rot.z_axis.y.abs() * s.z)
+                * 0.5;
+            wy_min = wy_min.min(xf.pos.y - hy);
+            wy_max = wy_max.max(xf.pos.y + hy);
+        }
+        for l in &st.lightgrid_lights {
+            let r = l.pos_range[3].max(0.0);
+            wy_min = wy_min.min(l.pos_range[1] - r);
+            wy_max = wy_max.max(l.pos_range[1] + r);
+        }
+        if wy_min <= wy_max {
+            let clamped_y = anchor.y.clamp(wy_min, wy_max);
+            if (clamped_y - anchor.y).abs() > 1e-3 {
+                let fwd = self.cam.forward();
+                let dy = clamped_y - anchor.y;
+                if dy * fwd.y > 1e-4 {
+                    let [nx, _, nz] = rustudio_render::lightgrid::dims();
+                    let half_xz = (nx.min(nz) as f32 * 4.0) * 0.5;
+                    let max_horiz = (half_xz * 0.65).max(dy.abs() * 1.5).min(1200.0);
+                    let t = dy / fwd.y;
+                    let dx = fwd.x * t;
+                    let dz = fwd.z * t;
+                    let hlen = (dx * dx + dz * dz).sqrt();
+                    let scale = if hlen > max_horiz && hlen > 1e-3 { max_horiz / hlen } else { 1.0 };
+                    anchor.x += dx * scale;
+                    anchor.z += dz * scale;
+                }
+                anchor.y = clamped_y;
+            }
+        }
+        let place = rustudio_render::lightgrid::follow(st.lightgrid_place, anchor);
         st.lightgrid_place = Some(place);
         let ch = rustudio_render::lightgrid::CHUNK;
         let origin = [place[0] * ch[0] as i32, place[1] * ch[1] as i32, place[2] * ch[2] as i32];

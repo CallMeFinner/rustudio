@@ -1877,14 +1877,35 @@ fn part_shade(in: PartOut) -> vec4<f32> {
             ms = mat_params[5u * u32(layer) + 4u];
         }
         if (cheap_material) {
-            // Cheaper material tiers read the colour map only (the pattern
-            // that makes a wall read as brick or wood). No normal map, surface
-            // map, emission or detail layer: those are the extra taps and the
-            // tangent-frame maths the full path pays for.
-            let a = textureSampleGrad(mat_albedo, studs_sampler, muv * mp0.w, layer, mdx, mdy);
             let st = u32(mp1.z + 0.5);
-            let tint = select(1.0, a.a, mp1.w > 0.5 && st != 10u && st != 11u);
-            base = sq(mix(vec3<f32>(1.0), sqrt(max(base, vec3<f32>(0.0))), vec3<f32>(tint)) * a.rgb);
+            if (st != 0u) {
+                // Cheaper material tiers read the colour map only (the pattern
+                // that makes a wall read as brick or wood). No normal map, surface
+                // map, emission or detail layer: those are the extra taps and the
+                // tangent-frame maths the full path pays for.
+                let a = textureSampleGrad(mat_albedo, studs_sampler, muv * mp0.w, layer, mdx, mdy);
+                let tint = select(1.0, a.a, mp1.w > 0.5 && st != 10u && st != 11u);
+                base = sq(mix(vec3<f32>(1.0), sqrt(max(base, vec3<f32>(0.0))), vec3<f32>(tint)) * a.rgb);
+            }
+        } else if (u32(mp1.z + 0.5) == 0u) {
+            // Detail-only material (Plastic): keep base colour and flat plastic
+            // roughness, perturbing only the surface normal by normalDetailScale.
+            let lq = material_lq;
+            let depth = 1.0 / in.clip.w;
+            let relief_fade = clamp(1.0 - depth * ENV_SPEC_FADE, 0.0, 1.0);
+            if (!lq && mp0.z != 0.0 && relief_fade > 0.0) {
+                let dk = mp0.w * mp0.y;
+                let dn = textureSampleGrad(mat_surface, studs_sampler, muv * dk, layer, mdx * dk, mdy * dk);
+                let xy = (dn.rg * 2.0 - vec2<f32>(1.0)) * mp0.z * relief_fade;
+                let det = mdx.x * mdy.y - mdx.y * mdy.x;
+                if (abs(det) > 1e-20) {
+                    let t = (wdx * mdy.y - wdy * mdx.y) / det;
+                    let b = (wdy * mdx.x - wdx * mdy.x) / det;
+                    let tt = normalize(t - n * dot(n, t));
+                    let bb = normalize(b - n * dot(n, b));
+                    n = normalize(tt * xy.x - bb * xy.y + n);
+                }
+            }
         } else {
         let shader_type = u32(mp1.z + 0.5);
         let lq = material_lq;

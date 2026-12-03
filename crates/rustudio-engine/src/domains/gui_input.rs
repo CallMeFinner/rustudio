@@ -854,6 +854,21 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    // Whether a HandleAdornment has any mouse event listener connected;
+    // purely visual adornments (e.g. LightGuides) must not eat viewport clicks.
+    g.set(
+        "adorn_interactive",
+        lua.create_function(|lua, inst: Value| {
+            let Some(r) = opt_inst(&inst) else {
+                return Ok(false);
+            };
+            Ok(crate::runtime::has_any_handler(
+                lua,
+                r,
+                &["MouseButton1Down", "MouseButton1Up", "MouseEnter", "MouseLeave"],
+            ))
+        })?,
+    )?;
     g.set(
         "playing",
         lua.create_function(|lua, ()| {

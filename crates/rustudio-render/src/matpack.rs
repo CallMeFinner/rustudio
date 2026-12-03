@@ -64,8 +64,14 @@ pub const LAYER_SIZE: u32 = 1024;
 #[cfg(target_arch = "wasm32")]
 pub const LAYER_SIZE: u32 = 128;
 
+/// Synthetic local pack id for pre-2022 Plastic's `normaldetail.dds` bump map
+/// (and offline fallback when the 2022 Plastic detail pack isn't cached).
+/// Uses bit 59 so it is distinct from cloud asset IDs, TERRAIN_BIT (63),
+/// variant bit (62), ACR_BIT (61), and SURFACE_APPEARANCE_BIT (60).
+pub const PLASTIC_LOCAL_DETAIL_PACK: u64 = (1u64 << 59) | 256;
+
 pub static PRE_2022: [Entry; 43] = [
-    e(256, 0, 0, 0xffffffff, 0x9900),                    // Plastic
+    e(256, 0, PLASTIC_LOCAL_DETAIL_PACK, 0xffffffff, 0x9900), // Plastic
     e(272, 0, 0, 0xffffffff, 0x3c00),                    // SmoothPlastic
     e(1328, 9439632387, 9438453972, 0xffdadada, 0x7d00), // Snow
     e(912, 9873521380, 9438453972, 0xf6a9abae, 0xc100),  // Sandstone
@@ -231,14 +237,18 @@ pub fn consts(material: u32, use2022: bool) -> [f32; 6] {
 }
 
 /// Full type/constant row for a loaded pack. Packs identify the table even
-/// when old and new materials coexist; detail layers keep neutral defaults.
+/// when old and new materials coexist; detail layers keep neutral defaults,
+/// except detail-only materials (Plastic, `e.pack == 0 && e.detail == pack`)
+/// which use shader type 0.
 pub fn full_consts(pack: u64) -> Option<&'static [f32; 21]> {
     for (entries, rows) in [
         (&PRE_2022, &rustudio_core::mech::PART_MATERIAL_FULL_PRE2022),
         (&Y2022, &rustudio_core::mech::PART_MATERIAL_FULL_2022),
         (&Y2022_4K, &rustudio_core::mech::PART_MATERIAL_FULL_2022),
     ] {
-        if let Some(i) = entries.iter().position(|e| e.pack != 0 && e.pack == pack) {
+        if let Some(i) = entries.iter().position(|e| {
+            (e.pack != 0 && e.pack == pack) || (e.pack == 0 && e.detail != 0 && e.detail == pack)
+        }) {
             return Some(&rows[i]);
         }
     }
@@ -562,6 +572,9 @@ async fn build_web_async(pack_id: u64, color: u32) -> Result<Maps, String> {
     if is_surface_appearance_pack(pack_id) {
         return Err(format!("surface appearance pack {pack_id}: not bundled"));
     }
+    if pack_id == PLASTIC_LOCAL_DETAIL_PACK {
+        return Err("local plastic detail normal map is desktop-only".into());
+    }
     let base = pack_id & !TERRAIN_BIT & !rustudio_core::texture_pack::ACR_BIT;
     let pack = if let Some(p) = rustudio_core::texture_pack::variant_pack(base) {
         p
@@ -798,6 +811,39 @@ fn is_surface_appearance_pack(pack: u64) -> bool {
 }
 
 fn build_pixels(pack_id: u64, color: u32) -> Result<([bool; 5], Pixels), String> {
+    if pack_id == PLASTIC_LOCAL_DETAIL_PACK {
+        let bytes = rustudio_core::assets::read_studio_file("PlatformContent/pc/textures/plastic/normaldetail.dds")
+            .ok_or_else(|| "plastic/normaldetail.dds not found".to_string())?;
+        let decoded = rustudio_core::texture::decode(&bytes)
+            .map_err(|e| format!("plastic/normaldetail.dds: {e}"))?;
+        let img = resized(decoded, LAYER_SIZE);
+        let n = (LAYER_SIZE * LAYER_SIZE) as usize;
+        let albedo = vec![255u8; n * 4];
+        let mut surface = vec![0u8; n * 4];
+        let emissive = vec![0u8; n * 4];
+        for i in 0..n {
+            // DXT5nm layout: normal X in alpha, normal Y in green.
+            surface[i * 4] = img.pixels[i * 4 + 3];
+            surface[i * 4 + 1] = img.pixels[i * 4 + 1];
+            surface[i * 4 + 2] = 0x99;
+            surface[i * 4 + 3] = 0;
+        }
+        return Ok((
+            [false, true, false, false, false],
+            Pixels {
+                size: LAYER_SIZE,
+                source_maps: None,
+                albedo: mip_chain(&albedo, true),
+                surface: mip_chain(&surface, false),
+                height: height_chain(None),
+                emission_tint: mip_chain(&emissive, false)
+                    .chunks_exact(4)
+                    .flat_map(|pixel| [pixel[0], 0])
+                    .collect(),
+                _held: Held::new(),
+            },
+        ));
+    }
     if is_surface_appearance_pack(pack_id) {
         return build_surface_appearance_acr(pack_id & !SURFACE_APPEARANCE_BIT);
     }
@@ -900,7 +946,11 @@ fn terrain_key(pack: u64) -> u64 {
     // (registered, bit 62) only have their maps. The terrain view is built
     // on the pack workers (it was a second copy of every pack's maps made
     // and kept on the main thread).
-    let pack = if acr_enabled() && pack & (1u64 << 62) == 0 { pack | rustudio_core::texture_pack::ACR_BIT } else { pack };
+    let pack = if acr_enabled() && pack & (1u64 << 62) == 0 && pack != PLASTIC_LOCAL_DETAIL_PACK {
+        pack | rustudio_core::texture_pack::ACR_BIT
+    } else {
+        pack
+    };
     pack | TERRAIN_BIT
 }
 

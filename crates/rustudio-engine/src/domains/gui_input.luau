@@ -1367,6 +1367,63 @@ local function ray_box(o, d, cf, size)
     if tmax < 0 then return nil end
     return math.max(tmin, 0)
 end
+local function ray_cylinder(o, d, cf, r, inner, h, angle_deg)
+    if r <= 1e-5 or angle_deg <= 1e-4 then return nil end
+    local inner_r = math.clamp(inner or 0, 0, r)
+    local full = angle_deg >= 359.9
+    local sweep = math.rad(math.clamp(angle_deg, 0, 360))
+    local lo = cf:PointToObjectSpace(o)
+    local ld = cf:VectorToObjectSpace(d)
+    local hz = math.max(h or 0, 0) * 0.5
+    local best = nil
+    local function in_arc(x, y)
+        if full then return true end
+        local a = math.atan2(y, x)
+        if a < 0 then a = a + math.pi * 2 end
+        return a <= sweep
+    end
+    local function consider(t)
+        if t and t >= 0 and (not best or t < best) then best = t end
+    end
+    -- Z caps (z = +/- hz): check radial annulus inner_r <= rho <= r.
+    if math.abs(ld.Z) > 1e-8 then
+        for _, zc in { -hz, hz } do
+            local t = (zc - lo.Z) / ld.Z
+            if t >= 0 then
+                local px, py = lo.X + ld.X * t, lo.Y + ld.Y * t
+                local r2 = px * px + py * py
+                if r2 <= r * r + 1e-6 and r2 >= inner_r * inner_r - 1e-6 and in_arc(px, py) then
+                    consider(t)
+                end
+            end
+        end
+    end
+    -- Outer and (if hollow) inner cylindrical walls: x^2 + y^2 = rad^2, |z| <= hz.
+    if hz > 1e-6 then
+        local a = ld.X * ld.X + ld.Y * ld.Y
+        if a > 1e-10 then
+            local b = 2 * (lo.X * ld.X + lo.Y * ld.Y)
+            local lo2 = lo.X * lo.X + lo.Y * lo.Y
+            local radii = inner_r > 1e-5 and { r, inner_r } or { r }
+            for _, rad in radii do
+                local disc = b * b - 4 * a * (lo2 - rad * rad)
+                if disc >= 0 then
+                    local sq = math.sqrt(disc)
+                    for _, t in { (-b - sq) / (2 * a), (-b + sq) / (2 * a) } do
+                        if t >= 0 then
+                            local pz = lo.Z + ld.Z * t
+                            if math.abs(pz) <= hz + 1e-5 then
+                                local px, py = lo.X + ld.X * t, lo.Y + ld.Y * t
+                                if in_arc(px, py) then consider(t) end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
 local FACES = { Right = Vector3.xAxis, Left = -Vector3.xAxis, Top = Vector3.yAxis, Bottom = -Vector3.yAxis, Back = Vector3.zAxis, Front = -Vector3.zAxis }
 local ARC_SPOTS = { X = { Vector3.zAxis, -Vector3.zAxis }, Y = { Vector3.xAxis, -Vector3.xAxis }, Z = { Vector3.yAxis, -Vector3.yAxis } }
 local AXIS_VEC = { X = Vector3.xAxis, Y = Vector3.yAxis, Z = Vector3.zAxis }
@@ -1405,7 +1462,10 @@ local function adorn_hit(a, o, d)
         if a:IsA("ImageHandleAdornment") then s = Vector3.new(s.X, s.Y, 0.05) end
         return ray_box(o, d, base, s)
     end
-    if a:IsA("CylinderHandleAdornment") or a:IsA("ConeHandleAdornment") then
+    if a:IsA("CylinderHandleAdornment") then
+        return ray_cylinder(o, d, base, a.Radius, a.InnerRadius, a.Height, a.Angle)
+    end
+    if a:IsA("ConeHandleAdornment") then
         return ray_box(o, d, base, Vector3.new(a.Radius * 2, a.Radius * 2, a.Height))
     end
     if a:IsA("PyramidHandleAdornment") then
@@ -1451,7 +1511,7 @@ local function step_adorns()
     if d.Magnitude < 0.5 then return end
     local best, ba, bp
     for a in tracked.Adorn do
-        if a.Parent then
+        if a.Parent and (a:IsA("HandlesBase") or G.adorn_interactive(a)) then
             local ok, t, part = pcall(adorn_hit, a, o, d)
             if ok and t and (not best or t < best) then
                 local hidden = false

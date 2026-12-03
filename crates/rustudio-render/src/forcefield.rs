@@ -14,6 +14,8 @@
 //! `ForceField` class instances (`Visible` defaults to `true`; when `Visible`
 //! is `false`, nothing draws).
 
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use bytemuck::{Pod, Zeroable};
 use egui_wgpu::wgpu;
 use glam::{Mat4, Vec3};
@@ -21,6 +23,38 @@ use rbx_dom_weak::types::{Ref, Variant};
 use rustudio_core::doc::{self, Document};
 
 use crate::scene::{vec3_of, xform_of};
+
+/// Selects which visual renderer draws visible `ForceField` instances.
+///
+/// - [`ForceFieldStyle::Studio`] (default): authentic Roblox Studio particle-emitter
+///   `ForceField` (`effects.rs` using `forcefield_glow_main.dds` and `forcefield_vortex_main.dds`).
+/// - [`ForceFieldStyle::Enhanced`]: opt-in procedural Fresnel glass bubble + vortex
+///   ribbons + star sparkles (`ForceFieldPass`), enabled by the optional
+///   "Enhanced ForceField" addon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum ForceFieldStyle {
+    #[default]
+    Studio = 0,
+    Enhanced = 1,
+}
+
+static FORCEFIELD_STYLE: AtomicU8 = AtomicU8::new(ForceFieldStyle::Studio as u8);
+
+/// Returns the active `ForceField` visual style (lock-free, Desktop + Web).
+#[inline]
+pub fn style() -> ForceFieldStyle {
+    match FORCEFIELD_STYLE.load(Ordering::Relaxed) {
+        1 => ForceFieldStyle::Enhanced,
+        _ => ForceFieldStyle::Studio,
+    }
+}
+
+/// Switches the active `ForceField` visual style immediately.
+#[inline]
+pub fn set_style(s: ForceFieldStyle) {
+    FORCEFIELD_STYLE.store(s as u8, Ordering::Relaxed);
+}
 
 /// Default shield radius in studs for a standard R6/R15 character rig,
 /// measured from the visible bubble silhouette around a 5-stud character.

@@ -334,8 +334,17 @@ local function tcs_enabled()
 end
 
 local function ensure_ui()
-	if R.core_scripts_active and R.core_scripts_active() and tcs_enabled() then return nil end
-	if UI == nil and side() == "Client" and R.load_ui then
+	if R.core_scripts_active and R.core_scripts_active() and tcs_enabled() then
+		if UI ~= nil then
+			if UI.destroy then pcall(UI.destroy) end
+			UI = nil
+		end
+		return nil
+	end
+	-- Wait until LocalPlayer has joined before building the fallback chat UI so
+	-- we don't mount (and orphan) a duplicate ExperienceChat during the initial
+	-- join delay before Roblox's CoreScripts start.
+	if UI == nil and side() == "Client" and R.load_ui and svc.Players.LocalPlayer ~= nil then
 		UI = R.load_ui({
 			get_bubble_settings = function() return bubble_settings end,
 			send_legacy = function(text)
