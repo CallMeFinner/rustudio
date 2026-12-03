@@ -1666,7 +1666,7 @@ impl AssetManager {
         let mut open = true;
         let mut close_clicked = false;
         let mut start_upload = false;
-        let mut local_imports: Vec<(usize, std::path::PathBuf)> = Vec::new();
+        let mut local_imports: Vec<(usize, std::path::PathBuf, Option<Vec<u8>>)> = Vec::new();
         let groups = self.groups.as_ref().and_then(|r| r.as_ref().ok()).cloned().unwrap_or_default();
 
         egui::Window::new("Asset Manager — Bulk Import")
@@ -1758,7 +1758,7 @@ impl AssetManager {
                     if has_local_models && ui.button("Insert .rbxm/.rbxmx Locally").clicked() {
                         for (idx, item) in modal.items.iter().enumerate() {
                             if matches!(item.status, ImportStatus::Pending) && is_local_model(&item.path) {
-                                local_imports.push((idx, item.path.clone()));
+                                local_imports.push((idx, item.path.clone(), item.bytes.clone()));
                             }
                         }
                     }
@@ -1774,8 +1774,8 @@ impl AssetManager {
             open = false;
         }
 
-        for (_, p) in local_imports {
-            self.actions.push(Action::ImportLocalModel(p));
+        for (index, path, bytes) in local_imports {
+            self.actions.push(Action::ImportLocalModel { index, path, bytes });
         }
 
         if start_upload {
@@ -1789,8 +1789,14 @@ impl AssetManager {
                     item.status = ImportStatus::Uploading;
                     let item_clone = item.clone();
                     let sess_clone = sess.downloader();
+                    #[cfg(not(target_arch = "wasm32"))]
                     self.pool.spawn(move |_| {
                         let result = super::api::upload_import_item(&sess_clone, &item_clone, gid);
+                        Some(super::Msg::UploadFinished { index, result })
+                    });
+                    #[cfg(target_arch = "wasm32")]
+                    self.pool.spawn_web(move |_| async move {
+                        let result = super::api::upload_import_item_async(&sess_clone, &item_clone, gid).await;
                         Some(super::Msg::UploadFinished { index, result })
                     });
                 }

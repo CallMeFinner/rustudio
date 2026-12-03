@@ -60,6 +60,8 @@ pub struct Dialogs {
     pending_multi: Option<(Purpose, Receiver<Vec<PathBuf>>)>,
     #[cfg(target_arch = "wasm32")]
     pending_bytes: Option<(Purpose, Receiver<Option<(String, Vec<u8>)>>)>,
+    #[cfg(target_arch = "wasm32")]
+    pending_multi_bytes: Option<(Purpose, Receiver<Vec<(String, Vec<u8>)>>)>,
     /// Repainted when a dialog closes (the UI may be idle meanwhile).
     pub ctx: Option<egui::Context>,
 }
@@ -71,6 +73,8 @@ impl Dialogs {
             pending_multi: None,
             #[cfg(target_arch = "wasm32")]
             pending_bytes: None,
+            #[cfg(target_arch = "wasm32")]
+            pending_multi_bytes: None,
             ctx: Some(ctx),
         }
     }
@@ -78,7 +82,7 @@ impl Dialogs {
     /// A dialog is open.
     pub fn busy(&self) -> bool {
         #[cfg(target_arch = "wasm32")]
-        if self.pending_bytes.is_some() {
+        if self.pending_bytes.is_some() || self.pending_multi_bytes.is_some() {
             return true;
         }
         self.pending.is_some() || self.pending_multi.is_some()
@@ -162,9 +166,30 @@ impl Dialogs {
         true
     }
 
+    /// Opens a browser multi-file picker on `wasm32`, reading all selected files' bytes.
     #[cfg(target_arch = "wasm32")]
-    pub fn start_multi(&mut self, _purpose: Purpose, _dialog: rfd::AsyncFileDialog) -> bool {
-        false
+    pub fn start_multi(&mut self, purpose: Purpose, dialog: rfd::AsyncFileDialog) -> bool {
+        if self.busy() {
+            return false;
+        }
+        let (tx, rx) = channel();
+        let ctx = self.ctx.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let mut picked = Vec::new();
+            if let Some(handles) = dialog.pick_files().await {
+                for handle in handles {
+                    let name = handle.file_name();
+                    let bytes = handle.read().await;
+                    picked.push((name, bytes));
+                }
+            }
+            let _ = tx.send(picked);
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+        });
+        self.pending_multi_bytes = Some((purpose, rx));
+        true
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -201,6 +226,24 @@ impl Dialogs {
             Err(TryRecvError::Disconnected) => None,
         };
         self.pending_bytes.take().map(|(purpose, _)| (purpose, got))
+    }
+
+    /// Returns true if a browser multi-file dialog is currently pending for `purpose`.
+    #[cfg(target_arch = "wasm32")]
+    pub fn pending_multi_bytes_is(&self, purpose: &Purpose) -> bool {
+        self.pending_multi_bytes.as_ref().is_some_and(|(p, _)| p == purpose)
+    }
+
+    /// The finished browser multi-file dialog's purpose and `(filename, bytes)` pairs (empty: cancelled).
+    #[cfg(target_arch = "wasm32")]
+    pub fn poll_multi_bytes(&mut self) -> Option<(Purpose, Vec<(String, Vec<u8>)>)> {
+        let (_, rx) = self.pending_multi_bytes.as_ref()?;
+        let got = match rx.try_recv() {
+            Ok(v) => v,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Vec::new(),
+        };
+        self.pending_multi_bytes.take().map(|(purpose, _)| (purpose, got))
     }
 
     /// The finished dialog's purpose and path (None: cancelled).
@@ -270,5 +313,21 @@ mod tests {
         d.pending = Some((Purpose::OpenPlace, rx));
         drop(tx);
         assert_eq!(d.poll(), Some((Purpose::OpenPlace, None)));
+    }
+
+    #[test]
+    fn poll_multi_hands_back_purpose_and_paths_once() {
+        let mut d = Dialogs::default();
+        let (tx, rx) = channel();
+        d.pending_multi = Some((Purpose::AssetManagerImport, rx));
+        assert!(d.busy() && d.poll_multi().is_none(), "still open");
+        let files = vec![PathBuf::from("/tmp/a.png"), PathBuf::from("/tmp/b.rbxm")];
+        tx.send(files.clone()).unwrap();
+        assert_eq!(d.poll_multi(), Some((Purpose::AssetManagerImport, files)));
+        assert!(!d.busy() && d.poll_multi().is_none());
+        let (tx, rx) = channel::<Vec<PathBuf>>();
+        d.pending_multi = Some((Purpose::AssetManagerImport, rx));
+        drop(tx);
+        assert_eq!(d.poll_multi(), Some((Purpose::AssetManagerImport, Vec::new())));
     }
 }

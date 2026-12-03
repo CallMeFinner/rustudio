@@ -507,13 +507,6 @@ pub mod cloud_ui {
     }
 }
 
-pub mod char_builder {
-    #[derive(Default)]
-    pub struct CharBuilder {
-        pub open: bool,
-    }
-}
-
 pub mod file_sync {
     #[derive(Default)]
     pub struct FileSync {
@@ -570,11 +563,6 @@ pub mod ui_shots {
     impl UiShots {
         pub fn inject(&mut self, _raw: &mut egui::RawInput) {}
     }
-}
-
-pub mod asset_manager {
-    #[derive(Default)]
-    pub struct AssetManager;
 }
 
 pub mod plugin_host {
@@ -4449,20 +4437,6 @@ impl Editor {
     pub fn project_windows(&mut self, _ctx: &egui::Context) {}
     pub fn open_export_dialog(&mut self) {}
     pub fn open_settings_dialog(&mut self) {}
-
-    pub fn asset_manager_ui(&mut self, ui: &mut egui::Ui) {
-        ui.centered_and_justified(|ui| {
-            ui.label("Asset Manager is coming in Milestone 5.");
-        });
-    }
-    pub fn asset_manager_tick(&mut self, _ctx: &egui::Context) {}
-    pub fn asset_manager_import_files(&mut self, _paths: Vec<PathBuf>) {}
-
-    pub fn character_builder_window(&mut self, _ctx: &egui::Context) {}
-    pub fn toggle_character_builder(&mut self) {
-        self.warn("Character Builder is coming soon on Web.");
-    }
-    pub fn character_action(&mut self, _action: &str) {}
 
     pub fn ui_shots_tick(&mut self, _ctx: &egui::Context) {}
     pub fn edit_audio_tick(&mut self) {

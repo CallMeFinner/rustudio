@@ -21,7 +21,6 @@ pub mod android_bridge;
 pub mod anim_editor;
 pub mod mobile_ui;
 pub mod command_bar;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod asset_manager;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod plugin_store;
@@ -30,7 +29,6 @@ pub mod ui_pointer;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod update;
 pub mod account_ui;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod char_builder;
 pub mod ribbon_quick;
 #[cfg(target_os = "macos")]
@@ -91,7 +89,6 @@ pub mod project;
 pub mod project_config;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod project_export;
-#[cfg(not(target_arch = "wasm32"))]
 mod mesh_export;
 #[cfg(not(target_arch = "wasm32"))]
 mod export_progress;
@@ -134,7 +131,7 @@ pub mod plugin_host {
 }
 #[cfg(target_arch = "wasm32")]
 pub use wasm_stubs::{
-    asset_manager, char_builder, cloud_ui, file_sync, frame_watchdog,
+    cloud_ui, file_sync, frame_watchdog,
     hypr, native_loop, plugin_store, project,
     project_config, project_export, project_sync, project_ui, selftest, studio_hooks,
     ui_shots, update,

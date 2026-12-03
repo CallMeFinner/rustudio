@@ -1,23 +1,44 @@
 //! Editor-only OBJ and glTF export. Never changes the document; optional permitted asset prefetch.
-use std::{collections::{HashMap, HashSet}, fmt::Write as _, io::Write as _, path::{Path, PathBuf}, fs::{self, OpenOptions}, sync::atomic::{AtomicU64, Ordering}};
+use std::{collections::{HashMap, HashSet}, fmt::Write as _, io::Write as _};
+#[cfg(not(target_arch = "wasm32"))]
+use std::{fs::{self, OpenOptions}, path::{Path, PathBuf}, sync::atomic::{AtomicU64, Ordering}};
 use glam::{Vec2, Vec3};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::export_progress as progress;
+#[cfg(target_arch = "wasm32")]
+mod progress {
+    pub(super) fn check() -> Result<(), String> { Ok(()) }
+    pub(super) fn phase(_label: &str, _detail: &str) {}
+    pub(super) fn item(_label: &str, _detail: &str, _done: usize, _total: usize) {}
+    pub(super) fn active() -> bool { false }
+}
 use rbx_dom_weak::types::{Ref, Variant};
 use rustudio_core::{assets, doc::{self, Document}, mesh};
 use rustudio_render::{render::{self, MeshKind}, scene, skin};
 
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+const DEFAULT_METERS_PER_STUD: f32 = 0.28;
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) trait MeshExporter {
     fn export(&self, doc: &Document, roots: &[Ref], path: &Path) -> Result<ExportReport, String>;
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct ExportReport { pub count: usize, pub skipped: usize, pub path: PathBuf }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct ObjExporter { pub meters_per_stud: f32 }
 
 // OBJ and glTF use the original Roblox Y-up, -Z-forward convention.
 // Blender applies its own Y-up to Z-up conversion at import time.
 fn safe_name(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect()
+}
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn sanitized_base_name(base_name: &str) -> String {
+    let stem = safe_name(base_name.trim());
+    if stem.is_empty() { "model".to_string() } else { stem }
 }
 #[derive(Clone, Copy)]
 struct Corner { p: Vec3, n: Vec3, uv: Vec2 }
@@ -49,6 +70,7 @@ fn color(doc: &Document, r: Ref) -> [f32;3] {
 // Cache first; optionally ask the existing asset manager to fetch an authorized
 // Roblox asset in the background. No network wait in the export UI. Retry the
 // export after Pending settles. Never fetch a different asset version.
+#[cfg(not(target_arch = "wasm32"))]
 fn export_asset_bytes(doc:&Document,id:&str)->Result<Arc<Vec<u8>>,String>{
     progress::check()?;
     progress::phase("Assets", id);
@@ -64,6 +86,20 @@ fn export_asset_bytes(doc:&Document,id:&str)->Result<Arc<Vec<u8>>,String>{
         assets::Fetch::Pending=>Err(format!("asset downloading: {id}; export again after loading")),
         assets::Fetch::Unavailable(e)=>Err(format!("asset unavailable: {id}: {e}")),
     }
+}
+#[cfg(target_arch = "wasm32")]
+fn export_asset_bytes(_doc:&Document,id:&str)->Result<Arc<Vec<u8>>,String>{
+    progress::check()?;
+    progress::phase("Assets", id);
+    if !assets::place_content_ok(id){return Err(format!("asset access denied: {id}"));}
+    if let Some(bytes)=assets::generated(id){return Ok(bytes);}
+    if let Some(bytes)=rustudio_core::studio_vfs::read_uri(id){return Ok(bytes);}
+    if let Some(a)=assets::asset_ref(id){
+        if a.version.is_some(){return Err(format!("requested asset version is not cached: {id}"));}
+        if let Some(bytes)=rustudio_core::studio_vfs::read_rbx_asset(a.id){return Ok(bytes);}
+        return Err(format!("asset not cached in browser: {id}"));
+    }
+    Err(format!("asset not cached: {id}"))
 }
 
 use rustudio_core::texture::Rgba;
@@ -385,6 +421,7 @@ impl ObjImages {
         }
         out.push('\n');Ok(())
     }
+    #[cfg(not(target_arch = "wasm32"))]
     fn write(&self,path:&Path)->Result<Option<PathBuf>,String>{
         if self.files.is_empty(){return Ok(None);}
         let folder=path.with_file_name(&self.folder);
@@ -550,6 +587,7 @@ struct TerrainMaps {
     metal: Option<Arc<Rgba>>, height: Option<Arc<Rgba>>, spec: Option<Arc<Rgba>>,
     acr: bool, ycocg: bool,
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn terrain_cached_acr(pack:u64, fidelity:&str)->Result<Arc<Rgba>,String>{
     let path=assets::cache_dir().join("assets").join(format!("{pack}_acr_ktx2-7rdo-{fidelity}.ktx2"));
     let data=fs::read(path).map_err(|e|e.to_string())?;
@@ -569,6 +607,7 @@ fn terrain_maps(doc:&Document,pack:u64,cache:&mut ExportImageCache,notes:&mut Ve
     if !texture_pack::is_variant_pack(pack) && !assets::place_content_ok(&format!("rbxassetid://{pack}")) {
         notes.push(format!("Terrain pack {pack}: asset access denied"));return TerrainMaps::default();
     }
+    #[cfg(not(target_arch = "wasm32"))]
     if !texture_pack::is_variant_pack(pack) && !std::env::var("RUSTUDIO_TERRAIN_ACR").is_ok_and(|v|v=="0") {
         if let (Ok(base),Ok(normal),Ok(spec))=(terrain_cached_acr(pack,"0240"),terrain_cached_acr(pack,"2240"),terrain_cached_acr(pack,"4240")) {
             return TerrainMaps{base:Some(base),normal:Some(normal),spec:Some(spec),acr:true,ycocg:rustudio_core::terrain_mat::pre2022_pack(pack),..Default::default()};
@@ -797,7 +836,10 @@ fn build_with_images(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, 
             let mut keys=Vec::new();
             for k in voxels.chunk_keys(){keys.push(k);for a in 0..3{let mut n=k;n[a]-=1;keys.push(n);}}
             keys.sort_unstable();keys.dedup();
+            #[cfg(not(target_arch = "wasm32"))]
             let tile=std::env::var("RUSTUDIO_TERRAIN_EXPORT_TILE").ok().and_then(|s|s.parse::<u32>().ok()).unwrap_or(32).clamp(16,64);
+            #[cfg(target_arch = "wasm32")]
+            let tile=32u32;
             let mut faces=HashMap::new();let mut packs=HashMap::new();let mut page=0usize;
             let chunks = keys.len();
             for (chunk, key) in keys.into_iter().enumerate() {
@@ -1011,11 +1053,15 @@ fn build_with_images(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, 
 }
 // Stage output in the destination directory. A failed write cannot truncate an
 // existing export. OBJ material files use a fresh name if one already exists.
+#[cfg(not(target_arch = "wasm32"))]
 static EXPORT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(target_arch = "wasm32"))]
 fn unique_suffix() -> String {
     format!("{}_{}", std::process::id(), EXPORT_SEQUENCE.fetch_add(1, Ordering::Relaxed))
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn io_error(path: &Path, e: std::io::Error) -> String { format!("{}: {e}", path.display()) }
+#[cfg(not(target_arch = "wasm32"))]
 fn output_path(path: &Path, default_ext: &str, extensions: &[&str]) -> Result<PathBuf,String> {
     let path=if path.extension().is_none(){path.with_extension(default_ext)}else{path.to_path_buf()};
     if !path.extension().is_some_and(|e|extensions.iter().any(|x|e.eq_ignore_ascii_case(*x))) {
@@ -1023,9 +1069,11 @@ fn output_path(path: &Path, default_ext: &str, extensions: &[&str]) -> Result<Pa
     }
     Ok(path)
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn write_atomic(path: &Path, data: &[u8]) -> Result<(),String> {
     write_atomic_with(path,Some(data.len()),|f|f.write_all(data))
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn write_atomic_with(path:&Path, total:Option<usize>, write:impl FnOnce(&mut progress::CancelWriter<&mut fs::File>)->std::io::Result<()>) -> Result<(),String> {
     progress::check()?;
     let (temp, mut f)=loop {
@@ -1045,6 +1093,7 @@ fn write_atomic_with(path:&Path, total:Option<usize>, write:impl FnOnce(&mut pro
     if let Err(e)=result { let _=fs::remove_file(&temp); return Err(io_error(path,e)); }
     Ok(())
 }
+#[cfg(not(target_arch = "wasm32"))]
 impl MeshExporter for ObjExporter {
     fn export(&self,doc:&Document,roots:&[Ref],path:&Path)->Result<ExportReport,String>{
         let path=output_path(path,"obj",&["obj"])?;
@@ -1094,6 +1143,7 @@ use glam::{Mat4, Quat};
 use rustudio_core::math::Xform;
 use serde_json::{json, Value};
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct GltfExporter { pub meters_per_stud: f32 }
 struct Rig { base: std::sync::Arc<skin::Base>, palette: Vec<Xform>, scale: Vec3 }
 fn valid_weights(base: &skin::Base) -> bool {
@@ -1603,11 +1653,14 @@ fn write_glb(out:&mut impl std::io::Write,json:&[u8],bin:&[u8],lengths:(u32,u32,
     out.write_all(&b.to_le_bytes())?;out.write_all(b"BIN\0")?;out.write_all(bin)?;
     out.write_all(&[0;3][..b as usize-bin.len()])
 }
-#[cfg(test)]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn glb_bytes(json:Vec<u8>,bin:Vec<u8>)->Result<Vec<u8>,String>{
     let lengths=glb_lengths(json.len(),bin.len())?;
-    let mut out=Vec::new();write_glb(&mut out,&json,&bin,lengths).map_err(|e|e.to_string())?;Ok(out)
+    let mut out=Vec::with_capacity(lengths.2 as usize);
+    write_glb(&mut out,&json,&bin,lengths).map_err(|e|e.to_string())?;
+    Ok(out)
 }
+#[cfg(not(target_arch = "wasm32"))]
 impl MeshExporter for GltfExporter {
     fn export(&self,doc:&Document,roots:&[Ref],path:&Path)->Result<ExportReport,String>{
         let path=output_path(path,"gltf",&["gltf","glb"])?;
@@ -1636,9 +1689,169 @@ impl MeshExporter for GltfExporter {
         Ok(ExportReport{count,skipped,path})
     }
 }
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+// Self-contained stored (method 0) ZIP archive writer with IEEE CRC-32.
+// Works identically on native and wasm32 with zero external dependencies.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn write_stored_zip(entries: &[(String, &[u8])]) -> Result<Vec<u8>, String> {
+    let entry_count = u16::try_from(entries.len())
+        .map_err(|_| "ZIP archive exceeds 65535 entries".to_string())?;
+    let approx: usize = entries
+        .iter()
+        .map(|(name, data)| 30 + 46 + name.len() * 2 + data.len())
+        .sum::<usize>()
+        + 22;
+    let mut out = Vec::with_capacity(approx);
+    let mut central = Vec::new();
+    const DOS_TIME: u16 = 0;
+    const DOS_DATE: u16 = 0x0021; // 1980-01-01
+    const UTF8_FLAG: u16 = 0x0800;
+    const UNIX_FILE_ATTR: u32 = 0o100644 << 16;
+
+    for (name, data) in entries {
+        let name_bytes = name.as_bytes();
+        let name_len = u16::try_from(name_bytes.len())
+            .map_err(|_| format!("ZIP entry filename too long: {name}"))?;
+        let data_len = u32::try_from(data.len())
+            .map_err(|_| format!("ZIP entry exceeds 4 GiB: {name}"))?;
+        let local_offset = u32::try_from(out.len())
+            .map_err(|_| "ZIP archive exceeds 4 GiB limit".to_string())?;
+        let crc = crc32(data);
+
+        // Local file header (30 bytes + filename + data)
+        out.extend_from_slice(b"PK\x03\x04");
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed: 2.0
+        out.extend_from_slice(&UTF8_FLAG.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // compression: STORE
+        out.extend_from_slice(&DOS_TIME.to_le_bytes());
+        out.extend_from_slice(&DOS_DATE.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra field length
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        // Central directory file header (46 bytes + filename)
+        central.extend_from_slice(b"PK\x01\x02");
+        central.extend_from_slice(&((3u16 << 8) | 20u16).to_le_bytes()); // Unix + 2.0
+        central.extend_from_slice(&20u16.to_le_bytes()); // version needed: 2.0
+        central.extend_from_slice(&UTF8_FLAG.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // compression: STORE
+        central.extend_from_slice(&DOS_TIME.to_le_bytes());
+        central.extend_from_slice(&DOS_DATE.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&data_len.to_le_bytes());
+        central.extend_from_slice(&data_len.to_le_bytes());
+        central.extend_from_slice(&name_len.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // extra field length
+        central.extend_from_slice(&0u16.to_le_bytes()); // comment length
+        central.extend_from_slice(&0u16.to_le_bytes()); // disk number start
+        central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        central.extend_from_slice(&UNIX_FILE_ATTR.to_le_bytes());
+        central.extend_from_slice(&local_offset.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+    }
+
+    let cd_offset = u32::try_from(out.len())
+        .map_err(|_| "ZIP archive exceeds 4 GiB limit".to_string())?;
+    let cd_size = u32::try_from(central.len())
+        .map_err(|_| "ZIP central directory exceeds 4 GiB limit".to_string())?;
+    out.extend_from_slice(&central);
+
+    // End of central directory record (22 bytes)
+    out.extend_from_slice(b"PK\x05\x06");
+    out.extend_from_slice(&0u16.to_le_bytes()); // this disk
+    out.extend_from_slice(&0u16.to_le_bytes()); // central dir start disk
+    out.extend_from_slice(&entry_count.to_le_bytes());
+    out.extend_from_slice(&entry_count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment length
+    Ok(out)
+}
+
+/// Export `selection` into a self-contained binary glTF 2.0 (`.glb`) in memory.
+///
+/// Works on both native and `wasm32` targets with zero disk I/O.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn export_selection_glb_bytes(
+    doc: &Document,
+    selection: &[Ref],
+    base_name: &str,
+) -> Result<(String, Vec<u8>), String> {
+    if selection.is_empty() {
+        return Err("No objects selected for export".into());
+    }
+    let stem = sanitized_base_name(base_name);
+    let mut scene = GltfScene::default();
+    let _ = build(doc, selection, DEFAULT_METERS_PER_STUD, "", Some(&mut scene))?;
+    progress::check()?;
+    progress::phase("Packaging", "Preparing glTF buffers");
+    let (json, bin) = scene.writer.finish(scene.warnings, scene.notes, false);
+    progress::check()?;
+    let json_bytes = serde_json::to_vec(&json).map_err(|e| e.to_string())?;
+    let bytes = glb_bytes(json_bytes, bin)?;
+    Ok((format!("{stem}.glb"), bytes))
+}
+
+/// Export `selection` into a single `.zip` archive in memory containing
+/// `<base_name>.obj`, `<base_name>.mtl`, and any resolved texture PNGs.
+///
+/// Works on both native and `wasm32` targets with zero disk I/O.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn export_selection_obj_zip_bytes(
+    doc: &Document,
+    selection: &[Ref],
+    base_name: &str,
+) -> Result<(String, Vec<u8>), String> {
+    if selection.is_empty() {
+        return Err("No objects selected for export".into());
+    }
+    let stem = sanitized_base_name(base_name);
+    let obj_name = format!("{stem}.obj");
+    let mtl_name = format!("{stem}.mtl");
+    let mut images = ObjImages {
+        folder: format!("{stem}_textures"),
+        ..Default::default()
+    };
+    let (obj, mtl, _, _) = build_with_images(
+        doc,
+        selection,
+        DEFAULT_METERS_PER_STUD,
+        &mtl_name,
+        None,
+        Some(&mut images),
+    )?;
+    progress::check()?;
+    progress::phase("Packaging", "Building OBJ ZIP archive");
+    let mut entries: Vec<(String, &[u8])> = Vec::with_capacity(2 + images.files.len());
+    entries.push((obj_name, obj.as_bytes()));
+    entries.push((mtl_name, mtl.as_bytes()));
+    for (i, data) in images.files.iter().enumerate() {
+        entries.push((format!("{}/tex_{i}.png", images.folder), data.as_slice()));
+    }
+    let bytes = write_stored_zip(&entries)?;
+    Ok((format!("{stem}.zip"), bytes))
+}
 #[cfg(test)]
 mod gltf_tests {
     use super::*;
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn export_progress_cancelled_write_keeps_original_and_removes_temp() {
         use std::sync::atomic::AtomicBool;
@@ -1691,6 +1904,7 @@ mod export_integration_tests {
     use super::*;
     use rbx_dom_weak::{InstanceBuilder, types::{CFrame, Vector3}};
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn export_nested_model_to_all_formats() {
         let mut doc = Document::new_place();
@@ -1875,6 +2089,7 @@ mod export_integration_tests {
         }
         assert!((hi - lo).abs_diff_eq(size, 1e-5));
         assert!(((hi + lo) * 0.5).abs_diff_eq(center, 1e-5));
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(dir) = std::env::var_os("RUSTUDIO_EXPORT_TEST_DIR") {
             let dir = PathBuf::from(dir);
             fs::create_dir_all(&dir).unwrap();
@@ -1883,6 +2098,7 @@ mod export_integration_tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn atomic_write_preserves_existing_file_and_reports_invalid_directory() {
         let dir=std::env::temp_dir().join(format!("rustudio_export_io_{}",unique_suffix()));
@@ -1996,6 +2212,7 @@ mod export_integration_tests {
         // The OBJ path is unchanged and still exports the current pose.
         let (_,_,count,skipped) = build(&doc,&[model],unit,"fixture.mtl",None).unwrap();
         assert_eq!((count,skipped),(2,0));
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(dir) = std::env::var_os("RUSTUDIO_EXPORT_TEST_DIR") {
             let dir = PathBuf::from(dir); fs::create_dir_all(&dir).unwrap();
             let exporter = GltfExporter { meters_per_stud:unit };
@@ -2056,6 +2273,7 @@ mod export_integration_tests {
             assert_eq!(scene.writer.skins.len(),1);
             assert_eq!(scene.writer.skins[0]["joints"].as_array().unwrap().len(),topology.len());
             assert_eq!(scene.writer.nodes.iter().filter(|n|n.get("mesh").is_some() && n["skin"]==json!(0)).count(),topology.len());
+            #[cfg(not(target_arch = "wasm32"))]
             if let Some(dir)=std::env::var_os("RUSTUDIO_EXPORT_TEST_DIR") {
                 let dir=PathBuf::from(dir);fs::create_dir_all(&dir).unwrap();
                 GltfExporter{meters_per_stud:0.28}.export(&doc,&[model],&dir.join(format!("motor6d_{label}.glb"))).unwrap();
@@ -2224,5 +2442,191 @@ mod terrain_bake_tests {
         let img=Arc::new(Rgba{width:2,height:1,pixels:vec![255,0,0,255,0,255,0,255]});
         assert_eq!(terrain_sample_image(Some(&img),Vec2::new(0.25,0.5),[0.0;4]),[1.0,0.0,0.0,1.0]);
         assert_eq!(terrain_sample_image(Some(&img),Vec2::new(1.25,0.5),[0.0;4]),[1.0,0.0,0.0,1.0]);
+    }
+}
+
+#[cfg(test)]
+mod in_memory_export_tests {
+    use super::*;
+    use rbx_dom_weak::{InstanceBuilder, types::{CFrame, Vector3}};
+
+    fn parse_stored_zip(zip: &[u8]) -> HashMap<String, Vec<u8>> {
+        assert!(zip.len() >= 22, "ZIP shorter than EOCD");
+        let eocd = zip.len() - 22;
+        assert_eq!(&zip[eocd..eocd + 4], b"PK\x05\x06", "missing EOCD signature");
+        let u16_at = |o: usize| u16::from_le_bytes(zip[o..o + 2].try_into().unwrap());
+        let u32_at = |o: usize| u32::from_le_bytes(zip[o..o + 4].try_into().unwrap());
+        let count_disk = u16_at(eocd + 8);
+        let count_total = u16_at(eocd + 10);
+        assert_eq!(count_disk, count_total);
+        let cd_size = u32_at(eocd + 12) as usize;
+        let cd_offset = u32_at(eocd + 16) as usize;
+        assert_eq!(cd_offset + cd_size, eocd, "central directory must end at EOCD");
+        assert_eq!(u16_at(eocd + 20), 0);
+
+        let mut entries = HashMap::new();
+        let mut cursor = cd_offset;
+        for _ in 0..count_total {
+            assert_eq!(&zip[cursor..cursor + 4], b"PK\x01\x02", "missing central directory signature");
+            assert_eq!(u16_at(cursor + 10), 0, "expected STORE method");
+            let cd_crc = u32_at(cursor + 16);
+            let cd_comp = u32_at(cursor + 20) as usize;
+            let cd_uncomp = u32_at(cursor + 24) as usize;
+            assert_eq!(cd_comp, cd_uncomp);
+            let name_len = u16_at(cursor + 28) as usize;
+            let extra_len = u16_at(cursor + 30) as usize;
+            let comment_len = u16_at(cursor + 32) as usize;
+            let local_off = u32_at(cursor + 42) as usize;
+            let name = std::str::from_utf8(&zip[cursor + 46..cursor + 46 + name_len]).unwrap().to_string();
+            cursor += 46 + name_len + extra_len + comment_len;
+
+            assert_eq!(&zip[local_off..local_off + 4], b"PK\x03\x04", "missing local file header signature");
+            assert_eq!(u16_at(local_off + 8), 0, "expected STORE method in local header");
+            let local_crc = u32_at(local_off + 14);
+            let local_comp = u32_at(local_off + 18) as usize;
+            let local_uncomp = u32_at(local_off + 22) as usize;
+            let local_name_len = u16_at(local_off + 26) as usize;
+            let local_extra_len = u16_at(local_off + 28) as usize;
+            assert_eq!(local_crc, cd_crc);
+            assert_eq!(local_comp, cd_comp);
+            assert_eq!(local_uncomp, cd_uncomp);
+            assert_eq!(local_name_len, name_len);
+            let local_name = std::str::from_utf8(&zip[local_off + 30..local_off + 30 + local_name_len]).unwrap();
+            assert_eq!(local_name, name);
+            let data_start = local_off + 30 + local_name_len + local_extra_len;
+            let data = zip[data_start..data_start + local_comp].to_vec();
+            assert_eq!(crc32(&data), cd_crc, "CRC32 mismatch for {name}");
+            entries.insert(name, data);
+        }
+        assert_eq!(cursor, eocd);
+        entries
+    }
+
+    fn make_test_model(mesh_id: &str, tex_id: &str) -> (Document, Ref) {
+        let mut doc = Document::new_place();
+        let parent = doc.default_parent();
+        let root = doc.insert(parent, InstanceBuilder::new("Model").with_name("InMemoryModel"));
+        let sub = doc.insert(root, InstanceBuilder::new("Model").with_name("SubGroup"));
+        doc.insert(sub, doc::new_part("BlockA", 1, Vec3::new(0.0, 2.0, 0.0), Vec3::new(4.0, 2.0, 2.0), [220, 80, 60]));
+        doc.insert(sub, doc::new_part("BallB", 0, Vec3::new(6.0, 2.0, 0.0), Vec3::splat(3.0), [60, 140, 220]));
+        doc.insert(root, doc::new_part("WedgeC", 3, Vec3::new(-4.0, 1.0, 2.0), Vec3::new(2.0, 2.0, 4.0), [80, 200, 110]));
+        assets::register_generated(
+            mesh_id,
+            b"v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nvn 0 0 1\nf 1/1/1 2/2/1 3/3/1\n".to_vec(),
+        );
+        let png = image_png(&Rgba { width: 2, height: 1, pixels: vec![200, 50, 30, 255, 30, 50, 200, 255] }).unwrap();
+        assets::register_generated(tex_id, png);
+        doc.insert(
+            sub,
+            InstanceBuilder::new("MeshPart")
+                .with_name("TexturedTri")
+                .with_property("MeshId", mesh_id.to_owned())
+                .with_property("TextureID", tex_id.to_owned())
+                .with_property("Size", Vector3::new(2.0, 2.0, 2.0))
+                .with_property("CFrame", CFrame::identity()),
+        );
+        (doc, root)
+    }
+
+    #[test]
+    fn crc32_matches_standard_check_vectors() {
+        assert_eq!(crc32(b""), 0x0000_0000);
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn export_selection_glb_bytes_produces_valid_glb_with_embedded_chunks() {
+        let mesh_id = "rbxtemp://rustudio/in-memory-glb/tri";
+        let tex_id = "rbxtemp://rustudio/in-memory-glb/tex";
+        let (doc, root) = make_test_model(mesh_id, tex_id);
+        let result = export_selection_glb_bytes(&doc, &[root], "MyExport");
+        assets::unregister_generated(mesh_id);
+        assets::unregister_generated(tex_id);
+
+        let (filename, bytes) = result.unwrap();
+        assert_eq!(filename, "MyExport.glb");
+        assert!(bytes.len() >= 28);
+        assert_eq!(bytes.len() % 4, 0);
+        // GLB header: magic, version 2, total byte length
+        assert_eq!(&bytes[0..4], b"glTF");
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize, bytes.len());
+        // JSON chunk
+        let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        assert_eq!(json_len % 4, 0);
+        assert_eq!(&bytes[16..20], b"JSON");
+        let json: Value = serde_json::from_slice(&bytes[20..20 + json_len]).unwrap();
+        assert_eq!(json["asset"]["version"], json!("2.0"));
+        assert_eq!(json["meshes"].as_array().unwrap().len(), 4);
+        assert!(json["nodes"].as_array().unwrap().iter().any(|n| n["name"] == "SubGroup"));
+        assert!(json["buffers"][0].get("uri").is_none(), "GLB buffer must use BIN chunk, not data URI");
+        // BIN chunk
+        let bin_header = 20 + json_len;
+        let bin_len = u32::from_le_bytes(bytes[bin_header..bin_header + 4].try_into().unwrap()) as usize;
+        assert_eq!(bin_len % 4, 0);
+        assert_eq!(&bytes[bin_header + 4..bin_header + 8], b"BIN\0");
+        assert_eq!(bin_header + 8 + bin_len, bytes.len());
+        let bin = &bytes[bin_header + 8..bin_header + 8 + bin_len];
+        let buffer_len = json["buffers"][0]["byteLength"].as_u64().unwrap() as usize;
+        assert!(buffer_len > 0 && buffer_len <= bin.len());
+        // Embedded texture image decodes cleanly from BIN bufferView
+        let images = json["images"].as_array().unwrap();
+        assert_eq!(images.len(), 1);
+        let view = &json["bufferViews"][images[0]["bufferView"].as_u64().unwrap() as usize];
+        let off = view["byteOffset"].as_u64().unwrap() as usize;
+        let len = view["byteLength"].as_u64().unwrap() as usize;
+        let decoded = rustudio_core::texture::decode(&bin[off..off + len]).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 1));
+    }
+
+    #[test]
+    fn export_selection_obj_zip_bytes_produces_valid_zip_with_obj_mtl_and_textures() {
+        let mesh_id = "rbxtemp://rustudio/in-memory-zip/tri";
+        let tex_id = "rbxtemp://rustudio/in-memory-zip/tex";
+        let (doc, root) = make_test_model(mesh_id, tex_id);
+        let result = export_selection_obj_zip_bytes(&doc, &[root], "SceneModel");
+        assets::unregister_generated(mesh_id);
+        assets::unregister_generated(tex_id);
+
+        let (filename, zip_bytes) = result.unwrap();
+        assert_eq!(filename, "SceneModel.zip");
+        let entries = parse_stored_zip(&zip_bytes);
+        assert_eq!(entries.len(), 3);
+
+        let obj_text = std::str::from_utf8(entries.get("SceneModel.obj").expect("missing .obj")).unwrap();
+        assert!(obj_text.contains("mtllib SceneModel.mtl"));
+        assert_eq!(obj_text.lines().filter(|l| l.starts_with("o ")).count(), 4);
+        assert!(obj_text.lines().any(|l| l.starts_with("v ")));
+        assert!(obj_text.lines().any(|l| l.starts_with("vt ")));
+        assert!(obj_text.lines().any(|l| l.starts_with("vn ")));
+        assert!(obj_text.lines().any(|l| l.starts_with("f ")));
+
+        let mtl_text = std::str::from_utf8(entries.get("SceneModel.mtl").expect("missing .mtl")).unwrap();
+        assert_eq!(mtl_text.lines().filter(|l| l.starts_with("newmtl ")).count(), 4);
+        assert!(mtl_text.contains("Kd "));
+        assert!(mtl_text.contains("map_Kd SceneModel_textures/tex_0.png"));
+
+        let tex_png = entries.get("SceneModel_textures/tex_0.png").expect("missing texture PNG");
+        let decoded = rustudio_core::texture::decode(tex_png).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 1));
+    }
+
+    #[test]
+    fn export_selection_in_memory_handles_empty_selection_and_sanitizes_base_name() {
+        let mut doc = Document::new_place();
+        let parent = doc.default_parent();
+        let part = doc.insert(parent, doc::new_part("Solo", 1, Vec3::ZERO, Vec3::splat(2.0), [180, 180, 180]));
+
+        assert!(export_selection_glb_bytes(&doc, &[], "empty").is_err());
+        assert!(export_selection_obj_zip_bytes(&doc, &[], "empty").is_err());
+
+        let (glb_name, _) = export_selection_glb_bytes(&doc, &[part], "   ").unwrap();
+        assert_eq!(glb_name, "model.glb");
+
+        let (zip_name, zip_bytes) = export_selection_obj_zip_bytes(&doc, &[part], "My Cool/Part").unwrap();
+        assert_eq!(zip_name, "My_Cool_Part.zip");
+        let entries = parse_stored_zip(&zip_bytes);
+        assert!(entries.contains_key("My_Cool_Part.obj"));
+        assert!(entries.contains_key("My_Cool_Part.mtl"));
     }
 }

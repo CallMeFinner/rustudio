@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use rustudio_core::time::{Duration, Instant};
 
 use crate::app::Editor;
 use crate::file_dialog::Purpose;
@@ -17,6 +17,17 @@ use super::{Action, ImportModal, Scope};
 impl Editor {
     /// Per-frame tick (runs whether the Asset Manager tab is open or hidden).
     pub fn asset_manager_tick(&mut self, ctx: &egui::Context) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.asset_manager.pool.set_ctx(ctx);
+            if self.dialogs.pending_multi_bytes_is(&Purpose::AssetManagerImport) {
+                if let Some((_, files)) = self.dialogs.poll_multi_bytes() {
+                    if !files.is_empty() {
+                        self.asset_manager_import_bytes(files);
+                    }
+                }
+            }
+        }
         if self.asset_manager.session_checked.is_none_or(|t| t.elapsed().as_millis() > 500) {
             self.asset_manager.session_checked = Some(Instant::now());
             if let Some(c) = self.game.account.shared_client() {
@@ -25,8 +36,11 @@ impl Editor {
                     .ok()
                     .map(|g| g.as_ref().map(|c| (c.session.downloader(), c.user_id())));
                 if let Some(s) = got {
-                    self.asset_manager
-                        .set_session(s.filter(|_| std::env::var_os("RUSTUDIO_NO_SESSION").is_none()));
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let no_session = std::env::var_os("RUSTUDIO_NO_SESSION").is_some();
+                    #[cfg(target_arch = "wasm32")]
+                    let no_session = false;
+                    self.asset_manager.set_session(s.filter(|_| !no_session));
                 }
             } else {
                 self.asset_manager.set_session(None);
@@ -187,15 +201,22 @@ impl Editor {
                 Action::OpenUrl(url) => {
                     crate::toolbox::ui::open_url(&url);
                 }
-                Action::ImportLocalModel(path) => {
-                    let result = self.asset_manager_import_local_model(&path);
+                Action::ImportLocalModel { index, path, bytes } => {
+                    let result = self.asset_manager_import_local_model(&path, bytes.as_deref());
                     if let Some(modal) = self.asset_manager.import_modal.as_mut() {
-                        if let Some(item) = modal
+                        let target_idx = modal
                             .items
-                            .iter_mut()
-                            .find(|i| i.path == path && matches!(i.status, super::ImportStatus::Pending))
-                        {
-                            item.status = match &result {
+                            .get(index)
+                            .filter(|i| i.path == path && matches!(i.status, super::ImportStatus::Pending))
+                            .map(|_| index)
+                            .or_else(|| {
+                                modal
+                                    .items
+                                    .iter()
+                                    .position(|i| i.path == path && matches!(i.status, super::ImportStatus::Pending))
+                            });
+                        if let Some(idx) = target_idx {
+                            modal.items[idx].status = match &result {
                                 Ok(_) => super::ImportStatus::LocalImported,
                                 Err(err) => super::ImportStatus::Failed(err.clone()),
                             };
@@ -215,10 +236,27 @@ impl Editor {
         }
     }
 
-    /// Reads and inserts a local `.rbxm`/`.rbxmx` model file into the active
-    /// document, returning the inserted top-level refs or an explicit error.
-    fn asset_manager_import_local_model(&mut self, path: &std::path::Path) -> Result<Vec<rbx_dom_weak::types::Ref>, String> {
-        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    /// Reads and inserts a local `.rbxm`/`.rbxmx` model file (or browser-picked
+    /// bytes) into the active document, returning the inserted top-level refs.
+    fn asset_manager_import_local_model(
+        &mut self,
+        path: &std::path::Path,
+        in_memory: Option<&[u8]>,
+    ) -> Result<Vec<rbx_dom_weak::types::Ref>, String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let owned: Vec<u8>;
+        #[cfg(not(target_arch = "wasm32"))]
+        let bytes: &[u8] = if let Some(b) = in_memory {
+            b
+        } else {
+            owned = std::fs::read(path).map_err(|e| e.to_string())?;
+            &owned
+        };
+        #[cfg(target_arch = "wasm32")]
+        let bytes: &[u8] = {
+            let _ = path;
+            in_memory.ok_or_else(|| "File bytes unavailable in browser".to_string())?
+        };
         let root = self.game.doc.dom.root_ref();
         let parent = match self.game.doc.selection.first() {
             Some(&r) => match self.game.doc.dom.get_by_ref(r).map(|i| i.parent()) {
@@ -228,17 +266,16 @@ impl Editor {
             },
             None => self.game.doc.default_parent(),
         };
-        let refs = self.game.doc.try_paste(&bytes, parent, "Insert from file")?;
+        let refs = self.game.doc.try_paste(bytes, parent, "Insert from file")?;
         if refs.is_empty() {
             return Err("model file contained no instances".into());
         }
         Ok(refs)
     }
 
-    /// Opens the multi-file native dialog for Asset Manager Bulk Import.
-    /// Opens a place of the experience in a new rustudio window, as Studio's
-    /// Asset Manager does: the place being edited stays open here. The
-    /// place already open here is not opened twice.
+    /// Opens a place of the experience in a new rustudio window on desktop, or
+    /// opens it in the active web session on `wasm32`. The place already open
+    /// here is not opened twice.
     fn asset_manager_open_place_window(&mut self, place: u64) {
         let current = self.live_team_create_place()
             .or_else(|| self.game.doc.cloud.as_ref().map(|o| o.place_id));
@@ -246,22 +283,29 @@ impl Editor {
             self.info(format!("Place {place} is already open in this window"));
             return;
         }
-        let exe = match std::env::current_exe() {
-            Ok(exe) => exe,
-            Err(e) => {
-                self.error(format!("Can't open place {place} in a new window: {e}"));
-                return;
-            }
-        };
-        match std::process::Command::new(exe)
-            .args(["--open-roblox", &place.to_string()])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
+        #[cfg(not(target_arch = "wasm32"))]
         {
-            Ok(_) => self.info(format!("Opening place {place} in a new window")),
-            Err(e) => self.error(format!("Can't open place {place} in a new window: {e}")),
+            let exe = match std::env::current_exe() {
+                Ok(exe) => exe,
+                Err(e) => {
+                    self.error(format!("Can't open place {place} in a new window: {e}"));
+                    return;
+                }
+            };
+            match std::process::Command::new(exe)
+                .args(["--open-roblox", &place.to_string()])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                Ok(_) => self.info(format!("Opening place {place} in a new window")),
+                Err(e) => self.error(format!("Can't open place {place} in a new window: {e}")),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.open_cloud(place, None, false);
         }
     }
 
@@ -278,7 +322,7 @@ impl Editor {
         self.dialogs.start_multi(Purpose::AssetManagerImport, d);
     }
 
-    /// Called by `poll_file_dialogs` when the multi-file import dialog finishes.
+    /// Called by `poll_file_dialogs` when the multi-file import dialog finishes (native).
     pub fn asset_manager_import_files(&mut self, paths: Vec<PathBuf>) {
         let items: Vec<_> = paths
             .iter()
@@ -286,6 +330,33 @@ impl Editor {
             .collect();
         if items.is_empty() {
             if !paths.is_empty() {
+                self.error("None of the selected files are supported Roblox asset formats.");
+            }
+            return;
+        }
+        let target_group = match self.asset_manager.persist.scope {
+            Scope::Group { group_id, .. } => Some(group_id),
+            _ => None,
+        };
+        let target_folder = self.asset_manager.persist.scope.folder_id().map(str::to_string);
+        self.asset_manager.import_modal = Some(ImportModal {
+            items,
+            target_group,
+            target_folder,
+            uploading: false,
+        });
+    }
+
+    /// Opens the Bulk Import modal for browser-picked `(filename, bytes)` files.
+    #[cfg(target_arch = "wasm32")]
+    pub fn asset_manager_import_bytes(&mut self, files: Vec<(String, Vec<u8>)>) {
+        let had_files = !files.is_empty();
+        let items: Vec<_> = files
+            .into_iter()
+            .filter_map(|(name, bytes)| super::api::classify_import_bytes(&name, bytes))
+            .collect();
+        if items.is_empty() {
+            if had_files {
                 self.error("None of the selected files are supported Roblox asset formats.");
             }
             return;

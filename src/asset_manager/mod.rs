@@ -14,12 +14,17 @@ pub mod api;
 pub mod glue;
 pub mod ui;
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+#[cfg(target_arch = "wasm32")]
+use std::sync::{Arc, Mutex};
+use rustudio_core::time::{Duration, Instant};
 
 /// The longest the In-Experience list lags edits (`scan_document`).
 const EXPERIENCE_RESCAN: Duration = Duration::from_secs(1);
@@ -29,7 +34,10 @@ use rustudio_account::cloud::CloudPlace;
 use rustudio_core::doc::Document;
 use serde::{Deserialize, Serialize};
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::toolbox::api::{AnonHttp, Failure, Http, OfflineHttp, SessionHttp};
+#[cfg(target_arch = "wasm32")]
+use crate::toolbox::api::{Failure, WebHttp};
 use crate::toolbox::categories::Kind;
 use crate::toolbox::model::Asset;
 use crate::toolbox::thumbs::Thumbs;
@@ -408,6 +416,8 @@ impl Default for Columns {
 #[derive(Debug, Clone)]
 pub struct ImportItem {
     pub path: PathBuf,
+    /// In-memory file contents when imported via browser picker (None on native disk paths).
+    pub bytes: Option<Vec<u8>>,
     pub display_name: String,
     pub description: String,
     pub asset_type: &'static str,
@@ -514,8 +524,10 @@ pub enum Msg {
     },
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 type Task = Box<dyn FnOnce(&dyn Http) -> Option<Msg> + Send>;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub struct Pool {
     queue: Arc<(Mutex<VecDeque<Task>>, Condvar)>,
     http: Arc<Mutex<Arc<dyn Http>>>,
@@ -525,6 +537,7 @@ pub struct Pool {
     pub busy: Arc<AtomicUsize>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Default for Pool {
     fn default() -> Self {
         let (tx, rx) = channel();
@@ -539,6 +552,7 @@ impl Default for Pool {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Pool {
     pub fn set_http(&mut self, h: Arc<dyn Http>) {
         *self.http.lock().unwrap() = h;
@@ -581,6 +595,71 @@ impl Pool {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+pub struct Pool {
+    http: Arc<Mutex<Arc<WebHttp>>>,
+    tx: Sender<Msg>,
+    pub rx: Receiver<Msg>,
+    pub busy: Arc<AtomicUsize>,
+    ctx: Arc<Mutex<Option<egui::Context>>>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Default for Pool {
+    fn default() -> Self {
+        let (tx, rx) = channel();
+        Pool {
+            http: Arc::new(Mutex::new(Arc::new(WebHttp::anon()))),
+            tx,
+            rx,
+            busy: Arc::new(AtomicUsize::new(0)),
+            ctx: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Pool {
+    pub fn set_http(&mut self, h: Arc<WebHttp>) {
+        if let Ok(mut g) = self.http.lock() {
+            *g = h;
+        }
+    }
+
+    pub fn http(&self) -> Arc<WebHttp> {
+        self.http.lock().map(|g| g.clone()).unwrap_or_else(|_| Arc::new(WebHttp::anon()))
+    }
+
+    pub fn set_ctx(&self, ctx: &egui::Context) {
+        if let Ok(mut g) = self.ctx.lock() {
+            if g.is_none() {
+                *g = Some(ctx.clone());
+            }
+        }
+    }
+
+    pub fn spawn_web<F>(&self, f: impl FnOnce(Arc<WebHttp>) -> F + 'static)
+    where
+        F: std::future::Future<Output = Option<Msg>> + 'static,
+    {
+        let h = self.http();
+        let tx = self.tx.clone();
+        let busy = self.busy.clone();
+        let ctx = self.ctx.lock().ok().and_then(|g| g.clone());
+        busy.fetch_add(1, Ordering::Relaxed);
+        wasm_bindgen_futures::spawn_local(async move {
+            let out = f(h).await;
+            busy.fetch_sub(1, Ordering::Relaxed);
+            if let Some(m) = out {
+                let _ = tx.send(m);
+            }
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+        });
+    }
+}
+
 /// Modal state for creating or renaming a folder.
 #[derive(Debug, Clone)]
 pub enum FolderDialog {
@@ -601,7 +680,7 @@ pub enum Action {
     PreviewAudio(u64),
     StopAudio,
     OpenUrl(String),
-    ImportLocalModel(PathBuf),
+    ImportLocalModel { index: usize, path: PathBuf, bytes: Option<Vec<u8>> },
 }
 
 pub struct AssetManager {
@@ -618,7 +697,10 @@ pub struct AssetManager {
     pub recent_expanded: bool,
 
     // Session & networking
+    #[cfg(not(target_arch = "wasm32"))]
     pub http: Arc<dyn Http>,
+    #[cfg(target_arch = "wasm32")]
+    pub http: Arc<WebHttp>,
     pub session: Option<rustudio_account::session::Session>,
     pub user_id: u64,
     pub user_name: String,
@@ -683,7 +765,10 @@ impl Default for AssetManager {
             inventories_expanded: true,
             groups_expanded: true,
             recent_expanded: true,
+            #[cfg(not(target_arch = "wasm32"))]
             http: Arc::new(AnonHttp),
+            #[cfg(target_arch = "wasm32")]
+            http: Arc::new(WebHttp::anon()),
             session: None,
             user_id: 0,
             user_name: String::new(),
@@ -772,6 +857,7 @@ impl AssetManager {
     }
 
     pub fn set_session(&mut self, session: Option<(rustudio_account::session::Session, u64)>) {
+        #[cfg(not(target_arch = "wasm32"))]
         let offline = std::env::var_os("RUSTUDIO_TOOLBOX_OFFLINE").is_some();
         let new_uid = session.as_ref().map(|(_, u)| *u).unwrap_or(0);
         let new_signed = session.is_some();
@@ -791,10 +877,16 @@ impl AssetManager {
             })
             .unwrap_or_default();
         self.session = session.as_ref().map(|(s, _)| s.downloader());
+        #[cfg(not(target_arch = "wasm32"))]
         let h: Arc<dyn Http> = match session {
             Some((_, u)) if offline => Arc::new(OfflineHttp(u)),
             Some((s, _)) => Arc::new(SessionHttp(s)),
             None => Arc::new(AnonHttp),
+        };
+        #[cfg(target_arch = "wasm32")]
+        let h: Arc<WebHttp> = match session {
+            Some((s, _)) => Arc::new(WebHttp::from_session(s)),
+            None => Arc::new(WebHttp::anon()),
         };
         self.http = h.clone();
         self.pool.set_http(h.clone());
@@ -848,7 +940,12 @@ impl AssetManager {
             return;
         }
         self.groups_loading = true;
+        #[cfg(not(target_arch = "wasm32"))]
         self.pool.spawn(|h| Some(Msg::Groups(crate::toolbox::api::fetch_groups(h))));
+        #[cfg(target_arch = "wasm32")]
+        self.pool.spawn_web(|h| async move {
+            Some(Msg::Groups(crate::toolbox::api::fetch_groups_async(&h).await))
+        });
     }
 
     pub fn ensure_places(&mut self, universe_id: u64, force: bool) {
@@ -865,8 +962,14 @@ impl AssetManager {
             self.places.loading = false;
             return;
         };
+        #[cfg(not(target_arch = "wasm32"))]
         self.pool.spawn(move |_| {
             let res = api::fetch_places(&sess, universe_id);
+            Some(Msg::Places { universe_id, result: res })
+        });
+        #[cfg(target_arch = "wasm32")]
+        self.pool.spawn_web(move |_| async move {
+            let res = api::fetch_places_async(&sess, universe_id).await;
             Some(Msg::Places { universe_id, result: res })
         });
     }
@@ -888,8 +991,20 @@ impl AssetManager {
         }
         let root_owned = root.to_string();
         let cancel = self.cancel.clone();
+        #[cfg(not(target_arch = "wasm32"))]
         self.pool.spawn(move |h| {
             let (items, cursors, err) = api::fetch_inventory_first_page(h, group_id, &|| cancel.load(Ordering::Relaxed));
+            Some(Msg::InventoryBatch {
+                root: root_owned,
+                append: false,
+                items,
+                cursors,
+                error: err,
+            })
+        });
+        #[cfg(target_arch = "wasm32")]
+        self.pool.spawn_web(move |h| async move {
+            let (items, cursors, err) = api::fetch_inventory_first_page_async(&h, group_id, &cancel).await;
             Some(Msg::InventoryBatch {
                 root: root_owned,
                 append: false,
@@ -912,9 +1027,22 @@ impl AssetManager {
         let cursors = cache.cursors.clone();
         let root_owned = root.to_string();
         let cancel = self.cancel.clone();
+        #[cfg(not(target_arch = "wasm32"))]
         self.pool.spawn(move |h| {
             let (items, next_cursors, err) =
                 api::fetch_inventory_next_page(h, group_id, &cursors, &|| cancel.load(Ordering::Relaxed));
+            Some(Msg::InventoryBatch {
+                root: root_owned,
+                append: true,
+                items,
+                cursors: next_cursors,
+                error: err,
+            })
+        });
+        #[cfg(target_arch = "wasm32")]
+        self.pool.spawn_web(move |h| async move {
+            let (items, next_cursors, err) =
+                api::fetch_inventory_next_page_async(&h, group_id, &cursors, &cancel).await;
             Some(Msg::InventoryBatch {
                 root: root_owned,
                 append: true,
@@ -929,8 +1057,14 @@ impl AssetManager {
         if id == 0 || !self.signed_in || self.lookup_cache.contains_key(&id) || !self.lookup_inflight.insert(id) {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
         self.pool.spawn(move |h| {
             let res = api::lookup_asset(h, id);
+            Some(Msg::LookupAsset { id, result: res })
+        });
+        #[cfg(target_arch = "wasm32")]
+        self.pool.spawn_web(move |h| async move {
+            let res = api::lookup_asset_async(&h, id).await;
             Some(Msg::LookupAsset { id, result: res })
         });
     }
@@ -1458,10 +1592,12 @@ fn now_iso() -> String {
     chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn persist_path() -> Option<PathBuf> {
     Some(dirs::config_dir()?.join("rustudio").join("asset_manager.json"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn load_persist() -> Persist {
     let Some(p) = persist_path() else { return Persist::default() };
     std::fs::read_to_string(p)
@@ -1470,6 +1606,14 @@ fn load_persist() -> Persist {
         .unwrap_or_default()
 }
 
+#[cfg(target_arch = "wasm32")]
+fn load_persist() -> Persist {
+    rustudio_account::store::load_str("rustudio_asset_manager")
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn save_persist(p: &Persist) {
     let Some(path) = persist_path() else { return };
     if let Some(parent) = path.parent() {
@@ -1477,6 +1621,13 @@ fn save_persist(p: &Persist) {
     }
     if let Ok(json) = serde_json::to_string_pretty(p) {
         let _ = std::fs::write(path, json);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn save_persist(p: &Persist) {
+    if let Ok(json) = serde_json::to_string(p) {
+        rustudio_account::store::save_str("rustudio_asset_manager", &json);
     }
 }
 
@@ -1517,5 +1668,29 @@ mod tests {
         assert!(am.persist.folders.iter().find(|f| f.id == child_id).unwrap().asset_ids.is_empty());
         am.delete_folder(&root_id);
         assert!(am.persist.folders.is_empty());
+    }
+
+    #[test]
+    fn classify_import_bytes_handles_supported_and_unknown_formats() {
+        let png = api::classify_import_bytes("hero.PNG", vec![1, 2, 3, 4]).unwrap();
+        assert_eq!(png.display_name, "hero");
+        assert_eq!(png.kind, AssetKind::Image);
+        assert_eq!(png.asset_type, "Decal");
+        assert_eq!(png.mime, "image/png");
+        assert_eq!(png.size_bytes, 4);
+        assert_eq!(png.bytes.as_deref(), Some(&[1, 2, 3, 4][..]));
+
+        let model = api::classify_import_bytes("tree.rbxm", vec![9; 12]).unwrap();
+        assert_eq!(model.kind, AssetKind::Model);
+        assert_eq!(model.asset_type, "Model");
+        assert_eq!(model.size_bytes, 12);
+
+        let audio = api::classify_import_bytes("bgm.ogg", vec![0; 8]).unwrap();
+        assert_eq!(audio.kind, AssetKind::Audio);
+
+        let mesh = api::classify_import_bytes("rock.glb", vec![0; 16]).unwrap();
+        assert_eq!(mesh.kind, AssetKind::MeshPart);
+
+        assert!(api::classify_import_bytes("notes.txt", vec![1, 2]).is_none());
     }
 }
