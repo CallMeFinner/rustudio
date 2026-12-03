@@ -615,6 +615,12 @@ pub struct Dialog {
     /// Scroll this row (DEFS index) into view once, as a person scrolls to
     /// it (the self-test, when the window is too short for the page).
     pub reveal: Option<usize>,
+    /// Set by the Diagnostics section's "Send Debug Report…" button.
+    pub open_debug_report_requested: bool,
+    #[cfg(target_arch = "wasm32")]
+    web_debug_tag: Option<String>,
+    #[cfg(target_arch = "wasm32")]
+    web_debug_feedback: Option<(String, Instant)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1119,16 +1125,29 @@ impl Dialog {
             }
             match (o.kind, rs::shown(o)) {
                 (OptKind::Bool, Shown::Bool(b)) => {
+                    let effective_b = if o.key == "debug_logging" {
+                        crate::debug_report::is_debug_logging_enabled()
+                    } else {
+                        b
+                    };
                     let br = Rect::from_center_size(Pos2::new(vx + 10.0, top.center().y), Vec2::splat(15.0));
                     let on = if dim { c::TEXT_DIM } else { c::CHECK_ON };
-                    if b {
+                    if effective_b {
                         p.rect_filled(br, 2.0, on);
                         rustudio_engine::ti::paint(&p, br.shrink(1.0), "check", c::CHECK_MARK);
                     } else {
                         p.rect_filled(br, 2.0, c::CHECK_OFF);
                     }
                     if vresp.clicked() {
-                        rs::set_bool(o.key, !b);
+                        if o.key == "debug_logging" {
+                            #[cfg(target_arch = "wasm32")]
+                            let tag = self.web_debug_tag.as_deref();
+                            #[cfg(not(target_arch = "wasm32"))]
+                            let tag: Option<&str> = None;
+                            crate::debug_report::set_debug_logging_enabled(!effective_b, tag);
+                        } else {
+                            rs::set_bool(o.key, !b);
+                        }
                     }
                 }
                 (OptKind::Float { default, min, max, slider_min, slider_max, log }, Shown::Float(current)) => {
@@ -1311,6 +1330,139 @@ impl Dialog {
                 }
                 _ => {}
             }
+            if o.key == "debug_logging" {
+                self.debug_logging_extras(ui, w);
+            }
+        }
+    }
+
+    fn debug_logging_extras(&mut self, ui: &mut egui::Ui, w: f32) {
+        let frame = egui::Frame::new()
+            .fill(c::ROW)
+            .corner_radius(0)
+            .inner_margin(egui::Margin { left: 22, right: 10, top: 6, bottom: 8 });
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Some((_, at)) = &self.web_debug_feedback {
+                if at.elapsed().as_secs_f32() > 3.5 {
+                    self.web_debug_feedback = None;
+                }
+            }
+            let enabled = crate::debug_report::web_is_enabled();
+            let tag = self
+                .web_debug_tag
+                .get_or_insert_with(crate::debug_report::web_get_tag);
+            let mut tag_buf = tag.clone();
+            let mut copy_id: Option<String> = None;
+            let mut copy_logs = false;
+            let mut flush_now = false;
+            let mut tag_changed = false;
+            let mut open_modal = false;
+
+            frame.show(ui, |ui| {
+                ui.set_width((w - 32.0).max(160.0));
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Tag / Username:").size(FONT).color(c::TEXT));
+                    let te = ui.add(
+                        egui::TextEdit::singleline(&mut tag_buf)
+                            .desired_width(150.0)
+                            .font(FontId::proportional(FONT))
+                            .hint_text("optional (e.g. discord)"),
+                    );
+                    if te.changed() {
+                        let clean = rustudio_core::log::sanitize_tag(&tag_buf);
+                        tag_buf = clean;
+                        tag_changed = true;
+                    }
+                });
+                let sid = crate::debug_report::web_get_sid();
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Session ID:").size(FONT).color(c::TEXT));
+                    if enabled && !sid.is_empty() {
+                        ui.label(
+                            egui::RichText::new(&sid)
+                                .monospace()
+                                .size(FONT)
+                                .color(Color32::from_rgb(110, 190, 255)),
+                        );
+                        if ui.small_button("Copy ID").clicked() {
+                            copy_id = Some(sid.clone());
+                        }
+                    } else {
+                        ui.label(
+                            egui::RichText::new("(enable Debug logging above)")
+                                .size(DESC_FONT)
+                                .color(c::TEXT_DIM),
+                        );
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui.small_button("Copy Debug Logs").clicked() {
+                        copy_logs = true;
+                    }
+                    if ui
+                        .add_enabled(enabled, egui::Button::new("Send Snapshot / Flush").small())
+                        .clicked()
+                    {
+                        flush_now = true;
+                    }
+                    if ui.small_button("Open Debug Report…").clicked() {
+                        open_modal = true;
+                    }
+                });
+                if let Some((msg, _)) = &self.web_debug_feedback {
+                    ui.label(
+                        egui::RichText::new(msg)
+                            .size(DESC_FONT)
+                            .color(Color32::from_rgb(130, 220, 155)),
+                    );
+                }
+            });
+
+            if tag_changed {
+                self.web_debug_tag = Some(tag_buf.clone());
+                crate::debug_report::web_set_config(enabled, &tag_buf);
+            }
+            if let Some(id) = copy_id {
+                ui.ctx().copy_text(id.clone());
+                crate::android_bridge::clipboard_set(&id);
+                self.web_debug_feedback = Some((format!("Copied ID: {id}"), Instant::now()));
+            }
+            if copy_logs {
+                let ok = crate::debug_report::web_copy_logs();
+                self.web_debug_feedback = Some((
+                    if ok { "Copied debug logs" } else { "No logs copied" }.to_string(),
+                    Instant::now(),
+                ));
+            }
+            if flush_now {
+                let ok = crate::debug_report::web_flush_now();
+                self.web_debug_feedback = Some((
+                    if ok { "Snapshot flushed" } else { "Could not flush snapshot" }.to_string(),
+                    Instant::now(),
+                ));
+            }
+            if open_modal {
+                self.open_debug_report_requested = true;
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            frame.show(ui, |ui| {
+                ui.set_width((w - 32.0).max(160.0));
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                ui.horizontal(|ui| {
+                    if ui.small_button("Send Debug Report…").clicked() {
+                        self.open_debug_report_requested = true;
+                    }
+                    ui.label(
+                        egui::RichText::new("Preview, copy, save, or send a scrubbed report")
+                            .size(DESC_FONT)
+                            .color(c::TEXT_DIM),
+                    );
+                });
+            });
         }
     }
 }

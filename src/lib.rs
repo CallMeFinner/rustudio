@@ -52,6 +52,7 @@ pub mod class_icons;
 pub mod bin_dump;
 #[cfg(unix)]
 pub mod control;
+pub mod debug_report;
 pub mod device_sim;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod coverage;
@@ -536,6 +537,12 @@ pub fn run() -> eframe::Result<()> {
     }
     restore_parent_fds();
     rustudio_core::diagnostics::init();
+    rustudio_core::log::record_boot(
+        env!("CARGO_PKG_VERSION"),
+        option_env!("RUSTUDIO_GIT_SHA").or(option_env!("RUSTUDIO_GIT")),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    );
     log::info!(
         "Rustudio {} ({}) on {}/{}",
         env!("CARGO_PKG_VERSION"),

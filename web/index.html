@@ -952,28 +952,88 @@
       };
     }
 
-    // Opt-in remote debug logger (`?debug=1` or `?debug=<tag>`):
+    // Opt-in remote debug logger (UI-activated & persisted in localStorage `rsw.debug`,
+    // or immediately activated/overridden via `?debug=1` / `?debug=<tag>`):
     // Lightweight, zero-GPU-stall log relay to `POST ./__debug_log` plus a
     // one-click Copy Logs pill (works on both hosted VPS and static GitHub Pages).
     (() => {
-      const params = new URLSearchParams(location.search);
-      if (!params.has("debug")) return;
-      window.__rswDebug = true;
-      const rawTag = (params.get("debug") || "").trim().replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 20);
-      const rand = Math.floor(Math.random() * 0xffff).toString(16).padStart(4, "0");
-      const sid = rawTag && rawTag !== "1" && rawTag.toLowerCase() !== "true" ? `${rawTag}-${rand}` : rand;
+      const STORAGE_KEY = "rsw.debug";
       const MAX_LINES = 500;
+      const MAX_REMOTE_LINES = 1500;
+      const rand = Math.floor(Math.random() * 0x10000).toString(16).padStart(4, "0");
+
+      const sanitizeTag = (raw) =>
+        String(raw ?? "").trim().replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 20);
+
+      const computeSid = (t) => (t ? `${t}-${rand}` : rand);
+
+      const loadStored = () => {
+        try {
+          const raw = localStorage.getItem(STORAGE_KEY);
+          if (!raw) return { enabled: false, tag: "" };
+          const parsed = JSON.parse(raw);
+          return {
+            enabled: Boolean(parsed && parsed.enabled),
+            tag: sanitizeTag(parsed && parsed.tag),
+          };
+        } catch {
+          return { enabled: false, tag: "" };
+        }
+      };
+
+      const saveStored = (en, t) => {
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify({ enabled: Boolean(en), tag: sanitizeTag(t) }));
+        } catch {}
+      };
+
+      const stored = loadStored();
+      let enabled = stored.enabled;
+      let tag = stored.tag;
+
+      // URL `?debug=1` / `?debug=<tag>` acts as an immediate activation/override.
+      const params = new URLSearchParams(location.search);
+      if (params.has("debug")) {
+        const rawParam = (params.get("debug") || "").trim();
+        const lowerParam = rawParam.toLowerCase();
+        if (lowerParam === "0" || lowerParam === "false" || lowerParam === "off") {
+          enabled = false;
+        } else {
+          enabled = true;
+          const urlTag = sanitizeTag(rawParam);
+          if (urlTag && urlTag !== "1" && urlTag.toLowerCase() !== "true" && urlTag.toLowerCase() !== "on") {
+            tag = urlTag;
+          }
+        }
+      }
+
+      let sid = computeSid(tag);
+      window.__rswDebug = enabled;
+
       const ring = [];
       let pending = [];
       let totalSent = 0;
       let flushTimer = 0;
       let remoteOk = true;
+      let hooksInstalled = false;
+      let webgpuWrapped = false;
+      let pillWired = false;
+      let bootedSid = null;
       const rawFetch = window.fetch ? window.fetch.bind(window) : null;
+      const origConsole = {};
+      const wrappedConsole = {};
+      let prevFetchBeforeWrap = null;
+      let wrappedFetch = null;
+      const cleanupListeners = [];
 
       const scrub = (s) =>
         String(s ?? "")
           .replace(/\.ROBLOSECURITY=[^\s;"']+/gi, ".ROBLOSECURITY=[REDACTED]")
-          .replace(/_\|WARNING:-DO-NOT-SHARE-THIS[^\s"'&;]+/g, "[REDACTED_ROBLOSECURITY]");
+          .replace(/_\|WARNING:-DO-NOT-SHARE-THIS[^\s"'&;]+/g, "[REDACTED_ROBLOSECURITY]")
+          .replace(/(authorization\s*:\s*bearer\s+)[^\s;"',]+/gi, "$1[REDACTED]")
+          .replace(/(authorization\s*:\s*)[^\r\n]+/gi, "$1[REDACTED]")
+          .replace(/((?:set-)?cookie\s*:\s*)[^\r\n]+/gi, "$1[REDACTED]")
+          .replace(/(x-csrf-token\s*:\s*)[^\s;"',]+/gi, "$1[REDACTED]");
 
       const fmtArg = (a) => {
         if (a instanceof Error) return `${a.name}: ${a.message}${a.stack ? "\n" + a.stack : ""}`;
@@ -983,29 +1043,37 @@
         return String(a);
       };
 
-      const flush = (useBeacon) => {
-        if (flushTimer) { clearTimeout(flushTimer); flushTimer = 0; }
-        if (!pending.length || !remoteOk) { pending = []; return; }
-        const batch = pending.join("\n");
-        pending = [];
+      const sendBatch = (batch, useBeacon) => {
+        if (!batch || !remoteOk) return false;
         try {
           if (useBeacon && navigator.sendBeacon) {
-            navigator.sendBeacon("./__debug_log", batch);
+            return navigator.sendBeacon("./__debug_log", batch);
           } else if (rawFetch) {
             rawFetch("./__debug_log", { method: "POST", body: batch, keepalive: true })
               .then((r) => { if (r.status === 404 || r.status === 405) remoteOk = false; })
               .catch(() => {});
+            return true;
           }
         } catch {}
+        return false;
+      };
+
+      const flush = (useBeacon) => {
+        if (flushTimer) { clearTimeout(flushTimer); flushTimer = 0; }
+        if (!pending.length || !remoteOk) { pending = []; return false; }
+        const batch = pending.join("\n");
+        pending = [];
+        return sendBatch(batch, useBeacon);
       };
 
       const record = (level, msg, urgent) => {
+        if (!enabled) return;
         const clean = scrub(msg).replace(/\s+/g, " ").trim().slice(0, 1400);
         if (!clean) return;
         const line = `[${sid}] [${level}] ${clean}`;
         ring.push(`${new Date().toISOString()} ${line}`);
         if (ring.length > MAX_LINES) ring.shift();
-        if (totalSent < MAX_LINES && remoteOk) {
+        if (totalSent < MAX_REMOTE_LINES && remoteOk) {
           totalSent++;
           pending.push(line);
           if (urgent || pending.length >= 12) {
@@ -1017,6 +1085,9 @@
       };
 
       const logBoot = () => {
+        if (!enabled) return;
+        if (bootedSid === sid) return;
+        bootedSid = sid;
         const wasmLink = document.querySelector('link[rel="preload"][as="fetch"]');
         const buildName = wasmLink ? (wasmLink.getAttribute("href") || "").split("/").pop() : "unknown";
         let glInfo = "none";
@@ -1030,286 +1101,429 @@
         } catch {}
         record(
           "boot",
-          `build=${buildName} gpu=${!!navigator.gpu} webgl2=${glInfo} dpr=${window.devicePixelRatio} vp=${innerWidth}x${innerHeight} scr=${screen.width}x${screen.height} ua=${navigator.userAgent}`,
+          `platform=web build=${buildName} gpu=${!!navigator.gpu} webgl2=${glInfo} sid=${sid} dpr=${window.devicePixelRatio} vp=${innerWidth}x${innerHeight} scr=${screen.width}x${screen.height} ua=${navigator.userAgent}`,
           true
         );
       };
-      if (document.readyState === "loading") {
-        window.addEventListener("DOMContentLoaded", logBoot, { once: true });
-      } else {
-        logBoot();
-      }
 
-      for (const lv of ["error", "warn", "info", "log"]) {
-        const orig = console[lv] ? console[lv].bind(console) : null;
-        if (!orig) continue;
-        console[lv] = (...args) => {
-          try {
-            const text = args.map(fmtArg).join(" ");
-            const urgent = lv === "error" || /panicked|BorrowMut|unreachable|Module terminated/i.test(text);
-            record(lv, text, urgent);
-          } catch {}
-          return orig(...args);
-        };
-      }
-      window.addEventListener("error", (e) => {
-        record("onerror", `${e.message || "Error"} at ${e.filename || ""}:${e.lineno || 0}:${e.colno || 0}`, true);
-      });
-      window.addEventListener("unhandledrejection", (e) => {
-        record("unhandledrejection", fmtArg(e.reason), true);
-      });
-      // Log non-move pointer/touch transitions and viewport resizes when ?debug=
-      // is active so iOS Safari tap/cancel/focus/hit-test issues show up clearly.
-      try {
-        const elTag = (el) => {
-          if (!el) return "none";
-          return el.id ? `${el.tagName}#${el.id}` : el.tagName;
-        };
-        let lastEvtMs = performance.now();
-        const logPtr = (type, x, y, extra) => {
-          const now = performance.now();
-          const dt = Math.round(now - lastEvtMs);
-          lastEvtMs = now;
-          let hit = "none";
-          try { hit = elTag(document.elementFromPoint(x, y)); } catch {}
-          const act = elTag(document.activeElement);
-          record("ptr", `${type} dt=${dt}ms (${Math.round(x)},${Math.round(y)}) hit=${hit} act=${act} ${extra} vp=${innerWidth}x${innerHeight}`, type.includes("cancel"));
-        };
-        for (const evName of ["pointerdown", "pointerup", "pointercancel"]) {
-          window.addEventListener(evName, (e) => {
-            logPtr(evName, e.clientX, e.clientY, `pt=${e.pointerType} id=${e.pointerId} btn=${e.button} tgt=${elTag(e.target)}`);
-          }, { capture: true, passive: true });
-        }
-        for (const evName of ["touchstart", "touchend", "touchcancel"]) {
-          window.addEventListener(evName, (e) => {
-            const t = (e.changedTouches && e.changedTouches[0]) || (e.touches && e.touches[0]);
-            if (t) {
-              logPtr(evName, t.clientX, t.clientY, `n=${e.touches ? e.touches.length : 0} id=${t.identifier} tgt=${elTag(e.target)}`);
+      const addListener = (target, evName, fn, opts) => {
+        target.addEventListener(evName, fn, opts);
+        cleanupListeners.push(() => {
+          try { target.removeEventListener(evName, fn, opts); } catch {}
+        });
+      };
+
+      const installWebGpuHooksOnce = () => {
+        if (webgpuWrapped) return;
+        webgpuWrapped = true;
+        // Capture WebGPU validation/OOM/internal errors directly on WebGPU
+        // prototypes when debug logging is active (wasm-bindgen calls prototype
+        // methods directly rather than instance properties).
+        try {
+          if (window.GPUAdapter && GPUAdapter.prototype && GPUAdapter.prototype.requestDevice) {
+            let gpuErrCount = 0;
+            const seenGpuErr = new Set();
+            const logGpuErr = (gTag, err) => {
+              if (!enabled || !err) return;
+              const kind = (err.constructor && err.constructor.name) || "GPUError";
+              const msg = err.message || String(err);
+              const key = `${gTag}|${kind}|${msg}`;
+              if (seenGpuErr.has(key) || ++gpuErrCount > 40) return;
+              seenGpuErr.add(key);
+              record("webgpu", `${gTag} -> ${kind}: ${msg}`, true);
+            };
+            const encDevice = new WeakMap();
+            const encPasses = new WeakMap();
+            const passEnc = new WeakMap();
+            const bufTrace = new WeakMap();
+            const queueDevice = new WeakMap();
+
+            const origRequestDevice = GPUAdapter.prototype.requestDevice;
+            GPUAdapter.prototype.requestDevice = async function (...args) {
+              const dev = await origRequestDevice.apply(this, args);
+              try {
+                if (dev.queue) queueDevice.set(dev.queue, dev);
+                dev.addEventListener("uncapturederror", (ev) => logGpuErr("uncaptured", ev && ev.error));
+                if (dev.lost && dev.lost.then) {
+                  dev.lost.then((info) => {
+                    if (enabled && info && info.reason !== "destroyed") {
+                      record("webgpu", `device.lost (${info.reason}): ${info.message || ""}`, true);
+                    }
+                  });
+                }
+              } catch {}
+              return dev;
+            };
+
+            const wrapDev = (name, labelFn) => {
+              const orig = GPUDevice.prototype[name];
+              if (!orig) return;
+              GPUDevice.prototype[name] = function (desc) {
+                if (!enabled) return orig.call(this, desc);
+                this.pushErrorScope("validation");
+                const res = orig.call(this, desc);
+                this.popErrorScope().then((err) => {
+                  if (err) logGpuErr(`${name}(${labelFn(desc)})`, err);
+                });
+                return res;
+              };
+            };
+            wrapDev("createShaderModule", (d) => (d && d.label) || "?");
+            wrapDev("createRenderPipeline", (d) =>
+              `${(d && d.label) || "?"} vs=${d && d.vertex && d.vertex.entryPoint} fs=${d && d.fragment && d.fragment.entryPoint}`
+            );
+            wrapDev("createComputePipeline", (d) => (d && d.label) || "?");
+            wrapDev("createBindGroup", (d) => (d && d.label) || "?");
+            wrapDev("createBindGroupLayout", (d) => (d && d.label) || "?");
+            wrapDev("createTexture", (d) =>
+              `${(d && d.label) || "?"} ${d && d.format} ${(d && d.sampleCount) || 1}x ${JSON.stringify(d && d.size)}`
+            );
+            wrapDev("createBuffer", (d) => `${(d && d.label) || "?"} ${d && d.size}B`);
+            wrapDev("createSampler", (d) => (d && d.label) || "?");
+
+            const origCreateEnc = GPUDevice.prototype.createCommandEncoder;
+            if (origCreateEnc) {
+              GPUDevice.prototype.createCommandEncoder = function (desc) {
+                const enc = origCreateEnc.call(this, desc);
+                if (enabled) {
+                  encDevice.set(enc, this);
+                  encPasses.set(enc, []);
+                }
+                return enc;
+              };
             }
-          }, { capture: true, passive: true });
-        }
-        const logVp = (evName) => {
-          const vv = window.visualViewport;
-          const vvs = vv ? `vv=${Math.round(vv.width)}x${Math.round(vv.height)}@${Math.round(vv.offsetLeft)},${Math.round(vv.offsetTop)}` : "vv=none";
-          record("vp", `${evName} inner=${innerWidth}x${innerHeight} ${vvs}`, false);
-        };
-        window.addEventListener("resize", () => logVp("resize"), { passive: true });
-        window.addEventListener("orientationchange", () => logVp("orientationchange"), { passive: true });
-      } catch {}
-      // Capture WebGPU validation/OOM/internal errors directly on WebGPU
-      // prototypes when `?debug=` is active (wasm-bindgen calls prototype
-      // methods directly rather than instance properties).
-      try {
-        if (window.GPUAdapter && GPUAdapter.prototype && GPUAdapter.prototype.requestDevice) {
-          let gpuErrCount = 0;
-          const seenGpuErr = new Set();
-          const logGpuErr = (tag, err) => {
-            if (!err) return;
-            const kind = (err.constructor && err.constructor.name) || "GPUError";
-            const msg = err.message || String(err);
-            const key = `${tag}|${kind}|${msg}`;
-            if (seenGpuErr.has(key) || ++gpuErrCount > 40) return;
-            seenGpuErr.add(key);
-            record("webgpu", `${tag} -> ${kind}: ${msg}`, true);
-          };
-          const encDevice = new WeakMap();
-          const encPasses = new WeakMap();
-          const passEnc = new WeakMap();
-          const bufTrace = new WeakMap();
-          const queueDevice = new WeakMap();
-
-          const origRequestDevice = GPUAdapter.prototype.requestDevice;
-          GPUAdapter.prototype.requestDevice = async function (...args) {
-            const dev = await origRequestDevice.apply(this, args);
-            try {
-              if (dev.queue) queueDevice.set(dev.queue, dev);
-              dev.addEventListener("uncapturederror", (ev) => logGpuErr("uncaptured", ev && ev.error));
-              if (dev.lost && dev.lost.then) {
-                dev.lost.then((info) => {
-                  if (info && info.reason !== "destroyed") {
-                    record("webgpu", `device.lost (${info.reason}): ${info.message || ""}`, true);
+            const origBegin = GPUCommandEncoder.prototype.beginRenderPass;
+            if (origBegin) {
+              GPUCommandEncoder.prototype.beginRenderPass = function (pdesc) {
+                if (!enabled) return origBegin.call(this, pdesc);
+                const pinfo = { l: (pdesc && pdesc.label) || "?", pipes: [] };
+                const list = encPasses.get(this);
+                if (list) list.push(pinfo);
+                const pass = origBegin.call(this, pdesc);
+                passEnc.set(pass, pinfo);
+                return pass;
+              };
+            }
+            const origSetPipe = GPURenderPassEncoder.prototype.setPipeline;
+            if (origSetPipe) {
+              GPURenderPassEncoder.prototype.setPipeline = function (pipe) {
+                if (enabled) {
+                  const pinfo = passEnc.get(this);
+                  if (pinfo) {
+                    const pl = (pipe && pipe.label) || "?";
+                    if (pinfo.pipes[pinfo.pipes.length - 1] !== pl && pinfo.pipes.length < 16) {
+                      pinfo.pipes.push(pl);
+                    }
+                  }
+                }
+                return origSetPipe.call(this, pipe);
+              };
+            }
+            const origFinish = GPUCommandEncoder.prototype.finish;
+            if (origFinish) {
+              GPUCommandEncoder.prototype.finish = function (...fargs) {
+                if (!enabled) return origFinish.apply(this, fargs);
+                const dev = encDevice.get(this);
+                const passes = encPasses.get(this) || [];
+                if (!dev) return origFinish.apply(this, fargs);
+                dev.pushErrorScope("validation");
+                const buf = origFinish.apply(this, fargs);
+                const lbl = this.label || "?";
+                const trace = passes.map((p) => `${p.l}[${p.pipes.join(",")}]`).join(" ; ");
+                if (buf) bufTrace.set(buf, `${lbl}:{${trace}}`);
+                dev.popErrorScope().then((err) => {
+                  if (err) {
+                    logGpuErr(`enc.finish(${lbl}) passes={${trace}}`, err);
                   }
                 });
-              }
-            } catch {}
-            return dev;
-          };
+                return buf;
+              };
+            }
+            const origSubmit = GPUQueue.prototype.submit;
+            if (origSubmit) {
+              GPUQueue.prototype.submit = function (cmds) {
+                if (!enabled) return origSubmit.call(this, cmds);
+                const dev = queueDevice.get(this);
+                if (!dev) return origSubmit.call(this, cmds);
+                const summary = Array.from(cmds || []).map((c) => bufTrace.get(c) || "?").join(" | ");
+                dev.pushErrorScope("validation");
+                const res = origSubmit.call(this, cmds);
+                dev.popErrorScope().then((err) => {
+                  if (err) logGpuErr(`queue.submit(n=${cmds && cmds.length} ${summary})`, err);
+                });
+                return res;
+              };
+            }
+            const origWriteBuf = GPUQueue.prototype.writeBuffer;
+            if (origWriteBuf) {
+              GPUQueue.prototype.writeBuffer = function (buf, off, data, doff, sz) {
+                if (!enabled) return origWriteBuf.call(this, buf, off, data, doff, sz);
+                const dev = queueDevice.get(this);
+                if (!dev) return origWriteBuf.call(this, buf, off, data, doff, sz);
+                dev.pushErrorScope("validation");
+                const res = origWriteBuf.call(this, buf, off, data, doff, sz);
+                dev.popErrorScope().then((err) => {
+                  if (err) logGpuErr(`queue.writeBuffer(${buf && buf.label} off=${off} sz=${sz})`, err);
+                });
+                return res;
+              };
+            }
+            const origWriteTex = GPUQueue.prototype.writeTexture;
+            if (origWriteTex) {
+              GPUQueue.prototype.writeTexture = function (dst, data, layout, size) {
+                if (!enabled) return origWriteTex.call(this, dst, data, layout, size);
+                const dev = queueDevice.get(this);
+                if (!dev) return origWriteTex.call(this, dst, data, layout, size);
+                dev.pushErrorScope("validation");
+                const res = origWriteTex.call(this, dst, data, layout, size);
+                dev.popErrorScope().then((err) => {
+                  if (err) logGpuErr(`queue.writeTexture(${dst && dst.texture && dst.texture.label} size=${JSON.stringify(size)})`, err);
+                });
+                return res;
+              };
+            }
+          }
+        } catch {}
+      };
 
-          const wrapDev = (name, labelFn) => {
-            const orig = GPUDevice.prototype[name];
-            if (!orig) return;
-            GPUDevice.prototype[name] = function (desc) {
-              this.pushErrorScope("validation");
-              const res = orig.call(this, desc);
-              this.popErrorScope().then((err) => {
-                if (err) logGpuErr(`${name}(${labelFn(desc)})`, err);
-              });
-              return res;
-            };
-          };
-          wrapDev("createShaderModule", (d) => (d && d.label) || "?");
-          wrapDev("createRenderPipeline", (d) =>
-            `${(d && d.label) || "?"} vs=${d && d.vertex && d.vertex.entryPoint} fs=${d && d.fragment && d.fragment.entryPoint}`
-          );
-          wrapDev("createComputePipeline", (d) => (d && d.label) || "?");
-          wrapDev("createBindGroup", (d) => (d && d.label) || "?");
-          wrapDev("createBindGroupLayout", (d) => (d && d.label) || "?");
-          wrapDev("createTexture", (d) =>
-            `${(d && d.label) || "?"} ${d && d.format} ${(d && d.sampleCount) || 1}x ${JSON.stringify(d && d.size)}`
-          );
-          wrapDev("createBuffer", (d) => `${(d && d.label) || "?"} ${d && d.size}B`);
-          wrapDev("createSampler", (d) => (d && d.label) || "?");
+      const installHooks = () => {
+        if (hooksInstalled) return;
+        hooksInstalled = true;
 
-          const origCreateEnc = GPUDevice.prototype.createCommandEncoder;
-          if (origCreateEnc) {
-            GPUDevice.prototype.createCommandEncoder = function (desc) {
-              const enc = origCreateEnc.call(this, desc);
-              encDevice.set(enc, this);
-              encPasses.set(enc, []);
-              return enc;
-            };
+        for (const lv of ["error", "warn", "info", "log"]) {
+          const orig = console[lv];
+          if (typeof orig !== "function") continue;
+          origConsole[lv] = orig;
+          const boundOrig = orig.bind(console);
+          const wrapped = (...args) => {
+            if (enabled) {
+              try {
+                const text = args.map(fmtArg).join(" ");
+                const urgent = lv === "error" || /panicked|BorrowMut|unreachable|Module terminated/i.test(text);
+                record(lv, text, urgent);
+              } catch {}
+            }
+            return boundOrig(...args);
+          };
+          wrappedConsole[lv] = wrapped;
+          console[lv] = wrapped;
+        }
+
+        addListener(window, "error", (e) => {
+          record("onerror", `${e.message || "Error"} at ${e.filename || ""}:${e.lineno || 0}:${e.colno || 0}`, true);
+        });
+        addListener(window, "unhandledrejection", (e) => {
+          record("unhandledrejection", fmtArg(e.reason), true);
+        });
+
+        // Log non-move pointer/touch transitions and viewport resizes when debug
+        // logging is active so iOS Safari tap/cancel/focus/hit-test issues show up clearly.
+        try {
+          const elTag = (el) => {
+            if (!el) return "none";
+            return el.id ? `${el.tagName}#${el.id}` : el.tagName;
+          };
+          let lastEvtMs = performance.now();
+          const logPtr = (type, x, y, extra) => {
+            if (!enabled) return;
+            const now = performance.now();
+            const dt = Math.round(now - lastEvtMs);
+            lastEvtMs = now;
+            let hit = "none";
+            try { hit = elTag(document.elementFromPoint(x, y)); } catch {}
+            const act = elTag(document.activeElement);
+            record("ptr", `${type} dt=${dt}ms (${Math.round(x)},${Math.round(y)}) hit=${hit} act=${act} ${extra} vp=${innerWidth}x${innerHeight}`, type.includes("cancel"));
+          };
+          for (const evName of ["pointerdown", "pointerup", "pointercancel"]) {
+            addListener(window, evName, (e) => {
+              logPtr(evName, e.clientX, e.clientY, `pt=${e.pointerType} id=${e.pointerId} btn=${e.button} tgt=${elTag(e.target)}`);
+            }, { capture: true, passive: true });
           }
-          const origBegin = GPUCommandEncoder.prototype.beginRenderPass;
-          if (origBegin) {
-            GPUCommandEncoder.prototype.beginRenderPass = function (pdesc) {
-              const pinfo = { l: (pdesc && pdesc.label) || "?", pipes: [] };
-              const list = encPasses.get(this);
-              if (list) list.push(pinfo);
-              const pass = origBegin.call(this, pdesc);
-              passEnc.set(pass, pinfo);
-              return pass;
-            };
-          }
-          const origSetPipe = GPURenderPassEncoder.prototype.setPipeline;
-          if (origSetPipe) {
-            GPURenderPassEncoder.prototype.setPipeline = function (pipe) {
-              const pinfo = passEnc.get(this);
-              if (pinfo) {
-                const pl = (pipe && pipe.label) || "?";
-                if (pinfo.pipes[pinfo.pipes.length - 1] !== pl && pinfo.pipes.length < 16) {
-                  pinfo.pipes.push(pl);
-                }
+          for (const evName of ["touchstart", "touchend", "touchcancel"]) {
+            addListener(window, evName, (e) => {
+              const t = (e.changedTouches && e.changedTouches[0]) || (e.touches && e.touches[0]);
+              if (t) {
+                logPtr(evName, t.clientX, t.clientY, `n=${e.touches ? e.touches.length : 0} id=${t.identifier} tgt=${elTag(e.target)}`);
               }
-              return origSetPipe.call(this, pipe);
-            };
+            }, { capture: true, passive: true });
           }
-          const origFinish = GPUCommandEncoder.prototype.finish;
-          if (origFinish) {
-            GPUCommandEncoder.prototype.finish = function (...fargs) {
-              const dev = encDevice.get(this);
-              const passes = encPasses.get(this) || [];
-              if (!dev) return origFinish.apply(this, fargs);
-              dev.pushErrorScope("validation");
-              const buf = origFinish.apply(this, fargs);
-              const lbl = this.label || "?";
-              const trace = passes.map((p) => `${p.l}[${p.pipes.join(",")}]`).join(" ; ");
-              if (buf) bufTrace.set(buf, `${lbl}:{${trace}}`);
-              dev.popErrorScope().then((err) => {
-                if (err) {
-                  logGpuErr(`enc.finish(${lbl}) passes={${trace}}`, err);
-                }
-              });
-              return buf;
-            };
-          }
-          const origSubmit = GPUQueue.prototype.submit;
-          if (origSubmit) {
-            GPUQueue.prototype.submit = function (cmds) {
-              const dev = queueDevice.get(this);
-              if (!dev) return origSubmit.call(this, cmds);
-              const summary = Array.from(cmds || []).map((c) => bufTrace.get(c) || "?").join(" | ");
-              dev.pushErrorScope("validation");
-              const res = origSubmit.call(this, cmds);
-              dev.popErrorScope().then((err) => {
-                if (err) logGpuErr(`queue.submit(n=${cmds && cmds.length} ${summary})`, err);
-              });
-              return res;
-            };
-          }
-          const origWriteBuf = GPUQueue.prototype.writeBuffer;
-          if (origWriteBuf) {
-            GPUQueue.prototype.writeBuffer = function (buf, off, data, doff, sz) {
-              const dev = queueDevice.get(this);
-              if (!dev) return origWriteBuf.call(this, buf, off, data, doff, sz);
-              dev.pushErrorScope("validation");
-              const res = origWriteBuf.call(this, buf, off, data, doff, sz);
-              dev.popErrorScope().then((err) => {
-                if (err) logGpuErr(`queue.writeBuffer(${buf && buf.label} off=${off} sz=${sz})`, err);
-              });
-              return res;
-            };
-          }
-          const origWriteTex = GPUQueue.prototype.writeTexture;
-          if (origWriteTex) {
-            GPUQueue.prototype.writeTexture = function (dst, data, layout, size) {
-              const dev = queueDevice.get(this);
-              if (!dev) return origWriteTex.call(this, dst, data, layout, size);
-              dev.pushErrorScope("validation");
-              const res = origWriteTex.call(this, dst, data, layout, size);
-              dev.popErrorScope().then((err) => {
-                if (err) logGpuErr(`queue.writeTexture(${dst && dst.texture && dst.texture.label} size=${JSON.stringify(size)})`, err);
-              });
-              return res;
-            };
+          const logVp = (evName) => {
+            const vv = window.visualViewport;
+            const vvs = vv ? `vv=${Math.round(vv.width)}x${Math.round(vv.height)}@${Math.round(vv.offsetLeft)},${Math.round(vv.offsetTop)}` : "vv=none";
+            record("vp", `${evName} inner=${innerWidth}x${innerHeight} ${vvs}`, false);
+          };
+          addListener(window, "resize", () => logVp("resize"), { passive: true });
+          addListener(window, "orientationchange", () => logVp("orientationchange"), { passive: true });
+        } catch {}
+
+        installWebGpuHooksOnce();
+
+        if (rawFetch) {
+          prevFetchBeforeWrap = window.fetch;
+          const prevBound = prevFetchBeforeWrap.bind(window);
+          wrappedFetch = async function (input, init) {
+            const rawUrl = typeof input === "string" ? input : (input && input.url) || "";
+            const isSelf = rawUrl.includes("__debug_log") || rawUrl.includes("__diag");
+            try {
+              const resp = await prevBound(input, init);
+              if (enabled && !isSelf && resp.status >= 400) {
+                const safePath = rawUrl.split("?")[0].slice(0, 200);
+                record("http", `${resp.status} ${safePath}`, resp.status >= 500);
+              }
+              return resp;
+            } catch (err) {
+              if (enabled && !isSelf) {
+                const safePath = rawUrl.split("?")[0].slice(0, 200);
+                record("fetch_err", `${safePath} -> ${fmtArg(err)}`, true);
+              }
+              throw err;
+            }
+          };
+          window.fetch = wrappedFetch;
+        }
+
+        addListener(window, "pagehide", () => flush(true));
+        addListener(document, "visibilitychange", () => {
+          if (document.visibilityState === "hidden") flush(true);
+        });
+      };
+
+      const uninstallHooks = () => {
+        if (!hooksInstalled) return;
+        hooksInstalled = false;
+        for (const lv of ["error", "warn", "info", "log"]) {
+          if (origConsole[lv] && console[lv] === wrappedConsole[lv]) {
+            console[lv] = origConsole[lv];
           }
         }
-      } catch {}
-      if (rawFetch) {
-        const prevFetch = window.fetch.bind(window);
-        window.fetch = async function (input, init) {
-          const rawUrl = typeof input === "string" ? input : (input && input.url) || "";
-          const isSelf = rawUrl.includes("__debug_log") || rawUrl.includes("__diag");
-          try {
-            const resp = await prevFetch(input, init);
-            if (!isSelf && resp.status >= 400) {
-              const safePath = rawUrl.split("?")[0].slice(0, 200);
-              record("http", `${resp.status} ${safePath}`, resp.status >= 500);
-            }
-            return resp;
-          } catch (err) {
-            if (!isSelf) {
-              const safePath = rawUrl.split("?")[0].slice(0, 200);
-              record("fetch_err", `${safePath} -> ${fmtArg(err)}`, true);
-            }
-            throw err;
-          }
-        };
-      }
-      window.addEventListener("pagehide", () => flush(true));
-      document.addEventListener("visibilitychange", () => {
-        if (document.visibilityState === "hidden") flush(true);
-      });
+        while (cleanupListeners.length) {
+          const fn = cleanupListeners.pop();
+          if (fn) fn();
+        }
+        if (wrappedFetch && window.fetch === wrappedFetch && prevFetchBeforeWrap) {
+          window.fetch = prevFetchBeforeWrap;
+        }
+        wrappedFetch = null;
+        prevFetchBeforeWrap = null;
+      };
 
-      window.__rswGetDebugLogs = () => ring.join("\n");
-      const mountPill = () => {
+      const syncPill = () => {
         const pill = document.getElementById("rsw_debug_pill");
         const idEl = document.getElementById("rsw_debug_id");
         const copyBtn = document.getElementById("rsw_debug_copy");
         const closeBtn = document.getElementById("rsw_debug_close");
         if (!pill) return;
         if (idEl) idEl.textContent = sid;
-        pill.style.display = "flex";
-        if (copyBtn) {
-          copyBtn.addEventListener("click", (e) => {
-            e.stopPropagation();
-            const txt = ring.join("\n");
-            if (window.__rswCopyText) window.__rswCopyText(txt);
-            else if (navigator.clipboard) navigator.clipboard.writeText(txt).catch(() => {});
-            copyBtn.textContent = "Copied!";
-            setTimeout(() => { copyBtn.textContent = "Copy logs"; }, 1400);
-          });
-        }
-        if (closeBtn) {
-          closeBtn.addEventListener("click", (e) => {
-            e.stopPropagation();
-            pill.style.display = "none";
-          });
+        pill.style.display = enabled ? "flex" : "none";
+        if (!pillWired) {
+          pillWired = true;
+          if (copyBtn) {
+            copyBtn.addEventListener("click", (e) => {
+              e.stopPropagation();
+              copyLogsImpl();
+              copyBtn.textContent = "Copied!";
+              setTimeout(() => { copyBtn.textContent = "Copy logs"; }, 1400);
+            });
+          }
+          if (closeBtn) {
+            closeBtn.addEventListener("click", (e) => {
+              e.stopPropagation();
+              pill.style.display = "none";
+            });
+          }
         }
       };
-      if (document.readyState === "loading") {
-        window.addEventListener("DOMContentLoaded", mountPill);
-      } else {
-        mountPill();
+
+      const copyLogsImpl = () => {
+        const txt = scrub(ring.length ? ring.join("\n") : `[${sid}] [boot] (no debug log entries recorded yet)`);
+        try {
+          if (window.__rswCopyText) {
+            window.__rswCopyText(txt);
+            return true;
+          }
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(txt).catch(() => {});
+            return true;
+          }
+        } catch {}
+        return false;
+      };
+
+      const activateNow = () => {
+        enabled = true;
+        window.__rswDebug = true;
+        remoteOk = true;
+        installHooks();
+        if (document.readyState === "loading") {
+          window.addEventListener("DOMContentLoaded", () => {
+            logBoot();
+            syncPill();
+          }, { once: true });
+        } else {
+          logBoot();
+          syncPill();
+        }
+      };
+
+      const deactivateNow = () => {
+        enabled = false;
+        window.__rswDebug = false;
+        if (flushTimer) { clearTimeout(flushTimer); flushTimer = 0; }
+        pending = [];
+        uninstallHooks();
+        syncPill();
+      };
+
+      window.__rswGetDebugLogs = () => scrub(ring.join("\n"));
+
+      window.__rswDebugApi = {
+        isEnabled: () => enabled,
+        getTag: () => tag,
+        getSid: () => sid,
+        setConfig: (nextEnabled, nextTag) => {
+          const wantEnabled = Boolean(nextEnabled);
+          if (nextTag !== undefined && nextTag !== null) {
+            tag = sanitizeTag(nextTag);
+          }
+          const nextSid = computeSid(tag);
+          const sidChanged = nextSid !== sid;
+          sid = nextSid;
+          saveStored(wantEnabled, tag);
+          if (wantEnabled) {
+            if (!enabled) {
+              totalSent = 0;
+              activateNow();
+            } else {
+              if (sidChanged) {
+                bootedSid = null;
+                logBoot();
+              }
+              syncPill();
+            }
+          } else {
+            deactivateNow();
+          }
+          return { enabled, tag, sid };
+        },
+        copyLogs: () => copyLogsImpl(),
+        flushNow: () => {
+          if (!enabled) return false;
+          remoteOk = true;
+          if (pending.length) {
+            return flush(false);
+          }
+          const tail = ring.slice(-40).map((l) => scrub(l).slice(0, 1400));
+          const header = `[${sid}] [snapshot] manual flush (${ring.length} lines in buffer)`;
+          return sendBatch([header, ...tail].join("\n"), false);
+        },
+        getPreview: (maxLines) => {
+          const limit = typeof maxLines === "number" && maxLines > 0 ? Math.min(maxLines, MAX_LINES) : 80;
+          return scrub(ring.slice(-limit).join("\n"));
+        },
+      };
+
+      if (enabled) {
+        activateNow();
       }
     })();
 

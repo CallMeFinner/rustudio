@@ -112,6 +112,8 @@ pub struct UiState {
     pub show_view_selector: bool,
     pub grid_size: f32,
     pub about: bool,
+    /// Help > Send Debug Report… modal & Desktop crash notice (src/debug_report.rs).
+    pub debug_report: crate::debug_report::DebugReportDialog,
     /// File > Studio Settings (src/studio_settings.rs).
     pub studio_settings: crate::studio_settings::Dialog,
     /// File > Customize Shortcuts (src/shortcuts.rs).
@@ -140,6 +142,7 @@ impl Default for UiState {
             show_view_selector: true,
             grid_size: rustudio_core::mech::GRID_SPACING,
             about: false,
+            debug_report: Default::default(),
             studio_settings: Default::default(),
             shortcuts: Default::default(),
             insert_popup: None,
@@ -407,6 +410,8 @@ pub const HELP: &[M] = &[
     S,
     I("Start Studio Tour", "", "studio_tour"),
     S,
+    I("Send Debug Report…", "", "debug_report"),
+    I("Debug Logging", "", "debug_logging"),
     I("Open Logs Folder", "", "logs_folder"),
 ];
 

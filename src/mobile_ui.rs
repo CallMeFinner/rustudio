@@ -359,21 +359,7 @@ impl Default for MobileUiState {
 }
 
 fn mobile_debug_enabled() -> bool {
-    #[cfg(target_arch = "wasm32")]
-    {
-        use std::sync::OnceLock;
-        static ENABLED: OnceLock<bool> = OnceLock::new();
-        *ENABLED.get_or_init(|| {
-            web_sys::window()
-                .and_then(|w| js_sys::Reflect::get(&w, &"__rswDebug".into()).ok())
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-        })
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        false
-    }
+    crate::debug_report::web_is_enabled()
 }
 
 fn glass_bg_alpha(opacity: f32) -> Color32 {
@@ -501,6 +487,7 @@ impl Editor {
             || self.mobile_ui.insert_open
             || self.mobile_ui.open_dropdown.is_some()
             || self.ui.studio_settings.open
+            || self.ui.debug_report.open
             || self.plugin_bar.shortcuts.open
             || self.cloud.settings_open
             || self.plugin_store.ui.open
@@ -5342,6 +5329,100 @@ impl Editor {
                                         let lbl_t = if self.mobile_ui.layout.show_tool_labels { 1.0 } else { 0.0 };
                                         if menu_toggle(ui, inner_w, "Tool & Dock Labels", &mut self.mobile_ui.layout.show_tool_labels, lbl_t) {
                                             android_bridge::save_mobile_layout(&self.mobile_ui.layout);
+                                        }
+
+                                        ui.add_space(6.0);
+                                        section_hdr(ui, "DEBUG LOGGING");
+                                        #[cfg(target_arch = "wasm32")]
+                                        {
+                                            let mut dbg_on = crate::debug_report::web_is_enabled();
+                                            let dbg_t = if dbg_on { 1.0 } else { 0.0 };
+                                            if self.ui.debug_report.tag.is_empty() {
+                                                let saved_tag = crate::debug_report::web_get_tag();
+                                                if !saved_tag.is_empty() {
+                                                    self.ui.debug_report.tag = saved_tag;
+                                                }
+                                            }
+                                            if menu_toggle(ui, inner_w, "Debug Logging", &mut dbg_on, dbg_t) {
+                                                android_bridge::haptic(HapticKind::Tick);
+                                                crate::debug_report::web_set_config(dbg_on, &self.ui.debug_report.tag);
+                                            }
+                                            ui.add_space(3.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label(RichText::new("Tag").size(12.0).color(theme::TEXT_DIM));
+                                                let te = ui.add(
+                                                    egui::TextEdit::singleline(&mut self.ui.debug_report.tag)
+                                                        .desired_width((inner_w - 38.0).max(110.0))
+                                                        .hint_text("optional username"),
+                                                );
+                                                if te.changed() {
+                                                    let clean = rustudio_core::log::sanitize_tag(&self.ui.debug_report.tag);
+                                                    if clean != self.ui.debug_report.tag {
+                                                        self.ui.debug_report.tag = clean;
+                                                    }
+                                                    crate::debug_report::web_set_config(dbg_on, &self.ui.debug_report.tag);
+                                                }
+                                            });
+                                            let sid = crate::debug_report::web_get_sid();
+                                            if dbg_on && !sid.is_empty() {
+                                                ui.add_space(3.0);
+                                                ui.horizontal(|ui| {
+                                                    ui.label(RichText::new("Session ID:").size(12.0).color(theme::TEXT_DIM));
+                                                    ui.label(
+                                                        RichText::new(&sid)
+                                                            .monospace()
+                                                            .size(12.0)
+                                                            .color(Color32::from_rgb(110, 190, 255)),
+                                                    );
+                                                    let copy_btn = egui::Button::new(RichText::new("Copy ID").size(11.5).color(Color32::WHITE))
+                                                        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 16))
+                                                        .corner_radius(CornerRadius::same(7));
+                                                    if ui.add_sized([62.0, 26.0], copy_btn).clicked() {
+                                                        android_bridge::haptic(HapticKind::Tick);
+                                                        ctx.copy_text(sid.clone());
+                                                        android_bridge::clipboard_set(&sid);
+                                                    }
+                                                });
+                                            }
+                                            ui.add_space(3.0);
+                                            let btn_w = ((inner_w - 6.0) / 2.0).floor().max(96.0);
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                let copy_logs_btn = egui::Button::new(RichText::new("Copy Logs").size(12.0).color(theme::TEXT))
+                                                    .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 14))
+                                                    .corner_radius(CornerRadius::same(8));
+                                                if ui.add_sized([btn_w, 30.0], copy_logs_btn).clicked() {
+                                                    android_bridge::haptic(HapticKind::Tick);
+                                                    crate::debug_report::web_copy_logs();
+                                                }
+                                                let flush_btn = egui::Button::new(RichText::new("Send Snapshot").size(12.0).color(theme::TEXT))
+                                                    .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 14))
+                                                    .corner_radius(CornerRadius::same(8))
+                                                    .min_size(Vec2::new(btn_w, 30.0));
+                                                if ui.add_enabled(dbg_on, flush_btn).clicked() {
+                                                    android_bridge::haptic(HapticKind::Tick);
+                                                    crate::debug_report::web_flush_now();
+                                                }
+                                            });
+                                            ui.add_space(3.0);
+                                            if menu_tile(ui, inner_w, 32.0, "terminal", "Debug Report & Preview…") {
+                                                action = Some("debug_report");
+                                                close = true;
+                                            }
+                                        }
+                                        #[cfg(not(target_arch = "wasm32"))]
+                                        {
+                                            let mut dbg_on = crate::debug_report::is_debug_logging_enabled();
+                                            let dbg_t = if dbg_on { 1.0 } else { 0.0 };
+                                            if menu_toggle(ui, inner_w, "Verbose Debug Logging", &mut dbg_on, dbg_t) {
+                                                android_bridge::haptic(HapticKind::Tick);
+                                                crate::debug_report::set_debug_logging_enabled(dbg_on, None);
+                                            }
+                                            ui.add_space(3.0);
+                                            if menu_tile(ui, inner_w, 32.0, "terminal", "Send Debug Report…") {
+                                                action = Some("debug_report");
+                                                close = true;
+                                            }
                                         }
 
                                         ui.add_space(5.0);

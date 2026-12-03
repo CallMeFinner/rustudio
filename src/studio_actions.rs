@@ -185,7 +185,9 @@ impl Editor {
                 self.native_tool_loaded(crate::plugin_host::builtin_suite::RIG_BUILDER_ID),
                 None,
             ),
-            "about" | "exit" | "studio_settings" | "logs_folder" => (true, None),
+            "about" | "exit" | "studio_settings" | "debug_report" => (true, None),
+            "debug_logging" => (true, Some(crate::debug_report::is_debug_logging_enabled())),
+            "logs_folder" => (!cfg!(target_arch = "wasm32"), None),
             "customize_shortcuts" => (true, Some(self.plugin_bar.shortcuts.open)),
             a if a.starts_with("studio_settings:") || a.starts_with("studio_settings_fill:") || a.starts_with("ribbon_tab:") => (true, None),
             "undo" => (self.game.doc.can_undo().is_some(), None),
@@ -540,6 +542,12 @@ impl Editor {
             a if a.starts_with("device") => self.run_action(a),
             a if a.starts_with("toolbox:") => self.toolbox_action(a),
             "about" => self.ui.about = true,
+            "debug_report" => self.ui.debug_report.open_dialog(false),
+            "debug_logging" => {
+                let next = !crate::debug_report::is_debug_logging_enabled();
+                let tag = (!self.ui.debug_report.tag.is_empty()).then_some(self.ui.debug_report.tag.as_str());
+                crate::debug_report::set_debug_logging_enabled(next, tag);
+            }
             "logs_folder" => {
                 if let Err(error) = rustudio_core::diagnostics::open_folder() {
                     self.error(format!("Could not open the logs folder: {error}"));
@@ -1151,8 +1159,16 @@ impl Editor {
             crate::studio_settings::set_live([instances, players, models, 0]);
         }
         self.ui.studio_settings.ui(ctx);
+        if std::mem::take(&mut self.ui.studio_settings.open_debug_report_requested) {
+            self.ui.debug_report.open_dialog(false);
+        }
         crate::studio_settings::tick();
         rustudio_core::rustudio_settings::tick();
+    }
+
+    /// Help > Send Debug Report… modal and Desktop unseen-crash notice banner.
+    pub fn debug_report_ui(&mut self, ctx: &egui::Context) {
+        self.ui.debug_report.show(ctx, &self.game.log);
     }
 
     /// File > About rustudio.

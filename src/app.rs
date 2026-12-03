@@ -647,6 +647,15 @@ impl RustudioApp {
             Tool::Select
         };
         let (model_imports_tx, model_imports_rx) = std::sync::mpsc::channel();
+        if let Some(ref rs) = render_state {
+            let info = rs.adapter.get_info();
+            rustudio_core::log::set_gpu_info(
+                &info.name,
+                &format!("{:?}", info.backend),
+                &info.driver,
+                &info.driver_info,
+            );
+        }
         let mut ed = Editor {
             game: Game::new(render_state),
             dialogs: crate::file_dialog::Dialogs::new(egui_ctx.clone()),
@@ -746,8 +755,17 @@ impl RustudioApp {
             env!("CARGO_PKG_VERSION"),
             doc::db().classes.len()
         ));
-        for line in rustudio_core::crash::unseen_reports() {
-            ed.error(line);
+        let unseen_crashes = rustudio_core::crash::unseen_reports();
+        for line in &unseen_crashes {
+            ed.error(line.clone());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !unseen_crashes.is_empty()
+            && crate::layout_store::enabled(&ed.harness)
+            && !ed.harness.run.no_ui
+            && std::env::var_os("RUSTUDIO_DETERMINISTIC").is_none()
+        {
+            ed.ui.debug_report.note_unseen_crashes(unseen_crashes);
         }
         if ed.game.renderer.is_none() && !ed.harness.run.no_render {
             ed.error("No wgpu renderer available; the 3D viewport is disabled.");
@@ -920,6 +938,7 @@ impl RustudioApp {
 impl Editor {
     pub fn push_log(&mut self, level: Level, text: impl Into<String>) {
         let text = text.into();
+        rustudio_core::log::record_output(level, &text);
         match level {
             Level::Info | Level::System => log::info!(target: "rustudio::editor", "{text}"),
             Level::Warn => log::warn!(target: "rustudio::editor", "{text}"),
@@ -3337,6 +3356,7 @@ impl RustudioApp {
         // The Start Page replaces the editor's chrome until something opens.
         if ed.start_page_ui(ui) {
             ed.confirm_ui(&ctx);
+            ed.debug_report_ui(&ctx);
             ed.account_window(&ctx);
             ed.cloud_windows(&ctx);
             ed.mcp_windows(&ctx);
@@ -3362,6 +3382,7 @@ impl RustudioApp {
             ed.mobile_plugin_widgets_ui(&ctx);
             ed.insert_popup_ui(&ctx);
             ed.about_ui(&ctx);
+            ed.debug_report_ui(&ctx);
             ed.plugins_ui(&ctx);
             ed.studio_settings_ui(&ctx);
             ed.user_screenshot_tick(&ctx);
@@ -3612,6 +3633,7 @@ impl RustudioApp {
         ed.insert_popup_ui(&ctx);
         ed.script_global_find_ui(&ctx);
         ed.about_ui(&ctx);
+        ed.debug_report_ui(&ctx);
         ed.plugins_ui(&ctx);
         ed.studio_settings_ui(&ctx);
         ed.user_screenshot_tick(&ctx);

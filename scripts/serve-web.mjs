@@ -28,6 +28,10 @@ const DIAG_LOG_PATH = process.env.DISABLE_DIAG_LOG === "1" ? null : path.join(os
 const DIAG_MAX_LOG_BYTES = 4 * 1024 * 1024;
 const DIAG_RATE_WINDOW_MS = 60_000;
 const DIAG_RATE_LIMIT = 120;
+const DEBUG_LOG_MAX_BYTES = 64 * 1024;
+const DEBUG_LOG_MAX_LINES = 200;
+const DIAG_MAX_BYTES = 16 * 1024;
+const DIAG_MAX_LINES = 60;
 const diagRate = new Map();
 
 function diagAllow(ip) {
@@ -49,7 +53,11 @@ function diagAllow(ip) {
 function scrubSecrets(text) {
   return String(text || "")
     .replace(/\.ROBLOSECURITY=[^\s;"']+/gi, ".ROBLOSECURITY=[REDACTED]")
-    .replace(/_\|WARNING:-DO-NOT-SHARE-THIS[^\s"'&;]+/g, "[REDACTED_ROBLOSECURITY]");
+    .replace(/_\|WARNING:-DO-NOT-SHARE-THIS[^\s"'&;]+/g, "[REDACTED_ROBLOSECURITY]")
+    .replace(/(authorization\s*:\s*bearer\s+)[^\s;"',]+/gi, "$1[REDACTED]")
+    .replace(/(authorization\s*:\s*)[^\r\n]+/gi, "$1[REDACTED]")
+    .replace(/((?:set-)?cookie\s*:\s*)[^\r\n]+/gi, "$1[REDACTED]")
+    .replace(/(x-csrf-token\s*:\s*)[^\s;"',]+/gi, "$1[REDACTED]");
 }
 
 function appendDiagLog(line) {
@@ -317,19 +325,29 @@ function handle(req, res) {
       res.end();
       return;
     }
-    let body = "";
+    const isDebugLog = urlPath === "/__debug_log";
+    const maxBytes = isDebugLog ? DEBUG_LOG_MAX_BYTES : DIAG_MAX_BYTES;
+    const maxLines = isDebugLog ? DEBUG_LOG_MAX_LINES : DIAG_MAX_LINES;
+    const chunks = [];
+    let totalBytes = 0;
     req.on("data", (chunk) => {
-      if (body.length < 16384) body += chunk;
+      if (totalBytes < maxBytes) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        const take = buf.length <= maxBytes - totalBytes ? buf : buf.subarray(0, maxBytes - totalBytes);
+        chunks.push(take);
+        totalBytes += take.length;
+      }
     });
     req.on("end", () => {
+      const body = Buffer.concat(chunks).toString("utf8");
       const clean = scrubSecrets(body.trim());
       if (clean) {
-        const tag = urlPath === "/__debug_log" ? "debug" : "diag";
+        const tag = isDebugLog ? "debug" : "diag";
         const ts = new Date().toISOString();
         const out = clean
           .split(/\r?\n/)
           .filter(Boolean)
-          .slice(0, 60)
+          .slice(0, maxLines)
           .map((l) => `[${tag} ${ts}] ${l.slice(0, 1500)}\n`)
           .join("");
         process.stdout.write(out);

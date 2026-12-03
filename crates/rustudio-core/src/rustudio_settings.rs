@@ -440,6 +440,14 @@ pub const OPTS: &[Opt] = &[
         kind: OptKind::Bool,
     },
     Opt {
+        key: "debug_logging",
+        cat: "Diagnostics",
+        label: "Debug logging",
+        desc: "Records extra diagnostic lines for Help > Send Debug Report. Off by default; on Desktop nothing is sent until you click Send Report.",
+        env: "RUSTUDIO_DEBUG_LOGGING",
+        kind: OptKind::Bool,
+    },
+    Opt {
         key: "update_check",
         cat: "Updates",
         label: "Check for updates on start",
@@ -668,6 +676,14 @@ pub fn camera_invert_y() -> bool {
     resolve_bool_off_default(
         env("RUSTUDIO_CAMERA_INVERT_Y").as_deref(),
         saved("camera_invert_y").as_ref(),
+    )
+}
+
+/// Opt-in verbose debug logging (`RUSTUDIO_DEBUG_LOGGING`, then saved, then `false`).
+pub fn debug_logging() -> bool {
+    resolve_bool_off_default(
+        env("RUSTUDIO_DEBUG_LOGGING").as_deref(),
+        saved("debug_logging").as_ref(),
     )
 }
 
@@ -1065,6 +1081,7 @@ pub fn shown(o: &Opt) -> Shown {
         "builtin_animation_editor" => Shown::Choice(usize::from(builtin_tool_impl(BuiltinTool::AnimationEditor) == ToolImpl::Roblox)),
         "project_any_path" => Shown::Bool(project_any_path()),
         "classic_death_sound" => Shown::Bool(classic_death_sound_fetch()),
+        "debug_logging" => Shown::Bool(debug_logging()),
         "update_check" => Shown::Bool(update_check()),
         "local_assets" => Shown::Path(local_assets().map(|p| p.display().to_string()).unwrap_or_default()),
         _ => Shown::Bool(false),
@@ -1084,13 +1101,13 @@ pub fn inactive(o: &Opt) -> Option<&'static str> {
 }
 
 /// The default of an on/off option (Use live DataStores, project paths
-/// outside the repository, built-in plugins and invert camera Y start off;
-/// Roblox's CoreScripts start on).
+/// outside the repository, built-in plugins, invert camera Y, and debug logging
+/// start off; Roblox's CoreScripts start on).
 pub fn bool_default(key: &str) -> bool {
     if key == "live_data" {
         return cfg!(target_arch = "wasm32");
     }
-    !matches!(key, "project_any_path" | "builtin_plugins" | "camera_invert_y")
+    !matches!(key, "project_any_path" | "builtin_plugins" | "camera_invert_y" | "debug_logging")
 }
 
 /// The dialog writes a value: defaults are removed from the file.
@@ -1340,6 +1357,11 @@ mod tests {
         assert_eq!(saved("update_check"), Some(json!(false)));
         set_bool("update_check", true);
         assert_eq!(saved("update_check"), None);
+        assert!(!bool_default("debug_logging"));
+        set_bool("debug_logging", true);
+        assert_eq!(saved("debug_logging"), Some(json!(true)));
+        set_bool("debug_logging", false);
+        assert_eq!(saved("debug_logging"), None);
     }
 
     #[test]
