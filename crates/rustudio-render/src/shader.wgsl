@@ -408,12 +408,11 @@ fn hash3(p: vec3<f32>) -> f32 {
     return fract(sin(dot(p, vec3<f32>(12.9898, 78.233, 37.719))) * 43758.5453);
 }
 
-/// Sun celestial body (Studio's AdvSunVS / AdvSunFS): tangent-plane billboard
-/// at the astronomical sun direction with angular diameter Sky.SunAngularSize,
-/// modulated by Sky.SunTextureId (or a matched procedural disc fallback),
-/// attenuated by Atmosphere zenith transmittance exp2(fogOffset.x), and
-/// additively blended in Studio's sqrt-encoded HDR scene space so the bright
-/// white core clips cleanly into Bloom.
+/// Sun celestial body: tangent-plane billboard at the astronomical sun
+/// direction with angular diameter Sky.SunAngularSize, modulated by
+/// Sky.SunTextureId (or a procedural disc fallback), attenuated by Atmosphere
+/// zenith transmittance, and additively blended in sqrt-encoded HDR scene space
+/// so the bright white core clips cleanly into Bloom.
 fn add_sun_disc(c: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
     if (g.sun_disc.w <= 0.0) {
         return c;
@@ -423,9 +422,13 @@ fn add_sun_disc(c: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
     if (cos_a <= 0.0) {
         return c;
     }
-    let ref_up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(s.y) > 0.99);
-    let sun_right = normalize(cross(ref_up, s));
-    let sun_up = cross(s, sun_right);
+    let u_raw = vec3<f32>(0.0, 1.0, 0.0) - s * s.y;
+    let sun_up = select(
+        normalize(vec3<f32>(0.0, 0.0, 1.0) - s * s.z),
+        normalize(u_raw),
+        length(u_raw) > 0.001,
+    );
+    let sun_right = cross(s, sun_up);
     let p = dir / cos_a - s;
     let q = vec2<f32>(dot(p, sun_right), dot(p, sun_up)) / g.sun_disc.w;
     if (abs(q.x) > 1.0 || abs(q.y) > 1.0) {
@@ -440,28 +443,26 @@ fn add_sun_disc(c: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
         tex_rgb = t.rgb;
         tex_a = t.a;
     } else {
-        // Matches Roblox's default sun texture (6196665106): solid white core
-        // out to r ~= 0.48 with a tight smooth dropoff to 0 at r = 1.0.
+        // Offline procedural fallback matching Roblox's default sun texture (6196665106).
         let r = length(q);
-        tex_a = pow(max(1.0 - smoothstep(0.48, 1.0, r), 0.0), 1.2);
+        tex_a = pow(max(1.0 - smoothstep(0.45, 1.0, r), 0.0), 0.95);
     }
 
-    // Clip smoothly at the horizon so a setting sun never shines through the
-    // lower hemisphere.
-    let horizon = smoothstep(-0.03, 0.02, dir.y);
-    let alpha = tex_a * horizon;
-    if (alpha <= 0.0) {
+    if (tex_a <= 0.0) {
         return c;
     }
 
-    // AdvSunFS: (tex.rgb * color)^2 * exp2(fogOffset.x), then additive blend
-    // in Studio's sqrt(clamp(L * 0.25 * exposure, 0, 1)) scene encoding.
-    let atmos_atten = select(1.0, exp2(g.atmos_sky.x), g.atmos.w > 0.5);
+    // Modulate texture in squared linear space, apply zenith transmittance,
+    // and blend additively in sqrt(clamp(L * 0.25 * exposure, 0, 1)) encoding.
+    // With Atmosphere, accumulate 3 additive passes; without Atmosphere, 1 pass.
+    let atmos_on = g.atmos.w > 0.5;
+    let atmos_atten = select(1.0, exp2(g.atmos_sky.x), atmos_on);
+    let draws = select(1.0, 3.0, atmos_on);
     let sun_lin = (tex_rgb * tex_rgb) * g.sun_disc_color.rgb * atmos_atten;
     let k = 0.25 * max(g.params.y, 1e-4);
     let e_sky = sqrt(clamp(max(c, vec3<f32>(0.0)) * k, vec3<f32>(0.0), vec3<f32>(1.0)));
-    let e_sun = sqrt(clamp(max(sun_lin, vec3<f32>(0.0)) * k, vec3<f32>(0.0), vec3<f32>(1.0))) * alpha;
-    let e_out = min(e_sky + e_sun, vec3<f32>(1.0));
+    let e_sun = sqrt(clamp(max(sun_lin, vec3<f32>(0.0)) * k, vec3<f32>(0.0), vec3<f32>(1.0))) * tex_a;
+    let e_out = min(e_sky + e_sun * draws, vec3<f32>(1.0));
     return e_out * e_out / k;
 }
 
