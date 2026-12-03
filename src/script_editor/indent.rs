@@ -278,6 +278,72 @@ fn indent_for_line(src: &str, ls: usize, cfg: &Cfg) -> Option<String> {
     }
 }
 
+/// Returns the missing block-header keyword (`"do"` or `"then"`) if `line`
+/// starts an incomplete `for` / `while` / `if` / `elseif` statement with
+/// balanced delimiters and no closing opener keyword yet.
+fn missing_block_header_keyword(line: &str) -> Option<&'static str> {
+    let mut first_kw: Option<&str> = None;
+    let mut last_tok: Option<(Tok, &str, usize)> = None;
+    let mut tok_count = 0usize;
+    let mut depth = 0i32;
+    let mut has_do = false;
+    let mut has_then = false;
+    for (r, tok) in significant(line) {
+        let w = &line[r.clone()];
+        if tok_count == 0 {
+            if tok == Tok::Keyword && matches!(w, "for" | "while" | "if" | "elseif") {
+                first_kw = Some(w);
+            } else {
+                return None;
+            }
+        }
+        tok_count += 1;
+        last_tok = Some((tok, w, r.end));
+        match (tok, w) {
+            (Tok::Op, "(" | "{" | "[") => depth += 1,
+            (Tok::Op, ")" | "}" | "]") => depth -= 1,
+            (Tok::Keyword, "do") if depth == 0 => has_do = true,
+            (Tok::Keyword, "then") if depth == 0 => has_then = true,
+            _ => {}
+        }
+    }
+    if depth != 0 || tok_count < 2 {
+        return None;
+    }
+    if let Some((tok, w, end)) = last_tok {
+        if line[end..].contains("--") {
+            return None;
+        }
+        if (tok == Tok::Keyword && matches!(w, "and" | "or" | "not" | "in"))
+            || (tok == Tok::Op
+                && matches!(
+                    w,
+                    "+" | "-"
+                        | "*"
+                        | "/"
+                        | "%"
+                        | "^"
+                        | ".."
+                        | "=="
+                        | "~="
+                        | "<"
+                        | ">"
+                        | "<="
+                        | ">="
+                        | ","
+                        | "="
+                ))
+        {
+            return None;
+        }
+    }
+    match first_kw? {
+        "for" | "while" if !has_do => Some("do"),
+        "if" | "elseif" if !has_then => Some("then"),
+        _ => None,
+    }
+}
+
 /// Enter: replaces `a..b` with a line break and the new line's indentation.
 /// Returns the cursor (byte) after it.
 pub fn enter(text: &mut String, a: usize, b: usize, cfg: &Cfg) -> usize {
@@ -295,7 +361,22 @@ pub fn enter(text: &mut String, a: usize, b: usize, cfg: &Cfg) -> usize {
     // What moves down loses its leading blanks (the new indent replaces them).
     let rest_ws = text[at..le].len() - text[at..le].trim_start_matches(is_ws).len();
     text.replace_range(at..at + rest_ws, "");
-    let le = le - rest_ws;
+    let mut le = le - rest_ws;
+    // Complete unfinished `for ...` / `while ...` / `if ...` / `elseif ...`
+    // headers with ` do` / ` then` when pressing Enter at the end of the line.
+    if cfg.auto_close_blocks && text[at..le].trim().is_empty() {
+        if let Some(kw) = missing_block_header_keyword(&text[ls..at]) {
+            let needs_space = !text[ls..at].ends_with(|c: char| is_ws(c));
+            let suffix = if needs_space {
+                format!(" {kw}")
+            } else {
+                kw.to_string()
+            };
+            text.insert_str(at, &suffix);
+            at += suffix.len();
+            le += suffix.len();
+        }
+    }
     // `{|}` / `function()|end`: the closer goes one line further down.
     let rest = &text[at..le];
     let split = {
@@ -838,5 +919,35 @@ mod tests {
         // Indent Using Spaces: Tab to the next stop.
         assert_eq!(run(&SPACES, "ab|", vec![key(Key::Tab, egui::Modifiers::NONE)]), "ab  |");
         assert_eq!(run(&ABS, "ab|", vec![key(Key::Tab, egui::Modifiers::NONE)]), "ab\t|");
+    }
+
+    #[test]
+    fn enter_completes_missing_block_header_keywords() {
+        let auto = Cfg { auto_close_blocks: true, ..ABS };
+        assert_eq!(
+            press_enter("for _, v in pairs(workspace:GetChildren())|", &auto),
+            "for _, v in pairs(workspace:GetChildren()) do\n\t|\nend"
+        );
+        assert_eq!(
+            press_enter("while true|", &auto),
+            "while true do\n\t|\nend"
+        );
+        assert_eq!(
+            press_enter("if x == 1|", &auto),
+            "if x == 1 then\n\t|\nend"
+        );
+        assert_eq!(
+            press_enter("if a then\n\tx()\nelseif b|", &auto),
+            "if a then\n\tx()\nelseif b then\n\t|\nend"
+        );
+        // Multiline condition ending with `and` or trailing comment does not auto-append `then`.
+        assert_eq!(
+            press_enter("if a and|", &auto),
+            "if a and\n|"
+        );
+        assert_eq!(
+            press_enter("if a -- note|", &auto),
+            "if a -- note\n|"
+        );
     }
 }

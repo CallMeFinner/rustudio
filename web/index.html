@@ -46,7 +46,9 @@
         el.setAttribute("data-gramm", "false");
         if (!el.__rswBlurHooked) {
           el.__rswBlurHooked = true;
+          const ZWS = "\u200B";
           el.addEventListener("blur", () => {
+            if (el.value === ZWS) el.value = "";
             // Defer one microtask so eframe's synchronous touchend
             // `set_focus(false); set_focus(true)` re-focus isn't treated as a dismiss.
             queueMicrotask(() => {
@@ -55,6 +57,114 @@
               }
             });
           });
+          // iOS Safari stops repeating Backspace when an <input> is empty (hasText == false).
+          // eframe clears el.value to "" on Backspace/Enter/special keydowns, so holding
+          // Backspace only fires once. Keep a zero-width sentinel ("\u200B") in el.value
+          // whenever it would otherwise be empty while focused, and strip it in a capture-phase
+          // document `input` listener before eframe reads el.value.
+          const isTouch = ("ontouchstart" in window) || (navigator.maxTouchPoints > 0);
+          if (isTouch) {
+            let lastBsHandledAt = 0;
+            let hasZwsSentinel = false;
+            const seedZws = () => {
+              if (document.activeElement === el && el.value === "") {
+                el.value = ZWS;
+                hasZwsSentinel = true;
+                try { el.setSelectionRange(1, 1); } catch {}
+              } else {
+                hasZwsSentinel = (el.value === ZWS);
+              }
+            };
+            const fireSyntheticBs = () => {
+              const synth = new KeyboardEvent("keydown", {
+                key: "Backspace",
+                code: "Backspace",
+                keyCode: 8,
+                which: 8,
+                repeat: true,
+                bubbles: true,
+                cancelable: true,
+              });
+              try {
+                if (synth.keyCode !== 8) {
+                  Object.defineProperty(synth, "keyCode", { get: () => 8 });
+                }
+                if (synth.which !== 8) {
+                  Object.defineProperty(synth, "which", { get: () => 8 });
+                }
+              } catch {}
+              synth.__rswSyntheticBs = true;
+              el.dispatchEvent(synth);
+            };
+            el.addEventListener("focus", () => queueMicrotask(seedZws));
+            queueMicrotask(seedZws);
+            document.addEventListener("touchend", () => queueMicrotask(seedZws), { passive: true });
+            el.addEventListener("compositionstart", () => {
+              if (el.value === ZWS) {
+                el.value = "";
+                hasZwsSentinel = false;
+              }
+            }, true);
+            el.addEventListener("keydown", (e) => {
+              if (e.__rswSyntheticBs) return;
+              if (e.key === "Backspace" && e.keyCode !== 0 && e.keyCode !== 229) {
+                lastBsHandledAt = performance.now();
+                // eframe already cleared el.value = "" synchronously in its earlier
+                // bubble listener; re-seed synchronously before dispatchEvent returns
+                // so UIKit still sees hasText == true and keeps repeating.
+                seedZws();
+                queueMicrotask(seedZws);
+              } else if (e.key && e.key.length > 1) {
+                queueMicrotask(seedZws);
+              }
+            }, false);
+            el.addEventListener("beforeinput", (e) => {
+              const t = e.inputType || "";
+              if ((t === "deleteContentBackward" || t === "deleteWordBackward") && el.value === ZWS) {
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                const now = performance.now();
+                if (now - lastBsHandledAt >= 35) {
+                  lastBsHandledAt = now;
+                  fireSyntheticBs();
+                }
+                seedZws();
+                queueMicrotask(seedZws);
+              }
+            }, true);
+            document.addEventListener("input", (e) => {
+              if (e.target !== el) return;
+              const t = e.inputType || "";
+              if ((t === "deleteContentBackward" || t === "deleteWordBackward") && el.value === "") {
+                if (hasZwsSentinel) {
+                  const now = performance.now();
+                  if (now - lastBsHandledAt >= 35) {
+                    lastBsHandledAt = now;
+                    fireSyntheticBs();
+                  }
+                }
+                hasZwsSentinel = false;
+                queueMicrotask(seedZws);
+                return;
+              }
+              if (el.value.includes(ZWS)) {
+                const start = el.selectionStart;
+                const end = el.selectionEnd;
+                const strippedStart = typeof start === "number"
+                  ? el.value.slice(0, start).replaceAll(ZWS, "").length
+                  : null;
+                const strippedEnd = typeof end === "number"
+                  ? el.value.slice(0, end).replaceAll(ZWS, "").length
+                  : null;
+                el.value = el.value.replaceAll(ZWS, "");
+                if (strippedStart !== null && strippedEnd !== null) {
+                  try { el.setSelectionRange(strippedStart, strippedEnd); } catch {}
+                }
+              }
+              hasZwsSentinel = (el.value === ZWS);
+              if (el.value === "") queueMicrotask(seedZws);
+            }, true);
+          }
         }
       };
       document.addEventListener("focusin", (e) => patchTextAgent(e.target), true);

@@ -724,6 +724,7 @@ impl Editor {
             let normalize = |s: &mut String| {
                 if s.bytes().any(|b| b >= 0x80) {
                     *s = s
+                        .replace('\u{200B}', "")
                         .replace(['\u{201C}', '\u{201D}', '\u{201E}', '\u{201F}'], "\"")
                         .replace(['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'], "'")
                         .replace('\u{2014}', "--")
@@ -1739,8 +1740,22 @@ impl Editor {
                     b.completions.clear();
                     b.edited = Instant::now();
                     let after = b.text.clone();
+                    let ime_r = caret_rect.unwrap_or(code_rect);
                     crate::android_bridge::keep_keyboard_alive();
                     ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+                    ui.ctx().output_mut(|o| {
+                        match &mut o.ime {
+                            Some(ime) => ime.should_interrupt_composition = true,
+                            None => {
+                                o.ime = Some(egui::output::IMEOutput {
+                                    rect: ime_r,
+                                    cursor_rect: ime_r,
+                                    should_interrupt_composition: true,
+                                    purpose: egui::IMEPurpose::Normal,
+                                });
+                            }
+                        }
+                    });
                     ui.ctx().request_repaint();
                     if let Some(c) = crate::plugin_host::script_docs::diff(&before, &after) {
                         crate::plugin_host::script_docs::changed(r, vec![c]);
@@ -1761,10 +1776,21 @@ impl Editor {
                     if pointer_in_popup {
                         // Touching/clicking down on a completion row fires TextEdit's
                         // `clicked_elsewhere()` before pointer-up triggers `clicked`.
-                        // Keep focus on `editor_id` in this same frame so the mobile
-                        // soft keyboard never blurs/collapses mid-tap!
+                        // Keep focus AND `PlatformOutput::ime` alive on this exact frame
+                        // so `eframe` never blurs the hidden input and closes the OS keyboard.
+                        let ime_r = caret_rect.unwrap_or(code_rect);
                         crate::android_bridge::keep_keyboard_alive();
                         ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+                        ui.ctx().output_mut(|o| {
+                            if o.ime.is_none() {
+                                o.ime = Some(egui::output::IMEOutput {
+                                    rect: ime_r,
+                                    cursor_rect: ime_r,
+                                    should_interrupt_composition: false,
+                                    purpose: egui::IMEPurpose::Normal,
+                                });
+                            }
+                        });
                     } else {
                         b.autocomplete.dismiss();
                     }

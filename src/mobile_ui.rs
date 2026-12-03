@@ -4257,6 +4257,17 @@ impl Editor {
             android_bridge::keep_keyboard_alive();
             if let Some(r) = active {
                 ui.ctx().memory_mut(|m| m.request_focus(egui::Id::new(("script_text", r))));
+                let ime_r = ui.max_rect();
+                ui.ctx().output_mut(|o| {
+                    if o.ime.is_none() {
+                        o.ime = Some(egui::output::IMEOutput {
+                            rect: ime_r,
+                            cursor_rect: ime_r,
+                            should_interrupt_composition: false,
+                            purpose: egui::IMEPurpose::Normal,
+                        });
+                    }
+                });
             }
         }
     }

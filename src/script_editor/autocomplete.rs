@@ -1984,7 +1984,10 @@ fn filter_and_rank(raw: Vec<Item>, prefix: &str) -> Vec<Item> {
         let Some(base) = match_score(&item.label, prefix) else {
             continue;
         };
-        let dep_pen = if item.deprecated { -600 } else { 0 };
+        // Penalize deprecated Roblox aliases (e.g. `getChildren`, `findFirstChild`,
+        // `clone`, `destroy`) strongly enough that canonical PascalCase methods
+        // always rank first even when the user types in lowercase.
+        let dep_pen = if item.deprecated { -3_500 } else { 0 };
         let total = base + item.kind.base_priority() + item.sort_boost + dep_pen;
         match best.get(&item.label) {
             Some((prev, _)) if *prev >= total => {}
@@ -2006,6 +2009,45 @@ fn filter_and_rank(raw: Vec<Item>, prefix: &str) -> Vec<Item> {
 
 // ------------------------------------------------------------------ applying completions
 
+fn is_zero_arg_callable(name: &str, detail: &str) -> bool {
+    let sig_part = detail
+        .split("->")
+        .next()
+        .and_then(|s| s.split('→').next())
+        .unwrap_or("");
+    if sig_part.contains("()") {
+        return true;
+    }
+    matches!(
+        name,
+        "GetChildren"
+            | "GetDescendants"
+            | "Clone"
+            | "Destroy"
+            | "ClearAllChildren"
+            | "GetFullName"
+            | "GetPlayers"
+            | "GetAttributes"
+            | "GetTags"
+            | "GetPivot"
+            | "GetExtentsSize"
+            | "GetMass"
+            | "GetMouse"
+            | "IsServer"
+            | "IsClient"
+            | "IsStudio"
+            | "IsRunning"
+            | "Play"
+            | "Stop"
+            | "Pause"
+            | "Cancel"
+            | "Disconnect"
+            | "tick"
+            | "clock"
+            | "time"
+    )
+}
+
 /// Applies `item` at `span` in `text`, returning the new caret byte offset.
 pub fn apply_completion(
     text: &mut String,
@@ -2021,8 +2063,24 @@ pub fn apply_completion(
         span.cursor.min(text.len())
     }
     .max(replace_start);
-    text.replace_range(replace_start..replace_end, &item.insert_text);
-    replace_start + item.insert_text.len()
+    let after_next = text[replace_end..].chars().next();
+    let auto_parens = matches!(item.kind, ItemKind::Function | ItemKind::Method)
+        && !item.insert_text.contains('(')
+        && !matches!(after_next, Some('(' | '"' | '\'' | '{'));
+    if auto_parens {
+        let mut ins = String::with_capacity(item.insert_text.len() + 2);
+        ins.push_str(&item.insert_text);
+        ins.push_str("()");
+        text.replace_range(replace_start..replace_end, &ins);
+        if is_zero_arg_callable(&item.label, &item.detail) {
+            replace_start + ins.len()
+        } else {
+            replace_start + item.insert_text.len() + 1
+        }
+    } else {
+        text.replace_range(replace_start..replace_end, &item.insert_text);
+        replace_start + item.insert_text.len()
+    }
 }
 
 // ------------------------------------------------------------------ egui integration
@@ -3741,5 +3799,48 @@ mod tests {
         // Ctrl+Z restores `"loc"`.
         step(vec![key(Key::Z, egui::Modifiers::COMMAND)], &mut ac, &mut text);
         assert_eq!(text, "loc");
+    }
+
+    #[test]
+    fn canonical_method_beats_deprecated_alias_and_auto_inserts_parens() {
+        let mut canonical = Item::new("GetChildren", ItemKind::Method, "Method · Instance");
+        canonical.deprecated = false;
+        let mut deprecated = Item::new("getChildren", ItemKind::Method, "Method · Instance");
+        deprecated.deprecated = true;
+
+        let ranked = filter_and_rank(vec![deprecated, canonical], "get");
+        assert_eq!(ranked[0].label, "GetChildren");
+        assert_eq!(ranked[1].label, "getChildren");
+
+        // Zero-arg method places caret after `()`.
+        let mut src = "workspace:get".to_string();
+        let span = CompletionSpan {
+            replace_start: 10,
+            cursor: 13,
+            word_end: 13,
+            prefix: "get".into(),
+        };
+        let caret = apply_completion(&mut src, &span, &ranked[0], AcceptKey::Click, AcceptBehavior::Insert);
+        assert_eq!(src, "workspace:GetChildren()");
+        assert_eq!(caret, src.len());
+
+        // Arg-taking function places caret inside `(|)`.
+        let print_item = Item::new("print", ItemKind::Function, "print(...: any) -> ()");
+        let mut src2 = "pri".to_string();
+        let span2 = CompletionSpan {
+            replace_start: 0,
+            cursor: 3,
+            word_end: 3,
+            prefix: "pri".into(),
+        };
+        let caret2 = apply_completion(&mut src2, &span2, &print_item, AcceptKey::Click, AcceptBehavior::Insert);
+        assert_eq!(src2, "print()");
+        assert_eq!(caret2, "print(".len());
+
+        // Already followed by `(` does not duplicate parens.
+        let mut src3 = "pri(\"hi\")".to_string();
+        let caret3 = apply_completion(&mut src3, &span2, &print_item, AcceptKey::Click, AcceptBehavior::Insert);
+        assert_eq!(src3, "print(\"hi\")");
+        assert_eq!(caret3, "print".len());
     }
 }
