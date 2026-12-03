@@ -227,6 +227,10 @@ pub struct Globals {
     /// the low vertex shader's gloss byte, from our flat-material roughness.
     pub low_ambient: [f32; 4],
     pub low_outdoor: [f32; 4],
+    /// Sun celestial body: xyz true astronomical sun direction, w tan(SunAngularSize/2) (0 = hidden).
+    pub sun_disc: [f32; 4],
+    /// Sun celestial body: xyz linear HDR sun colour (pre-texture, pre-atmos), w 1 = sample bound sun tex.
+    pub sun_disc_color: [f32; 4],
 }
 
 /// One local light as the shader reads it (see `Light` in shader.wgsl).
@@ -460,10 +464,11 @@ fn transparent_order(a_kind: f32, a_distance: f32, b_kind: f32, b_distance: f32)
 pub mod gpu_check {
     use super::*;
 
+    pub(crate) static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     pub fn build_and_draw(instance: &wgpu::Instance, adapter: &wgpu::Adapter, limits: Option<wgpu::Limits>) {
         // `render_thread::HELD` is process-global, so parallel tests using
         // distinct `wgpu::Device`s must serialize their `build_and_draw` calls.
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let info = adapter.get_info();
         let limits = limits.unwrap_or_else(|| crate::gpu_caps::required_limits(&adapter.limits()));
@@ -738,6 +743,216 @@ mod gpu_tests {
         let fallback = r.add_texture(&device, &queue, 512, 512, &rgba);
         assert_eq!(fallback, 0, "over-budget upload must fall back to valid slot 0");
         assert!(pollster::block_on(scope.pop()).is_none());
+    }
+
+    #[test]
+    fn sun_disc_renders_crisp_white_core_with_sharp_dropoff() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let instance = wgpu::Instance::default();
+        let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+        let Some(adapter) = crate::gpu_caps::rank_adapters(&adapters, None).into_iter().next() else {
+            return;
+        };
+        let limits = crate::gpu_caps::required_limits(&adapter.limits());
+        let desc = wgpu::DeviceDescriptor {
+            required_limits: limits,
+            required_features: adapter.features() & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+            ..Default::default()
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&desc)).unwrap();
+        let caps = crate::gpu_caps::GpuCaps::of_adapter(&adapter, &device);
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut r = Renderer::with_caps(&device, &queue, &caps);
+        let rs = egui_wgpu::RenderState {
+            adapter: adapter.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            available_adapters: vec![adapter.clone()],
+            instance: instance.clone(),
+            device: device.clone(),
+            queue: queue.clone(),
+            target_format: wgpu::TextureFormat::Rgba8Unorm,
+            renderer: std::sync::Arc::new(egui::mutex::RwLock::new(egui_wgpu::Renderer::new(
+                &device,
+                wgpu::TextureFormat::Rgba8Unorm,
+                Default::default(),
+            ))),
+            surface_config: egui_wgpu::SurfaceConfig::LOW_LATENCY,
+        };
+
+        let size = [256u32, 256u32];
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0] as f32, size[1] as f32));
+        let sky_irr = [Vec3::splat(0.2); 6];
+        let indoor_irr = [Vec3::splat(0.1); 6];
+
+        let render_looking_at = |r: &mut Renderer, doc: &rustudio_core::doc::Document, look_dir: Vec3| -> Vec<u8> {
+            let mut cam = crate::camera::Camera::default();
+            cam.fov_deg = 70.0;
+            cam.pos = Vec3::new(0.0, 10.0, 0.0);
+            let d = look_dir.normalize();
+            cam.yaw = (-d.x).atan2(-d.z);
+            cam.pitch = d.y.clamp(-0.99, 0.99).asin();
+            let fl = crate::lighting::globals(doc, &cam, rect, 0, false, &sky_irr, &indoor_irr);
+            let cascades = crate::sun_shadow::cascades(cam.pos, cam.forward(), [0.5, 0.9], fl.sun, 0.2);
+            let frame = Frame {
+                globals: fl.globals,
+                postfx: fl.postfx,
+                quality: None,
+                cull_view_proj: cam.view_proj(rect),
+                fov_y: cam.fov_deg.to_radians(),
+                lights: &[],
+                shadows: false,
+                sun_cascades: cascades,
+                overlay: &[],
+                lines: &[],
+                sky: true,
+                water: Default::default(),
+                clouds: None,
+                probe: None,
+            };
+            r.render(&rs, size, &frame);
+            r.finish_frame(&rs);
+            crate::render_thread::wait();
+            let (w, h, px) = r.read_frame(&rs).expect("read_frame");
+            assert_eq!([w, h], size);
+            px
+        };
+        let px_at = |img: &[u8], x: u32, y: u32| -> [u8; 3] {
+            let o = ((y * size[0] + x) * 4) as usize;
+            [img[o], img[o + 1], img[o + 2]]
+        };
+
+        use rbx_dom_weak::{types::{ContentId, Variant}, InstanceBuilder, WeakDom};
+        let make_doc = |clock: f32, angular_size: f32, celestial: bool, sun_tex: &str, with_atmos: bool| {
+            let mut lighting = InstanceBuilder::new("Lighting")
+                .with_name("Lighting")
+                .with_property("Technology", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(3)))
+                .with_property("ClockTime", Variant::Float32(clock))
+                .with_property("GeographicLatitude", Variant::Float32(0.0))
+                .with_property("Brightness", Variant::Float32(3.0))
+                .with_child(
+                    InstanceBuilder::new("Sky")
+                        .with_name("Sky")
+                        .with_property("CelestialBodiesShown", Variant::Bool(celestial))
+                        .with_property("SunAngularSize", Variant::Float32(angular_size))
+                        .with_property("SunTextureId", ContentId::from(sun_tex)),
+                )
+                .with_child(
+                    InstanceBuilder::new("SunRaysEffect")
+                        .with_name("SunRays")
+                        .with_property("Intensity", Variant::Float32(0.01))
+                        .with_property("Spread", Variant::Float32(0.1)),
+                )
+                .with_child(
+                    InstanceBuilder::new("BloomEffect")
+                        .with_name("Bloom")
+                        .with_property("Intensity", Variant::Float32(1.0))
+                        .with_property("Threshold", Variant::Float32(2.0)),
+                );
+            if with_atmos {
+                lighting = lighting.with_child(
+                    InstanceBuilder::new("Atmosphere")
+                        .with_name("Atmosphere")
+                        .with_property("Density", Variant::Float32(0.3))
+                        .with_property("Offset", Variant::Float32(0.25)),
+                );
+            }
+            rustudio_core::doc::Document::from_play_dom(
+                WeakDom::new(InstanceBuilder::new("DataModel").with_child(lighting)),
+                "sun_test".into(),
+            )
+        };
+
+        // 1. Default daytime Sky + Atmosphere (Baseplate setup, SunAngularSize = 11 deg).
+        //    Looking directly at the sun must render a crisp pure-white circular core
+        //    with a sharp brightness dropoff to the surrounding sky (not a faint pale blur).
+        let sun_day = crate::lighting::sun_direction(14.5, 0.0);
+        let doc_atmos = make_doc(14.5, 11.0, true, "rbxasset://sky/sun.jpg", true);
+        let img_atmos = render_looking_at(&mut r, &doc_atmos, sun_day);
+        let center = px_at(&img_atmos, 128, 128);
+        let outer_sky = px_at(&img_atmos, 128 + 60, 128);
+        assert!(
+            center[0] >= 250 && center[1] >= 250 && center[2] >= 250,
+            "sun core must be crisp pure white, got {center:?}"
+        );
+        assert!(
+            center[0] as i32 - outer_sky[0] as i32 >= 90,
+            "sun disc must have sharp contrast against surrounding sky: center={center:?}, outer={outer_sky:?}"
+        );
+
+        // 2. Without Atmosphere: still renders crisp pure-white core.
+        let doc_no_atmos = make_doc(14.5, 11.0, true, "rbxasset://sky/sun.jpg", false);
+        let img_no_atmos = render_looking_at(&mut r, &doc_no_atmos, sun_day);
+        let center_no_atmos = px_at(&img_no_atmos, 128, 128);
+        assert!(
+            center_no_atmos[0] >= 250 && center_no_atmos[1] >= 250 && center_no_atmos[2] >= 250,
+            "sun core without Atmosphere must be crisp white, got {center_no_atmos:?}"
+        );
+
+        // 3. CelestialBodiesShown = false hides the white sun disc.
+        let doc_hidden = make_doc(14.5, 11.0, false, "rbxasset://sky/sun.jpg", true);
+        let img_hidden = render_looking_at(&mut r, &doc_hidden, sun_day);
+        let center_hidden = px_at(&img_hidden, 128, 128);
+        assert!(
+            center_hidden[0] < 210,
+            "CelestialBodiesShown=false must hide the sun disc, got {center_hidden:?}"
+        );
+
+        // 4. SunAngularSize scales the rendered disc diameter.
+        let count_white = |img: &[u8]| -> usize {
+            img.chunks_exact(4).filter(|p| p[0] >= 245 && p[1] >= 245 && p[2] >= 245).count()
+        };
+        let doc_small = make_doc(14.5, 6.0, true, "rbxasset://sky/sun.jpg", false);
+        let doc_large = make_doc(14.5, 22.0, true, "rbxasset://sky/sun.jpg", false);
+        let small_n = count_white(&render_looking_at(&mut r, &doc_small, sun_day));
+        let large_n = count_white(&render_looking_at(&mut r, &doc_large, sun_day));
+        assert!(
+            small_n > 20 && large_n > small_n * 4,
+            "SunAngularSize must scale disc area: 6deg={small_n} px, 22deg={large_n} px"
+        );
+
+        // 5. Custom SunTextureId (registered hollow-ring PNG) replaces the solid
+        //    procedural disc: the ring pixels are bright white while the center
+        //    hole stays darker sky.
+        let mut png_bytes = Vec::new();
+        {
+            let img = image::RgbaImage::from_fn(64, 64, |x, y| {
+                let dx = (x as f32 + 0.5) / 32.0 - 1.0;
+                let dy = (y as f32 + 0.5) / 32.0 - 1.0;
+                let r = (dx * dx + dy * dy).sqrt();
+                let a = if (0.55..=0.92).contains(&r) { 255 } else { 0 };
+                image::Rgba([255, 255, 255, a])
+            });
+            img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png).unwrap();
+        }
+        let custom_uri = "rbxtemp://custom_ring_sun.png";
+        rustudio_core::assets::register_generated(custom_uri, png_bytes);
+        let doc_custom = make_doc(14.5, 24.0, true, custom_uri, false);
+        let img_custom = render_looking_at(&mut r, &doc_custom, sun_day);
+        let center_hole = px_at(&img_custom, 128, 128);
+        // At 24 deg diameter (12 deg half-angle), r=0.73 is ~8.8 deg -> ~28 px at 256px/70deg FOV.
+        let ring_px = px_at(&img_custom, 128 + 28, 128);
+        assert!(
+            ring_px[0] >= 250 && ring_px[0] as i32 - center_hole[0] as i32 >= 25,
+            "custom ring SunTextureId must render bright ring ({ring_px:?}) around darker center ({center_hole:?})"
+        );
+        rustudio_core::assets::unregister_generated(custom_uri);
+
+        // 6. Sunset angle (18:00): upper half above horizon renders warm orange-amber.
+        let sun_set = crate::lighting::sun_direction(18.0, 0.0);
+        let look_sunset = Vec3::new(sun_set.x, 0.03, sun_set.z).normalize();
+        let doc_sunset = make_doc(18.0, 11.0, true, "rbxasset://sky/sun.jpg", false);
+        let img_sunset = render_looking_at(&mut r, &doc_sunset, look_sunset);
+        let center_sunset = px_at(&img_sunset, 128, 128);
+        assert!(
+            center_sunset[0] > center_sunset[2].saturating_add(15),
+            "sunset sun disc must be warm amber, got {center_sunset:?}"
+        );
+
+        crate::render_thread::wait();
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        drop(r);
+        let err = crate::gpu_caps::pop_error_scope(scope);
+        assert!(err.is_none(), "GPU validation error: {err:?}");
     }
 
     #[test]
@@ -1766,6 +1981,16 @@ struct TerrainChunk {
     count: u32,
     lo: Vec3,
     hi: Vec3,
+}
+
+/// One streamed 32^3 terrain water chunk, drawn directly in world space with
+/// `terrain_water_instance_buf` and dropped cleanly on eviction (no leak in `meshes`).
+struct WaterChunk {
+    vbuf: wgpu::Buffer,
+    count: u32,
+    lo: Vec3,
+    hi: Vec3,
+    bytes: usize,
 }
 
 /// Layers with their own Studio material constants in `MaterialArrays::params`.
@@ -3408,6 +3633,12 @@ pub struct Renderer {
     terrain_chunks: HashMap<[i32; 3], TerrainChunk>,
     /// Decoration grass blades by chunk (color and sun shadow passes).
     terrain_grass: HashMap<[i32; 3], TerrainChunk>,
+    /// Streamed terrain water chunks (world-space `Vertex` buffers, dropped on eviction).
+    terrain_water_chunks: HashMap<[i32; 3], WaterChunk>,
+    /// Single identity `InstanceRaw` carrying Terrain's WaterColor/Transparency/Reflectance.
+    terrain_water_instance_buf: wgpu::Buffer,
+    /// Camera-nearest streaming & memory budget state for solid terrain and water.
+    pub terrain_stream: crate::terrain_stream::TerrainStreamState,
     /// Bumped when decoration grass chunks stream in/out (without invalidating
     /// static_gen / caster_gen / SunCache / lshadow / EnvProbe).
     grass_shadow_gen: u64,
@@ -3456,6 +3687,10 @@ pub struct Renderer {
     /// Studio's split-sum BRDF table (brdfLUT.dds, RG16F).
     brdf_view: wgpu::TextureView,
     sky_sampler: wgpu::Sampler,
+    /// Cached `Sky.SunTextureId` GPU bind group (`@group(1)`) for `fs_sky`.
+    sun_tex_token: u32,
+    sun_tex_bg: Option<wgpu::BindGroup>,
+    sun_tex_pending: bool,
     /// Studio's light grid: skylight and sun per 4-stud voxel (lightgrid.rs).
     lightgrid_tex: wgpu::Texture,
     lightgrid_view: wgpu::TextureView,
@@ -4333,6 +4568,20 @@ impl Renderer {
             terrain_bg,
             terrain_chunks: HashMap::new(),
             terrain_grass: HashMap::new(),
+            terrain_water_chunks: HashMap::new(),
+            terrain_water_instance_buf: {
+                let raw = terrain_water_instance_raw(
+                    rustudio_core::mech::WATER_COLOR_DEFAULT,
+                    rustudio_core::mech::WATER_TRANSPARENCY_DEFAULT,
+                    rustudio_core::mech::WATER_REFLECTANCE_DEFAULT,
+                );
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("terrain water instance"),
+                    contents: bytemuck::bytes_of(&raw),
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                })
+            },
+            terrain_stream: Default::default(),
             grass_shadow_gen: 0,
             last_grass_shadow_gen: 0,
             globals_buf,
@@ -4366,6 +4615,9 @@ impl Renderer {
             probe_globals_bg,
             brdf_view,
             sky_sampler,
+            sun_tex_token: 0,
+            sun_tex_bg: None,
+            sun_tex_pending: false,
             lightgrid_tex,
             lightgrid_view,
             localgrid_tex,
@@ -5258,23 +5510,44 @@ impl Renderer {
         key: [i32; 3],
         verts: &[rustudio_core::terrain::TerrainVertex],
     ) {
+        let _ = self.set_terrain_chunk_counted(device, key, verts);
+    }
+
+    /// Replaces one terrain chunk's triangles and returns the uploaded GPU
+    /// buffer byte size (0 when cleared, empty, or OOM-skipped).
+    pub fn set_terrain_chunk_counted(
+        &mut self,
+        device: &wgpu::Device,
+        key: [i32; 3],
+        verts: &[rustudio_core::terrain::TerrainVertex],
+    ) -> usize {
+        if verts.is_empty() {
+            if self.terrain_chunks.remove(&key).is_some() {
+                self.static_gen += 1;
+                self.caster_gen += 1;
+            }
+            return 0;
+        }
         // (the sun's cascades and the lights' shadow maps hold the terrain)
         self.static_gen += 1;
         self.caster_gen += 1;
-        if verts.is_empty() {
-            self.terrain_chunks.remove(&key);
-            return;
-        }
         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
         for v in verts {
             lo = lo.min(Vec3::from(v.pos));
             hi = hi.max(Vec3::from(v.pos));
         }
+        let bytes = std::mem::size_of_val(verts);
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("terrain chunk"),
             contents: bytemuck::cast_slice(verts),
             usage: wgpu::BufferUsages::VERTEX,
         });
+        if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
+            crate::gpu_health::mark_oom("terrain chunk", &err.to_string());
+            self.terrain_chunks.remove(&key);
+            return 0;
+        }
         self.terrain_chunks.insert(
             key,
             TerrainChunk {
@@ -5286,12 +5559,129 @@ impl Renderer {
                 hi,
             },
         );
+        bytes
+    }
+
+    /// Updates the uniform instance parameters (color, transparency, reflectance)
+    /// shared by all streamed terrain water chunks without remeshing them.
+    pub fn set_terrain_water_look(
+        &self,
+        queue: &wgpu::Queue,
+        rgb: [u8; 3],
+        transparency: f32,
+        reflectance: f32,
+    ) {
+        let raw = terrain_water_instance_raw(rgb, transparency, reflectance);
+        queue.write_buffer(&self.terrain_water_instance_buf, 0, bytemuck::bytes_of(&raw));
+    }
+
+    /// Replaces one streamed terrain water chunk's triangles (none = drop and
+    /// free its GPU buffer immediately). Returns uploaded GPU buffer bytes.
+    ///
+    /// Expects `mesh.positions` to already have `WATER_RAY_DROP` applied (as
+    /// `terrain::chunk_water_mesh` produces) and writes them in world space
+    /// without an extra drop or whole-map normalization.
+    pub fn set_terrain_water_chunk(
+        &mut self,
+        device: &wgpu::Device,
+        key: [i32; 3],
+        mesh: Option<&rustudio_core::terrain::MaterialMesh>,
+    ) -> usize {
+        let Some(m) = mesh.filter(|m| !m.indices.is_empty()) else {
+            self.terrain_water_chunks.remove(&key);
+            return 0;
+        };
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        let mut verts = Vec::with_capacity(m.indices.len());
+        // Per triangle: pack its three corners' random bytes and barycentric
+        // corner flags into the UVs (fs_water: x = 4*(r0 + 256*r1) + [c0],
+        // y = 4*r2 + [c1]).
+        for t in m.indices.chunks_exact(3) {
+            let r = [t[0], t[1], t[2]].map(|i| m.rand.get(i as usize).copied().unwrap_or(0) as f32);
+            let base = glam::Vec2::new(4.0 * (r[0] + 256.0 * r[1]), 4.0 * r[2]);
+            let tri_uvs = [base + glam::Vec2::X, base + glam::Vec2::Y, base];
+            for k in 0..3 {
+                let idx = t[k] as usize;
+                let p = m.positions[idx];
+                let n = m.normals[idx];
+                lo = lo.min(Vec3::from(p));
+                hi = hi.max(Vec3::from(p));
+                verts.push(Vertex {
+                    pos: p,
+                    normal: n,
+                    projection: [0.0; 4],
+                    uv: tri_uvs[k].to_array(),
+                    color: [0.0; 4],
+                });
+            }
+        }
+        if verts.is_empty() {
+            self.terrain_water_chunks.remove(&key);
+            return 0;
+        }
+        let bytes = std::mem::size_of_val(verts.as_slice());
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("terrain water chunk"),
+            contents: bytemuck::cast_slice(&verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
+            crate::gpu_health::mark_oom("terrain water chunk", &err.to_string());
+            self.terrain_water_chunks.remove(&key);
+            return 0;
+        }
+        self.terrain_water_chunks.insert(
+            key,
+            WaterChunk {
+                vbuf,
+                count: verts.len() as u32,
+                lo,
+                hi,
+                bytes,
+            },
+        );
+        bytes
+    }
+
+    /// Number of currently resident solid terrain chunks on the GPU.
+    pub fn terrain_chunk_count(&self) -> usize {
+        self.terrain_chunks.len()
+    }
+
+    /// Number of currently resident terrain water chunks on the GPU.
+    pub fn terrain_water_chunk_count(&self) -> usize {
+        self.terrain_water_chunks.len()
+    }
+
+    /// Triangles in the currently resident streamed terrain water chunks.
+    pub fn terrain_water_triangles(&self) -> usize {
+        self.terrain_water_chunks.values().map(|c| c.count as usize / 3).sum()
+    }
+
+    /// Total GPU vertex bytes held by resident streamed terrain water chunks.
+    pub fn terrain_water_bytes(&self) -> usize {
+        self.terrain_water_chunks.values().map(|c| c.bytes).sum()
+    }
+
+    /// World-space bounding box of all currently resident streamed water chunks.
+    pub fn terrain_water_bounds(&self) -> Option<(Vec3, Vec3)> {
+        let mut iter = self.terrain_water_chunks.values();
+        let first = iter.next()?;
+        let (mut lo, mut hi) = (first.lo, first.hi);
+        for c in iter {
+            lo = lo.min(c.lo);
+            hi = hi.max(c.hi);
+        }
+        Some((lo, hi))
     }
 
     /// Drops every terrain chunk (another place, or no terrain).
     pub fn clear_terrain(&mut self) {
         self.terrain_chunks.clear();
         self.terrain_grass.clear();
+        self.terrain_water_chunks.clear();
+        self.terrain_stream.clear();
         self.static_gen += 1;
         self.caster_gen += 1;
     }
@@ -5585,6 +5975,103 @@ impl Renderer {
             }
         }
         globals.atmos_glare[3] = if active && self.sky_env_key.is_some() { 1.0 } else { 0.0 };
+    }
+
+    /// Loads or caches the GPU texture for `Sky.SunTextureId` (identified by
+    /// `token` from `lighting::globals`). Falls back cleanly to the procedural
+    /// sun disc whenever the texture is absent, pending download, or undecodable.
+    fn sync_sun_texture(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, token: u32) {
+        if token == 0 {
+            self.sun_tex_token = 0;
+            self.sun_tex_bg = None;
+            self.sun_tex_pending = false;
+            return;
+        }
+        if token == self.sun_tex_token && !self.sun_tex_pending {
+            return;
+        }
+        let Some(uri) = crate::lighting::sun_texture_uri(token) else {
+            self.sun_tex_token = token;
+            self.sun_tex_bg = None;
+            self.sun_tex_pending = false;
+            return;
+        };
+        let bytes = if let Some(b) = rustudio_core::assets::read_local_bytes(&uri, None) {
+            Some(b)
+        } else if let Some(a) = rustudio_core::assets::asset_ref(&uri) {
+            match rustudio_core::assets::public_prefetch(a.id) {
+                rustudio_core::assets::Fetch::Ready(b) => Some(b),
+                rustudio_core::assets::Fetch::Pending => {
+                    self.sun_tex_token = token;
+                    self.sun_tex_bg = None;
+                    self.sun_tex_pending = true;
+                    return;
+                }
+                rustudio_core::assets::Fetch::Unavailable(_) => None,
+            }
+        } else {
+            None
+        };
+        self.sun_tex_token = token;
+        self.sun_tex_pending = false;
+        let Some(bytes) = bytes else {
+            self.sun_tex_bg = None;
+            return;
+        };
+        let Ok(img) = rustudio_core::texture::decode(&bytes) else {
+            self.sun_tex_bg = None;
+            return;
+        };
+        let max_dim = device.limits().max_texture_dimension_2d;
+        if img.width == 0 || img.height == 0 || img.width > max_dim || img.height > max_dim
+            || img.pixels.len() != (img.width as usize) * (img.height as usize) * 4
+        {
+            self.sun_tex_bg = None;
+            return;
+        }
+        let view = device
+            .create_texture_with_data(
+                queue,
+                &wgpu::TextureDescriptor {
+                    label: Some("sun texture"),
+                    size: wgpu::Extent3d {
+                        width: img.width,
+                        height: img.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                &img.pixels,
+            )
+            .create_view(&Default::default());
+        self.sun_tex_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sun texture"),
+            layout: &self.tex_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sky_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&self.black_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&self.black_view),
+                },
+            ],
+        }));
     }
 
     /// Takes a light grid upload (lightgrid_gpu.rs): its copies are recorded
@@ -6082,6 +6569,12 @@ impl Renderer {
             writeln!(f,"{}",serde_json::json!({"frame":n,"shader_time":globals.cam_pos[3],"camera":globals.cam_pos,"spheres":globals.sun_sphere,"matrices":globals.sun_casc,"rects":globals.sun_rect,"viewport":size,"wall":self.material_epoch.elapsed().as_secs_f64()})).unwrap();
         }
         self.update_sky_env(queue, &mut globals);
+        self.sync_sun_texture(device, queue, frame.postfx.sun_texture_token);
+        globals.sun_disc_color[3] = if self.sun_tex_bg.is_some() && globals.sun_disc[3] > 0.0 {
+            1.0
+        } else {
+            0.0
+        };
         let max_lights = if self.caps.storage_buffers() {
             rustudio_core::mech::MAX_LIGHTS
         } else {
@@ -7141,10 +7634,36 @@ impl Renderer {
             }
         }
         crate::gpu_timing::mark(&mut encoder, "gpu: light shadows");
+        // Collect visible streamed terrain water chunks (frustum + draw distance + occlusion).
+        let wave_pad = Vec3::new(
+            0.0,
+            frame.water.wave_size.max(0.0) * rustudio_core::mech::WATER_WAVE_AMPLITUDE,
+            0.0,
+        );
+        let mut visible_water_chunks: Vec<(f32, &WaterChunk)> = self
+            .terrain_water_chunks
+            .values()
+            .filter_map(|c| {
+                let lo = c.lo - wave_pad;
+                let hi = c.hi + wave_pad;
+                if !box_visible(&planes, lo, hi) {
+                    return None;
+                }
+                let dist = box_distance(cam, lo, hi);
+                if (frame.quality.is_some() && dist > draw_distance)
+                    || self.occlusion.is_occluded(lo, hi)
+                {
+                    return None;
+                }
+                Some((dist, c))
+            })
+            .collect();
+        visible_water_chunks.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let has_chunk_water = !visible_water_chunks.is_empty();
         // With terrain water in view the scene is drawn in three passes:
         // the opaque scene; then (after copying its colour) the water,
         // which looks through it; then decals and see-through parts.
-        let split = water_seen || !water_runs.is_empty() || has_glass || has_neon;
+        let split = water_seen || !water_runs.is_empty() || has_chunk_water || has_glass || has_neon;
         let mut calls = 0usize;
         // The mesh (slot 0 vertices and indices) and texture (group 1) the
         // current pass has bound, so runs of one mesh across cells bind it
@@ -7628,10 +8147,13 @@ impl Renderer {
                 // after opaque and terrain geometry so only uncovered sky samples
                 // are shaded (0a108737), while cutout edges blend over sky + clouds.
                 pass.set_bind_group(0, &self.globals_bg, &[]);
-                pass.set_bind_group(1, &self.textures[0], &[]);
+                pass.set_bind_group(1, self.sun_tex_bg.as_ref().unwrap_or(&self.textures[0]), &[]);
                 pass.set_bind_group(2, &target.glass_bg, &[]);
                 pass.set_pipeline(&viewport.sky);
                 pass.draw(0..3, 0..1);
+                if self.sun_tex_bg.is_some() {
+                    pass.set_bind_group(1, &self.textures[0], &[]);
+                }
                 if let Some(c) = self.clouds[cloud_slot].as_ref().filter(|_| frame.clouds.is_some()) {
                     let globals_bg = self.sky_globals.as_ref().map_or(&self.globals_bg, |(_, bg)| bg);
                     c.draw_over_sky(device, &mut pass, globals_bg);
@@ -7708,7 +8230,7 @@ impl Renderer {
                 },
             );
             crate::gpu_timing::mark(&mut encoder, "gpu: split scene copy");
-            if water_seen || !water_runs.is_empty() {
+            if water_seen || !water_runs.is_empty() || has_chunk_water {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("water"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -7736,12 +8258,29 @@ impl Renderer {
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 pass.set_bind_group(2, &target.water_bg, &[]);
                 unbind();
-                pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-                for r in &water_runs {
-                    draw_scene_dynamic(&mut pass, r.0, r.1..r.2, &mut calls);
+                if !water_runs.is_empty() {
+                    pass.set_vertex_buffer(1, self.instance_buf.slice(..));
+                    for r in &water_runs {
+                        draw_scene_dynamic(&mut pass, r.0, r.1..r.2, &mut calls);
+                    }
+                }
+                if has_chunk_water {
+                    pass.set_bind_group(1, &self.textures[0], &[]);
+                    pass.set_vertex_buffer(1, self.terrain_water_instance_buf.slice(..));
+                    for &(_, c) in &visible_water_chunks {
+                        rustudio_core::bench::perf::draw(
+                            rustudio_core::bench::perf::SCENE,
+                            1,
+                            (c.count / 3) as u64,
+                        );
+                        draw_top::add(0, usize::MAX, (c.count / 3) as u64, 1);
+                        pass.set_vertex_buffer(0, c.vbuf.slice(..));
+                        pass.draw(0..c.count, 0..1);
+                        calls += 1;
+                    }
                 }
             }
-            if water_seen || !water_runs.is_empty() {
+            if water_seen || !water_runs.is_empty() || has_chunk_water {
                 crate::gpu_timing::mark(&mut encoder, "gpu: terrain water");
             }
             // A separate immutable snapshot prevents sampling an active depth attachment.
@@ -9097,6 +9636,39 @@ pub fn material_reflectance(material: u32, reflectance: f32) -> f32 {
         256 | 272 | 1568 => reflectance.clamp(0.0, 1.0),
         _ => 0.0,
     }
+}
+
+fn terrain_water_instance_raw(rgb: [u8; 3], transparency: f32, reflectance: f32) -> InstanceRaw {
+    let draw = PartDraw {
+        xf: Xform {
+            pos: Vec3::ZERO,
+            rot: glam::Mat3::IDENTITY,
+        },
+        size: Vec3::ONE,
+        color: [
+            crate::scene::srgb_to_linear(rgb[0]),
+            crate::scene::srgb_to_linear(rgb[1]),
+            crate::scene::srgb_to_linear(rgb[2]),
+        ],
+        alpha: 0.99,
+        mesh: MeshKind::Block,
+        material: 5.0,
+        placeholder: false,
+        hover: false,
+        reflectance: 0.0,
+        custom_mesh: Some(0),
+        texture: None,
+        tex_mode: TexMode::None,
+        uvt: PartDraw::NO_UVT,
+        emissive: [reflectance, transparency, 0.0],
+        tex_albedo: 1.0,
+        surfaces: 0,
+        material_id: 256,
+        mat_layer: -1,
+        surface_tint: None,
+        cast_shadow: false,
+    };
+    to_raw(&draw, 0.0)
 }
 
 fn to_raw(p: &PartDraw, bias: f32) -> InstanceRaw {

@@ -46,6 +46,8 @@ struct Globals {
     perf: vec4<f32>,         // x shading detail, y 1 = flat probe (see render.rs), z/w spare
     low_ambient: vec4<f32>,
     low_outdoor: vec4<f32>,
+    sun_disc: vec4<f32>,       // xyz true astronomical sun direction, w tan(SunAngularSize/2) (0 = hidden)
+    sun_disc_color: vec4<f32>, // xyz linear HDR sun colour (pre-texture, pre-atmos), w 1 = sample bound sun tex, 0 = procedural disc
 };
 
 struct Light {
@@ -406,6 +408,63 @@ fn hash3(p: vec3<f32>) -> f32 {
     return fract(sin(dot(p, vec3<f32>(12.9898, 78.233, 37.719))) * 43758.5453);
 }
 
+/// Sun celestial body (Studio's AdvSunVS / AdvSunFS): tangent-plane billboard
+/// at the astronomical sun direction with angular diameter Sky.SunAngularSize,
+/// modulated by Sky.SunTextureId (or a matched procedural disc fallback),
+/// attenuated by Atmosphere zenith transmittance exp2(fogOffset.x), and
+/// additively blended in Studio's sqrt-encoded HDR scene space so the bright
+/// white core clips cleanly into Bloom.
+fn add_sun_disc(c: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
+    if (g.sun_disc.w <= 0.0) {
+        return c;
+    }
+    let s = g.sun_disc.xyz;
+    let cos_a = dot(dir, s);
+    if (cos_a <= 0.0) {
+        return c;
+    }
+    let ref_up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(s.y) > 0.99);
+    let sun_right = normalize(cross(ref_up, s));
+    let sun_up = cross(s, sun_right);
+    let p = dir / cos_a - s;
+    let q = vec2<f32>(dot(p, sun_right), dot(p, sun_up)) / g.sun_disc.w;
+    if (abs(q.x) > 1.0 || abs(q.y) > 1.0) {
+        return c;
+    }
+
+    var tex_rgb = vec3<f32>(1.0);
+    var tex_a = 0.0;
+    if (g.sun_disc_color.w > 0.5) {
+        let uv = vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);
+        let t = textureSampleLevel(tex, tex_sampler, uv, 0.0);
+        tex_rgb = t.rgb;
+        tex_a = t.a;
+    } else {
+        // Matches Roblox's default sun texture (6196665106): solid white core
+        // out to r ~= 0.48 with a tight smooth dropoff to 0 at r = 1.0.
+        let r = length(q);
+        tex_a = pow(max(1.0 - smoothstep(0.48, 1.0, r), 0.0), 1.2);
+    }
+
+    // Clip smoothly at the horizon so a setting sun never shines through the
+    // lower hemisphere.
+    let horizon = smoothstep(-0.03, 0.02, dir.y);
+    let alpha = tex_a * horizon;
+    if (alpha <= 0.0) {
+        return c;
+    }
+
+    // AdvSunFS: (tex.rgb * color)^2 * exp2(fogOffset.x), then additive blend
+    // in Studio's sqrt(clamp(L * 0.25 * exposure, 0, 1)) scene encoding.
+    let atmos_atten = select(1.0, exp2(g.atmos_sky.x), g.atmos.w > 0.5);
+    let sun_lin = (tex_rgb * tex_rgb) * g.sun_disc_color.rgb * atmos_atten;
+    let k = 0.25 * max(g.params.y, 1e-4);
+    let e_sky = sqrt(clamp(max(c, vec3<f32>(0.0)) * k, vec3<f32>(0.0), vec3<f32>(1.0)));
+    let e_sun = sqrt(clamp(max(sun_lin, vec3<f32>(0.0)) * k, vec3<f32>(0.0), vec3<f32>(1.0))) * alpha;
+    let e_out = min(e_sky + e_sun, vec3<f32>(1.0));
+    return e_out * e_out / k;
+}
+
 @fragment
 fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     // inv_view_proj is camera-relative, so the far point is the direction
@@ -424,6 +483,7 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
         let s = step(0.9985, hash3(cell)) * pow(hash3(cell + vec3<f32>(7.31, 1.7, 3.9)), 4.0);
         c += vec3<f32>(s * 0.6) * (1.0 - g.fog.w) * atmos_t(dir);
     }
+    c = add_sun_disc(c, dir);
     return vec4<f32>(c, 1.0);
 }
 

@@ -1511,13 +1511,26 @@ pub struct Physics {
     /// Bodies driven by an unlimited LinearVelocity, for its friction
     /// make-up (see `track_velocity_constraints`).
     lv_track: HashMap<rp::RigidBodyHandle, LvTrack>,
-    /// Workspace.Terrain and its fixed triangle-mesh colliders.
+    /// Workspace.Terrain and its streamed fixed triangle-mesh colliders (keyed
+    /// by 32^3 voxel chunk coordinate, built on demand around active bodies,
+    /// humanoids, and camera focus within a bounded budget).
     terrain: Option<Ref>,
-    terrain_colliders: Vec<rp::ColliderHandle>,
+    terrain_chunks: HashMap<[i32; 3], TerrainColliderChunk>,
+    /// Chunks already meshed for the current terrain grid that yielded 0 solid tris.
+    terrain_empty_chunks: HashSet<[i32; 3]>,
+    /// Hash signature of `Terrain.SmoothGrid` bytes + `use2022` last decoded.
+    terrain_grid_sig: Option<(usize, u64)>,
+    /// Optional world-space focus point (camera / player spawn) for pre-streaming
+    /// nearby terrain colliders.
+    terrain_focus: Option<Vec3>,
+    terrain_stream_tick: u64,
+    terrain_max_chunks: usize,
+    terrain_max_tris: usize,
     terrain_tris: usize,
-    /// The terrain's voxels, kept for water (buoyancy & Humanoid swimming).
+    /// The terrain's voxels, kept for water (buoyancy & Humanoid swimming) and
+    /// on-demand per-chunk solid collider construction.
     voxels: Option<terrain::Voxels>,
-    /// World-space bounds of `voxels` for fast buoyancy broadphase rejection.
+    /// Coarse world-space bounds of `voxels` for fast buoyancy broadphase rejection.
     terrain_bounds: Option<(Vec3, Vec3)>,
     /// PhysicsService collision groups (shared with the session's runtimes)
     /// and the version last applied to the colliders.
@@ -1557,6 +1570,30 @@ pub struct Physics {
     env_hurried: bool,
     /// 60 Hz frames since the environment last stepped a tick.
     env_starved: u32,
+}
+
+/// Default maximum resident terrain collider chunks in Play mode.
+const DEFAULT_TERRAIN_MAX_CHUNKS: usize = if cfg!(target_arch = "wasm32") { 64 } else { 256 };
+/// Default maximum resident terrain collider triangles in Play mode.
+const DEFAULT_TERRAIN_MAX_TRIS: usize = if cfg!(target_arch = "wasm32") { 120_000 } else { 500_000 };
+/// Maximum cached per-chunk terrain collision shapes across Edit <-> Play switches.
+const TERRAIN_SHAPE_CACHE_CAP: usize = if cfg!(target_arch = "wasm32") { 64 } else { 256 };
+
+struct TerrainColliderChunk {
+    handle: rp::ColliderHandle,
+    tris: usize,
+    last_used: u64,
+}
+
+/// Converts a world-space stud coordinate to its 32^3 terrain chunk key.
+#[inline]
+fn terrain_chunk_of_pos(p: Vec3) -> [i32; 3] {
+    let chunk_studs = terrain::VOXEL * 32.0;
+    [
+        (p.x / chunk_studs).floor() as i32,
+        (p.y / chunk_studs).floor() as i32,
+        (p.z / chunk_studs).floor() as i32,
+    ]
 }
 
 /// Environment ticks owed at most (Play's 1/15 s game-step cap); older ones are lost, as a
@@ -1735,7 +1772,13 @@ impl Physics {
             pushed_last: HashMap::default(),
             lv_track: HashMap::default(),
             terrain: None,
-            terrain_colliders: Vec::new(),
+            terrain_chunks: HashMap::default(),
+            terrain_empty_chunks: HashSet::default(),
+            terrain_grid_sig: None,
+            terrain_focus: None,
+            terrain_stream_tick: 0,
+            terrain_max_chunks: DEFAULT_TERRAIN_MAX_CHUNKS,
+            terrain_max_tris: DEFAULT_TERRAIN_MAX_TRIS,
             terrain_tris: 0,
             voxels: None,
             terrain_bounds: None,
@@ -1912,7 +1955,13 @@ impl Physics {
             pushed_last: HashMap::default(),
             lv_track: HashMap::default(),
             terrain: None,
-            terrain_colliders: Vec::new(),
+            terrain_chunks: HashMap::default(),
+            terrain_empty_chunks: HashSet::default(),
+            terrain_grid_sig: None,
+            terrain_focus: None,
+            terrain_stream_tick: 0,
+            terrain_max_chunks: DEFAULT_TERRAIN_MAX_CHUNKS,
+            terrain_max_tris: DEFAULT_TERRAIN_MAX_TRIS,
             terrain_tris: 0,
             voxels: None,
             terrain_bounds: None,
@@ -2054,7 +2103,9 @@ impl Physics {
         self.live_joints.clear();
         self.ground = None;
         self.pushed.clear();
-        self.terrain_colliders.clear();
+        self.terrain_chunks.clear();
+        self.terrain_empty_chunks.clear();
+        self.terrain_grid_sig = None;
         self.terrain_tris = 0;
         self.terrain = None;
         // The world is new: characters' bodies are built again by their owner.
@@ -2982,6 +3033,7 @@ impl Physics {
             let Some(xf) = xform_of(doc, r) else { continue };
             self.teleport(r, &xf);
         }
+        self.sync_terrain_colliders();
     }
 
     /// Updates the local poses and collider offsets inside a dynamic assembly when
@@ -3142,168 +3194,436 @@ impl Physics {
         self.movers.len()
     }
 
-    /// Triangles in the terrain colliders.
+    /// Triangles in the currently resident streamed terrain colliders.
     pub fn terrain_triangles(&self) -> usize {
         self.terrain_tris
     }
 
-    /// (Re)builds Workspace.Terrain's colliders: its non-water surface as fixed
-    /// triangle meshes, one per TERRAIN_COLLIDER_CELL cube so each stays small.
+    /// Number of currently resident streamed terrain collider chunks.
+    pub fn terrain_collider_chunks(&self) -> usize {
+        self.terrain_chunks.len()
+    }
+
+    /// Overrides the maximum resident terrain collider chunks and triangles.
+    pub fn set_terrain_collider_budget(&mut self, max_chunks: usize, max_tris: usize) {
+        self.terrain_max_chunks = max_chunks.max(1);
+        self.terrain_max_tris = max_tris.max(1);
+        self.sync_terrain_colliders();
+    }
+
+    /// Updates the camera / player focus point used to pre-stream nearby
+    /// terrain colliders in Play mode.
+    pub fn set_terrain_focus(&mut self, focus: Option<Vec3>) {
+        let prev_chunk = self.terrain_focus.map(terrain_chunk_of_pos);
+        let next_chunk = focus.map(terrain_chunk_of_pos);
+        self.terrain_focus = focus;
+        if self.voxels.is_some()
+            && self.terrain.is_some()
+            && (prev_chunk != next_chunk || self.terrain_chunks.is_empty())
+        {
+            self.sync_terrain_colliders();
+        }
+    }
+
+    /// (Re)loads Workspace.Terrain's voxels and streams its fixed triangle-mesh
+    /// colliders on demand around active bodies, humanoids, and camera focus
+    /// instead of meshing the entire map up front.
     fn build_terrain(&mut self, doc: &Document) {
         let terrain = if self.root.is_some() {
             None
         } else {
             self.root_of(doc).and_then(|ws| doc.find_child(ws, "Terrain"))
         };
+        let grid_sig: Option<(usize, u64)> = terrain.and_then(|_| {
+            terrain::Voxels::smooth_grid_bytes(&doc.dom)
+                .and_then(Result::ok)
+                .map(|bytes| {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = rustc_hash::FxHasher::default();
+                    bytes.len().hash(&mut h);
+                    bytes.hash(&mut h);
+                    terrain::use2022().hash(&mut h);
+                    (bytes.len(), h.finish())
+                })
+        });
+        // Fast path: identical Terrain instance and SmoothGrid bytes -> skip decoding
+        // and keep all already-streamed colliders.
+        if terrain == self.terrain
+            && terrain.is_some()
+            && grid_sig.is_some()
+            && self.terrain_grid_sig == grid_sig
+            && self.voxels.is_some()
+        {
+            self.sync_terrain_colliders();
+            return;
+        }
         let voxels = {
             let _dec = rustudio_core::bench::scope("pt_decode");
             terrain
                 .and_then(|_| terrain::Voxels::from_dom(&doc.dom))
                 .and_then(|result| result.map_err(|e| eprintln!("physics: terrain not loaded: {e}")).ok())
         };
-        // Same solid voxels as the colliders were made from: keep them,
-        // but wake bodies in the terrain bounds if water voxels changed.
-        if terrain == self.terrain
-            && self.voxels.as_ref().zip(voxels.as_ref()).is_some_and(|(old, new)| new.same_solid(old))
-        {
-            self.terrain_bounds = voxels.as_ref().and_then(|v| v.world_bounds()).map(|(lo, hi)| (Vec3::from(lo), Vec3::from(hi)));
-            if let (Some((lo, hi)), Some(sv)) = (self.terrain_bounds, self.studio.as_mut()) {
-                sv.region_changed(lo, hi);
+        // Incremental path when editing the same Terrain instance: diff only the
+        // changed solid chunks so edits never discard or remesh the whole map.
+        if terrain == self.terrain {
+            if let (Some(old), Some(new)) = (self.voxels.as_ref(), voxels.as_ref()) {
+                if new.count() > 0 {
+                    let dirty_solid = terrain::dirty_solid_chunks(old, new);
+                    let new_bounds = new
+                        .chunk_world_bounds()
+                        .map(|(lo, hi)| (Vec3::from(lo), Vec3::from(hi)));
+                    if dirty_solid.is_empty() {
+                        self.terrain_bounds = new_bounds;
+                        if let (Some((lo, hi)), Some(sv)) = (self.terrain_bounds, self.studio.as_mut()) {
+                            sv.region_changed(lo, hi);
+                        }
+                        self.voxels = voxels;
+                        self.terrain_grid_sig = grid_sig;
+                        self.sync_terrain_colliders();
+                        return;
+                    }
+                    if let Some(sv) = self.studio.as_mut() {
+                        let chunk_studs = terrain::VOXEL * 32.0;
+                        let mut lo = Vec3::splat(f32::MAX);
+                        let mut hi = Vec3::splat(f32::MIN);
+                        for k in &dirty_solid {
+                            let c_lo = Vec3::new(k[0] as f32, k[1] as f32, k[2] as f32) * chunk_studs;
+                            lo = lo.min(c_lo);
+                            hi = hi.max(c_lo + Vec3::splat(chunk_studs));
+                        }
+                        if lo.x <= hi.x {
+                            sv.region_changed(lo, hi);
+                        }
+                    }
+                    for k in &dirty_solid {
+                        self.terrain_empty_chunks.remove(k);
+                        if let Some(chunk) = self.terrain_chunks.remove(k) {
+                            self.terrain_tris = self.terrain_tris.saturating_sub(chunk.tris);
+                            self.by_collider.remove(&chunk.handle);
+                            self.world.remove_collider(chunk.handle);
+                        }
+                    }
+                    self.voxels = voxels;
+                    self.terrain_grid_sig = grid_sig;
+                    self.terrain_bounds = new_bounds;
+                    self.sync_terrain_colliders();
+                    return;
+                }
             }
-            self.voxels = voxels;
-            return;
         }
-        // Studio solver: a sleeping body resting on (or touching) terrain that changed wakes
-        // (SLEEP §7.2's property-write wake; rapier's own wake on a removed collider is
-        // undone there as a non-write).
-        if let (Some(old), Some(sv)) = (self.voxels.as_ref(), self.studio.as_mut()) {
-            let region = match &voxels {
-                Some(new) => old.solid_diff_world_bounds(new),
-                None => old.world_bounds(),
-            };
-            if let Some((lo, hi)) = region {
-                sv.region_changed(Vec3::from(lo), Vec3::from(hi));
-            }
+        // Full clear / terrain replacement: wake bodies in the old terrain bounds
+        // and drop all resident terrain colliders.
+        if let (Some((lo, hi)), Some(sv)) = (self.terrain_bounds, self.studio.as_mut()) {
+            sv.region_changed(lo, hi);
         }
-        for c in self.terrain_colliders.drain(..) {
-            self.by_collider.remove(&c);
-            self.world.remove_collider(c);
+        for (_, chunk) in self.terrain_chunks.drain() {
+            self.by_collider.remove(&chunk.handle);
+            self.world.remove_collider(chunk.handle);
         }
+        self.terrain_empty_chunks.clear();
         self.terrain_tris = 0;
         self.voxels = None;
         self.terrain_bounds = None;
+        self.terrain_grid_sig = grid_sig;
         self.terrain = terrain;
-        let (Some(t), Some(voxels)) = (terrain, voxels) else { return };
+        let (Some(_t), Some(voxels)) = (terrain, voxels) else { return };
         if voxels.count() == 0 {
             return;
         }
-        // Cache the built terrain collision shapes for the last terrain grid
-        // (SmoothGrid hash + use2022) so Edit <-> Play cycles skip remeshing
-        // and TriMesh BVH construction completely.
-        self.terrain_bounds = voxels.world_bounds().map(|(lo, hi)| (Vec3::from(lo), Vec3::from(hi)));
-        let terrain_cache_key: Option<u64> = terrain::Voxels::smooth_grid_bytes(&doc.dom)
-            .and_then(Result::ok)
-            .map(|bytes| {
-                use std::hash::{Hash, Hasher};
-                let mut h = rustc_hash::FxHasher::default();
-                bytes.len().hash(&mut h);
-                bytes.hash(&mut h);
-                terrain::use2022().hash(&mut h);
-                h.finish()
-            });
-        static TERRAIN_SHAPE_CACHE: Mutex<Option<(u64, Vec<(rp::SharedShape, usize)>)>> =
-            Mutex::new(None);
-        let cached_shapes = terrain_cache_key.and_then(|key| {
-            TERRAIN_SHAPE_CACHE
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().filter(|(k, _)| *k == key).map(|(_, s)| s.clone()))
-        });
-        let shapes: Vec<(rp::SharedShape, usize)> = if let Some(cached) = cached_shapes {
-            self.voxels = Some(voxels);
-            cached
-        } else {
-            let mesh_scope = rustudio_core::bench::scope("pt_mesh");
-            let (pos, idx) = terrain::collision_mesh(&terrain::build_solid_meshes(&voxels));
-            drop(mesh_scope);
-            let _col = rustudio_core::bench::scope("pt_colliders");
-            self.voxels = Some(voxels);
-            // Bucket triangles by the cell holding their centroid.
-            let cell = mech::TERRAIN_COLLIDER_CELL.max(terrain::VOXEL);
-            let mut buckets: HashMap<[i32; 3], Vec<u32>> = HashMap::default();
-            for tri in idx.chunks_exact(3) {
-                let p = [0, 1, 2].map(|k| Vec3::from(pos[tri[k] as usize]));
-                let c = (p[0] + p[1] + p[2]) / 3.0;
-                let key = (c / cell).floor();
-                buckets
-                    .entry([key.x as i32, key.y as i32, key.z as i32])
-                    .or_default()
-                    .extend_from_slice(tri);
-            }
-            let groups: Vec<Vec<u32>> = buckets.into_values().collect();
-            use rapier3d::rayon::prelude::*;
-            // (On the shared pool: a thread that steps physics is a one-worker pool of
-            // its own, `with_inline_pool`.)
-            let build = || -> Vec<(rp::SharedShape, usize)> { groups
-                .par_iter()
-                .filter_map(|tris| {
-                    let mut remap: HashMap<u32, u32> = HashMap::default();
-                    let mut verts: Vec<rp::Vector> = Vec::new();
-                    let mut faces: Vec<[u32; 3]> = Vec::with_capacity(tris.len() / 3);
-                    for t in tris.chunks_exact(3) {
-                        let f = [0, 1, 2].map(|k| {
-                            *remap.entry(t[k]).or_insert_with(|| {
-                                verts.push(rv(Vec3::from(pos[t[k] as usize])));
-                                verts.len() as u32 - 1
-                            })
-                        });
-                        faces.push(f);
-                    }
-                    let n = faces.len();
-                    // Fixing internal edges stops balls catching on triangle
-                    // seams; fall back to a plain mesh if the topology is odd.
-                    let flags = rapier3d::parry::shape::TriMeshFlags::FIX_INTERNAL_EDGES
-                        | rapier3d::parry::shape::TriMeshFlags::DELETE_DEGENERATE_TRIANGLES;
-                    let shape = rp::SharedShape::trimesh_with_flags(verts, faces, flags)
-                        .or_else(|_| {
-                            let mut remap2: HashMap<u32, u32> = HashMap::default();
-                            let mut verts2: Vec<rp::Vector> = Vec::new();
-                            let mut faces2: Vec<[u32; 3]> = Vec::with_capacity(tris.len() / 3);
-                            for t in tris.chunks_exact(3) {
-                                let f = [0, 1, 2].map(|k| {
-                                    *remap2.entry(t[k]).or_insert_with(|| {
-                                        verts2.push(rv(Vec3::from(pos[t[k] as usize])));
-                                        verts2.len() as u32 - 1
-                                    })
-                                });
-                                faces2.push(f);
-                            }
-                            rp::SharedShape::trimesh(verts2, faces2)
-                        })
-                        .ok()?;
-                    Some((shape, n))
+        self.terrain_bounds = voxels
+            .chunk_world_bounds()
+            .map(|(lo, hi)| (Vec3::from(lo), Vec3::from(hi)));
+        self.voxels = Some(voxels);
+        self.sync_terrain_colliders();
+    }
+
+    /// Streams fixed terrain triangle-mesh colliders on demand for the 32^3
+    /// voxel chunks surrounding active humanoids, dynamic physics bodies, and
+    /// the camera/player focus, evicting distant unused chunks when over budget.
+    pub(crate) fn sync_terrain_colliders(&mut self) {
+        let (Some(terrain_ref), Some(voxels)) = (self.terrain, self.voxels.as_ref()) else {
+            return;
+        };
+        if voxels.count() == 0 {
+            return;
+        }
+        let max_chunks = self.terrain_max_chunks.max(1);
+        let max_tris = self.terrain_max_tris.max(1);
+        self.terrain_stream_tick = self.terrain_stream_tick.wrapping_add(1);
+        let tick = self.terrain_stream_tick;
+        let chunk_studs = terrain::VOXEL * 32.0;
+
+        // Reference position used to prioritize nearby dynamic bodies and break
+        // eviction ties (prefer first humanoid, else camera focus, else first awake body).
+        let focus_ref = self
+            .hums
+            .by_model
+            .values()
+            .find_map(|hb| self.world.bodies.get(hb.body).map(|b| gv(b.translation())))
+            .or(self.terrain_focus)
+            .or_else(|| {
+                self.asms.values().find_map(|asm| {
+                    let b = self.world.bodies.get(asm.body)?;
+                    (b.is_dynamic() && !b.is_sleeping()).then(|| gv(b.translation()))
                 })
-                .collect() };
-            let built = match par_pool() {
-                Some(pool) => pool.install(build),
-                None => build(),
-            };
-            if let Some(key) = terrain_cache_key {
-                if let Ok(mut g) = TERRAIN_SHAPE_CACHE.lock() {
-                    *g = Some((key, built.clone()));
+            })
+            .unwrap_or(Vec3::ZERO);
+
+        let mut needed: Vec<[i32; 3]> = Vec::new();
+        let mut needed_set: HashSet<[i32; 3]> = HashSet::default();
+        let add_box = |needed: &mut Vec<[i32; 3]>,
+                       needed_set: &mut HashSet<[i32; 3]>,
+                       lo: Vec3,
+                       hi: Vec3| {
+            if needed.len() >= max_chunks {
+                return;
+            }
+            let c0 = terrain_chunk_of_pos(lo);
+            let c1 = terrain_chunk_of_pos(hi);
+            // Cap per-box span so a pathological gigantic unanchored part cannot
+            // sweep thousands of chunks.
+            let x0 = c0[0];
+            let x1 = c1[0].min(x0 + 4);
+            let y0 = c0[1];
+            let y1 = c1[1].min(y0 + 4);
+            let z0 = c0[2];
+            let z1 = c1[2].min(z0 + 4);
+            for cz in z0..=z1 {
+                for cy in y0..=y1 {
+                    for cx in x0..=x1 {
+                        if needed.len() >= max_chunks {
+                            return;
+                        }
+                        let key = [cx, cy, cz];
+                        if voxels.has_solid_near(key) && needed_set.insert(key) {
+                            needed.push(key);
+                        }
+                    }
                 }
             }
-            built
         };
-        for (shape, n) in shapes {
-            let b = rp::ColliderBuilder::new(shape)
-                .friction(mech::TERRAIN_FRICTION)
-                .restitution(mech::TERRAIN_ELASTICITY)
-                .active_events(rp::ActiveEvents::COLLISION_EVENTS);
-            let c = self.world.insert_collider(b, None);
-            self.register_collider(c, t);
-            self.terrain_colliders.push(c);
-            self.terrain_tris += n;
+
+        // Tier 0: Humanoid characters (+/-1 chunk around position + velocity lookahead).
+        for hb in self.hums.by_model.values() {
+            let Some(b) = self.world.bodies.get(hb.body) else { continue };
+            let p = gv(b.translation());
+            let pred = (gv(b.linvel()) * 0.25).clamp(Vec3::splat(-chunk_studs), Vec3::splat(chunk_studs));
+            let lo = p.min(p + pred) - Vec3::splat(chunk_studs);
+            let hi = p.max(p + pred) + Vec3::splat(chunk_studs);
+            add_box(&mut needed, &mut needed_set, lo, hi);
+        }
+
+        // Tier 1: Camera / spawn focus (+/-1 chunk).
+        if let Some(fp) = self.terrain_focus {
+            let pad = Vec3::splat(chunk_studs);
+            add_box(&mut needed, &mut needed_set, fp - pad, fp + pad);
+        }
+
+        // Tier 2: Dynamic assemblies (awake before sleeping, nearest to focus first).
+        if !self.asms.is_empty() && needed.len() < max_chunks {
+            let mut dyn_boxes: Vec<(bool, f32, Vec3, Vec3)> = Vec::new();
+            for asm in self.asms.values() {
+                let Some(b) = self.world.bodies.get(asm.body) else { continue };
+                if !b.is_dynamic() {
+                    continue;
+                }
+                let p = gv(b.translation());
+                let pred = (gv(b.linvel()) * 0.25).clamp(Vec3::splat(-chunk_studs), Vec3::splat(chunk_studs));
+                let mut a_lo = p;
+                let mut a_hi = p;
+                for &part_ref in &asm.parts {
+                    if let Some(pb) = self.parts.get(&part_ref) {
+                        if let Some(col) = self.world.colliders.get(pb.collider) {
+                            let aabb = col.compute_aabb();
+                            a_lo = a_lo.min(Vec3::new(aabb.mins.x, aabb.mins.y, aabb.mins.z));
+                            a_hi = a_hi.max(Vec3::new(aabb.maxs.x, aabb.maxs.y, aabb.maxs.z));
+                        }
+                    }
+                }
+                let center = (a_lo + a_hi) * 0.5;
+                let half = ((a_hi - a_lo) * 0.5).min(Vec3::splat(256.0));
+                let pad = Vec3::new(32.0, 48.0, 32.0);
+                let lo = (center - half).min(center - half + pred) - pad;
+                let hi = (center + half).max(center + half + pred) + pad;
+                dyn_boxes.push((b.is_sleeping(), p.distance_squared(focus_ref), lo, hi));
+            }
+            dyn_boxes.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+            for (_, _, lo, hi) in dyn_boxes {
+                if needed.len() >= max_chunks {
+                    break;
+                }
+                add_box(&mut needed, &mut needed_set, lo, hi);
+            }
+        }
+
+        // Small-terrain fallback: when a small place (<= 32 chunks) has no dynamic
+        // bodies or focus yet (e.g. direct query tests), build its solid chunks now.
+        if needed.is_empty()
+            && self.asms.is_empty()
+            && self.hums.by_model.is_empty()
+            && self.terrain_focus.is_none()
+            && voxels.chunk_count() <= 32
+        {
+            for key in voxels.solid_surface_chunks().into_iter().take(max_chunks) {
+                if needed_set.insert(key) {
+                    needed.push(key);
+                }
+            }
+        }
+
+        // Touch already-resident chunks and collect unbuilt keys.
+        let mut to_build: Vec<[i32; 3]> = Vec::new();
+        for &key in &needed {
+            if let Some(entry) = self.terrain_chunks.get_mut(&key) {
+                entry.last_used = tick;
+            } else if !self.terrain_empty_chunks.contains(&key) {
+                to_build.push(key);
+            }
+        }
+
+        if !to_build.is_empty() {
+            let _col_scope = rustudio_core::bench::scope("pt_stream_colliders");
+            static TERRAIN_CHUNK_SHAPE_CACHE: Mutex<
+                Option<((usize, u64), HashMap<[i32; 3], Option<(rp::SharedShape, usize)>>)>,
+            > = Mutex::new(None);
+
+            let mut ready: Vec<([i32; 3], Option<(rp::SharedShape, usize)>)> =
+                Vec::with_capacity(to_build.len());
+            let mut uncached: Vec<[i32; 3]> = Vec::new();
+            if let Some(sig) = self.terrain_grid_sig {
+                if let Ok(g) = TERRAIN_CHUNK_SHAPE_CACHE.lock() {
+                    if let Some((cached_sig, map)) = g.as_ref().filter(|(s, _)| *s == sig) {
+                        let _ = cached_sig;
+                        for &k in &to_build {
+                            if let Some(hit) = map.get(&k) {
+                                ready.push((k, hit.clone()));
+                            } else {
+                                uncached.push(k);
+                            }
+                        }
+                    } else {
+                        uncached = to_build;
+                    }
+                } else {
+                    uncached = to_build;
+                }
+            } else {
+                uncached = to_build;
+            }
+
+            if !uncached.is_empty() {
+                let meshes = {
+                    let _ms = rustudio_core::bench::scope("pt_mesh");
+                    terrain::chunk_solid_collision_meshes_many(voxels, &uncached)
+                };
+                use rapier3d::rayon::prelude::*;
+                let build = || -> Vec<([i32; 3], Option<(rp::SharedShape, usize)>)> {
+                    uncached
+                        .par_iter()
+                        .zip(meshes.par_iter())
+                        .map(|(&key, (pos, idx))| {
+                            if idx.len() < 3 {
+                                return (key, None);
+                            }
+                            let verts: Vec<rp::Vector> =
+                                pos.iter().map(|&p| rv(Vec3::from(p))).collect();
+                            let faces: Vec<[u32; 3]> =
+                                idx.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect();
+                            let n = faces.len();
+                            let flags = rapier3d::parry::shape::TriMeshFlags::FIX_INTERNAL_EDGES
+                                | rapier3d::parry::shape::TriMeshFlags::DELETE_DEGENERATE_TRIANGLES;
+                            let shape =
+                                rp::SharedShape::trimesh_with_flags(verts.clone(), faces.clone(), flags)
+                                    .or_else(|_| rp::SharedShape::trimesh(verts, faces))
+                                    .ok();
+                            (key, shape.map(|s| (s, n)))
+                        })
+                        .collect()
+                };
+                let newly_built = match par_pool() {
+                    Some(pool) => pool.install(build),
+                    None => build(),
+                };
+                if let Some(sig) = self.terrain_grid_sig {
+                    if let Ok(mut g) = TERRAIN_CHUNK_SHAPE_CACHE.lock() {
+                        let cache = match g.as_mut() {
+                            Some((s, map)) if *s == sig => map,
+                            _ => {
+                                *g = Some((sig, HashMap::default()));
+                                &mut g.as_mut().unwrap().1
+                            }
+                        };
+                        for (k, v) in &newly_built {
+                            if cache.len() >= TERRAIN_SHAPE_CACHE_CAP && !cache.contains_key(k) {
+                                break;
+                            }
+                            cache.insert(*k, v.clone());
+                        }
+                    }
+                }
+                ready.extend(newly_built);
+            }
+
+            for (key, shape_opt) in ready {
+                match shape_opt {
+                    None => {
+                        self.terrain_empty_chunks.insert(key);
+                    }
+                    Some((shape, n)) => {
+                        let b = rp::ColliderBuilder::new(shape)
+                            .friction(mech::TERRAIN_FRICTION)
+                            .restitution(mech::TERRAIN_ELASTICITY)
+                            .active_events(rp::ActiveEvents::COLLISION_EVENTS);
+                        let c = self.world.insert_collider(b, None);
+                        self.register_collider(c, terrain_ref);
+                        self.terrain_chunks.insert(
+                            key,
+                            TerrainColliderChunk {
+                                handle: c,
+                                tris: n,
+                                last_used: tick,
+                            },
+                        );
+                        self.terrain_tris += n;
+                    }
+                }
+            }
+        }
+
+        // Evict distant / least-recently-used chunks whenever over budget.
+        while (self.terrain_chunks.len() > max_chunks || self.terrain_tris > max_tris)
+            && self.terrain_chunks.len() > 1
+        {
+            let chunk_dist_sq = |k: [i32; 3]| -> f32 {
+                let lo = Vec3::new(k[0] as f32, k[1] as f32, k[2] as f32) * chunk_studs;
+                let hi = lo + Vec3::splat(chunk_studs);
+                (focus_ref - focus_ref.clamp(lo, hi)).length_squared()
+            };
+            let victim = self
+                .terrain_chunks
+                .iter()
+                .map(|(&k, c)| {
+                    let active = c.last_used == tick;
+                    (active, c.last_used, chunk_dist_sq(k), k)
+                })
+                .min_by(|a, b| {
+                    // Prefer inactive chunks first, then oldest `last_used`, then farthest from focus.
+                    a.0.cmp(&b.0)
+                        .then_with(|| a.1.cmp(&b.1))
+                        .then_with(|| b.2.total_cmp(&a.2))
+                        .then_with(|| b.3.cmp(&a.3))
+                })
+                .map(|(_, _, _, k)| k);
+            let Some(vk) = victim else { break };
+            if let Some(chunk) = self.terrain_chunks.remove(&vk) {
+                self.terrain_tris = self.terrain_tris.saturating_sub(chunk.tris);
+                self.by_collider.remove(&chunk.handle);
+                self.world.remove_collider(chunk.handle);
+            }
+        }
+
+        if self.terrain_empty_chunks.len() > 8192 {
+            self.terrain_empty_chunks.clear();
         }
     }
 
@@ -4591,6 +4911,7 @@ impl Physics {
     }
 
     fn prepare_frame(&mut self, doc: &mut Document, dt: f32) -> PhysicsFrame {
+        self.sync_terrain_colliders();
         self.apply_touch_quiet();
         self.sync_gravity(doc);
         self.take_script_impulses(doc.id);
@@ -7882,11 +8203,12 @@ mod tests {
         let mut doc = Document::new_place();
         set_smooth_grid(&mut doc, rbx_dom_weak::types::BinaryString::from(b));
         let t = rustudio_core::time::Instant::now();
-        let p = Physics::new(&mut doc);
+        let mut p = Physics::new(&mut doc);
+        p.set_terrain_focus(Some(Vec3::new(64.0, 10.0, 64.0)));
         println!(
             "{} terrain triangles in {} colliders: {:?}",
             p.terrain_triangles(),
-            p.terrain_colliders.len(),
+            p.terrain_collider_chunks(),
             t.elapsed()
         );
     }
@@ -7952,6 +8274,72 @@ mod tests {
             "falls through: {:?}",
             pos_of(&doc, ball)
         );
+    }
+
+    /// Multi-chunk terrain must NOT mesh every chunk up front on Play start;
+    /// colliders must build on demand around active bodies & camera focus and
+    /// evict far unused chunks when exceeding the chunk budget.
+    #[test]
+    fn terrain_colliders_stream_on_demand_near_bodies_and_focus() {
+        // 12 x 12 = 144 chunks (1,536 x 1,536 studs), two solid layers each.
+        let mut b = vec![1u8, 5];
+        let one = slab_grid(2);
+        let mut prev = [0i32; 3];
+        for cx in 0..12 {
+            for cz in 0..12 {
+                let k = [cx, 0, cz];
+                let d = [0, 1, 2].map(|a| (k[a] - prev[a]).to_be_bytes());
+                for byte in 0..4 {
+                    for x in &d {
+                        b.push(x[byte]);
+                    }
+                }
+                prev = k;
+                b.extend_from_slice(&one[14..]);
+            }
+        }
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        if let Some(bp) = doc.find_named(ws, "Baseplate") {
+            doc.dom.destroy(bp);
+        }
+        set_smooth_grid(&mut doc, rbx_dom_weak::types::BinaryString::from(b));
+
+        // 1. Entering Play with no dynamic bodies yet builds 0 chunks up front
+        // (avoids freezing/OOMing on 53,550-chunk places).
+        let mut p = Physics::new(&mut doc);
+        assert_eq!(p.terrain_collider_chunks(), 0);
+        assert_eq!(p.terrain_triangles(), 0);
+
+        // 2. Tighten chunk budget to 8 and set focus near chunk [0, 0, 0]:
+        // builds only nearby chunks, never all 144.
+        p.set_terrain_collider_budget(8, 200_000);
+        p.set_terrain_focus(Some(Vec3::new(64.0, 20.0, 64.0)));
+        assert!(p.terrain_collider_chunks() > 0 && p.terrain_collider_chunks() <= 8);
+        assert!(p.terrain_chunks.contains_key(&[0, 0, 0]));
+        assert!(!p.terrain_chunks.contains_key(&[11, 0, 11]));
+
+        // 3. Spawn a dynamic ball far away at chunk [11, 0, 11] and move focus
+        // there: colliders stream in on demand so the ball rests on terrain,
+        // while old [0, 0, 0] colliders are evicted to stay within budget.
+        let far_pos = Vec3::new(11.0 * 128.0 + 64.0, 30.0, 11.0 * 128.0 + 64.0);
+        let ball = doc.dom.insert(
+            ws,
+            part("FarBall", far_pos, false)
+                .with_property("Shape", rbx_dom_weak::types::Enum::from_u32(0))
+                .with_property("Size", Vector3::new(4.0, 4.0, 4.0)),
+        );
+        doc.mark_tree(ball);
+        p.set_terrain_focus(Some(far_pos));
+        for _ in 0..240 {
+            p.sync(&mut doc);
+            p.step(&mut doc, DT);
+        }
+        let at = pos_of(&doc, ball);
+        assert!((at.y - 12.0).abs() < 0.35, "far ball must land on streamed terrain: {at:?}");
+        assert!(p.terrain_collider_chunks() <= 8);
+        assert!(p.terrain_chunks.contains_key(&[11, 0, 11]));
+        assert!(!p.terrain_chunks.contains_key(&[0, 0, 0]));
     }
 
     /// Studio solver (SLEEP §7.2): a block asleep on an anchored plate falls when the plate is

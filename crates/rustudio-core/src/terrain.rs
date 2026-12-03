@@ -193,6 +193,9 @@ struct Chunk {
     occ: Box<[u8]>,
     /// Shoreline water byte + 1 (0 = none); only allocated if the chunk has any.
     water: Option<Box<[u16]>>,
+    /// Bitmask of SmoothGrid material indices (0..32) present in `mat`.
+    /// Maintained on write and exact after `recompute_meta` (`finish` / `edit`).
+    mat_mask: u32,
 }
 
 impl Chunk {
@@ -201,18 +204,51 @@ impl Chunk {
             mat: vec![0; CV].into_boxed_slice(),
             occ: vec![0; CV].into_boxed_slice(),
             water: None,
+            mat_mask: 0,
         }
     }
 
     fn write(&mut self, i: usize, n: usize, mat: u8, occ: u8, water: u16) {
         self.mat[i..i + n].fill(mat);
         self.occ[i..i + n].fill(occ);
+        if mat != 0 && (mat as u32) < 32 {
+            self.mat_mask |= 1u32 << mat;
+        }
         if water != 0 || self.water.is_some() {
             let w = self
                 .water
                 .get_or_insert_with(|| vec![0; CV].into_boxed_slice());
             w[i..i + n].fill(water);
         }
+    }
+
+    /// Recomputes `mat_mask` and returns the number of non-Air voxels.
+    fn recompute_meta(&mut self) -> usize {
+        let mut mask = 0u32;
+        let mut count = 0usize;
+        for &m in self.mat.iter() {
+            if m != 0 {
+                count += 1;
+                if (m as u32) < 32 {
+                    mask |= 1u32 << m;
+                }
+            }
+        }
+        self.mat_mask = mask;
+        if self.water.as_ref().is_some_and(|w| w.iter().all(|&x| x == 0)) {
+            self.water = None;
+        }
+        count
+    }
+
+    #[inline]
+    fn has_water(&self) -> bool {
+        (self.mat_mask & (1u32 << WATER)) != 0 || self.water.is_some()
+    }
+
+    #[inline]
+    fn has_solid(&self) -> bool {
+        (self.mat_mask & !((1u32 << 0) | (1u32 << WATER))) != 0
     }
 }
 
@@ -397,12 +433,13 @@ impl Voxels {
     }
 
     fn finish(&mut self) {
-        self.chunks.retain(|_, c| c.mat.iter().any(|&m| m != 0));
-        self.count = self
-            .chunks
-            .values()
-            .map(|c| c.mat.iter().filter(|&&m| m != 0).count())
-            .sum();
+        let mut total = 0usize;
+        self.chunks.retain(|_, c| {
+            let n = c.recompute_meta();
+            total += n;
+            n > 0
+        });
+        self.count = total;
     }
 
     /// Writes one voxel: SmoothGrid material index and occupancy (0..1);
@@ -444,7 +481,11 @@ impl Voxels {
             touched.insert(key);
         }
         for k in touched {
-            if self.chunks.get(&k).is_some_and(|c| c.mat.iter().all(|&m| m == 0)) {
+            let empty = self
+                .chunks
+                .get_mut(&k)
+                .is_some_and(|c| c.recompute_meta() == 0);
+            if empty {
                 self.chunks.remove(&k);
             }
         }
@@ -637,6 +678,88 @@ impl Voxels {
                 hi.map(|c| (c + 1) as f32 * VOXEL),
             )
         })
+    }
+
+    /// Coarse world-space (studs) box enclosing every stored 32³ chunk.
+    /// Runs in O(chunk_count) without scanning voxels; always a superset of
+    /// `world_bounds()`.
+    pub fn chunk_world_bounds(&self) -> Option<([f32; 3], [f32; 3])> {
+        let mut iter = self.chunks.keys();
+        let first = *iter.next()?;
+        let (mut lo, mut hi) = (first, first);
+        for k in iter {
+            for a in 0..3 {
+                lo[a] = lo[a].min(k[a]);
+                hi[a] = hi[a].max(k[a]);
+            }
+        }
+        let chunk_studs = CS as f32 * VOXEL;
+        Some((
+            lo.map(|c| c as f32 * chunk_studs),
+            hi.map(|c| (c + 1) as f32 * chunk_studs),
+        ))
+    }
+
+    /// Whether chunk `key` can emit any solid (non-water) surface quads.
+    /// A chunk owns edges `(p, q)` with `p` inside `key` and `q` in `key` or
+    /// one step along `+X`, `+Y`, or `+Z`.
+    pub fn has_solid_near(&self, key: [i32; 3]) -> bool {
+        let keys = [
+            key,
+            [key[0] + 1, key[1], key[2]],
+            [key[0], key[1] + 1, key[2]],
+            [key[0], key[1], key[2] + 1],
+        ];
+        keys.iter()
+            .any(|k| self.chunks.get(k).is_some_and(Chunk::has_solid))
+    }
+
+    /// All chunk keys that could emit solid (non-water) surface geometry.
+    pub fn solid_surface_chunks(&self) -> Vec<[i32; 3]> {
+        if self.chunks.is_empty() {
+            return Vec::new();
+        }
+        let mut set: rustc_hash::FxHashSet<[i32; 3]> =
+            rustc_hash::FxHashSet::with_capacity_and_hasher(self.chunks.len() * 2, Default::default());
+        for (&k, c) in &self.chunks {
+            if !c.has_solid() {
+                continue;
+            }
+            set.insert(k);
+            set.insert([k[0] - 1, k[1], k[2]]);
+            set.insert([k[0], k[1] - 1, k[2]]);
+            set.insert([k[0], k[1], k[2] - 1]);
+        }
+        set.into_iter().collect()
+    }
+
+    /// All chunk keys that could emit water surface geometry (exact superset
+    /// of chunks with non-empty `chunk_water_mesh`, skipping dry regions in O(wet)).
+    pub fn water_surface_chunks(&self) -> Vec<[i32; 3]> {
+        if self.chunks.is_empty() {
+            return Vec::new();
+        }
+        let mut set: rustc_hash::FxHashSet<[i32; 3]> = Default::default();
+        for (&k, c) in &self.chunks {
+            if !c.has_water() {
+                continue;
+            }
+            for dz in -1..=1 {
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        let cand = [k[0] + dx, k[1] + dy, k[2] + dz];
+                        if self.chunks.contains_key(&cand)
+                            || self.chunks.contains_key(&[cand[0] + 1, cand[1], cand[2]])
+                            || self.chunks.contains_key(&[cand[0], cand[1] + 1, cand[2]])
+                            || self.chunks.contains_key(&[cand[0], cand[1], cand[2] + 1])
+                        {
+                            set.insert(cand);
+                        }
+                    }
+                }
+            }
+        }
+        set.into_iter().collect()
     }
 
     /// Finds Workspace.Terrain and decodes its SmoothGrid. `None` when there is
@@ -1488,24 +1611,240 @@ pub const WATER_RAY_DROP: f32 = VOXEL * 0.5;
 /// from outside, `WATER_RAY_DROP` applied): the edges this chunk owns, as
 /// `build_water_meshes` makes them.
 pub fn chunk_water_triangles(v: &Voxels, key: [i32; 3]) -> Vec<[[f32; 3]; 3]> {
-    let mut g = Grid::new();
-    let (_, _, any_w) = g.fill(v, key, true);
-    if !any_w {
+    let Some(mesh) = chunk_water_mesh(v, key) else {
         return Vec::new();
-    }
-    let mut st = State::new();
-    st.reset_chunk();
-    st.edges(&g, key, 1);
-    let b = &st.builders[WATER as usize];
-    b.indices
+    };
+    mesh.indices
         .chunks_exact(3)
-        .map(|t| {
-            [t[0], t[1], t[2]].map(|i| {
-                let p = b.positions[i as usize];
-                [p[0], p[1] - WATER_RAY_DROP, p[2]]
-            })
-        })
+        .map(|t| [t[0], t[1], t[2]].map(|i| mesh.positions[i as usize]))
         .collect()
+}
+
+struct SingleFieldScratch {
+    grid: Grid,
+    cell_gen: Vec<u32>,
+    cell_id: Vec<u32>,
+    gen: u32,
+}
+
+impl SingleFieldScratch {
+    fn new() -> Self {
+        Self {
+            grid: Grid::new(),
+            cell_gen: vec![0; NC * NC * NC],
+            cell_id: vec![0; NC * NC * NC],
+            gen: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.gen = self.gen.wrapping_add(1);
+        if self.gen == 0 {
+            self.cell_gen.fill(0);
+            self.gen = 1;
+        }
+    }
+}
+
+thread_local! {
+    static WATER_SCRATCH: std::cell::RefCell<SingleFieldScratch> =
+        std::cell::RefCell::new(SingleFieldScratch::new());
+    static SOLID_COL_SCRATCH: std::cell::RefCell<SingleFieldScratch> =
+        std::cell::RefCell::new(SingleFieldScratch::new());
+}
+
+/// One chunk's water surface mesh (`WATER_RAY_DROP` already applied, exact same
+/// geometry, normals, and cell random bytes as `build_water_meshes`), or `None`
+/// when the chunk owns no water surface.
+pub fn chunk_water_mesh(v: &Voxels, key: [i32; 3]) -> Option<MaterialMesh> {
+    if !v.has_water_near(key) {
+        return None;
+    }
+    WATER_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        chunk_water_mesh_with(&mut sc, v, key)
+    })
+}
+
+/// `chunk_water_mesh` for each of `keys`, in that order, meshed on up to eight
+/// threads (single-threaded on wasm32).
+pub fn chunk_water_meshes_many(v: &Voxels, keys: &[[i32; 3]]) -> Vec<Option<MaterialMesh>> {
+    per_chunk(keys, |key| chunk_water_mesh(v, key))
+}
+
+fn chunk_water_mesh_with(sc: &mut SingleFieldScratch, v: &Voxels, key: [i32; 3]) -> Option<MaterialMesh> {
+    let (_, _, any_w) = sc.grid.fill(v, key, true);
+    if !any_w {
+        return None;
+    }
+    sc.reset();
+    let gen = sc.gen;
+    let g = &sc.grid;
+    let cell_gen = &mut sc.cell_gen;
+    let cell_id = &mut sc.cell_id;
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut rand = Vec::new();
+    let mut indices = Vec::new();
+
+    let mut vert = |c: [usize; 3]| -> u32 {
+        let ci = cidx(c);
+        if cell_gen[ci] == gen {
+            return cell_id[ci];
+        }
+        let (mut pos, nrm) = g.cell_vertex(1, c, key);
+        // Native water vertex producer applies -0.5 voxel (WATER_RAY_DROP) once,
+        // matching `build_water_meshes` and `chunk_water_triangles`.
+        pos[1] -= WATER_RAY_DROP;
+        let gc = [0, 1, 2].map(|k| (key[k] << CHUNK_SHIFT) + c[k] as i32 - 1);
+        let id = positions.len() as u32;
+        positions.push(pos);
+        normals.push(nrm);
+        rand.push(cell_rand(gc));
+        cell_gen[ci] = gen;
+        cell_id[ci] = id;
+        id
+    };
+
+    for z in 1..=CS {
+        for y in 1..=CS {
+            for x in 1..=CS {
+                let p = pidx(x, y, z);
+                let a_in = g.water[p] >= ISO;
+                for axis in 0..3 {
+                    let q = p + STRIDE[axis];
+                    if !matches!((g.water_kind[p], g.water_kind[q]), (0, 1) | (1, 0)) {
+                        continue;
+                    }
+                    if (g.water[q] >= ISO) == a_in {
+                        continue;
+                    }
+                    let (u, w) = ((axis + 1) % 3, (axis + 2) % 3);
+                    let c00 = [x, y, z];
+                    let mut c10 = c00;
+                    c10[u] -= 1;
+                    let mut c01 = c00;
+                    c01[w] -= 1;
+                    let mut c11 = c10;
+                    c11[w] -= 1;
+                    let ids = [vert(c00), vert(c10), vert(c11), vert(c01)];
+                    let q4 = if a_in {
+                        ids
+                    } else {
+                        [ids[0], ids[3], ids[2], ids[1]]
+                    };
+                    // Water always uses the flipped diagonal (matches State::edges field == 1).
+                    indices.extend_from_slice(&[q4[0], q4[1], q4[3], q4[1], q4[2], q4[3]]);
+                }
+            }
+        }
+    }
+
+    if indices.is_empty() {
+        return None;
+    }
+    Some(MaterialMesh {
+        material: WATER,
+        positions,
+        normals,
+        rand,
+        indices,
+    })
+}
+
+/// Solid (non-water) collision mesh for one 32³ chunk `key`: `(positions, indices)`
+/// in world studs, using the exact same surface-nets vertices and diagonal rule as
+/// `build_solid_meshes` / `chunk_triangles`.
+pub fn chunk_solid_collision_mesh(v: &Voxels, key: [i32; 3]) -> (Vec<[f32; 3]>, Vec<u32>) {
+    if !v.has_solid_near(key) {
+        return (Vec::new(), Vec::new());
+    }
+    SOLID_COL_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        chunk_solid_collision_mesh_with(&mut sc, v, key)
+    })
+}
+
+/// `chunk_solid_collision_mesh` for each of `keys`, in that order, on up to eight
+/// threads (single-threaded on wasm32).
+pub fn chunk_solid_collision_meshes_many(
+    v: &Voxels,
+    keys: &[[i32; 3]],
+) -> Vec<(Vec<[f32; 3]>, Vec<u32>)> {
+    per_chunk(keys, |key| chunk_solid_collision_mesh(v, key))
+}
+
+fn chunk_solid_collision_mesh_with(
+    sc: &mut SingleFieldScratch,
+    v: &Voxels,
+    key: [i32; 3],
+) -> (Vec<[f32; 3]>, Vec<u32>) {
+    let (any_s, all_s, _) = sc.grid.fill(v, key, false);
+    if !any_s || all_s {
+        return (Vec::new(), Vec::new());
+    }
+    sc.reset();
+    let gen = sc.gen;
+    let g = &sc.grid;
+    let cell_gen = &mut sc.cell_gen;
+    let cell_id = &mut sc.cell_id;
+    let mut positions = Vec::new();
+    let mut indices = Vec::new();
+
+    let mut vert = |c: [usize; 3]| -> u32 {
+        let ci = cidx(c);
+        if cell_gen[ci] == gen {
+            return cell_id[ci];
+        }
+        let (pos, _) = g.cell_vertex(0, c, key);
+        let id = positions.len() as u32;
+        positions.push(pos);
+        cell_gen[ci] = gen;
+        cell_id[ci] = id;
+        id
+    };
+
+    for z in 1..=CS {
+        for y in 1..=CS {
+            for x in 1..=CS {
+                let p = pidx(x, y, z);
+                let a_in = g.solid[p] >= ISO;
+                for axis in 0..3 {
+                    let q = p + STRIDE[axis];
+                    if (g.solid[q] >= ISO) == a_in {
+                        continue;
+                    }
+                    let (u, w) = ((axis + 1) % 3, (axis + 2) % 3);
+                    let c00 = [x, y, z];
+                    let mut c10 = c00;
+                    c10[u] -= 1;
+                    let mut c01 = c00;
+                    c01[w] -= 1;
+                    let mut c11 = c10;
+                    c11[w] -= 1;
+                    let ids = [vert(c00), vert(c10), vert(c11), vert(c01)];
+                    let q4 = if a_in {
+                        ids
+                    } else {
+                        [ids[0], ids[3], ids[2], ids[1]]
+                    };
+                    let cm = [c00, c10, c11, c01].map(|c| g.cell_material(c));
+                    let m = if a_in {
+                        cm
+                    } else {
+                        [cm[0], cm[3], cm[2], cm[1]]
+                    };
+                    let flip = m[1] == m[3] && (m[1] == m[2] || m[1] == m[0]);
+                    if !flip {
+                        indices.extend_from_slice(&[q4[0], q4[1], q4[2], q4[0], q4[2], q4[3]]);
+                    } else {
+                        indices.extend_from_slice(&[q4[0], q4[1], q4[3], q4[1], q4[2], q4[3]]);
+                    }
+                }
+            }
+        }
+    }
+    (positions, indices)
 }
 
 // ------------------------------------------------- render chunks (round 21)
@@ -2246,12 +2585,106 @@ pub fn dirty_chunks(old: Option<&Voxels>, new: &Voxels) -> Vec<[i32; 3]> {
             changed.extend(o.chunks.keys().filter(|k| !new.chunks.contains_key(*k)).copied());
         }
     }
-    let mut out: std::collections::HashSet<[i32; 3]> = std::collections::HashSet::new();
+    let mut out: rustc_hash::FxHashSet<[i32; 3]> =
+        rustc_hash::FxHashSet::with_capacity_and_hasher(changed.len() * 4, Default::default());
     for k in changed {
         for dz in -1..=1 {
             for dy in -1..=1 {
                 for dx in -1..=1 {
                     out.insert([k[0] + dx, k[1] + dy, k[2] + dz]);
+                }
+            }
+        }
+    }
+    let mut v: Vec<[i32; 3]> = out.into_iter().collect();
+    v.sort_unstable();
+    v
+}
+
+/// Chunks whose solid (non-water) collision/render surface may differ between
+/// `old` and `new`. Skips water-only changes.
+pub fn dirty_solid_chunks(old: &Voxels, new: &Voxels) -> Vec<[i32; 3]> {
+    let solid_diff = |a: Option<&Chunk>, b: Option<&Chunk>| -> bool {
+        match (a, b) {
+            (None, None) => false,
+            (Some(c), None) | (None, Some(c)) => c.has_solid(),
+            (Some(a), Some(b)) => {
+                if !a.has_solid() && !b.has_solid() {
+                    return false;
+                }
+                if a.mat == b.mat && a.occ == b.occ {
+                    return false;
+                }
+                (0..CV).any(|i| {
+                    let sa = if a.mat[i] != 0 && a.mat[i] != WATER { (a.mat[i], a.occ[i]) } else { (0, 0) };
+                    let sb = if b.mat[i] != 0 && b.mat[i] != WATER { (b.mat[i], b.occ[i]) } else { (0, 0) };
+                    sa != sb
+                })
+            }
+        }
+    };
+    let mut changed: Vec<[i32; 3]> = Vec::new();
+    for (&k, c) in &new.chunks {
+        if solid_diff(old.chunks.get(&k), Some(c)) {
+            changed.push(k);
+        }
+    }
+    for (&k, c) in &old.chunks {
+        if !new.chunks.contains_key(&k) && c.has_solid() {
+            changed.push(k);
+        }
+    }
+    if changed.is_empty() {
+        return Vec::new();
+    }
+    let mut out: rustc_hash::FxHashSet<[i32; 3]> = Default::default();
+    for k in changed {
+        for dz in -1..=1 {
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    out.insert([k[0] + dx, k[1] + dy, k[2] + dz]);
+                }
+            }
+        }
+    }
+    let mut v: Vec<[i32; 3]> = out.into_iter().collect();
+    v.sort_unstable();
+    v
+}
+
+/// Chunks whose water surface may differ between `old` and `new` (including
+/// shoreline water and adjacent solid bank changes).
+pub fn dirty_water_chunks(old: &Voxels, new: &Voxels) -> Vec<[i32; 3]> {
+    let chunk_diff = |a: Option<&Chunk>, b: Option<&Chunk>| -> bool {
+        match (a, b) {
+            (None, None) => false,
+            (Some(_), None) | (None, Some(_)) => true,
+            (Some(a), Some(b)) => a.mat != b.mat || a.occ != b.occ || a.water != b.water,
+        }
+    };
+    let mut changed: Vec<[i32; 3]> = Vec::new();
+    for (&k, c) in &new.chunks {
+        if chunk_diff(old.chunks.get(&k), Some(c)) {
+            changed.push(k);
+        }
+    }
+    for &k in old.chunks.keys() {
+        if !new.chunks.contains_key(&k) {
+            changed.push(k);
+        }
+    }
+    if changed.is_empty() {
+        return Vec::new();
+    }
+    let mut out: rustc_hash::FxHashSet<[i32; 3]> = Default::default();
+    for k in changed {
+        for dz in -1..=1 {
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let cand = [k[0] + dx, k[1] + dy, k[2] + dz];
+                    if old.has_water_near(cand) || new.has_water_near(cand) {
+                        out.insert(cand);
+                    }
                 }
             }
         }
@@ -2269,7 +2702,7 @@ impl Voxels {
             for dy in -1..=1 {
                 for dx in -1..=1 {
                     if let Some(c) = self.chunks.get(&[key[0] + dx, key[1] + dy, key[2] + dz]) {
-                        if c.mat.contains(&WATER) || c.water.is_some() {
+                        if c.has_water() {
                             return true;
                         }
                     }
@@ -2282,17 +2715,11 @@ impl Voxels {
 
 /// Which SmoothGrid materials the grid holds.
 pub fn materials_present(v: &Voxels) -> [bool; 23] {
-    let mut out = [false; 23];
+    let mut mask = 0u32;
     for c in v.chunks.values() {
-        let mut seen = [false; 256];
-        for &m in c.mat.iter() {
-            seen[m as usize] = true;
-        }
-        for (i, o) in out.iter_mut().enumerate() {
-            *o |= seen[i];
-        }
+        mask |= c.mat_mask;
     }
-    out
+    std::array::from_fn(|i| (mask & (1u32 << i)) != 0)
 }
 
 /// Whether the water in two grids differs (so its mesh must be rebuilt).
@@ -2375,6 +2802,113 @@ mod tests {
         let full = bytes(build_fields_impl(&v, [false, true], false));
         assert!(fast.len() > 1000, "the lakes have a surface ({})", fast.len());
         assert_eq!(fast, full);
+    }
+
+    #[test]
+    fn chunk_water_mesh_matches_build_water_meshes_and_ray_drop() {
+        let mut v = Voxels::empty();
+        // Crosses multiple 32^3 chunk borders with banks and partial top water.
+        for x in -40..40 {
+            for z in -40..40 {
+                let h = 2.0 + 2.0 * ((x as f32) * 0.17).sin() + 1.5 * ((z as f32) * 0.13).cos();
+                for y in -3..=(h as i32) {
+                    v.set([x, y, z], 2, 1.0);
+                }
+                if x < 20 && z < 20 {
+                    for y in (h as i32 + 1)..6 {
+                        v.set([x, y, z], WATER, 1.0);
+                    }
+                    if (h as i32 + 1) <= 6 {
+                        v.set([x, 6, z], WATER, 0.62);
+                    }
+                }
+            }
+        }
+        let tri_set = |meshes: &[MaterialMesh]| {
+            let mut tris: Vec<([u32; 9], [u32; 9], [u8; 3])> = Vec::new();
+            for m in meshes {
+                for t in m.indices.chunks_exact(3) {
+                    let p = [t[0], t[1], t[2]].map(|i| m.positions[i as usize]);
+                    let n = [t[0], t[1], t[2]].map(|i| m.normals[i as usize]);
+                    let r = [t[0], t[1], t[2]].map(|i| m.rand[i as usize]);
+                    let pb = [
+                        p[0][0].to_bits(), p[0][1].to_bits(), p[0][2].to_bits(),
+                        p[1][0].to_bits(), p[1][1].to_bits(), p[1][2].to_bits(),
+                        p[2][0].to_bits(), p[2][1].to_bits(), p[2][2].to_bits(),
+                    ];
+                    let nb = [
+                        n[0][0].to_bits(), n[0][1].to_bits(), n[0][2].to_bits(),
+                        n[1][0].to_bits(), n[1][1].to_bits(), n[1][2].to_bits(),
+                        n[2][0].to_bits(), n[2][1].to_bits(), n[2][2].to_bits(),
+                    ];
+                    tris.push((pb, nb, r));
+                }
+            }
+            tris.sort_unstable();
+            tris
+        };
+        let whole = build_water_meshes(&v);
+        let keys = v.water_surface_chunks();
+        assert!(keys.len() >= 4, "multi-chunk water: {}", keys.len());
+        let chunked: Vec<MaterialMesh> = chunk_water_meshes_many(&v, &keys)
+            .into_iter()
+            .flatten()
+            .collect();
+        assert!(!chunked.is_empty());
+        assert_eq!(tri_set(&whole), tri_set(&chunked));
+        // WATER_RAY_DROP height parity: top of partial water row 6 matches under_drawn_water.
+        let expected_top = (6.0 + v.water(-10, 6, -10)) * VOXEL;
+        let top = chunked
+            .iter()
+            .flat_map(|m| m.positions.iter().map(|p| p[1]))
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!((top - expected_top).abs() < 1e-4, "top={top}, expected={expected_top}");
+        assert!(v.under_drawn_water([-40.0, top - 0.1, -40.0]));
+        assert!(!v.under_drawn_water([-40.0, top + 0.1, -40.0]));
+    }
+
+    #[test]
+    fn chunk_solid_collision_mesh_matches_build_solid_meshes() {
+        let mut v = Voxels::empty();
+        for x in -36..36 {
+            for z in -36..36 {
+                let h = 3.0 + 2.5 * ((x as f32) * 0.15).cos() + 2.0 * ((z as f32) * 0.12).sin();
+                for y in -2..=(h as i32) {
+                    let mat = if (x + z) & 1 == 0 { 2 } else { 8 };
+                    v.set([x, y, z], mat, if y == h as i32 { 0.7 } else { 1.0 });
+                }
+                if x > 10 {
+                    v.set([x, h as i32 + 1, z], WATER, 1.0);
+                }
+            }
+        }
+        let canon = |pos: &[[f32; 3]], idx: &[u32]| {
+            let mut tris: Vec<[u32; 9]> = idx
+                .chunks_exact(3)
+                .map(|t| {
+                    let p = [t[0], t[1], t[2]].map(|i| pos[i as usize]);
+                    [
+                        p[0][0].to_bits(), p[0][1].to_bits(), p[0][2].to_bits(),
+                        p[1][0].to_bits(), p[1][1].to_bits(), p[1][2].to_bits(),
+                        p[2][0].to_bits(), p[2][1].to_bits(), p[2][2].to_bits(),
+                    ]
+                })
+                .collect();
+            tris.sort_unstable();
+            tris
+        };
+        let (wp, wi) = collision_mesh(&build_solid_meshes(&v));
+        let keys = v.solid_surface_chunks();
+        assert!(keys.len() >= 4, "multi-chunk solid: {}", keys.len());
+        let mut cp = Vec::new();
+        let mut ci = Vec::new();
+        for (p, i) in chunk_solid_collision_meshes_many(&v, &keys) {
+            let base = cp.len() as u32;
+            cp.extend_from_slice(&p);
+            ci.extend(i.into_iter().map(|v| v + base));
+        }
+        assert!(!ci.is_empty());
+        assert_eq!(canon(&wp, &wi), canon(&cp, &ci));
     }
 
     // Meshing many chunks on several threads gives each chunk the mesh it

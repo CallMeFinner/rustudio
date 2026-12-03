@@ -66,6 +66,8 @@ pub struct PostFxParams {
     pub ssao_half_diag: [f32; 2],
     pub near_plane: f32,
     pub is_ortho: bool,
+    /// Registry token for `Sky.SunTextureId` (`0` = none / procedural fallback).
+    pub sun_texture_token: u32,
 }
 
 impl Default for PostFxParams {
@@ -99,6 +101,7 @@ impl Default for PostFxParams {
             ssao_half_diag: [0.5, 0.5],
             near_plane: rustudio_core::mech::NEAR,
             is_ortho: false,
+            sun_texture_token: 0,
         }
     }
 }

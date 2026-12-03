@@ -23,6 +23,7 @@ pub mod world_gui;
 pub mod sun_shadow;
 pub mod highlight;
 pub mod adorn;
+pub mod terrain_stream;
 pub mod water;
 pub mod clouds;
 pub mod skin;

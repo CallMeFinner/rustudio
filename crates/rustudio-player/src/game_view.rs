@@ -139,10 +139,6 @@ fn surface_composite(
     c
 }
 
-/// Terrain water is drawn in pieces of this many consecutive triangles,
-/// each frustum-culled (sync_terrain).
-const WATER_PIECE_TRIS: usize = 4096;
-
 /// A right-drag camera look in progress: the cursor is hidden and grabbed.
 #[derive(Debug, Clone)]
 pub struct LookGrab {
@@ -723,9 +719,8 @@ impl Game {
                 renderer.clear_layered_items();
             } else {
                 renderer.clear_items();
-                // Terrain water lives in `renderer.items` under `terrain`'s Ref;
-                // clearing items wipes it even when `self.doc.id` and voxels stay
-                // unchanged (e.g. a full scene rebuild after hidden-window lag).
+                // Re-sync Terrain properties (water look, materials) after a full rebuild;
+                // streamed solid & water terrain chunks live outside `renderer.items` and stay resident.
                 *terrain_water_look = None;
                 scene.terrain_dirty = true;
             }
@@ -2028,10 +2023,8 @@ impl Game {
         }
     }
 
-    /// Meshes Workspace.Terrain's voxels (SmoothGrid): the solid surface by
-    /// 32³ chunk with Studio's terrain shading (only the chunks an edit
-    /// changed, and their neighbours, are re-meshed: round 21), the water as
-    /// one see-through mesh.
+    /// Updates Workspace.Terrain's voxels (SmoothGrid) and queues solid & water
+    /// chunks for camera-nearest, memory-bounded streaming in `sync_terrain_stream`.
     fn sync_terrain(&mut self) {
         let terrain = self
             .doc
@@ -2050,22 +2043,21 @@ impl Game {
         // A Terrain Editor stroke hands its voxels and touched chunks over
         // (no decode, no full compare).
         let brushed = self.terrain_brushed.take();
-        // Fast path across Edit ↔ Play document switches when Terrain.SmoothGrid
-        // is byte-for-byte identical to what's already decoded & uploaded to GPU:
-        // skip decoding 4.6M voxels (+40 MB WASM) and skip re-meshing chunks!
+        // Fast path across Edit ↔ Play document switches (and full scene rebuilds)
+        // when Terrain.SmoothGrid is byte-for-byte identical to what is already
+        // decoded & streamed on GPU: skip decoding voxels and skip re-meshing!
         let reused_same_grid = brushed.is_none()
             && terrain.is_some()
             && self.terrain_drawn.is_some()
             && grid_sig.is_some()
             && self.terrain_grid_sig == grid_sig;
-        let (voxels, brushed) = if reused_same_grid {
+        if reused_same_grid {
             let prev = self.terrain_drawn.take().unwrap();
-            let (Some(renderer), Some(_rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) else {
+            let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) else {
                 self.terrain_drawn = Some(prev);
                 return;
             };
             let terrain_ref = terrain.unwrap();
-            let prev_ref = prev.1;
             let voxels = prev.2;
             let num = |name: &str, d: f32| match self.doc.prop(terrain_ref, name) {
                 Some(Variant::Float32(f)) => f,
@@ -2082,52 +2074,43 @@ impl Game {
             self.water_waves.wave_size = num("WaterWaveSize", mech::WATER_WAVE_SIZE_DEFAULT).max(0.0);
             self.water_waves.wave_speed = num("WaterWaveSpeed", mech::WATER_WAVE_SPEED_DEFAULT).max(0.0);
             self.water_waves.transparency = transparency;
-            let water_look_same = self.terrain_water_look == Some((water_rgb, transparency, reflectance));
-            if prev_ref == terrain_ref && water_look_same {
-                self.terrain_drawn = Some((self.doc.id, terrain_ref, voxels));
-                return;
+            if self.terrain_water_look != Some((water_rgb, transparency, reflectance)) {
+                renderer.set_terrain_water_look(&rs.queue, water_rgb, transparency, reflectance);
+                self.terrain_water_look = Some((water_rgb, transparency, reflectance));
             }
-            if prev_ref != terrain_ref && water_look_same {
-                // Re-key the existing GPU water draw item to the new Terrain Ref
-                // (e.g. Edit <-> Play DataModel switch) without rebuilding water meshes.
-                renderer.rekey_item(prev_ref, terrain_ref);
-                self.terrain_drawn = Some((self.doc.id, terrain_ref, voxels));
-                return;
-            }
-            if prev_ref != terrain_ref {
-                renderer.remove_item(prev_ref);
-            }
-            // Fall through with empty dirty list so water mesh updates for the changed look.
-            self.terrain_drawn = Some((self.doc.id, prev_ref, rustudio_core::terrain::Voxels::empty()));
-            (Some(voxels), Some((Vec::new(), true)))
-        } else {
-            match brushed {
-                Some((v, dirty, water)) => (Some(v), Some((dirty, water))),
-                None => match rustudio_core::terrain::Voxels::from_dom(&self.doc.dom) {
-                    Some(Ok(v)) => (Some(v), None),
-                    Some(Err(e)) => {
-                        self.warn(format!("Terrain couldn't be read: {e}"));
-                        return;
-                    }
-                    // A Terrain that was never drawn on has no SmoothGrid yet
-                    // (every new place): it is empty terrain, which the Terrain
-                    // Editor's brushes draw into. Without it they did nothing.
-                    None if terrain.is_some() => (Some(rustudio_core::terrain::Voxels::empty()), None),
-                    None => (None, None),
-                },
-            }
+            self.terrain_drawn = Some((self.doc.id, terrain_ref, voxels));
+            return;
+        }
+        let (voxels, brushed) = match brushed {
+            Some((v, dirty, water)) => (Some(v), Some((dirty, water))),
+            None => match rustudio_core::terrain::Voxels::from_dom(&self.doc.dom) {
+                Some(Ok(v)) => (Some(v), None),
+                Some(Err(e)) => {
+                    self.warn(format!("Terrain couldn't be read: {e}"));
+                    return;
+                }
+                // A Terrain that was never drawn on has no SmoothGrid yet
+                // (every new place): it is empty terrain, which the Terrain
+                // Editor's brushes draw into. Without it they did nothing.
+                None if terrain.is_some() => (Some(rustudio_core::terrain::Voxels::empty()), None),
+                None => (None, None),
+            },
         };
         let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref())
         else {
             return;
         };
         let device = rs.device.clone();
+        let queue = rs.queue.clone();
         let (Some(terrain), Some(voxels)) = (terrain, voxels) else {
             renderer.clear_terrain();
             if let Some((_, old, _)) = self.terrain_drawn.take() {
                 renderer.remove_item(old);
             }
+            self.terrain_grass_chunks.clear();
+            self.terrain_grass_built.clear();
             self.terrain_grid_sig = None;
+            self.terrain_water_look = None;
             self.terrain_tris = 0;
             return;
         };
@@ -2135,50 +2118,14 @@ impl Game {
         let _p = rustudio_core::bench::scope("terrain_remesh");
         let use2022 = scene::use_2022_materials(&self.doc);
         rustudio_core::terrain::set_use2022(use2022);
-        // Reuse unchanged GPU terrain chunks across Edit ↔ Play document switches
-        // (`dirty_chunks` diffs voxel chunks and removes missing ones); only
-        // replace the water draw item when the Terrain referent changed.
         let prev = self.terrain_drawn.take();
         let same = prev
             .as_ref()
             .is_some_and(|(id, r, _)| *id == self.doc.id && *r == terrain);
-        let prev_ref = prev.as_ref().map(|(_, r, _)| *r);
-        let ref_changed = prev_ref.is_some_and(|r| r != terrain);
-        if let Some(old_r) = prev_ref.filter(|r| *r != terrain) {
-            renderer.remove_item(old_r);
-        }
         let old = prev.map(|(_, _, v)| v);
-        let cube = |m: u8| rustudio_core::terrain_mat::material(m, use2022).is_some_and(|t| t.cube);
-        let dirty = match &brushed {
-            Some((d, _)) => d.clone(),
-            None => rustudio_core::terrain::dirty_chunks(old.as_ref(), &voxels),
-        };
-        // Meshed a batch at a time on several threads, applied in order.
-        // On single-threaded wasm32, mesh 1 chunk at a time to avoid a huge
-        // 256-chunk vertex staging spike in WASM linear memory.
-        let batch_size = if cfg!(target_arch = "wasm32") { 1 } else { 256 };
-        let meshed = dirty
-            .chunks(batch_size)
-            .flat_map(|batch| batch.iter().zip(rustudio_core::terrain::chunk_triangles_many(&voxels, batch, &cube)));
-        for (key, verts) in meshed {
-            if rustudio_core::terrain::chunk_has_grass_top(&verts) {
-                self.terrain_grass_chunks.insert(*key);
-            } else {
-                self.terrain_grass_chunks.remove(key);
-            }
-            // Its blades are made again (sync_terrain_grass).
-            if self.terrain_grass_built.remove(key) {
-                renderer.set_terrain_grass(&device, *key, &[]);
-            }
-            renderer.set_terrain_chunk(&device, *key, &verts);
-        }
-        // Water: one mesh, rebuilt when the water or a chunk beside it changed.
-        let water_dirty = match &brushed {
-            Some((_, water)) => *water || dirty.iter().any(|k| voxels.has_water_near(*k)),
-            None => rustudio_core::terrain::water_changed(old.as_ref(), &voxels),
-        } || dirty.iter().any(|k| voxels.has_water_near(*k));
-        // The Terrain's water look (round 21): WaterColor, WaterTransparency,
-        // WaterReflectance (fs_part kind 5).
+
+        // Water appearance (WaterColor, WaterTransparency, WaterReflectance) updates
+        // a single shared 144-byte instance buffer without remeshing any water chunk.
         let num = |name: &str, d: f32| match self.doc.prop(terrain, name) {
             Some(Variant::Float32(f)) => f,
             Some(Variant::Float64(f)) => f as f32,
@@ -2194,110 +2141,172 @@ impl Game {
         self.water_waves.wave_size = num("WaterWaveSize", mech::WATER_WAVE_SIZE_DEFAULT).max(0.0);
         self.water_waves.wave_speed = num("WaterWaveSpeed", mech::WATER_WAVE_SPEED_DEFAULT).max(0.0);
         self.water_waves.transparency = transparency;
-        let water_dirty = water_dirty
-            || ref_changed
-            || self.terrain_water_look != Some((water_rgb, transparency, reflectance))
-            || renderer.item_draws(terrain).is_none();
+        renderer.set_terrain_water_look(&queue, water_rgb, transparency, reflectance);
         self.terrain_water_look = Some((water_rgb, transparency, reflectance));
-        if water_dirty {
-            renderer.remove_item(terrain);
-            let mut draws = Vec::new();
-            for m in rustudio_core::terrain::build_water_meshes(&voxels) {
-                if m.indices.is_empty() {
-                    continue;
+
+        let any_dirty = match (&brushed, old.as_ref()) {
+            (Some((dirty, _water)), _) => {
+                for k in renderer
+                    .terrain_stream
+                    .solid
+                    .apply_dirty(dirty, |k| voxels.has_solid_near(k))
+                {
+                    renderer.set_terrain_chunk(&device, k, &[]);
+                    self.terrain_grass_chunks.remove(&k);
+                    if self.terrain_grass_built.remove(&k) {
+                        renderer.set_terrain_grass(&device, k, &[]);
+                    }
                 }
-                // build_water_meshes already applies WATER_RAY_DROP, just as
-                // chunk_water_triangles does for raycasts. Use those world
-                // positions unchanged: another drop puts the visible surface
-                // below the buoyancy and underwater-fog reference level.
-                let m_pos: Vec<Vec3> = m.positions.iter().copied().map(Vec3::from).collect();
-                // Fit the mesh into the unit box the renderer instances.
-                let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-                for p in &m_pos {
-                    lo = lo.min(*p);
-                    hi = hi.max(*p);
+                for k in renderer
+                    .terrain_stream
+                    .water
+                    .apply_dirty(dirty, |k| voxels.has_water_near(k))
+                {
+                    renderer.set_terrain_water_chunk(&device, k, None);
                 }
-                let center = (lo + hi) * 0.5;
-                let extent = (hi - lo).max(Vec3::splat(0.01));
-                let mut pos = Vec::with_capacity(m.indices.len());
-                let mut nrm = Vec::with_capacity(m.indices.len());
-                for i in &m.indices {
-                    pos.push((m_pos[*i as usize] - center) / extent);
-                    nrm.push(Vec3::from(m.normals[*i as usize]) * extent);
-                }
-                // Per triangle: its three corners' random bytes and which
-                // corner each vertex is, packed into the UVs (fs_water:
-                // x = 4·(r0 + 256·r1) + [corner 0], y = 4·r2 + [corner 1];
-                // the interpolated fractions are the barycentric weights).
-                let uvs: Vec<glam::Vec2> = m
-                    .indices
-                    .chunks_exact(3)
-                    .flat_map(|t| {
-                        let r = [t[0], t[1], t[2]].map(|i| m.rand.get(i as usize).copied().unwrap_or(0) as f32);
-                        let base = glam::Vec2::new(4.0 * (r[0] + 256.0 * r[1]), 4.0 * r[2]);
-                        [base + glam::Vec2::X, base + glam::Vec2::Y, base]
-                    })
-                    .collect();
-                // In pieces of consecutive triangles (the mesh's order, so
-                // overlapping water blends as before), each its own mesh in
-                // the whole water's box (the same vertex arithmetic), so the
-                // renderer culls the water out of view: Place B's 333k
-                // triangle sea was drawn whole every frame (a low-end laptop: ~5 ms).
-                let piece = 3 * WATER_PIECE_TRIS;
-                for at in (0..pos.len()).step_by(piece) {
-                let end = (at + piece).min(pos.len());
-                let mesh = renderer.add_mesh(&device, &pos[at..end], &nrm[at..end], &uvs[at..end]);
-                let rgb = water_rgb;
-                draws.push(rustudio_render::render::PartDraw {
-                    xf: Xform {
-                        pos: center,
-                        rot: Mat3::IDENTITY,
-                    },
-                    size: extent,
-                    color: [
-                        scene::srgb_to_linear(rgb[0]),
-                        scene::srgb_to_linear(rgb[1]),
-                        scene::srgb_to_linear(rgb[2]),
-                    ],
-                    // Blended (under 0.999, the opaque pass); fs_part kind 5
-                    // sets the real alpha. Water casts no shadow, as in Studio.
-                    alpha: 0.99,
-                    mesh: rustudio_render::render::MeshKind::Block,
-                    material: 5.0,
-                    placeholder: false,
-                    hover: false,
-                    reflectance: 0.0,
-                    custom_mesh: Some(mesh),
-                    texture: None,
-                    tex_mode: rustudio_render::render::TexMode::None,
-                    uvt: rustudio_render::render::PartDraw::NO_UVT,
-                    emissive: [reflectance, transparency, 0.0],
-                    tex_albedo: 1.0,
-                    surfaces: 0,
-                    material_id: 256,
-                    mat_layer: -1,
-                    surface_tint: None,
-                    cast_shadow: false,
-                });
-                }
+                !dirty.is_empty()
             }
-            renderer.set_item(terrain, draws);
-        }
-        self.terrain_tris = renderer.terrain_triangles();
+            (None, Some(old_v)) if same => {
+                let dirty_s = rustudio_core::terrain::dirty_solid_chunks(old_v, &voxels);
+                let dirty_w = rustudio_core::terrain::dirty_water_chunks(old_v, &voxels);
+                for k in renderer
+                    .terrain_stream
+                    .solid
+                    .apply_dirty(&dirty_s, |k| voxels.has_solid_near(k))
+                {
+                    renderer.set_terrain_chunk(&device, k, &[]);
+                    self.terrain_grass_chunks.remove(&k);
+                    if self.terrain_grass_built.remove(&k) {
+                        renderer.set_terrain_grass(&device, k, &[]);
+                    }
+                }
+                for k in renderer
+                    .terrain_stream
+                    .water
+                    .apply_dirty(&dirty_w, |k| voxels.has_water_near(k))
+                {
+                    renderer.set_terrain_water_chunk(&device, k, None);
+                }
+                !dirty_s.is_empty() || !dirty_w.is_empty()
+            }
+            _ => {
+                let solid_cands = voxels.solid_surface_chunks();
+                let water_cands = voxels.water_surface_chunks();
+                for k in renderer.terrain_stream.solid.reset_all(solid_cands) {
+                    renderer.set_terrain_chunk(&device, k, &[]);
+                    self.terrain_grass_chunks.remove(&k);
+                    if self.terrain_grass_built.remove(&k) {
+                        renderer.set_terrain_grass(&device, k, &[]);
+                    }
+                }
+                for k in renderer.terrain_stream.water.reset_all(water_cands) {
+                    renderer.set_terrain_water_chunk(&device, k, None);
+                }
+                true
+            }
+        };
         self.terrain_present = rustudio_core::terrain::materials_present(&voxels);
         self.terrain_params_dirty = true;
         if !same && voxels.count() > 0 {
             self.info(format!(
-                "Terrain: {} voxels, {} triangles",
+                "Terrain: {} voxels, {} chunks",
                 voxels.count(),
-                self.terrain_tris
+                voxels.chunk_count(),
             ));
         }
-        if !same || !dirty.is_empty() {
+        if !same || any_dirty {
             self.lighting.lightgrid_dirty = true;
             self.lighting.lightgrid_terrain = None;
         }
         self.terrain_drawn = Some((self.doc.id, terrain, voxels));
+    }
+
+    /// Streams solid terrain and water chunks nearest to the camera within
+    /// bounded chunk & GPU memory budgets, evicting distant chunks as the camera
+    /// moves. Returns `true` while more budgeted chunks remain for future frames.
+    fn sync_terrain_stream(&mut self) -> bool {
+        let Some((_, _, voxels)) = self.terrain_drawn.as_ref() else {
+            return false;
+        };
+        let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref())
+        else {
+            return false;
+        };
+        let device = rs.device.clone();
+        let cam = self.cam.pos;
+        let sync_all = self.fixed_dt.is_some();
+        let use2022 = scene::use_2022_materials(&self.doc);
+        rustudio_core::terrain::set_use2022(use2022);
+        let cube = |m: u8| rustudio_core::terrain_mat::material(m, use2022).is_some_and(|t| t.cube);
+
+        let mut solid_more = false;
+        for _ in 0..if sync_all { 64 } else { 1 } {
+            let plan = renderer.terrain_stream.solid.plan_step(cam, sync_all);
+            for k in plan.evict {
+                renderer.set_terrain_chunk(&device, k, &[]);
+                self.terrain_grass_chunks.remove(&k);
+                if self.terrain_grass_built.remove(&k) {
+                    renderer.set_terrain_grass(&device, k, &[]);
+                }
+            }
+            if !plan.build.is_empty() {
+                let _p = rustudio_core::bench::scope("terrain_stream_solid");
+                let batch_size = if cfg!(target_arch = "wasm32") { 1 } else { 64 };
+                for batch in plan.build.chunks(batch_size) {
+                    let made = rustudio_core::terrain::chunk_triangles_many(voxels, batch, &cube);
+                    for (key, verts) in batch.iter().zip(made) {
+                        if rustudio_core::terrain::chunk_has_grass_top(&verts) {
+                            self.terrain_grass_chunks.insert(*key);
+                        } else {
+                            self.terrain_grass_chunks.remove(key);
+                        }
+                        if self.terrain_grass_built.remove(key) {
+                            renderer.set_terrain_grass(&device, *key, &[]);
+                        }
+                        let bytes = renderer.set_terrain_chunk_counted(&device, *key, &verts);
+                        for ev in renderer.terrain_stream.solid.record_upload(cam, *key, bytes) {
+                            renderer.set_terrain_chunk(&device, ev, &[]);
+                            self.terrain_grass_chunks.remove(&ev);
+                            if self.terrain_grass_built.remove(&ev) {
+                                renderer.set_terrain_grass(&device, ev, &[]);
+                            }
+                        }
+                    }
+                }
+            }
+            solid_more = plan.has_more || renderer.terrain_stream.solid.has_pending();
+            if !sync_all || !solid_more {
+                break;
+            }
+        }
+
+        let mut water_more = false;
+        for _ in 0..if sync_all { 64 } else { 1 } {
+            let plan = renderer.terrain_stream.water.plan_step(cam, sync_all);
+            for k in plan.evict {
+                renderer.set_terrain_water_chunk(&device, k, None);
+            }
+            if !plan.build.is_empty() {
+                let _p = rustudio_core::bench::scope("terrain_stream_water");
+                let batch_size = if cfg!(target_arch = "wasm32") { 1 } else { 32 };
+                for batch in plan.build.chunks(batch_size) {
+                    let made = rustudio_core::terrain::chunk_water_meshes_many(voxels, batch);
+                    for (key, mesh) in batch.iter().zip(made) {
+                        let bytes = renderer.set_terrain_water_chunk(&device, *key, mesh.as_ref());
+                        for ev in renderer.terrain_stream.water.record_upload(cam, *key, bytes) {
+                            renderer.set_terrain_water_chunk(&device, ev, None);
+                        }
+                    }
+                }
+            }
+            water_more = plan.has_more || renderer.terrain_stream.water.has_pending();
+            if !sync_all || !water_more {
+                break;
+            }
+        }
+
+        self.terrain_tris = renderer.terrain_triangles();
+        solid_more || water_more
     }
 
     /// Terrain.Decoration grass on the Grass-topped chunks near the camera:
@@ -2494,9 +2503,10 @@ impl Game {
         if std::mem::take(&mut self.scene.terrain_dirty) {
             self.sync_terrain();
         }
+        let terrain_more = self.sync_terrain_stream();
         self.sync_terrain_params();
         let grass_more = self.sync_terrain_grass();
-        if grass_more {
+        if terrain_more || grass_more {
             ctx.request_repaint();
         }
         // Decoration sways in Edit mode too, even when input is idle.
@@ -4513,18 +4523,18 @@ mod sky_turn_tests {
             game.renderer
                 .as_ref()
                 .unwrap()
-                .item_draws(terrain)
-                .is_some_and(|d| !d.is_empty()),
-            "initial sync should upload terrain water draws"
+                .terrain_water_chunk_count()
+                > 0,
+            "initial sync should upload chunked terrain water"
         );
 
-        // A full water voxel row ends at y=4. The uploaded unit-box mesh
+        // A full water voxel row ends at y=4. The uploaded chunked water mesh
         // must retain that world-space top, not y=2 (a second WATER_RAY_DROP).
         let assert_water_height = |game: &Game| {
-            let draws = game.renderer.as_ref().unwrap().item_draws(terrain).unwrap();
-            assert!(!draws.is_empty());
-            let top = draws.iter().map(|d| d.xf.pos.y + d.size.y * 0.5)
-                .fold(f32::NEG_INFINITY, f32::max);
+            let renderer = game.renderer.as_ref().unwrap();
+            assert!(renderer.terrain_water_chunk_count() > 0);
+            let (_, hi) = renderer.terrain_water_bounds().expect("water bounds");
+            let top = hi.y;
             assert!((top - 4.0).abs() < 1e-4, "uploaded water top: {top}");
             assert!(voxels.under_drawn_water([8.0, top - 0.1, 8.0]));
             assert!(!voxels.under_drawn_water([8.0, top + 0.1, 8.0]));
@@ -4539,11 +4549,116 @@ mod sky_turn_tests {
             game.renderer
                 .as_ref()
                 .unwrap()
-                .item_draws(terrain)
-                .is_some_and(|d| !d.is_empty()),
+                .terrain_water_chunk_count()
+                > 0,
             "terrain water must survive a full scene rebuild on the same document"
         );
         assert_water_height(&game);
+    }
+
+    /// Solid terrain and water chunks must stream only the chunks nearest to the
+    /// camera within the configured chunk/byte budget and evict distant chunks
+    /// when the camera moves across a multi-chunk world.
+    #[test]
+    fn terrain_solid_and_water_stream_nearest_chunks_within_budget() {
+        let instance = egui_wgpu::wgpu::Instance::default();
+        let Some(adapter) = rustudio_render::gpu_caps::block_on(
+            instance.request_adapter(&egui_wgpu::wgpu::RequestAdapterOptions::default()),
+        )
+        .ok() else {
+            return;
+        };
+        let limits = rustudio_render::gpu_caps::required_limits(&adapter.limits());
+        let desc = egui_wgpu::wgpu::DeviceDescriptor {
+            required_limits: limits,
+            required_features: adapter.features()
+                & egui_wgpu::wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+            ..Default::default()
+        };
+        let (device, queue) =
+            rustudio_render::gpu_caps::block_on(adapter.request_device(&desc)).expect("gpu device");
+        let caps = rustudio_render::gpu_caps::GpuCaps::of_adapter(&adapter, &device);
+        let mut renderer = rustudio_render::render::Renderer::with_caps(&device, &queue, &caps);
+        let tiny_budget = rustudio_render::terrain_stream::StreamBudget {
+            max_chunks: 4,
+            max_bytes: 64 * 1024 * 1024,
+            first_frame_batch: 4,
+            per_frame_batch: 4,
+            eager_small_limit: 2,
+        };
+        renderer.terrain_stream.solid.set_budget(tiny_budget);
+        renderer.terrain_stream.water.set_budget(tiny_budget);
+
+        let rs = egui_wgpu::RenderState {
+            adapter,
+            available_adapters: Vec::new(),
+            instance,
+            device: device.clone(),
+            queue,
+            target_format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            renderer: std::sync::Arc::new(egui::mutex::RwLock::new(egui_wgpu::Renderer::new(
+                &device,
+                egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+                Default::default(),
+            ))),
+            surface_config: egui_wgpu::SurfaceConfig::LOW_LATENCY,
+        };
+
+        let mut doc = rustudio_core::doc::Document::new_place();
+        let ws = doc.workspace().expect("Workspace");
+        let terrain = doc
+            .find_child(ws, "Terrain")
+            .unwrap_or_else(|| doc.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("Terrain")));
+
+        // 10 separated chunks along +X (each with both solid grass and water).
+        let mut voxels = rustudio_core::terrain::Voxels::empty();
+        for cx in 0..10i32 {
+            let bx = cx * 32 + 4;
+            for dx in 0..4 {
+                for dz in 0..4 {
+                    voxels.set([bx + dx, 0, 4 + dz], 2, 1.0);
+                    voxels.set([bx + dx, 0, 12 + dz], rustudio_core::terrain::WATER, 1.0);
+                }
+            }
+        }
+        doc.dom.get_by_ref_mut(terrain).unwrap().properties.insert(
+            rbx_dom_weak::ustr("SmoothGrid"),
+            Variant::BinaryString(rbx_dom_weak::types::BinaryString::from(voxels.encode())),
+        );
+
+        let mut game = Game::new(Some(rs));
+        game.doc = doc;
+        game.renderer = Some(renderer);
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.cam.pos = Vec3::new(32.0, 20.0, 32.0);
+        let ctx = egui::Context::default();
+
+        game.scene.sync(&mut game.doc);
+        game.sync_view_draws(&ctx);
+        {
+            let r = game.renderer.as_ref().unwrap();
+            assert!(r.terrain_chunk_count() <= 4 && r.terrain_chunk_count() > 0);
+            assert!(r.terrain_water_chunk_count() <= 4 && r.terrain_water_chunk_count() > 0);
+            assert!(r.terrain_stream.solid.is_resident(&[0, 0, 0]));
+            assert!(!r.terrain_stream.solid.is_resident(&[9, 0, 0]));
+            assert!(r.terrain_stream.water.is_resident(&[0, 0, 0]));
+            assert!(!r.terrain_stream.water.is_resident(&[9, 0, 0]));
+            let (_, hi) = r.terrain_water_bounds().expect("water bounds near origin");
+            assert!((hi.y - 4.0).abs() < 1e-4, "WATER_RAY_DROP parity: {hi:?}");
+        }
+
+        // Move camera to chunk [9, 0, 0]: origin chunks evict and far chunks stream in.
+        game.cam.pos = Vec3::new(9.0 * 128.0 + 32.0, 20.0, 32.0);
+        game.sync_view_draws(&ctx);
+        {
+            let r = game.renderer.as_ref().unwrap();
+            assert!(r.terrain_chunk_count() <= 4 && r.terrain_chunk_count() > 0);
+            assert!(r.terrain_water_chunk_count() <= 4 && r.terrain_water_chunk_count() > 0);
+            assert!(r.terrain_stream.solid.is_resident(&[9, 0, 0]));
+            assert!(!r.terrain_stream.solid.is_resident(&[0, 0, 0]));
+            assert!(r.terrain_stream.water.is_resident(&[9, 0, 0]));
+            assert!(!r.terrain_stream.water.is_resident(&[0, 0, 0]));
+        }
     }
 }
 

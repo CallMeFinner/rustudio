@@ -486,11 +486,12 @@ pub fn globals(
         let cube = atmos_haze_cube(&a, &atmos_irr);
         cube.map(|c| c * tint)
     });
-    let stars = d
-        .find_child(d.dom.root_ref(), "Lighting")
-        .and_then(|l| sky_child(d, l))
-        .map(|s| f32_of(d.prop(s, "StarCount")).unwrap_or(3000.0) > 0.0)
-        .unwrap_or(true);
+    let (celestial_shown, sun_angular_size, sun_tex_id) = sky_sun_props(d);
+    let stars = celestial_shown
+        && d.find_child(d.dom.root_ref(), "Lighting")
+            .and_then(|l| sky_child(d, l))
+            .map(|s| f32_of(d.prop(s, "StarCount")).unwrap_or(3000.0) > 0.0)
+            .unwrap_or(true);
 
     // Without a BloomEffect Studio still glows what is over-bright (Neon):
     // tools/fidelity control shots show a ~12 px halo around a 1-stud Neon bar
@@ -507,6 +508,32 @@ pub fn globals(
     let no_tone = no_tone || raw_debug;
     let bloom_i = if raw_debug { 0.0 } else { bloom_i };
     let fx_cc_on = fx.cc.is_some() && !raw_debug;
+
+    // Sun celestial body (Studio's AdvSunVS / AdvSunFS): tangent-plane billboard
+    // at the true astronomical sun direction (`sun`, not `light_dir` which flips
+    // to the moon at night) with angular diameter `Sky.SunAngularSize`.
+    let sun_u = sun.normalize_or_zero();
+    let show_sun = celestial_shown && sun_angular_size > 0.0 && !sun_tex_id.is_empty() && !raw_debug;
+    let sun_half_rad = (sun_angular_size * 0.5).to_radians();
+    let sun_above_horizon = sun_u.y + sun_half_rad.sin() > -0.03;
+    let sun_tan_half = if show_sun && sun_above_horizon {
+        sun_half_rad.tan()
+    } else {
+        0.0
+    };
+    let sun_q = (0.27 + sun_u.y).clamp(0.0, 1.0);
+    let sun_tint = c1.lerp(c0, sun_q);
+    // Encoded sun gain 2.15 -> linear 4.6225 by day (clips cleanly to 1.0 in
+    // Studio's sqrt(L * 0.25 * exposure) encoding even with Baseplate's Haze 0
+    // transmittance 0.98, producing a crisp pure-white disc + Bloom halo while
+    // keeping sunset warm amber and heavy Haze visibly attenuated).
+    const SUN_DISC_GAIN: f32 = 2.15;
+    let sun_disc_lin = (sun_tint * SUN_DISC_GAIN) * (sun_tint * SUN_DISC_GAIN);
+    let sun_texture_token = if show_sun {
+        register_sun_texture_uri(&sun_tex_id)
+    } else {
+        0
+    };
     let globals = Globals {
         view_proj: mat_cols(cam.view_proj_reverse_z(rect)),
         inv_view_proj: mat_cols(cam.inv_view_proj_rel(rect)),
@@ -520,6 +547,8 @@ pub fn globals(
         outdoor: outdoor_extra.extend(1.0).to_array(),
         low_ambient: (ambient + indoor_diffuse).extend(low_gloss).to_array(),
         low_outdoor: (outdoor_extra + outdoor_diffuse - indoor_diffuse).extend(0.0).to_array(),
+        sun_disc: sun_u.extend(sun_tan_half).to_array(),
+        sun_disc_color: sun_disc_lin.extend(0.0).to_array(),
         sky_top: (sq(mech::SKY_GRADIENT_TOP)).extend(1.0).to_array(),
         sky_horizon: (sq(mech::SKY_GRADIENT_HORIZON)).extend(1.0).to_array(),
         params: [
@@ -703,6 +732,7 @@ pub fn globals(
         ssao_half_diag: [globals.ssao[0], globals.ssao[1]],
         near_plane: mech::NEAR,
         is_ortho: cam.ortho.is_some(),
+        sun_texture_token,
     };
     FrameLighting {
         globals,
@@ -1087,6 +1117,59 @@ fn sky_child(d: &Document, parent: Ref) -> Option<Ref> {
         .find(|r| d.class_of(*r).is_some_and(|c| c == "Sky"))
 }
 
+/// Sky.CelestialBodiesShown, Sky.SunAngularSize (degrees), and Sky.SunTextureId
+/// for the active Sky child under Lighting. Defaults match Roblox Studio when
+/// Sky or individual properties are omitted (`true`, `21.0`, `"rbxasset://sky/sun.jpg"`).
+pub fn sky_sun_props(d: &Document) -> (bool, f32, String) {
+    let sky = d
+        .find_child(d.dom.root_ref(), "Lighting")
+        .and_then(|l| sky_child(d, l));
+    let celestial = sky
+        .and_then(|s| match d.prop(s, "CelestialBodiesShown") {
+            Some(Variant::Bool(b)) => Some(b),
+            _ => None,
+        })
+        .unwrap_or(true);
+    let angular_size = sky
+        .and_then(|s| f32_of(d.prop(s, "SunAngularSize")))
+        .filter(|v| v.is_finite())
+        .unwrap_or(21.0)
+        .clamp(0.0, 60.0);
+    let texture_id = sky
+        .and_then(|s| match d.prop(s, "SunTextureId") {
+            Some(Variant::ContentId(c)) => Some(c.as_str().trim().to_string()),
+            Some(Variant::String(s)) => Some(s.trim().to_string()),
+            Some(Variant::Content(c)) => Some(c.as_uri().unwrap_or("").trim().to_string()),
+            _ => None,
+        })
+        .unwrap_or_else(|| "rbxasset://sky/sun.jpg".to_string());
+    (celestial, angular_size, texture_id)
+}
+
+static SUN_TEX_URIS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Interns a non-empty `Sky.SunTextureId` URI to a 1-based token (`0` = empty).
+pub(crate) fn register_sun_texture_uri(uri: &str) -> u32 {
+    if uri.is_empty() {
+        return 0;
+    }
+    let mut table = SUN_TEX_URIS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = table.iter().position(|u| u == uri) {
+        return (i + 1) as u32;
+    }
+    table.push(uri.to_string());
+    table.len() as u32
+}
+
+/// Resolves a token returned by [`register_sun_texture_uri`] back to its URI.
+pub(crate) fn sun_texture_uri(token: u32) -> Option<String> {
+    if token == 0 {
+        return None;
+    }
+    let table = SUN_TEX_URIS.lock().unwrap_or_else(|e| e.into_inner());
+    table.get((token - 1) as usize).cloned()
+}
+
 /// Sky.SkyboxOrientation in degrees (zero without a Sky). Studio turns the
 /// whole skybox by it: the sky drawn toward a direction d is the unturned
 /// sky's toward R⁻¹·d, R = Rz·Rx·Ry (each Roblox's rotation about that axis)
@@ -1427,6 +1510,108 @@ mod tests {
         let lights = cache.gather(&mut d, &Camera::default(), &|_, _| true, false);
         assert_eq!(lights.len(), 1);
         assert_eq!(&lights[0].pos_range[..3], &[11., 1., 0.]);
+    }
+
+    #[test]
+    fn sun_disc_props_and_globals_cover_sky_options() {
+        use rbx_dom_weak::{types::ContentId, InstanceBuilder, WeakDom};
+
+        let build = |lighting: InstanceBuilder| {
+            let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_child(lighting));
+            Document::from_play_dom(dom, "sun_test".into())
+        };
+        let eval = |d: &Document| {
+            globals(
+                d,
+                &Camera::default(),
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0)),
+                0,
+                false,
+                &[Vec3::splat(0.2); 6],
+                &[Vec3::splat(0.1); 6],
+            )
+        };
+
+        // Default Lighting (no Sky): CelestialBodiesShown = true, SunAngularSize = 21 deg.
+        let d_default = build(InstanceBuilder::new("Lighting").with_name("Lighting"));
+        let (shown, ang, tex) = sky_sun_props(&d_default);
+        assert!(shown);
+        assert!((ang - 21.0).abs() < 1e-5);
+        assert_eq!(tex, "rbxasset://sky/sun.jpg");
+        let fl_default = eval(&d_default);
+        assert!((fl_default.globals.sun_disc[3] - 10.5_f32.to_radians().tan()).abs() < 1e-5);
+        assert!(fl_default.globals.sun_disc_color[0] > 4.0);
+        assert!(fl_default.postfx.sun_texture_token > 0);
+
+        // Baseplate-like Sky (SunAngularSize = 11) + Atmosphere.
+        let d_base = build(
+            InstanceBuilder::new("Lighting")
+                .with_name("Lighting")
+                .with_property("ClockTime", Variant::Float32(14.5))
+                .with_property("GeographicLatitude", Variant::Float32(0.0))
+                .with_child(
+                    InstanceBuilder::new("Sky")
+                        .with_name("Sky")
+                        .with_property("SunAngularSize", Variant::Float32(11.0))
+                        .with_property("SunTextureId", ContentId::from("rbxassetid://6196665106")),
+                )
+                .with_child(InstanceBuilder::new("Atmosphere").with_name("Atmosphere")),
+        );
+        let fl_base = eval(&d_base);
+        assert!((fl_base.globals.sun_disc[3] - 5.5_f32.to_radians().tan()).abs() < 1e-5);
+        assert!(fl_base.globals.sun_disc_color[0] > 4.0);
+
+        // CelestialBodiesShown = false hides both sun disc and stars.
+        let d_hidden = build(
+            InstanceBuilder::new("Lighting")
+                .with_name("Lighting")
+                .with_child(
+                    InstanceBuilder::new("Sky")
+                        .with_name("Sky")
+                        .with_property("CelestialBodiesShown", Variant::Bool(false)),
+                ),
+        );
+        let fl_hidden = eval(&d_hidden);
+        assert_eq!(fl_hidden.globals.sun_disc[3], 0.0);
+        assert_eq!(fl_hidden.globals.sky_rot[0], 0.0);
+        assert_eq!(fl_hidden.postfx.sun_texture_token, 0);
+
+        // Empty SunTextureId hides the sun disc.
+        let d_empty_tex = build(
+            InstanceBuilder::new("Lighting")
+                .with_name("Lighting")
+                .with_child(
+                    InstanceBuilder::new("Sky")
+                        .with_name("Sky")
+                        .with_property("SunTextureId", ContentId::from("")),
+                ),
+        );
+        let fl_empty_tex = eval(&d_empty_tex);
+        assert_eq!(fl_empty_tex.globals.sun_disc[3], 0.0);
+
+        // Sunset (18:00): warm orange-amber tint (R > G > B > 0).
+        let d_sunset = build(
+            InstanceBuilder::new("Lighting")
+                .with_name("Lighting")
+                .with_property("ClockTime", Variant::Float32(18.0))
+                .with_property("GeographicLatitude", Variant::Float32(0.0)),
+        );
+        let fl_sunset = eval(&d_sunset);
+        assert!(fl_sunset.globals.sun_disc[3] > 0.0);
+        let sc = fl_sunset.globals.sun_disc_color;
+        assert!(sc[0] > sc[1] && sc[1] > sc[2] && sc[2] > 0.0, "expected warm sunset tint, got {sc:?}");
+
+        // Midnight (0:00): sun is well below horizon so sun disc is hidden even though
+        // `sun_dir` flips to the moon direction.
+        let d_night = build(
+            InstanceBuilder::new("Lighting")
+                .with_name("Lighting")
+                .with_property("ClockTime", Variant::Float32(0.0))
+                .with_property("GeographicLatitude", Variant::Float32(0.0)),
+        );
+        let fl_night = eval(&d_night);
+        assert!(fl_night.globals.sun_dir[1] > 0.0, "moon light direction points above horizon");
+        assert_eq!(fl_night.globals.sun_disc[3], 0.0, "sun disc must not appear at moon position");
     }
 }
 
