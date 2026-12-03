@@ -220,17 +220,6 @@ impl Editor {
             if en && resp.clicked() {
                 self.run_action("device_simulator");
             }
-            if crate::viewport_fullscreen::supported() {
-                let (enabled, active) = self.action_state("full_screen");
-                let color = if active == Some(true) { theme::ACCENT } else { theme::TEXT };
-                let shortcut = self.ui.shortcuts.effective_shortcut("full_screen");
-                let tip = if shortcut.is_empty() { "Viewport Fullscreen".to_owned() } else { format!("Viewport Fullscreen ({shortcut})") };
-                let resp = top_icon(ui, "maximize", color, enabled).on_hover_text(tip);
-                self.ui_rects.insert("test.viewport_fullscreen", resp.rect);
-                if enabled && resp.clicked() {
-                    self.ui_action(ui.ctx(), "full_screen");
-                }
-            }
             let mob_on = rustudio_core::rustudio_settings::mobile_ui();
             if top_icon(
                 ui,
@@ -242,6 +231,17 @@ impl Editor {
             .clicked()
             {
                 rustudio_core::rustudio_settings::set_mobile_ui(!mob_on);
+            }
+            if crate::viewport_fullscreen::supported() {
+                let (enabled, active) = self.action_state("full_screen");
+                let color = if active == Some(true) { theme::ACCENT } else { theme::TEXT };
+                let shortcut = self.ui.shortcuts.effective_shortcut("full_screen");
+                let tip = if shortcut.is_empty() { "Viewport Fullscreen".to_owned() } else { format!("Viewport Fullscreen ({shortcut})") };
+                let resp = top_icon(ui, "maximize", color, enabled).on_hover_text(tip);
+                self.ui_rects.insert("test.viewport_fullscreen", resp.rect);
+                if enabled && resp.clicked() {
+                    self.ui_action(ui.ctx(), "full_screen");
+                }
             }
             #[cfg(target_arch = "wasm32")]
             {
