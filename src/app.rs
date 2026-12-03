@@ -637,7 +637,7 @@ impl RustudioApp {
         demo: bool,
     ) -> Self {
         crate::studio_hooks::install();
-        rustudio_engine::ti::install(egui_ctx);
+        crate::addons::apply_fonts(egui_ctx);
         theme::apply(egui_ctx);
         rustudio_engine::mouse_lock::note_window(wayland);
         let builtin_tools = rustudio_core::rustudio_settings::BuiltinToolChoices::from_settings();
@@ -1612,12 +1612,58 @@ impl Editor {
 
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn export_obj_selection(&mut self) {
-        self.warn("OBJ export is only available on native builds");
+        if self.game.doc.selection.is_empty() {
+            self.warn("Select objects to export as OBJ");
+            return;
+        }
+        let base_name = self
+            .game
+            .doc
+            .selection
+            .first()
+            .and_then(|&r| self.game.doc.dom.get_by_ref(r))
+            .map(|i| i.name.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "model".to_string());
+        match crate::mesh_export::export_selection_obj_zip_bytes(
+            &self.game.doc,
+            &self.game.doc.selection,
+            &base_name,
+        ) {
+            Ok((filename, bytes)) => {
+                crate::file_dialog::download_bytes(&filename, &bytes);
+                self.info(format!("Exported {filename} ({} bytes)", bytes.len()));
+            }
+            Err(err) => self.warn(format!("OBJ export failed: {err}")),
+        }
     }
 
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn export_gltf_selection(&mut self) {
-        self.warn("glTF export is only available on native builds");
+        if self.game.doc.selection.is_empty() {
+            self.warn("Select objects to export as glTF");
+            return;
+        }
+        let base_name = self
+            .game
+            .doc
+            .selection
+            .first()
+            .and_then(|&r| self.game.doc.dom.get_by_ref(r))
+            .map(|i| i.name.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "model".to_string());
+        match crate::mesh_export::export_selection_glb_bytes(
+            &self.game.doc,
+            &self.game.doc.selection,
+            &base_name,
+        ) {
+            Ok((filename, bytes)) => {
+                crate::file_dialog::download_bytes(&filename, &bytes);
+                self.info(format!("Exported {filename} ({} bytes)", bytes.len()));
+            }
+            Err(err) => self.warn(format!("glTF export failed: {err}")),
+        }
     }
 
     pub fn save_selection_to_roblox(&mut self) {
@@ -2111,7 +2157,7 @@ impl Editor {
             Some("run") => self.start_run(crate::studio_ui::RunType::Run),
             _ => {}
         }
-        if ctx.egui_wants_keyboard_input() {
+        if ctx.egui_wants_keyboard_input() || self.props.enum_popup_open {
             return;
         }
         // While playing, WASD/Space/etc. belong to the game.

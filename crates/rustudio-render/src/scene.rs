@@ -1136,6 +1136,19 @@ fn affects_parent_draw(class: &str) -> bool {
         if root.is_none() && self.vf_roots.is_none() {
             return;
         }
+        // Toggling MaterialService.Use2022Materials (or editing Material Overrides
+        // / MaterialVariant children) changes resolved part material packs and the
+        // terrain material palette globally, so trigger a full scene + terrain sync.
+        if marks.iter().any(|m| {
+            let r = match *m {
+                doc::Mark::Prop(r, _) | doc::Mark::Tree(r) => r,
+            };
+            doc.class_of(r).is_some_and(|c| c == "MaterialService" || c == "MaterialVariant")
+        }) {
+            self.rebuild(doc);
+            self.terrain_dirty = true;
+            return;
+        }
         let mut full = std::mem::take(&mut self.scratch_full);
         let mut moved = std::mem::take(&mut self.scratch_moved);
         let mut restyled = std::mem::take(&mut self.scratch_restyled);
@@ -2159,6 +2172,37 @@ mod tint_tests {
                 InstanceBuilder::new("DataModel").with_child(service)), "materials".into());
             assert_eq!(use_2022_materials(&doc), value, "{property}");
         }
+    }
+
+    #[test]
+    fn toggling_material_service_use2022_triggers_full_and_terrain_sync() {
+        let ms = InstanceBuilder::new("MaterialService").with_property("Use2022MaterialsXml", false);
+        let ms_ref = ms.referent();
+        let part = InstanceBuilder::new("Part")
+            .with_property("Material", rbx_dom_weak::types::Enum::from_u32(1280)); // Grass
+        let ws = InstanceBuilder::new("Workspace").with_child(part);
+        let mut doc = Document::from_play_dom(
+            WeakDom::new(InstanceBuilder::new("DataModel").with_child(ws).with_child(ms)),
+            "materials".into(),
+        );
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        let _ = scene.take_changes();
+        scene.terrain_dirty = false;
+
+        doc.set_props(
+            "Toggle 2022 Materials",
+            vec![
+                (ms_ref, rbx_dom_weak::ustr("Use2022Materials"), rbx_dom_weak::types::Variant::Bool(true)),
+                (ms_ref, rbx_dom_weak::ustr("Use2022MaterialsXml"), rbx_dom_weak::types::Variant::Bool(true)),
+            ],
+            None,
+        );
+        assert!(use_2022_materials(&doc));
+        scene.sync(&mut doc);
+        let changes = scene.take_changes();
+        assert!(changes.full, "toggling MaterialService.Use2022Materials must trigger full scene rebuild");
+        assert!(scene.terrain_dirty, "toggling MaterialService.Use2022Materials must mark terrain dirty");
     }
 
     #[test]

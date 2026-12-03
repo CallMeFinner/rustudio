@@ -121,8 +121,16 @@ pub fn rows(class: &str, can_collide: bool) -> Vec<Category> {
             if m.kind != rustudio_core::api::Kind::Property || found.iter().any(|f| f.1 == *name) {
                 continue;
             }
-            let shown_security = matches!(m.security.as_str(), "None" | "PluginSecurity") || name == "UniqueId";
-            if m.hidden || m.deprecated || !shown_security || !browsable(&chain, name) || left_out(class, name) {
+            let material_service_ui =
+                c == "MaterialService" && (name == "Use2022Materials" || m.category == "Material Overrides");
+            let shown_security =
+                matches!(m.security.as_str(), "None" | "PluginSecurity") || name == "UniqueId" || material_service_ui;
+            if m.hidden
+                || m.deprecated
+                || !shown_security
+                || (!material_service_ui && !browsable(&chain, name))
+                || left_out(class, name)
+            {
                 continue;
             }
             if name == "CanQuery" && can_collide {
@@ -302,5 +310,20 @@ mod tests {
         let img_rows = &il.iter().find(|(c, _)| c == "Image").unwrap().1;
         assert!(img_rows.contains(&"SliceCenter".to_string()));
         assert!(img_rows.contains(&"Image".to_string()));
+    }
+
+    #[test]
+    fn material_service_shows_use2022_materials_and_overrides() {
+        let cats = rows("MaterialService", true);
+        let pack = cats.iter().find(|c| c.name == "Material Pack");
+        assert!(
+            pack.is_some_and(|c| c.rows.contains(&Row::Prop("Use2022Materials".into(), false))),
+            "MaterialService must expose editable Use2022Materials in Material Pack; got {cats:?}"
+        );
+        let overrides = cats.iter().find(|c| c.name == "Material Overrides");
+        assert!(
+            overrides.is_some_and(|c| c.rows.iter().any(|r| matches!(r, Row::Prop(n, false) if n == "GrassName"))),
+            "MaterialService must expose Material Overrides (e.g. GrassName); got {cats:?}"
+        );
     }
 }

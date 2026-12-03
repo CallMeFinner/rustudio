@@ -47,6 +47,8 @@ pub struct GizmoDrag {
     last_angle: f32,
     /// Accumulated screen-space turn in radians (unwrapped).
     turned: f32,
+    /// Starting grab angle (radians) in the rotation ring's `(u, v)` plane.
+    start_ring_angle: f32,
     center_px: Pos2,
     parts: Vec<(Ref, Xform, Vec3)>,
     /// Selected Attachments the drag turns too: (ref, world frame at the
@@ -672,6 +674,30 @@ impl Editor {
         let start_param = ray.closest_on_line(origin, dir).unwrap_or(0.0);
         let center_px = self.game.cam.project(rect, origin).unwrap_or(p);
         let last_angle = (p.y - center_px.y).atan2(p.x - center_px.x);
+        let start_ring_angle = if handle.tool == Tool::Rotate {
+            let axis = axes.col(handle.axis);
+            let u = axes.col((handle.axis + 1) % 3);
+            let v = axes.col((handle.axis + 2) % 3);
+            let denom = ray.dir.dot(axis);
+            if denom.abs() > 1e-4 {
+                let t = (origin - ray.origin).dot(axis) / denom;
+                let hit = ray.origin + ray.dir * t - origin;
+                hit.dot(v).atan2(hit.dot(u))
+            } else {
+                let radius = mech::GIZMO_RING_PX * self.game.cam.world_per_px(rect, origin);
+                (0..96)
+                    .filter_map(|i| {
+                        let a = i as f32 / 96.0 * std::f32::consts::TAU;
+                        let pt = self.game.cam.project(rect, origin + (u * a.cos() + v * a.sin()) * radius)?;
+                        Some((a, (pt - p).length_sq()))
+                    })
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(a, _)| a)
+                    .unwrap_or(0.0)
+            }
+        } else {
+            0.0
+        };
         self.drag = Some(GizmoDrag {
             undo_parts: None,
             undo_pivots: None,
@@ -682,6 +708,7 @@ impl Editor {
             start_param,
             last_angle,
             turned: 0.0,
+            start_ring_angle,
             center_px,
             parts,
             attachments,
@@ -1126,6 +1153,7 @@ impl Editor {
         let keyboard_ok = !driving
             && !context_menu_open
             && !ctx.egui_wants_keyboard_input()
+            && !self.props.enum_popup_open
             && self.game.gui.focus.is_none()
             && !self.plugin_ui.has_text_focus()
             && self.ui.insert_popup.is_none()
@@ -1926,13 +1954,27 @@ impl Editor {
         // Dragging a Move arrow: Studio draws only that arrow, a white guide
         // along its axis through the pivot, and the distance by the arrow.
         let moving = self.drag.as_ref().filter(|d| d.handle.tool == Tool::Move).map(|d| (d.handle, d.origin, d.axes.col(d.handle.axis), d.amount));
+        // Dragging a Rotate ring: Studio draws only that ring, radial snap
+        // increment ticks anchored at the grab angle, a swept sector wedge,
+        // start/current spokes, and the rotated angle pill.
+        let rotating = self.drag.as_ref().filter(|d| d.handle.tool == Tool::Rotate).map(|d| (d.handle, d.origin, d.axes, d.start_ring_angle, d.amount));
+        let active_rotate_inc = if self.game.snap_rotate && !shift && self.game.rotate_inc > 0.0 {
+            self.game.rotate_inc
+        } else {
+            0.0
+        };
+        let idle_gizmo_frame = if rotating.is_none() && active_rotate_inc > 0.0 {
+            self.gizmo_frame().map(|(o, axes, _)| (o, axes))
+        } else {
+            None
+        };
         if let Some((_, o, axis, _)) = moving {
             if let (Some(a), Some(b)) = (self.game.cam.project(rect, o - axis * 1000.0), self.game.cam.project(rect, o + axis * 1000.0)) {
                 painter.with_clip_rect(rect).line_segment([a, b], Stroke::new(1.0, Color32::WHITE));
             }
         }
         for (h, pts) in handles.iter().filter(|_| !self.clean_view) {
-            if moving.is_some_and(|(mh, ..)| mh != *h) {
+            if moving.is_some_and(|(mh, ..)| mh != *h) || rotating.is_some_and(|(rh, ..)| rh != *h) {
                 continue;
             }
             let active =
@@ -1958,9 +2000,34 @@ impl Editor {
                     painter.circle_filled(pts[1], 14.0, c);
                 }
                 Tool::Rotate => {
+                    if let Some((_, origin, axes, start_angle, amount_deg)) = rotating {
+                        self.draw_rotate_protractor(
+                            &painter,
+                            rect,
+                            origin,
+                            axes,
+                            h.axis,
+                            start_angle,
+                            amount_deg,
+                            active_rotate_inc,
+                            c,
+                        );
+                    } else if let Some((origin, axes)) = idle_gizmo_frame {
+                        self.draw_rotate_ticks(
+                            &painter,
+                            rect,
+                            origin,
+                            axes,
+                            h.axis,
+                            0.0,
+                            active_rotate_inc,
+                            c,
+                            active,
+                        );
+                    }
                     painter.add(egui::Shape::line(
                         pts.clone(),
-                        Stroke::new(if active { 7.0 } else { 5.0 }, c),
+                        Stroke::new(if active || rotating.is_some() { 6.5 } else { 5.0 }, c),
                     ));
                 }
                 Tool::Select | Tool::None | Tool::Transform => {}
@@ -1973,6 +2040,30 @@ impl Editor {
                 let tip = pts[pts.len() - 1] + Vec2::new(-35.0, 30.0);
                 let galley = painter.layout_no_wrap(text, egui::FontId::proportional(15.0), Color32::WHITE);
                 let r = Rect::from_center_size(tip, galley.size() + Vec2::new(10.0, 8.0));
+                painter.rect_filled(r, 3.0, Color32::from_rgb(30, 30, 30));
+                painter.rect_stroke(r, 3.0, Stroke::new(1.0, Color32::from_rgb(90, 90, 90)), egui::StrokeKind::Inside);
+                painter.galley(r.min + Vec2::new(5.0, 4.0), galley, Color32::WHITE);
+            }
+        }
+        if let Some((rh, origin, axes, start_angle, amount_deg)) = rotating.filter(|_| !self.clean_view) {
+            let radius = mech::GIZMO_RING_PX * self.game.cam.world_per_px(rect, origin);
+            let u = axes.col((rh.axis + 1) % 3);
+            let v = axes.col((rh.axis + 2) % 3);
+            let cur_angle = start_angle + amount_deg.to_radians();
+            let cur_dir = u * cur_angle.cos() + v * cur_angle.sin();
+            if let (Some(c_px), Some(p_px)) = (
+                self.game.cam.project(rect, origin),
+                self.game.cam.project(rect, origin + cur_dir * (radius * 1.18)),
+            ) {
+                let mut rounded = (amount_deg * 100.0).round() / 100.0;
+                if rounded == 0.0 {
+                    rounded = 0.0;
+                }
+                let text = format!("{rounded}°");
+                let out_dir = (p_px - c_px).normalized();
+                let badge_pos = p_px + out_dir * 18.0;
+                let galley = painter.layout_no_wrap(text, egui::FontId::proportional(15.0), Color32::WHITE);
+                let r = Rect::from_center_size(badge_pos, galley.size() + Vec2::new(10.0, 8.0));
                 painter.rect_filled(r, 3.0, Color32::from_rgb(30, 30, 30));
                 painter.rect_stroke(r, 3.0, Stroke::new(1.0, Color32::from_rgb(90, 90, 90)), egui::StrokeKind::Inside);
                 painter.galley(r.min + Vec2::new(5.0, 4.0), galley, Color32::WHITE);
@@ -2026,6 +2117,134 @@ impl Editor {
         for (a, b) in BOX_EDGES {
             if let (Some(pa), Some(pb)) = (pts[a], pts[b]) {
                 painter.line_segment([pa, pb], stroke);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_rotate_ticks(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        origin: Vec3,
+        axes: Mat3,
+        axis: usize,
+        base_angle: f32,
+        inc_deg: f32,
+        color: Color32,
+        emphasized: bool,
+    ) {
+        let Some((minor_deg, major_deg)) = rotate_tick_step(inc_deg) else {
+            return;
+        };
+        let radius = mech::GIZMO_RING_PX * self.game.cam.world_per_px(rect, origin);
+        let u = axes.col((axis + 1) % 3);
+        let v = axes.col((axis + 2) % 3);
+        let count = (360.0 / minor_deg).round().max(1.0) as usize;
+        let bright = Color32::from_rgb(
+            color.r().saturating_add((255 - color.r()) / 2),
+            color.g().saturating_add((255 - color.g()) / 2),
+            color.b().saturating_add((255 - color.b()) / 2),
+        );
+        let major_col = if emphasized {
+            bright
+        } else {
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 235)
+        };
+        let minor_col = if emphasized {
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 235)
+        } else {
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 185)
+        };
+        let p = painter.with_clip_rect(rect);
+        for i in 0..count {
+            let deg = i as f32 * minor_deg;
+            let is_major = i == 0
+                || (major_deg > minor_deg + 1e-3
+                    && ((deg / major_deg) - (deg / major_deg).round()).abs() < 1e-3);
+            let (r0, r1, w, col) = match (emphasized, is_major) {
+                (true, true) => (radius * 0.84, radius * 1.10, 2.4, major_col),
+                (true, false) => (radius * 0.90, radius * 1.05, 1.5, minor_col),
+                (false, true) => (radius * 0.86, radius * 1.00, 2.2, major_col),
+                (false, false) => (radius * 0.92, radius * 1.00, 1.4, minor_col),
+            };
+            let a = base_angle + deg.to_radians();
+            let dir = u * a.cos() + v * a.sin();
+            if let (Some(a_px), Some(b_px)) = (
+                self.game.cam.project(rect, origin + dir * r0),
+                self.game.cam.project(rect, origin + dir * r1),
+            ) {
+                p.line_segment([a_px, b_px], Stroke::new(w, col));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_rotate_protractor(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        origin: Vec3,
+        axes: Mat3,
+        axis: usize,
+        start_angle: f32,
+        amount_deg: f32,
+        inc_deg: f32,
+        color: Color32,
+    ) {
+        let radius = mech::GIZMO_RING_PX * self.game.cam.world_per_px(rect, origin);
+        let u = axes.col((axis + 1) % 3);
+        let v = axes.col((axis + 2) % 3);
+        let p = painter.with_clip_rect(rect);
+
+        // 1. Translucent swept sector from start_angle to current_angle.
+        let sweep_rad = amount_deg.to_radians().clamp(-std::f32::consts::TAU, std::f32::consts::TAU);
+        if sweep_rad.abs() > 1e-3 {
+            if let Some(center_px) = self.game.cam.project(rect, origin) {
+                let steps = ((sweep_rad.abs() / std::f32::consts::TAU) * 64.0).ceil().clamp(4.0, 64.0) as usize;
+                let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 52);
+                let mut mesh = egui::Mesh::default();
+                mesh.colored_vertex(center_px, fill);
+                let mut prev_idx: Option<u32> = None;
+                for i in 0..=steps {
+                    let a = start_angle + sweep_rad * (i as f32 / steps as f32);
+                    let pt = origin + (u * a.cos() + v * a.sin()) * radius;
+                    if let Some(px) = self.game.cam.project(rect, pt) {
+                        let idx = mesh.vertices.len() as u32;
+                        mesh.colored_vertex(px, fill);
+                        if let Some(prev) = prev_idx {
+                            mesh.add_triangle(0, prev, idx);
+                        }
+                        prev_idx = Some(idx);
+                    } else {
+                        prev_idx = None;
+                    }
+                }
+                if !mesh.indices.is_empty() {
+                    p.add(egui::Shape::mesh(mesh));
+                }
+            }
+        }
+
+        // 2. Radial increment ticks anchored at the grab angle.
+        self.draw_rotate_ticks(painter, rect, origin, axes, axis, start_angle, inc_deg, color, true);
+
+        // 3. Start (0°) reference spoke and current angle spoke.
+        let start_dir = u * start_angle.cos() + v * start_angle.sin();
+        let cur_angle = start_angle + amount_deg.to_radians();
+        let cur_dir = u * cur_angle.cos() + v * cur_angle.sin();
+        if let Some(c_px) = self.game.cam.project(rect, origin) {
+            if let Some(s_px) = self.game.cam.project(rect, origin + start_dir * (radius * 1.08)) {
+                p.line_segment(
+                    [c_px, s_px],
+                    Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 255, 255, 180)),
+                );
+            }
+            if let Some(e_px) = self.game.cam.project(rect, origin + cur_dir * (radius * 1.12)) {
+                p.line_segment([c_px, e_px], Stroke::new(2.2, Color32::WHITE));
+            }
+            if let Some(dot_px) = self.game.cam.project(rect, origin + cur_dir * radius) {
+                p.circle_filled(dot_px, 4.5, Color32::WHITE);
             }
         }
     }
@@ -3965,6 +4184,29 @@ mod outline_tests {
     }
 }
 
+/// Returns `(minor_deg, major_deg)` radial tick spacing for the Rotate gizmo
+/// given a snap increment in degrees, capping visual density at <= 72 ticks.
+fn rotate_tick_step(inc_deg: f32) -> Option<(f32, f32)> {
+    if !inc_deg.is_finite() || inc_deg <= 0.0 || inc_deg >= 360.0 {
+        return None;
+    }
+    let minor = if 360.0 / inc_deg <= 72.5 {
+        inc_deg
+    } else {
+        let mult = [2.0f32, 5.0, 10.0, 15.0, 30.0, 45.0, 90.0]
+            .into_iter()
+            .find(|&m| 360.0 / (inc_deg * m) <= 72.5)
+            .unwrap_or_else(|| (360.0 / (72.0 * inc_deg)).ceil());
+        inc_deg * mult
+    };
+    let major = if minor < 90.0 && ((90.0 / minor) - (90.0 / minor).round()).abs() < 1e-3 {
+        90.0
+    } else {
+        minor
+    };
+    Some((minor, major))
+}
+
 #[cfg(test)]
 mod gizmo_tests {
     use super::*;
@@ -3980,6 +4222,7 @@ mod gizmo_tests {
             start_param: 0.0,
             last_angle: 0.0,
             turned: 0.0,
+            start_ring_angle: 0.0,
             center_px: Pos2::ZERO,
             parts: Vec::new(),
             attachments,
@@ -4262,5 +4505,22 @@ mod gizmo_tests {
         // Clicking just behind the shaft base (between center and arrow base) does not grab.
         let behind_base = x_pts[0] - (x_pts[1] - x_pts[0]).normalized() * 6.0;
         assert!(ed.handle_at(rect, &handles, behind_base).is_none());
+    }
+
+    #[test]
+    fn rotate_tick_step_produces_clean_spacings_and_caps_density() {
+        assert_eq!(rotate_tick_step(0.0), None);
+        assert_eq!(rotate_tick_step(-15.0), None);
+        assert_eq!(rotate_tick_step(360.0), None);
+        assert_eq!(rotate_tick_step(90.0), Some((90.0, 90.0)));
+        assert_eq!(rotate_tick_step(45.0), Some((45.0, 90.0)));
+        assert_eq!(rotate_tick_step(15.0), Some((15.0, 90.0)));
+        assert_eq!(rotate_tick_step(5.0), Some((5.0, 90.0)));
+        // Fine increments cap to clean multiples (<= 72 ticks around 360°).
+        let (minor_1, major_1) = rotate_tick_step(1.0).unwrap();
+        assert_eq!(minor_1, 5.0);
+        assert_eq!(major_1, 90.0);
+        let (minor_2, _) = rotate_tick_step(2.0).unwrap();
+        assert!((360.0 / minor_2) <= 72.5);
     }
 }

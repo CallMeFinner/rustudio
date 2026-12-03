@@ -28,10 +28,58 @@ pub(crate) const ROW_H: f32 = 21.0;
 pub(crate) const CAT_H: f32 = 25.0;
 pub(crate) const INDENT: f32 = 25.0;
 pub(crate) const DIVIDER: f32 = 0.48;
-pub const TEXT: Color32 = Color32::from_rgb(188, 190, 200);
-pub const READ_ONLY: Color32 = Color32::from_rgb(73, 77, 90);
-pub const BAND: Color32 = Color32::from_rgb(32, 34, 39);
-const BOX_OFF: Color32 = Color32::from_rgb(40, 41, 49);
+#[inline]
+fn is_dark_theme() -> bool {
+    true
+}
+
+/// Property row primary text colour, derived dynamically from the active UI theme.
+#[inline]
+pub fn text() -> Color32 {
+    let t = rustudio_engine::theme::TEXT;
+    if is_dark_theme() && t == rustudio_engine::theme::TEXT {
+        Color32::from_rgb(188, 190, 200)
+    } else {
+        t
+    }
+}
+
+/// Property row read-only text colour, derived dynamically from the active UI theme.
+#[inline]
+pub fn read_only() -> Color32 {
+    let d = rustudio_engine::theme::TEXT_DIM;
+    if is_dark_theme() && d == rustudio_engine::theme::TEXT_DIM {
+        Color32::from_rgb(73, 77, 90)
+    } else {
+        d
+    }
+}
+
+/// Category header band and row grid separator colour.
+#[inline]
+pub fn band() -> Color32 {
+    rustudio_engine::theme::PANEL_DARK
+}
+
+/// Unchecked checkbox / placeholder swatch background.
+#[inline]
+fn box_off() -> Color32 {
+    rustudio_engine::theme::PANEL_ALT
+}
+
+#[inline]
+fn row_sel() -> Color32 {
+    Color32::from_rgb(19, 35, 93)
+}
+
+#[inline]
+fn dropdown_bg(hovered: bool) -> Color32 {
+    if hovered {
+        rustudio_engine::theme::ACTIVE_TAB
+    } else {
+        rustudio_engine::theme::PANEL_ALT
+    }
+}
 pub(crate) const FONT: f32 = 12.5;
 
 #[derive(Default)]
@@ -86,6 +134,15 @@ pub struct PropertiesState {
     /// Active Instance (`Variant::Ref`) property picker: clicking an instance
     /// in Explorer or the 3D viewport assigns it to `prop` without changing selection.
     pub ref_pick: Option<RefPick>,
+    /// Type-ahead buffer for an open Properties enum dropdown popup.
+    enum_type_buf: String,
+    /// `egui` input time (`f64` seconds) of the last character typed in an enum popup.
+    enum_type_at: Option<f64>,
+    /// Which enum popup currently owns `enum_type_buf`.
+    enum_type_popup: Option<egui::Id>,
+    /// True while any Properties enum dropdown popup is open (suppresses
+    /// viewport WASD and editor shortcuts so typing selects enum entries).
+    pub enum_popup_open: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -135,11 +192,112 @@ fn color_variant(like: &Variant, c: [u8; 3]) -> Variant {
 }
 
 fn has_prop(class: &str, name: &str) -> bool {
+    if class == "MaterialService" && name == "Use2022Materials" {
+        return true;
+    }
     let db = doc::db();
-    let Some(desc) = db.classes.get(class) else {
-        return false;
+    if let Some(desc) = db.classes.get(class) {
+        if db.superclasses_iter(desc).any(|c| c.properties.contains_key(name)) {
+            return true;
+        }
+    }
+    // Fall back to the Studio API dump for properties omitted from rbx_reflection_database
+    // (such as MaterialService.<Material>Name overrides).
+    class == "MaterialService"
+        && rustudio_core::api::get()
+            .and_then(|api| api.classes.get(class))
+            .is_some_and(|k| k.members.contains_key(name))
+}
+
+/// Timeout (seconds) before an enum dropdown's type-ahead search buffer resets,
+/// matching Studio's ~1 second keyboard search window.
+const ENUM_TYPEAHEAD_TIMEOUT_S: f64 = 1.0;
+
+/// Feeds typed text into an enum dropdown's type-ahead buffer and returns the
+/// index of the matched item in `items`, if any.
+///
+/// - Resets `buf` after [`ENUM_TYPEAHEAD_TIMEOUT_S`] of inactivity.
+/// - Matches item names case-insensitively by prefix.
+/// - Pressing the same single letter repeatedly (e.g. `"s"` -> `"s"`) cycles
+///   through items starting with that letter after `current_idx` (wrapping).
+fn enum_typeahead_step(
+    items: &[(String, u32)],
+    current_idx: Option<usize>,
+    buf: &mut String,
+    last_at: &mut Option<f64>,
+    now: f64,
+    typed: &str,
+) -> Option<usize> {
+    if items.is_empty() {
+        return None;
+    }
+    let timed_out = last_at.is_none_or(|t| (now - t) > ENUM_TYPEAHEAD_TIMEOUT_S);
+    let mut added = String::new();
+    for ch in typed.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if ch.is_whitespace() && (timed_out || buf.is_empty()) && added.is_empty() {
+            continue;
+        }
+        for lc in ch.to_lowercase() {
+            added.push(lc);
+        }
+    }
+    if added.is_empty() {
+        return None;
+    }
+    if timed_out {
+        buf.clear();
+    }
+    buf.push_str(&added);
+    *last_at = Some(now);
+
+    let starts_with_ci = |label: &str, prefix: &str| {
+        let mut li = label.chars().flat_map(char::to_lowercase);
+        for pc in prefix.chars() {
+            if li.next() != Some(pc) {
+                return false;
+            }
+        }
+        true
     };
-    db.superclasses_iter(desc).any(|c| c.properties.contains_key(name))
+    let next_matching = |prefix: &str, after: Option<usize>| -> Option<usize> {
+        let len = items.len();
+        let start = after.map(|i| (i + 1) % len).unwrap_or(0);
+        (0..len)
+            .map(|o| (start + o) % len)
+            .find(|&idx| starts_with_ci(&items[idx].0, prefix))
+    };
+
+    if buf.chars().count() == 1 {
+        // Single-character search: if the current item already starts with this
+        // letter, advance to the next matching item so repeated presses cycle.
+        let cur_matches = current_idx
+            .and_then(|i| items.get(i))
+            .is_some_and(|(label, _)| starts_with_ci(label, buf));
+        return if cur_matches {
+            next_matching(buf, current_idx)
+        } else {
+            items.iter().position(|(label, _)| starts_with_ci(label, buf))
+        };
+    }
+
+    if let Some(idx) = items.iter().position(|(label, _)| starts_with_ci(label, buf)) {
+        return Some(idx);
+    }
+
+    // No multi-char prefix matched. If the user pressed the same letter
+    // repeatedly (e.g. "ss" -> "sss"), collapse to that letter and cycle.
+    let mut chars = buf.chars();
+    if let Some(first) = chars.next() {
+        if chars.all(|c| c == first) {
+            buf.clear();
+            buf.push(first);
+            return next_matching(buf, current_idx);
+        }
+    }
+    None
 }
 
 /// The filter field's id (Ctrl+Shift+P focuses it, as in Studio).
@@ -690,10 +848,12 @@ impl Editor {
             || self.props.number_seq_editor.is_some()
             || self.props.color_seq_editor.is_some()
             || self.props.ref_pick.is_some()
+            || self.props.enum_popup_open
     }
 
     pub fn properties_ui(&mut self, ui: &mut egui::Ui) {
         let _p = rustudio_core::bench::scope("properties_build");
+        self.props.enum_popup_open = false;
         // Studio: the filter field always, its shortcut in the hint; the
         // selection's class and name are in the panel's title.
         let filter_hint = if cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui() {
@@ -833,20 +993,20 @@ impl Editor {
     fn band(&mut self, p: &mut Painter, name: &str, folded: bool, plus_hit: Option<&mut bool>) -> bool {
         let (r, resp) = p.row(name, CAT_H);
         let painter = p.ui.painter();
-        painter.rect_filled(r, 0.0, BAND);
+        painter.rect_filled(r, 0.0, band());
         let tri = Rect::from_center_size(Pos2::new(r.min.x + 10.0, r.center().y), Vec2::splat(12.0));
-        rustudio_engine::ti::paint(painter, tri, if folded { "caret-right-filled" } else { "caret-down-filled" }, TEXT);
+        rustudio_engine::ti::paint(painter, tri, if folded { "caret-right-filled" } else { "caret-down-filled" }, text());
         painter.text(
             Pos2::new(r.min.x + INDENT, r.center().y),
             egui::Align2::LEFT_CENTER,
             name,
             FontId::new(FONT, egui::FontFamily::Name("bold".into())),
-            TEXT,
+            text(),
         );
         let mut clicked = resp.clicked();
         if let Some(hit) = plus_hit {
             let pr = Rect::from_center_size(Pos2::new(r.max.x - 14.0, r.center().y), Vec2::splat(14.0));
-            rustudio_engine::ti::paint(p.ui.painter(), pr, "plus", TEXT);
+            rustudio_engine::ti::paint(p.ui.painter(), pr, "plus", text());
             if clicked && resp.interact_pointer_pos().is_some_and(|q| pr.expand(3.0).contains(q)) {
                 *hit = true;
                 clicked = false;
@@ -861,9 +1021,9 @@ impl Editor {
         let row_h = if rustudio_core::rustudio_settings::mobile_ui() { 28.0 } else { ROW_H };
         let (r, resp) = p.row(key, row_h + 1.0);
         let painter = p.ui.painter();
-        painter.line_segment([Pos2::new(r.min.x, r.max.y - 0.5), Pos2::new(r.max.x, r.max.y - 0.5)], Stroke::new(1.0, BAND));
+        painter.line_segment([Pos2::new(r.min.x, r.max.y - 0.5), Pos2::new(r.max.x, r.max.y - 0.5)], Stroke::new(1.0, band()));
         let div = r.min.x + (r.width() * DIVIDER).round();
-        painter.line_segment([Pos2::new(div, r.min.y), Pos2::new(div, r.max.y)], Stroke::new(1.0, BAND));
+        painter.line_segment([Pos2::new(div, r.min.y), Pos2::new(div, r.max.y)], Stroke::new(1.0, band()));
         let value = Rect::from_min_max(Pos2::new(div + 5.0, r.min.y), Pos2::new(r.max.x - 4.0, r.max.y - 1.0));
         (r, value, resp)
     }
@@ -1111,6 +1271,24 @@ impl Editor {
             "WorldCFrame" if doc::is_a(class, "Attachment") => {
                 rustudio_core::attachment::world(&self.game.doc, r, false).map(|xf| Variant::CFrame(xf.to_cframe()))
             }
+            "Use2022Materials" if class == "MaterialService" => {
+                let on = self
+                    .game
+                    .doc
+                    .dom
+                    .get_by_ref(r)
+                    .and_then(|inst| {
+                        ["Use2022Materials", "Use2022MaterialsXml"].iter().find_map(|k| match inst.properties.get(&ustr(k)) {
+                            Some(Variant::Bool(b)) => Some(*b),
+                            _ => None,
+                        })
+                    })
+                    .unwrap_or(false);
+                Some(Variant::Bool(on))
+            }
+            _ if class == "MaterialService" && name.ends_with("Name") => {
+                self.game.doc.prop(r, name).or_else(|| Some(Variant::String(String::new())))
+            }
             _ if matches!(class, "Sound" | "AudioPlayer") && self.live_sound_prop(r, name).is_some() => {
                 self.live_sound_prop(r, name)
             }
@@ -1139,7 +1317,7 @@ impl Editor {
         let ro = ro_api
             || matches!(name, "ClassName" | "UniqueId" | "IsInSandbox")
             || (name == "Parent" && parent_is_root);
-        let color = if ro { READ_ONLY } else { TEXT };
+        let color = if ro { read_only() } else { text() };
         let bold = value
             .as_ref()
             .is_some_and(|v| mixed || is_non_default(class, name, v, ro));
@@ -1161,7 +1339,7 @@ impl Editor {
         if self.props.active_row.as_deref() == Some(name) {
             // Studio's selected row: the name cell in the selection blue.
             let div = r.min.x + (r.width() * DIVIDER).round();
-            p.ui.painter().rect_filled(Rect::from_min_max(r.min, Pos2::new(div, r.max.y - 1.0)), 0.0, Color32::from_rgb(19, 35, 93));
+            p.ui.painter().rect_filled(Rect::from_min_max(r.min, Pos2::new(div, r.max.y - 1.0)), 0.0, row_sel());
         }
         let custom_set = name == "CustomPhysicalProperties" && matches!(value, Some(Variant::Bool(true)));
         let arrow = if audio_content_row {
@@ -1195,14 +1373,14 @@ impl Editor {
                 let painter = p.ui.painter();
                 if mixed {
                     // Studio tri-state indeterminate checkbox when multi-selected values differ.
-                    painter.rect_filled(br, 2.0, if ro { READ_ONLY } else { Color32::from_rgb(130, 134, 148) });
+                    painter.rect_filled(br, 2.0, if ro { read_only() } else { rustudio_engine::theme::TEXT_DIM });
                     let dash = Rect::from_center_size(br.center(), Vec2::new(8.0, 2.0));
-                    painter.rect_filled(dash, 0.5, Color32::from_rgb(25, 26, 31));
+                    painter.rect_filled(dash, 0.5, rustudio_engine::theme::PANEL);
                 } else if *b {
-                    painter.rect_filled(br, 2.0, if ro { READ_ONLY } else { Color32::from_rgb(230, 231, 233) });
-                    rustudio_engine::ti::paint(painter, br.shrink(1.0), "check", Color32::from_rgb(25, 26, 31));
+                    painter.rect_filled(br, 2.0, if ro { read_only() } else { rustudio_engine::theme::TEXT });
+                    rustudio_engine::ti::paint(painter, br.shrink(1.0), "check", rustudio_engine::theme::PANEL);
                 } else {
-                    painter.rect_filled(br, 2.0, BOX_OFF);
+                    painter.rect_filled(br, 2.0, box_off());
                 }
                 if clicked_value && !ro {
                     let next = if mixed { true } else { !*b };
@@ -1220,8 +1398,8 @@ impl Editor {
                     _ => unreachable!(),
                 };
                 let sw = Rect::from_min_size(Pos2::new(v.min.x + 2.0, v.center().y - 6.0), Vec2::splat(12.0));
-                p.ui.painter().rect_filled(sw, 1.0, if mixed { BOX_OFF } else { Color32::from_rgb(rgb[0], rgb[1], rgb[2]) });
-                p.ui.painter().rect_stroke(sw, 1.0, Stroke::new(1.0, BAND), egui::StrokeKind::Inside);
+                p.ui.painter().rect_filled(sw, 1.0, if mixed { box_off() } else { Color32::from_rgb(rgb[0], rgb[1], rgb[2]) });
+                p.ui.painter().rect_stroke(sw, 1.0, Stroke::new(1.0, band()), egui::StrokeKind::Inside);
                 let text = if mixed {
                     String::new()
                 } else {
@@ -1276,7 +1454,7 @@ impl Editor {
                 // Studio ColorSequencePropertyItem: swatch/gradient + "[r, g, b]" or "<ColorSequence>".
                 let sw = Rect::from_min_size(Pos2::new(v.min.x + 2.0, v.center().y - 6.0), Vec2::new(24.0, 12.0));
                 if mixed || seq.keypoints.is_empty() {
-                    p.ui.painter().rect_filled(sw, 1.0, BOX_OFF);
+                    p.ui.painter().rect_filled(sw, 1.0, box_off());
                 } else if seq.keypoints.len() == 1 {
                     let c = seq.keypoints[0].color;
                     let c32 = Color32::from_rgb((c.r * 255.0).round() as u8, (c.g * 255.0).round() as u8, (c.b * 255.0).round() as u8);
@@ -1300,7 +1478,7 @@ impl Editor {
                     }
                     p.ui.painter().add(egui::Shape::mesh(mesh));
                 }
-                p.ui.painter().rect_stroke(sw, 1.0, Stroke::new(1.0, BAND), egui::StrokeKind::Inside);
+                p.ui.painter().rect_stroke(sw, 1.0, Stroke::new(1.0, band()), egui::StrokeKind::Inside);
                 let text = if mixed { String::new() } else { value_text(&self.game.doc, &value) };
                 if ro {
                     let tv = Rect::from_min_max(Pos2::new(sw.max.x + 6.0, v.min.y), v.max);
@@ -1314,9 +1492,9 @@ impl Editor {
                         );
                         let btn_resp = p.ui.interact(btn_r, egui::Id::new(("color_seq_editor_btn", name)), Sense::click());
                         let bg = if btn_resp.hovered() {
-                            Color32::from_rgb(66, 70, 82)
+                            dropdown_bg(true)
                         } else {
-                            Color32::from_rgb(48, 51, 60)
+                            dropdown_bg(false)
                         };
                         p.ui.painter().rect_filled(btn_r, 2.0, bg);
                         p.ui.painter().text(
@@ -1324,7 +1502,7 @@ impl Editor {
                             egui::Align2::CENTER_CENTER,
                             "...",
                             FontId::proportional(FONT),
-                            TEXT,
+                            crate::properties::text(),
                         );
                         let clicked = btn_resp.on_hover_text("Open ColorSequence Editor").clicked();
                         (btn_r.min.x - 2.0, clicked)
@@ -1380,9 +1558,82 @@ impl Editor {
                     let id = egui::Id::new(("enum_popup", name));
                     if clicked_value {
                         egui::Popup::open_id(p.ui.ctx(), id);
+                        self.props.enum_type_popup = Some(id);
+                        self.props.enum_type_buf.clear();
+                        self.props.enum_type_at = None;
                     }
                     let mut picked = None;
-                    let just_opened = clicked_value;
+                    let mut scroll_to_sel = clicked_value;
+                    let is_open = egui::Popup::is_id_open(p.ui.ctx(), id);
+                    if is_open {
+                        self.props.enum_popup_open = true;
+                        if self.props.enum_type_popup != Some(id) {
+                            self.props.enum_type_popup = Some(id);
+                            self.props.enum_type_buf.clear();
+                            self.props.enum_type_at = None;
+                        }
+                        if !items.is_empty() {
+                            let cur_idx = if mixed {
+                                None
+                            } else {
+                                items.iter().position(|(_, n)| *n == cur)
+                            };
+                            let (now, typed, arrow_delta, close_key) = p.ui.ctx().input(|i| {
+                                let mods_clear = !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.alt;
+                                let mut typed = String::new();
+                                if mods_clear {
+                                    for ev in &i.events {
+                                        if let egui::Event::Text(s) = ev {
+                                            typed.push_str(s);
+                                        }
+                                    }
+                                }
+                                let delta: i32 = if i.key_pressed(egui::Key::ArrowDown) {
+                                    1
+                                } else if i.key_pressed(egui::Key::ArrowUp) {
+                                    -1
+                                } else {
+                                    0
+                                };
+                                let close = i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Escape);
+                                (i.time, typed, delta, close)
+                            });
+                            if close_key {
+                                egui::Popup::close_id(p.ui.ctx(), id);
+                                self.props.enum_type_buf.clear();
+                                self.props.enum_type_at = None;
+                            } else if arrow_delta != 0 {
+                                let len = items.len() as i32;
+                                let next_idx = match cur_idx {
+                                    Some(i) => (i as i32 + arrow_delta).rem_euclid(len) as usize,
+                                    None if arrow_delta > 0 => 0,
+                                    None => items.len() - 1,
+                                };
+                                picked = Some(items[next_idx].1);
+                                scroll_to_sel = true;
+                                self.props.enum_type_buf.clear();
+                                self.props.enum_type_at = None;
+                            } else if !typed.is_empty() {
+                                if let Some(idx) = enum_typeahead_step(
+                                    &items,
+                                    cur_idx,
+                                    &mut self.props.enum_type_buf,
+                                    &mut self.props.enum_type_at,
+                                    now,
+                                    &typed,
+                                ) {
+                                    picked = Some(items[idx].1);
+                                    scroll_to_sel = true;
+                                }
+                            }
+                        }
+                    } else if self.props.enum_type_popup == Some(id) {
+                        self.props.enum_type_popup = None;
+                        self.props.enum_type_buf.clear();
+                        self.props.enum_type_at = None;
+                    }
+                    let effective_cur = picked.unwrap_or(cur);
+                    let effective_mixed = mixed && picked.is_none();
                     // Studio's enum list: as wide as the value cell, compact
                     // rows, scrollbar on the right edge, ~12 rows tall.
                     const ITEM_H: f32 = 19.0;
@@ -1402,13 +1653,13 @@ impl Editor {
                                 .show(ui, |ui| {
                                     for (k, n) in &items {
                                         let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ITEM_H), Sense::click());
-                                        let is_sel = !mixed && *n == cur;
+                                        let is_sel = !effective_mixed && *n == effective_cur;
                                         if is_sel || resp.hovered() {
-                                            let bg = if is_sel { Color32::from_rgb(19, 35, 93) } else { Color32::from_rgb(45, 48, 58) };
+                                            let bg = if is_sel { row_sel() } else { rustudio_engine::theme::PANEL_ALT };
                                             ui.painter().rect_filled(r, 0.0, bg);
                                         }
-                                        ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, k, FontId::proportional(FONT), TEXT);
-                                        if is_sel && just_opened {
+                                        ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, k, FontId::proportional(FONT), text());
+                                        if is_sel && scroll_to_sel {
                                             resp.scroll_to_me(Some(egui::Align::Center));
                                         }
                                         if resp.clicked() {
@@ -1542,9 +1793,9 @@ impl Editor {
                     );
                     let resp = p.ui.interact(btn_r, egui::Id::new(("slice_editor_btn", name)), Sense::click());
                     let bg = if resp.hovered() {
-                        Color32::from_rgb(66, 70, 82)
+                        dropdown_bg(true)
                     } else {
-                        Color32::from_rgb(48, 51, 60)
+                        dropdown_bg(false)
                     };
                     p.ui.painter().rect_filled(btn_r, 2.0, bg);
                     p.ui.painter().text(
@@ -1552,7 +1803,7 @@ impl Editor {
                         egui::Align2::CENTER_CENTER,
                         "…",
                         FontId::proportional(FONT),
-                        TEXT,
+                        text(),
                     );
                     let clicked = resp.on_hover_text("Open 9-Slice Editor").clicked();
                     (Rect::from_min_max(v.min, Pos2::new(btn_r.min.x - 2.0, v.max.y)), clicked)
@@ -1629,9 +1880,9 @@ impl Editor {
                     );
                     let btn_resp = p.ui.interact(btn_r, egui::Id::new(("number_seq_editor_btn", name)), Sense::click());
                     let bg = if btn_resp.hovered() {
-                        Color32::from_rgb(66, 70, 82)
+                        dropdown_bg(true)
                     } else {
-                        Color32::from_rgb(48, 51, 60)
+                        dropdown_bg(false)
                     };
                     p.ui.painter().rect_filled(btn_r, 2.0, bg);
                     p.ui.painter().text(
@@ -1639,7 +1890,7 @@ impl Editor {
                         egui::Align2::CENTER_CENTER,
                         "...",
                         FontId::proportional(FONT),
-                        TEXT,
+                        text(),
                     );
                     let clicked = btn_resp.on_hover_text("Open NumberSequence Editor").clicked();
                     (Rect::from_min_max(v.min, Pos2::new(btn_r.min.x - 2.0, v.max.y)), clicked)
@@ -1696,10 +1947,10 @@ impl Editor {
                                         let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ITEM_H), Sense::click());
                                         let is_sel = !fam_mixed && *fam == cur_fam;
                                         if is_sel || resp.hovered() {
-                                            let bg = if is_sel { Color32::from_rgb(19, 35, 93) } else { Color32::from_rgb(45, 48, 58) };
+                                            let bg = if is_sel { row_sel() } else { rustudio_engine::theme::PANEL_ALT };
                                             ui.painter().rect_filled(r, 0.0, bg);
                                         }
-                                        ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, fam, FontId::proportional(FONT), TEXT);
+                                        ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, fam, FontId::proportional(FONT), text());
                                         if is_sel && clicked_value {
                                             resp.scroll_to_me(Some(egui::Align::Center));
                                         }
@@ -1760,10 +2011,10 @@ impl Editor {
                                     let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ITEM_H), Sense::click());
                                     let is_sel = !w_mixed && *w == f.weight;
                                     if is_sel || resp.hovered() {
-                                        let bg = if is_sel { Color32::from_rgb(19, 35, 93) } else { Color32::from_rgb(45, 48, 58) };
+                                        let bg = if is_sel { row_sel() } else { rustudio_engine::theme::PANEL_ALT };
                                         ui.painter().rect_filled(r, 0.0, bg);
                                     }
-                                    ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, *lbl, FontId::proportional(FONT), TEXT);
+                                    ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, *lbl, FontId::proportional(FONT), text());
                                     if resp.clicked() {
                                         picked_w = Some(*w);
                                     }
@@ -1807,10 +2058,10 @@ impl Editor {
                                     let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ITEM_H), Sense::click());
                                     let is_sel = !s_mixed && *st == f.style;
                                     if is_sel || resp.hovered() {
-                                        let bg = if is_sel { Color32::from_rgb(19, 35, 93) } else { Color32::from_rgb(45, 48, 58) };
+                                        let bg = if is_sel { row_sel() } else { rustudio_engine::theme::PANEL_ALT };
                                         ui.painter().rect_filled(r, 0.0, bg);
                                     }
-                                    ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, *lbl, FontId::proportional(FONT), TEXT);
+                                    ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, *lbl, FontId::proportional(FONT), text());
                                     if resp.clicked() {
                                         picked_s = Some(*st);
                                     }
@@ -1834,11 +2085,11 @@ impl Editor {
                             && self.ref_value_accepts(name, sel, &expected, payload.0[0]);
                         dnd_valid = Some(valid);
                         if valid {
-                            p.ui.painter().rect_filled(v, 2.0, Color32::from_rgb(26, 56, 118));
+                            p.ui.painter().rect_filled(v, 2.0, rustudio_engine::theme::SELECT_BG);
                             p.ui.painter().rect_stroke(
                                 v,
                                 2.0,
-                                egui::Stroke::new(1.0, Color32::from_rgb(90, 155, 255)),
+                                egui::Stroke::new(1.0, rustudio_engine::theme::SELECT),
                                 egui::StrokeKind::Inside,
                             );
                             p.ui.ctx().set_cursor_icon(egui::CursorIcon::Copy);
@@ -1846,7 +2097,7 @@ impl Editor {
                             p.ui.painter().rect_stroke(
                                 v,
                                 2.0,
-                                egui::Stroke::new(1.0, Color32::from_rgb(160, 70, 70)),
+                                egui::Stroke::new(1.0, Color32::from_rgb(240, 96, 86)),
                                 egui::StrokeKind::Inside,
                             );
                             p.ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
@@ -1875,8 +2126,8 @@ impl Editor {
                     }
                 }
                 if picking_this && dnd_valid.is_none() {
-                    p.ui.painter().rect_filled(v, 2.0, Color32::from_rgb(26, 56, 118));
-                    p.ui.painter().rect_stroke(v, 2.0, egui::Stroke::new(1.0, Color32::from_rgb(90, 155, 255)), egui::StrokeKind::Inside);
+                    p.ui.painter().rect_filled(v, 2.0, rustudio_engine::theme::SELECT_BG);
+                    p.ui.painter().rect_stroke(v, 2.0, egui::Stroke::new(1.0, rustudio_engine::theme::SELECT), egui::StrokeKind::Inside);
                 }
                 let can_clear = !ro && !dragging_any && name != "Parent" && (mixed || cur.is_some());
                 let (label_v, clear_clicked) = if can_clear && v.width() > 36.0 {
@@ -1885,7 +2136,7 @@ impl Editor {
                         Pos2::new(v.max.x - 1.0, v.max.y - 1.0),
                     );
                     let cresp = p.ui.interact(btn_r, egui::Id::new(("ref_clear", name)), Sense::click());
-                    let fg = if cresp.hovered() { Color32::WHITE } else { READ_ONLY };
+                    let fg = if cresp.hovered() { text() } else { read_only() };
                     p.ui.painter().text(
                         btn_r.center(),
                         egui::Align2::CENTER_CENTER,
@@ -1912,7 +2163,7 @@ impl Editor {
                         value_text(&self.game.doc, &value)
                     };
                     let text_col = if picking_this || dnd_valid == Some(true) {
-                        Color32::from_rgb(180, 215, 255)
+                        if is_dark_theme() { Color32::from_rgb(180, 215, 255) } else { rustudio_engine::theme::ACCENT }
                     } else {
                         color
                     };
@@ -1969,7 +2220,7 @@ impl Editor {
                     );
                 let editing = self.props.editing.as_ref().is_some_and(|(k, _)| k == name);
                 if !editing && matches!(other, Variant::String(_)) {
-                    Self::value_label(p, v, &display, if ro { READ_ONLY } else { TEXT });
+                    Self::value_label(p, v, &display, if ro { read_only() } else { text() });
                     if let Some(t) = self.text_cell(p, name, Rect::NOTHING, &edit_initial, ro, clicked_value && editable) {
                         if let Some(nv) = parse_like(other, &t) {
                             edits.push(Edit::Prop(name.to_string(), nv));
@@ -2045,7 +2296,7 @@ impl Editor {
     fn audio_preview_row(&mut self, p: &mut Painter, r: Ref) {
         let (row_rect, v, _) = Self::cells(p, "AudioContent.Preview");
         self.props.row_rects.insert("Preview".to_string(), row_rect);
-        Self::name_text(p, row_rect, 1.0, "Preview", TEXT, None);
+        Self::name_text(p, row_rect, 1.0, "Preview", text(), None);
         self.props.drawn.push("Preview".to_string());
 
         let edit = self.game.play.is_none();
@@ -2062,12 +2313,12 @@ impl Editor {
         );
         let painter = p.ui.painter().clone();
         if edit && btn_resp.hovered() {
-            painter.rect_filled(btn, 2.0, Color32::from_rgb(45, 48, 58));
+            painter.rect_filled(btn, 2.0, rustudio_engine::theme::PANEL_ALT);
         }
         if playing {
             // Studio 0.748 Pause icon: two yellow vertical bars with dark outline.
-            let yellow = Color32::from_rgb(235, 200, 60);
-            let edge = Stroke::new(1.0, Color32::from_rgb(32, 34, 39));
+            let yellow = Color32::from_rgb(240, 200, 90);
+            let edge = Stroke::new(1.0, band());
             let c = btn.center();
             let left_bar = Rect::from_min_size(Pos2::new(c.x - 4.5, c.y - 5.0), Vec2::new(3.5, 10.0));
             let right_bar = Rect::from_min_size(Pos2::new(c.x + 1.0, c.y - 5.0), Vec2::new(3.5, 10.0));
@@ -2078,7 +2329,7 @@ impl Editor {
         } else {
             // Studio 0.748 Play icon: green right-pointing triangle.
             let green = if edit && len > 0.0 {
-                Color32::from_rgb(56, 198, 92)
+                Color32::from_rgb(78, 201, 120)
             } else {
                 Color32::from_rgb(65, 118, 78)
             };
@@ -2090,7 +2341,7 @@ impl Editor {
                     Pos2::new(c.x - 4.0, c.y + 5.0),
                 ],
                 green,
-                Stroke::new(1.0, Color32::from_rgb(32, 34, 39)),
+                Stroke::new(1.0, band()),
             ));
         }
         if edit && btn_resp.clicked() {
@@ -2147,7 +2398,7 @@ impl Editor {
         let shown = over || held || dragging || editing || self.props.active_row.as_deref() == Some(name);
         let text_val = if mixed { String::new() } else { fmt_num(cur) };
         if !shown {
-            Self::value_label(p, v, &text_val, TEXT);
+            Self::value_label(p, v, &text_val, text());
             return;
         }
         // Studio's editor fills the value cell from the divider.
@@ -2161,8 +2412,8 @@ impl Editor {
         let arrows = Rect::from_min_max(Pos2::new(spin.max.x - 12.0, spin.min.y), spin.max);
         let up = Rect::from_min_max(arrows.min, Pos2::new(arrows.max.x, arrows.center().y));
         let down = Rect::from_min_max(Pos2::new(arrows.min.x, arrows.center().y), arrows.max);
-        rustudio_engine::ti::paint(&painter, Rect::from_center_size(up.center() + Vec2::new(0.0, 1.5), Vec2::splat(9.0)), "chevron-up", TEXT);
-        rustudio_engine::ti::paint(&painter, Rect::from_center_size(down.center() - Vec2::new(0.0, 1.5), Vec2::splat(9.0)), "chevron-down", TEXT);
+        rustudio_engine::ti::paint(&painter, Rect::from_center_size(up.center() + Vec2::new(0.0, 1.5), Vec2::splat(9.0)), "chevron-up", text());
+        rustudio_engine::ti::paint(&painter, Rect::from_center_size(down.center() - Vec2::new(0.0, 1.5), Vec2::splat(9.0)), "chevron-down", text());
         let text_rect = Rect::from_min_max(spin.min + Vec2::new(4.0, 0.0), Pos2::new(arrows.min.x - 2.0, spin.max.y));
         let on_text = resp.interact_pointer_pos().is_some_and(|q| text_rect.contains(q));
         if let Some(t) = self.text_cell(p, name, text_rect, &text_val, false, clicked_value && on_text) {
@@ -2548,7 +2799,7 @@ impl Editor {
         let xf = self.frame_value(first, f).unwrap_or(Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY });
         let (r, _, resp) = Self::cells(p, label);
         let folded = self.props.open_rows.contains(&format!("fold:{label}"));
-        Self::name_text(p, r, 0.0, label, TEXT, Some(!folded));
+        Self::name_text(p, r, 0.0, label, text(), Some(!folded));
         self.props.drawn.push(label.to_string());
         if resp.clicked() {
             let k = format!("fold:{label}");
@@ -2562,7 +2813,7 @@ impl Editor {
         for (part, value) in [("Position", xf.pos), ("Orientation", xf.orientation_deg())] {
             let key = format!("{label}.{part}");
             let (r, v, resp) = Self::cells(p, &key);
-            Self::name_text(p, r, 1.0, part, TEXT, Some(false));
+            Self::name_text(p, r, 1.0, part, text(), Some(false));
             let on_value = resp.interact_pointer_pos().is_some_and(|q| q.x >= v.min.x);
             if let Some(t) = self.text_cell(p, &key, v, &fmt_v3(value), false, resp.clicked() && on_value) {
                 if let Some(n) = parse_v3(&t) {
@@ -2614,13 +2865,13 @@ impl Editor {
         }
         if tags.is_empty() {
             let (r, _, _) = Self::cells(p, "tags:none");
-            Self::name_text(p, r, -0.5, "No Tags have been added yet", READ_ONLY.gamma_multiply(1.6), None);
+            Self::name_text(p, r, -0.5, "No Tags have been added yet", read_only().gamma_multiply(1.6), None);
         }
         for t in tags {
             let (r, v, resp) = Self::cells(p, &format!("tag:{t}"));
-            Self::name_text(p, r, 0.0, &t, TEXT, None);
+            Self::name_text(p, r, 0.0, &t, text(), None);
             let x = Rect::from_center_size(Pos2::new(v.max.x - 8.0, v.center().y), Vec2::splat(12.0));
-            rustudio_engine::ti::paint(p.ui.painter(), x, "x", TEXT);
+            rustudio_engine::ti::paint(p.ui.painter(), x, "x", text());
             if resp.clicked() && resp.interact_pointer_pos().is_some_and(|q| x.expand(3.0).contains(q)) {
                 edits.push(Edit::RemoveTag(t));
             }
@@ -2644,12 +2895,12 @@ impl Editor {
         };
         if attrs.is_empty() {
             let (r, _, _) = Self::cells(p, "attrs:none");
-            Self::name_text(p, r, -0.5, "No Attribute has been added yet", READ_ONLY.gamma_multiply(1.6), None);
+            Self::name_text(p, r, -0.5, "No Attribute has been added yet", read_only().gamma_multiply(1.6), None);
         }
         for (k, v) in attrs {
             let (r, vr, _) = Self::cells(p, &format!("attr:{k}"));
-            Self::name_text(p, r, 0.0, &k, TEXT, None);
-            Self::value_label(p, vr, &v, TEXT);
+            Self::name_text(p, r, 0.0, &k, text(), None);
+            Self::value_label(p, vr, &v, text());
         }
     }
 
@@ -2858,6 +3109,21 @@ impl Editor {
                         self.game.doc.set_props(&format!("Set {name}"), changes, None);
                     }
                 }
+                Edit::Prop(name, Variant::Bool(on))
+                    if name == "Use2022Materials"
+                        && self.game.doc.class_of(first).as_deref() == Some("MaterialService") =>
+                {
+                    let mut changes = Vec::new();
+                    for &r in sel {
+                        if self.game.doc.class_of(r).as_deref() == Some("MaterialService") {
+                            changes.push((r, ustr("Use2022Materials"), Variant::Bool(on)));
+                            changes.push((r, ustr("Use2022MaterialsXml"), Variant::Bool(on)));
+                        }
+                    }
+                    if !changes.is_empty() {
+                        self.game.doc.set_props("Set Use2022Materials", changes, None);
+                    }
+                }
                 Edit::Prop(name, v) => {
                     let targets: Vec<Ref> = sel
                         .iter()
@@ -3025,7 +3291,7 @@ fn text_cell_on(
     }
     let editing = props.editing.as_ref().is_some_and(|(k, _)| k == key);
     if !editing {
-        Editor::value_label(p, v, shown, if ro { READ_ONLY } else { TEXT });
+        Editor::value_label(p, v, shown, if ro { read_only() } else { text() });
         if clicked && !ro {
             props.editing = Some((key.to_string(), shown.to_string()));
             props.select_all_pending = true;
@@ -3883,5 +4149,63 @@ mod tests {
         assert_eq!(super::parse_like(&ns_old, "NaN"), None);
         assert_eq!(super::parse_like(&ns_old, "inf"), None);
         assert_eq!(super::parse_like(&ns_old, "<NumberSequence>"), None);
+    }
+
+    #[test]
+    fn enum_typeahead_prefix_timeout_and_cycling() {
+        let items: Vec<(String, u32)> = [
+            "Plastic",
+            "SmoothPlastic",
+            "Neon",
+            "Wood",
+            "WoodPlanks",
+            "Marble",
+            "Slate",
+            "Concrete",
+            "Grass",
+            "Sand",
+            "Sandstone",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, s)| ((*s).to_string(), i as u32))
+        .collect();
+        let mut buf = String::new();
+        let mut last = None;
+
+        // Multi-char prefix match ("woodp" -> WoodPlanks).
+        let i = super::enum_typeahead_step(&items, Some(0), &mut buf, &mut last, 10.0, "w");
+        assert_eq!(i.map(|k| items[k].0.as_str()), Some("Wood"));
+        let i = super::enum_typeahead_step(&items, i, &mut buf, &mut last, 10.2, "ood");
+        assert_eq!(i.map(|k| items[k].0.as_str()), Some("Wood"));
+        let i = super::enum_typeahead_step(&items, i, &mut buf, &mut last, 10.4, "p");
+        assert_eq!(i.map(|k| items[k].0.as_str()), Some("WoodPlanks"));
+
+        // After > 1.0 s pause, buffer resets and starts a fresh query.
+        let i = super::enum_typeahead_step(&items, i, &mut buf, &mut last, 11.6, "g");
+        assert_eq!(i.map(|k| items[k].0.as_str()), Some("Grass"));
+        assert_eq!(buf, "g");
+
+        // Repeated single-letter presses cycle through all 'S' items and wrap around.
+        let i = super::enum_typeahead_step(&items, i, &mut buf, &mut last, 13.0, "s");
+        assert_eq!(i.map(|k| items[k].0.as_str()), Some("SmoothPlastic"));
+        let i = super::enum_typeahead_step(&items, i, &mut buf, &mut last, 13.3, "s");
+        assert_eq!(i.map(|k| items[k].0.as_str()), Some("Slate"));
+        let i = super::enum_typeahead_step(&items, i, &mut buf, &mut last, 13.6, "s");
+        assert_eq!(i.map(|k| items[k].0.as_str()), Some("Sand"));
+        let i = super::enum_typeahead_step(&items, i, &mut buf, &mut last, 13.9, "s");
+        assert_eq!(i.map(|k| items[k].0.as_str()), Some("Sandstone"));
+        let i = super::enum_typeahead_step(&items, i, &mut buf, &mut last, 14.2, "s");
+        assert_eq!(i.map(|k| items[k].0.as_str()), Some("SmoothPlastic"));
+
+        // Prefix disambiguation within 1s ("sa" -> Sand, "sands" -> Sandstone).
+        let i = super::enum_typeahead_step(&items, i, &mut buf, &mut last, 14.5, "a");
+        assert_eq!(i.map(|k| items[k].0.as_str()), Some("Sand"));
+        let i = super::enum_typeahead_step(&items, i, &mut buf, &mut last, 14.7, "nds");
+        assert_eq!(i.map(|k| items[k].0.as_str()), Some("Sandstone"));
+
+        // Case-insensitive match.
+        let i = super::enum_typeahead_step(&items, i, &mut buf, &mut last, 16.0, "NE");
+        assert_eq!(i.map(|k| items[k].0.as_str()), Some("Neon"));
     }
 }
