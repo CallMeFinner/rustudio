@@ -46,6 +46,34 @@ pub struct PlayInput {
     pub(crate) ray_clicks: Vec<(Pointer, u8)>,
 }
 
+/// Mouse presses accepted by the 3D world. Their matching releases belong
+/// to it even if the pointer moves over a GUI or outside the viewport.
+#[derive(Default)]
+struct WorldMouseButtons {
+    held: [bool; 2],
+}
+
+impl WorldMouseButtons {
+    fn event(&mut self, button: u8, pressed: bool, accepts_press: bool) -> bool {
+        let Some(held) = button.checked_sub(1).and_then(|index| self.held.get_mut(usize::from(index))) else {
+            return false;
+        };
+        if pressed {
+            if !accepts_press || *held {
+                return false;
+            }
+            *held = true;
+            true
+        } else {
+            std::mem::take(held)
+        }
+    }
+
+    fn is_held(&self, button: u8) -> bool {
+        button.checked_sub(1).and_then(|index| self.held.get(usize::from(index))).copied().unwrap_or(false)
+    }
+}
+
 struct Equipped {
     tool: Ref,
     /// Each tool part relative to the handle.
@@ -89,6 +117,8 @@ pub struct Flash {
 #[derive(Default)]
 pub struct GameState {
     pub input: PlayInput,
+    // Viewport-side capture, retained between frames (not sent to the worker).
+    world_mouse: WorldMouseButtons,
     pub(crate) last_pointer: Option<Pointer>,
     hover_detector: Option<(Ref, bool)>,
     /// Whether the cursor is over something clickable (hand cursor).
@@ -2354,6 +2384,14 @@ impl Game {
             .filter(|p| p.mode == RunMode::Play && p.showing == Side::Client)
             .map(|p| p.showing)
         else {
+            if let Some(s) = self.play.as_mut() {
+                for b in [1, 2] {
+                    if s.game.world_mouse.event(b, false, false) {
+                        s.game.input.buttons.push((b, false));
+                        s.game.uis_mouse.push((b, false, true));
+                    }
+                }
+            }
             return false;
         };
         let ctx = ui.ctx().clone();
@@ -2373,7 +2411,8 @@ impl Game {
             }
         });
         let core_menu = rustudio_engine::gui::share().core_menu_open;
-        let over_gui = gui_took || self.gui.pointer_over_sink() || core_menu;
+        let menu = self.show_core_gui && self.play.as_ref().is_some_and(|s| s.game.menu_open);
+        let over_gui = gui_took || self.gui.pointer_over_sink() || core_menu || menu;
         let mut pointer = if threaded {
             pointer
         } else {
@@ -2402,23 +2441,36 @@ impl Game {
         }
         let mut buttons = Vec::new();
         let mut uis = Vec::new();
-        if resp.hovered() {
+        let touch_mode = self.touch_mode();
+        let native_touch = touch_mode && (self.multi_touch_active_frame || self.native_touch_mode());
+        if let Some(capture) = self.play.as_mut().filter(|_| !native_touch).map(|s| &mut s.game.world_mouse) {
             ctx.input(|i| {
                 for e in &i.events {
-                    if let egui::Event::PointerButton {
-                        button, pressed, ..
-                    } = e
-                    {
+                    if let egui::Event::PointerButton { pos, button, pressed, .. } = e {
                         let b = match button {
                             egui::PointerButton::Primary => 1,
                             egui::PointerButton::Secondary => 2,
                             _ => continue,
                         };
-                        // UserInputService hears every click (gameProcessedEvent when GUI or menu took it).
-                        uis.push((b, *pressed, over_gui));
-                        if !over_gui {
+                        let was_held = capture.is_held(b);
+                        let in_view = rect.contains(*pos) && resp.hovered();
+                        if resp.hovered() || (!*pressed && was_held) {
+                            // A release closing a world press is delivered to UIS as well.
+                            uis.push((b, *pressed, over_gui || !in_view));
+                        }
+                        if capture.event(b, *pressed, in_view && !over_gui && i.focused && (!touch_mode || b == 1)) {
                             buttons.push((b, *pressed));
                         }
+                    }
+                }
+                // A window/browser can lose focus without delivering PointerButton Up.
+                // Reconcile against egui's physical state, without inventing a new press.
+                for (button, b) in [(egui::PointerButton::Primary, 1), (egui::PointerButton::Secondary, 2)] {
+                    if (!i.focused || !i.pointer.button_down(button) || (touch_mode && b == 2))
+                        && capture.event(b, false, false)
+                    {
+                        buttons.push((b, false));
+                        uis.push((b, false, true));
                     }
                 }
             });
@@ -2465,27 +2517,40 @@ impl Game {
         }
         // The open menu has the mouse and keys: none of it reaches the game
         // (SettingsHub's Modal shield and RbxSettingsHubStopCharacter).
-        let menu = self.show_core_gui && self.play.as_ref().is_some_and(|s| s.game.menu_open);
         if self.show_core_gui && core_menu {
             slots.clear();
+        }
+        if menu || core_menu {
+            for b in [1, 2] {
+                if let Some(s) = self.play.as_mut() {
+                    if s.game.world_mouse.event(b, false, false) {
+                        buttons.push((b, false));
+                        uis.push((b, false, true));
+                    }
+                }
+            }
         }
         if menu {
             clicks.clear();
             ray_clicks.clear();
-            buttons.clear();
+            buttons.retain(|(_, down)| !*down);
             slots.clear();
-            // A button let go while it's open still ends what its press began
-            // (UserInputService.InputEnded, gameProcessedEvent true): a camera
-            // pan or a held drag can't stay stuck holding the mouse after Resume.
-            uis = ctx.input(|i| {
-                i.events
-                    .iter()
-                    .filter_map(|e| match e {
-                        egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. } => Some((1, false, true)),
-                        egui::Event::PointerButton { button: egui::PointerButton::Secondary, pressed: false, .. } => Some((2, false, true)),
-                        _ => None,
-                    })
-                    .collect()
+            // Preserve physical releases for GUI-origin presses as well as
+            // releases synthesized for captured world presses.
+            uis.retain(|(_, down, _)| !*down);
+            for (_, _, processed) in &mut uis { *processed = true; }
+            ctx.input(|i| {
+                for event in &i.events {
+                    let egui::Event::PointerButton { button, pressed: false, .. } = event else { continue };
+                    let b = match button {
+                        egui::PointerButton::Primary => 1,
+                        egui::PointerButton::Secondary => 2,
+                        _ => continue,
+                    };
+                    if !uis.iter().any(|(id, down, _)| *id == b && !*down) {
+                        uis.push((b, false, true));
+                    }
+                }
             });
         }
         let painter = ui.painter_at(rect);
@@ -2611,9 +2676,17 @@ impl Game {
                 // equipped Tools (Tool.Activated / Mouse.Button1Down) and ClickDetectors
                 // fire reliably on world taps—even while another finger holds the
                 // thumbstick—without triggering on GUI taps or camera drags.
-                buttons.clear();
+                buttons.retain(|(_, down)| !*down);
                 clicks.clear();
                 ray_clicks.clear();
+                // A switch from mouse to native touch must not strand a held world press.
+                if let Some(s) = self.play.as_mut() {
+                    for b in [1, 2] {
+                        if s.game.world_mouse.event(b, false, false) {
+                            buttons.push((b, false));
+                        }
+                    }
+                }
                 if !menu {
                     for (ev, gpe) in &touch_events {
                         if *gpe {
@@ -2682,7 +2755,7 @@ impl Game {
                 }
             }
             uis.clear();
-            buttons.retain(|(b, _)| *b == 1);
+            buttons.retain(|(b, down)| *b == 1 || !*down);
         } else if !self.touch.fingers().is_empty() || self.multi_touch.has_active() {
             self.touch = Default::default();
             self.multi_touch.clear();
@@ -3041,5 +3114,75 @@ mod click_tests {
         assert_eq!(click_detector_in(&d, p), Some(det));
         let loose = part(&mut d, ws, 0.0);
         assert_eq!(click_detector_in(&d, loose), None);
+    }
+}
+
+#[cfg(test)]
+mod world_mouse_tests {
+    use super::*;
+
+    #[test]
+    fn viewport_releases_world_click_over_gui_and_on_focus_loss() {
+        let mut game = Game::new(None);
+        game.show_core_gui = false;
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0));
+        let rect = Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(640.0, 480.0));
+        game.viewport_rect = rect;
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let frame = |game: &mut Game, events, gui_took, focused| {
+            let raw = egui::RawInput { focused, screen_rect: Some(screen), events, ..Default::default() };
+            ctx.run_ui(raw, |ui| {
+                let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                game.game_viewport(ui, rect, &resp, gui_took);
+            }).textures_delta.clear();
+            std::mem::take(&mut game.play.as_mut().unwrap().game.input.buttons)
+        };
+        let inside = rect.center();
+        let outside = egui::pos2(800.0, 600.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default(),
+        };
+        for _ in 0..3 {
+            frame(&mut game, vec![egui::Event::PointerMoved(inside)], false, true);
+        }
+        for _ in 0..20 {
+            frame(&mut game, vec![egui::Event::PointerMoved(inside)], false, true);
+            assert_eq!(frame(&mut game, vec![button(inside, true)], false, true), vec![(1, true)]);
+            assert_eq!(frame(&mut game, vec![egui::Event::PointerMoved(outside), button(outside, false)], true, true), vec![(1, false)]);
+        }
+        frame(&mut game, vec![egui::Event::PointerMoved(inside)], false, true);
+        assert_eq!(frame(&mut game, vec![button(inside, true)], false, true), vec![(1, true)]);
+        assert_eq!(frame(&mut game, vec![], false, false), vec![(1, false)]);
+        assert!(frame(&mut game, vec![], false, false).is_empty());
+    }
+
+    #[test]
+    fn repeated_world_clicks_release_even_over_gui_or_outside_viewport() {
+        let mut capture = WorldMouseButtons::default();
+        for _ in 0..20 {
+            assert!(capture.event(1, true, true));
+            assert!(capture.is_held(1));
+            assert!(!capture.event(1, true, true));
+            assert!(capture.event(1, false, false));
+            assert!(!capture.is_held(1));
+            assert!(!capture.event(1, false, false));
+        }
+    }
+
+    #[test]
+    fn gui_press_does_not_produce_world_release_and_buttons_are_independent() {
+        let mut capture = WorldMouseButtons::default();
+        assert!(!capture.event(0, true, true));
+        assert!(!capture.event(3, true, true));
+        assert!(!capture.is_held(0));
+        assert!(!capture.is_held(255));
+        assert!(!capture.event(1, true, false));
+        assert!(!capture.event(1, false, true));
+        assert!(capture.event(1, true, true));
+        assert!(capture.event(2, true, true));
+        assert!(capture.event(2, false, false));
+        assert!(capture.is_held(1));
+        assert!(capture.event(1, false, false));
     }
 }
