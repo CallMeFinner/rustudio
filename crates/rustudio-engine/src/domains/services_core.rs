@@ -281,7 +281,8 @@ fn studio_fast_flag(flag: &str) -> Option<bool> {
         | "GameSettingsRenameOptions"
         | "EnableDeveloperAdsStatsApiMonetizationPageFix" => Some(true),
         "MenuButtonsUseGreyResumeButton"
-        | "PeoplePageEnablePersonSignalStore" => Some(false),
+        | "PeoplePageEnablePersonSignalStore"
+        | "ChatTranslationShowFTUX" => Some(false),
         _ => None,
     }
 }
