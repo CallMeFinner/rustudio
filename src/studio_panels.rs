@@ -332,37 +332,35 @@ impl Editor {
         let insets = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
         let top_min = screen.min.y + insets[1].max(6.0);
         let avail_bottom = (screen.max.y - ime_h - insets[3].max(6.0)).max(top_min + 140.0);
-        let pop_w = 256.0;
+        let pop_w = 272.0;
+        let inner_w = pop_w - 16.0;
         let max_list_h = if mobile {
-            (avail_bottom - top_min - 56.0).clamp(110.0, 360.0)
+            (avail_bottom - top_min - 56.0).clamp(160.0, 380.0)
         } else {
-            400.0
+            (avail_bottom - top_min - 64.0).clamp(240.0, 440.0)
         };
-        let pos = if mobile {
-            let est_h = max_list_h + 44.0;
-            let px = pop.at.x.clamp(
-                screen.min.x + insets[0].max(6.0),
-                (screen.max.x - insets[2].max(6.0) - pop_w).max(screen.min.x + 6.0),
-            );
-            let py = pop
-                .at
-                .y
-                .clamp(top_min, (avail_bottom - est_h).max(top_min));
-            egui::pos2(px, py)
-        } else {
-            pop.at
-        };
+        let est_h = max_list_h + 44.0;
+        let px = pop.at.x.clamp(
+            screen.min.x + insets[0].max(6.0),
+            (screen.max.x - insets[2].max(6.0) - pop_w).max(screen.min.x + 6.0),
+        );
+        let py = pop
+            .at
+            .y
+            .clamp(top_min, (avail_bottom - est_h).max(top_min));
+        let pos = egui::pos2(px, py);
         let area = egui::Area::new(egui::Id::new("insert_object_popup"))
             .order(egui::Order::Tooltip)
             .sense(Sense::click_and_drag())
+            .default_size(egui::vec2(pop_w, est_h))
             .fixed_pos(pos)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).fill(theme::PANEL_DARK).show(ui, |ui| {
-                    ui.set_width(240.0);
+                    ui.set_width(inner_w);
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut pop.query)
                             .hint_text("Search object")
-                            .desired_width(230.0),
+                            .desired_width(inner_w - 8.0),
                     );
                     self.ui_rects.insert("insert.search", r.rect);
                     if pop.opened_frame + 1 >= self.game.frame_no {
@@ -399,7 +397,12 @@ impl Editor {
                             .map(|s| s.to_string())
                             .or_else(|| classes.first().map(|s| s.to_string()));
                     }
-                    egui::ScrollArea::vertical().max_height(max_list_h).show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("insert_object_scroll")
+                        .min_scrolled_height(max_list_h)
+                        .max_height(max_list_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
                         if !recommended.is_empty() {
                             ui.label(RichText::new("Recommended").color(theme::TEXT_DIM));
                             for c in &recommended {
