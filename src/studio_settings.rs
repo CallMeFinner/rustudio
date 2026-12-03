@@ -83,6 +83,7 @@ const HAS_EFFECT: &[(&str, &str)] = &[
     ("Studio", "Show Core GUI in Explorer while Playing"),
     ("Studio", "Show Plugin GUI Service in Explorer"),
     ("Studio", "DraggerSoftSnapMarginFactor"),
+    ("Studio", "Use Bounding Box Move Handles"),
     ("Studio", "Show Hover Over"),
     ("Studio", "Select Color"),
     ("Studio", "Hover Over Color"),

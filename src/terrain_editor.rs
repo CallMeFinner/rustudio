@@ -1315,9 +1315,13 @@ pub fn place(v: &mut Voxels, content: &Region, from: Option<RegionBox>, rot: &Ro
 fn region_handle_at(handles: &[(RegionHandle, Vec<Pos2>)], p: Pos2) -> Option<RegionHandle> {
     let mut best: Option<(f32, RegionHandle)> = None;
     for (h, pts) in handles {
-        let d = match pts.len() {
-            1 => (pts[0] - p).length() - 3.0,
-            _ => pts.windows(2).map(|w| dist_to_segment(p, w[0], w[1])).fold(f32::MAX, f32::min),
+        let d = match h {
+            RegionHandle::Face(..) => (pts[0] - p).length() - 8.0,
+            RegionHandle::Arrow(..) => {
+                let head_tip = pts[1] + (pts[1] - pts[0]).normalized() * 20.0;
+                dist_to_segment(p, pts[0], head_tip)
+            }
+            RegionHandle::Ring(_) => pts.windows(2).map(|w| dist_to_segment(p, w[0], w[1])).fold(f32::MAX, f32::min),
         };
         if d < rustudio_core::mech::GIZMO_HIT_PX && best.is_none_or(|(bd, _)| d < bd) {
             best = Some((d, *h));
@@ -1541,11 +1545,11 @@ impl Editor {
         for axis in 0..3 {
             let dir = Vec3::AXES[axis];
             if tool == Tool::Transform {
-                let radius = (half.length() + 6.0 * wpp).max(rustudio_core::mech::GIZMO_RING_PX * wpp);
+                let radius = (half.length() + 12.0 * wpp).max(rustudio_core::mech::GIZMO_RING_PX * wpp);
                 let (u, v) = (Vec3::AXES[(axis + 1) % 3], Vec3::AXES[(axis + 2) % 3]);
-                let pts: Vec<Pos2> = (0..=64)
+                let pts: Vec<Pos2> = (0..=96)
                     .filter_map(|i| {
-                        let a = i as f32 / 64.0 * std::f32::consts::TAU;
+                        let a = i as f32 / 96.0 * std::f32::consts::TAU;
                         self.game.cam.project(rect, c + (u * a.cos() + v * a.sin()) * radius)
                     })
                     .collect();
@@ -1556,7 +1560,7 @@ impl Editor {
             for sign in [1, -1] {
                 let face = c + dir * sign as f32 * half[axis];
                 if tool == Tool::Transform {
-                    let base = face + dir * sign as f32 * 6.0 * wpp;
+                    let base = face + dir * sign as f32 * 12.0 * wpp;
                     let tip = base + dir * sign as f32 * rustudio_core::mech::GIZMO_ARROW_PX * 0.55 * wpp;
                     if let (Some(a), Some(t)) = (self.game.cam.project(rect, base), self.game.cam.project(rect, tip)) {
                         out.push((RegionHandle::Arrow(axis, sign), vec![a, t]));
@@ -1619,17 +1623,17 @@ impl Editor {
             };
             match h {
                 RegionHandle::Ring(_) => {
-                    painter.add(egui::Shape::line(pts.clone(), Stroke::new(2.0, col)));
+                    painter.add(egui::Shape::line(pts.clone(), Stroke::new(4.0, col)));
                 }
                 RegionHandle::Face(..) => {
-                    painter.circle_filled(pts[0], 7.0, col);
+                    painter.circle_filled(pts[0], 14.0, col);
                 }
                 RegionHandle::Arrow(..) => {
-                    painter.line_segment([pts[0], pts[1]], Stroke::new(3.0, col));
+                    painter.line_segment([pts[0], pts[1]], Stroke::new(6.0, col));
                     let d = (pts[1] - pts[0]).normalized();
                     let n = egui::vec2(-d.y, d.x);
-                    let tip = pts[1] + d * 10.0;
-                    painter.add(egui::Shape::convex_polygon(vec![tip, pts[1] + n * 6.0, pts[1] - n * 6.0], col, Stroke::NONE));
+                    let tip = pts[1] + d * 20.0;
+                    painter.add(egui::Shape::convex_polygon(vec![tip, pts[1] + n * 12.0, pts[1] - n * 12.0], col, Stroke::NONE));
                 }
             }
         }

@@ -470,18 +470,31 @@ impl Editor {
             return out;
         };
         let wpp = self.game.cam.world_per_px(rect, origin);
+        let bbox_move = tool == Tool::Move
+            && crate::studio_settings::flag("Studio", "Use Bounding Box Move Handles", false);
         for axis in 0..3 {
             let dir = axes.col(axis);
             match tool {
-                Tool::Move | Tool::Scale => {
+                Tool::Move => {
                     for sign in [1.0f32, -1.0] {
-                        let base = origin + dir * sign * (half[axis] + 6.0 * wpp);
-                        let len = if tool == Tool::Move {
-                            mech::GIZMO_ARROW_PX * 0.55
+                        let offset = if bbox_move {
+                            half[axis] + 12.0 * wpp
                         } else {
-                            24.0
+                            28.0 * wpp
                         };
-                        let tip = base + dir * sign * len * wpp;
+                        let base = origin + dir * sign * offset;
+                        let tip = base + dir * sign * (mech::GIZMO_ARROW_PX * 0.55 * wpp);
+                        if let (Some(a), Some(b)) =
+                            (self.game.cam.project(rect, base), self.game.cam.project(rect, tip))
+                        {
+                            out.push((Handle { tool, axis, sign }, vec![a, b]));
+                        }
+                    }
+                }
+                Tool::Scale => {
+                    for sign in [1.0f32, -1.0] {
+                        let base = origin + dir * sign * (half[axis] + 12.0 * wpp);
+                        let tip = base + dir * sign * (48.0 * wpp);
                         if let (Some(a), Some(b)) =
                             (self.game.cam.project(rect, base), self.game.cam.project(rect, tip))
                         {
@@ -492,9 +505,9 @@ impl Editor {
                 Tool::Rotate => {
                     let radius = mech::GIZMO_RING_PX * wpp;
                     let (u, v) = (axes.col((axis + 1) % 3), axes.col((axis + 2) % 3));
-                    let pts: Vec<Pos2> = (0..=64)
+                    let pts: Vec<Pos2> = (0..=96)
                         .filter_map(|i| {
-                            let a = i as f32 / 64.0 * std::f32::consts::TAU;
+                            let a = i as f32 / 96.0 * std::f32::consts::TAU;
                             self.game.cam
                                 .project(rect, origin + (u * a.cos() + v * a.sin()) * radius)
                         })
@@ -523,11 +536,15 @@ impl Editor {
         } else {
             mech::GIZMO_HIT_PX
         };
-        let scale_bonus = if touch { 8.0 } else { 4.0 };
+        let scale_bonus = if touch { 12.0 } else { 8.0 };
         let mut best: Option<(f32, Handle)> = None;
         for (h, pts) in handles {
             let d = match h.tool {
                 Tool::Scale => (pts[1] - p).length() - scale_bonus,
+                Tool::Move => {
+                    let head_tip = pts[1] + (pts[1] - pts[0]).normalized() * 24.0;
+                    dist_to_segment(p, pts[0], head_tip)
+                }
                 _ => pts
                     .windows(2)
                     .map(|w| dist_to_segment(p, w[0], w[1]))
@@ -1712,23 +1729,23 @@ impl Editor {
             };
             match h.tool {
                 Tool::Move => {
-                    painter.line_segment([pts[0], pts[1]], Stroke::new(3.0, c));
+                    painter.line_segment([pts[0], pts[1]], Stroke::new(6.0, c));
                     let d = (pts[1] - pts[0]).normalized();
                     let n = Vec2::new(-d.y, d.x);
                     painter.add(egui::Shape::convex_polygon(
-                        vec![pts[1] + d * 12.0, pts[1] + n * 6.0, pts[1] - n * 6.0],
+                        vec![pts[1] + d * 24.0, pts[1] + n * 12.0, pts[1] - n * 12.0],
                         c,
                         Stroke::NONE,
                     ));
                 }
                 Tool::Scale => {
-                    painter.line_segment([pts[0], pts[1]], Stroke::new(2.0, c));
-                    painter.circle_filled(pts[1], 7.0, c);
+                    painter.line_segment([pts[0], pts[1]], Stroke::new(4.0, c));
+                    painter.circle_filled(pts[1], 14.0, c);
                 }
                 Tool::Rotate => {
                     painter.add(egui::Shape::line(
                         pts.clone(),
-                        Stroke::new(if active { 3.5 } else { 2.5 }, c),
+                        Stroke::new(if active { 7.0 } else { 5.0 }, c),
                     ));
                 }
                 Tool::Select | Tool::None | Tool::Transform => {}
@@ -1750,8 +1767,8 @@ impl Editor {
         // centre (Move / Scale / Rotate / Transform, also mid free drag).
         if !matches!(self.tool, Tool::Select | Tool::None) {
             if let Some(c) = self.gizmo_frame().and_then(|(o, _, _)| self.game.cam.project(rect, o)) {
-                painter.circle_filled(c, 4.5, theme::SELECT);
-                painter.circle_filled(c, 2.5, Color32::WHITE);
+                painter.circle_filled(c, 7.0, theme::SELECT);
+                painter.circle_filled(c, 4.0, Color32::WHITE);
             }
         }
         if let (Some(start), Some(end), false) = (self.marquee, pointer, self.clean_view) {

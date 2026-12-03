@@ -464,7 +464,7 @@ fn build_gizmo_handles(
         match tool {
             ToolMode::Move => {
                 for sign in [1.0f32, -1.0] {
-                    let base = origin + dir * sign * (6.0 * wpp);
+                    let base = origin + dir * sign * (24.0 * wpp);
                     let tip = base + dir * sign * (mech::GIZMO_ARROW_PX * 0.55 * wpp);
                     if let (Some(a), Some(b)) = (cam.project(rect, base), cam.project(rect, tip)) {
                         out.push((GizmoHandle { tool, axis, sign }, vec![a, b]));
@@ -474,9 +474,9 @@ fn build_gizmo_handles(
             ToolMode::Rotate => {
                 let radius = mech::GIZMO_RING_PX * wpp;
                 let (u, v) = (axes.col((axis + 1) % 3), axes.col((axis + 2) % 3));
-                let pts: Vec<Pos2> = (0..=64)
+                let pts: Vec<Pos2> = (0..=96)
                     .filter_map(|i| {
-                        let a = i as f32 / 64.0 * std::f32::consts::TAU;
+                        let a = i as f32 / 96.0 * std::f32::consts::TAU;
                         cam.project(rect, origin + (u * a.cos() + v * a.sin()) * radius)
                     })
                     .collect();
@@ -500,10 +500,16 @@ fn build_gizmo_handles(
 fn hit_test_handles(handles: &[(GizmoHandle, Vec<Pos2>)], p: Pos2) -> Option<GizmoHandle> {
     let mut best: Option<(f32, GizmoHandle)> = None;
     for (h, pts) in handles {
-        let d = pts
-            .windows(2)
-            .map(|w| dist_to_segment(p, w[0], w[1]))
-            .fold(f32::MAX, f32::min);
+        let d = match h.tool {
+            ToolMode::Move if pts.len() >= 2 => {
+                let head_tip = pts[1] + (pts[1] - pts[0]).normalized() * 16.0;
+                dist_to_segment(p, pts[0], head_tip)
+            }
+            _ => pts
+                .windows(2)
+                .map(|w| dist_to_segment(p, w[0], w[1]))
+                .fold(f32::MAX, f32::min),
+        };
         if d < mech::GIZMO_HIT_PX && best.is_none_or(|(bd, _)| d < bd) {
             best = Some((d, *h));
         }
@@ -526,11 +532,11 @@ fn draw_gizmo_handles(
             AXIS_COLORS[h.axis]
         };
         let width = if is_active {
-            3.5
+            7.0
         } else if is_hover {
-            3.0
+            6.0
         } else {
-            2.2
+            4.4
         };
 
         match h.tool {
@@ -540,9 +546,9 @@ fn draw_gizmo_handles(
                 let dir = (b - a).normalized();
                 if dir.length_sq() > 0.5 {
                     let perp = Vec2::new(-dir.y, dir.x);
-                    let tip = b + dir * 8.0;
-                    let left = b - dir * 2.0 + perp * 4.5;
-                    let right = b - dir * 2.0 - perp * 4.5;
+                    let tip = b + dir * 16.0;
+                    let left = b - dir * 4.0 + perp * 9.0;
+                    let right = b - dir * 4.0 - perp * 9.0;
                     painter.add(egui::Shape::convex_polygon(
                         vec![tip, left, right],
                         color,
