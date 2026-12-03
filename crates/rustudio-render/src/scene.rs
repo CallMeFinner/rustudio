@@ -2415,6 +2415,28 @@ mod tests {
         assert!(c.changed.is_empty() && c.moved.is_empty() && c.restyled.is_empty() && c.removed.is_empty());
     }
 
+    /// The light grid keeps each mesh part's CollisionFidelity until the
+    /// scene re-reads the part (game_view `lightgrid_fids`): a change of it
+    /// must re-read the part.
+    #[test]
+    fn a_collision_fidelity_change_rereads_the_part() {
+        use rbx_dom_weak::types::{CFrame, Enum, Matrix3, Vector3};
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let part = doc.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_property("MeshId", Variant::String("rbxassetid://2".into()))
+                .with_property("CFrame", Variant::CFrame(CFrame::new(Vector3::new(0.0, 1.0, 0.0), Matrix3::identity()))),
+        );
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        scene.take_changes();
+        doc.set_prop_live(part, rbx_dom_weak::ustr("CollisionFidelity"), Variant::Enum(Enum::from_u32(1)));
+        scene.sync(&mut doc);
+        assert_eq!(scene.take_changes().changed, vec![part]);
+    }
+
     #[test]
     fn what_a_mesh_is_skinned_to_moving_reposes_it() {
         use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};

@@ -694,6 +694,14 @@ impl Game {
         } else if changes.full || !changes.changed.is_empty() || !changes.removed.is_empty() || !changes.restyled.is_empty() {
             self.lighting.lightgrid_dirty = true;
             self.lighting.lightocc_dirty = true;
+            let fids = &mut self.lighting.lightgrid_fids;
+            if changes.full {
+                fids.clear();
+            } else {
+                for r in changes.changed.iter().chain(&changes.removed) {
+                    fids.remove(r);
+                }
+            }
         } else if !changes.moved.is_empty() {
             // In Edit mode, the user is actively moving/rotating parts: mark
             // dirty for immediate incremental lightgrid refresh so big parts
@@ -3280,6 +3288,12 @@ pub struct LightingState {
     lightgrid_moves: bool,
     /// Hull bounds per (mesh id, CollisionFidelity) at unit size.
     lightgrid_hull_boxes: std::collections::HashMap<(String, u32), Vec<(Vec3, Vec3)>>,
+    /// Each mesh part's CollisionFidelity as the gather last read it: a
+    /// property read by name for every mesh part took most of a gather
+    /// (~3 ms of a frame every few hundred ms in a 7k-part lobby).
+    /// Dropped for a part the scene re-reads (any change of CollisionFidelity
+    /// does that: `scene::non_visual_part_prop` leaves it out) or removes.
+    lightgrid_fids: rustc_hash::FxHashMap<Ref, u32>,
     lightgrid_terrain: Option<([i32; 3], Option<std::sync::Arc<Vec<u8>>>)>,
     /// The last full build's inputs (its key and terrain plane), to skip a
     /// rebuild that would come out the same.
@@ -3686,6 +3700,8 @@ impl Game {
             let hi = lo + Vec3::new(nx as f32, ny as f32, nz as f32) * 4.0;
             let pending_meshes = false;
             let hull_boxes = &st.lightgrid_hull_boxes;
+            let fids = &mut st.lightgrid_fids;
+            let fid_key = rustudio_core::ukey!("CollisionFidelity");
             // Meshes whose hull boxes aren't known yet: (prim index, mesh,
             // fidelity, size). The worker works them out (a hull is computed
             // on the spot, which held the frame when the grid moved on to
@@ -3709,8 +3725,10 @@ impl Game {
                     let p = sp.light?;
                     let mut boxes = None;
                     if !cfg!(target_arch = "wasm32") && p.kind == rustudio_render::lightgrid::Kind::Mesh {
-                        let fid = rustudio_render::scene::enum_u32(self.doc.prop(sp.r, "CollisionFidelity"))
-                            .unwrap_or(rustudio_physics::collision::FIDELITY_DEFAULT);
+                        let fid = *fids.entry(sp.r).or_insert_with(|| {
+                            rustudio_render::scene::enum_u32(self.doc.prop_key(sp.r, fid_key))
+                                .unwrap_or(rustudio_physics::collision::FIDELITY_DEFAULT)
+                        });
                         if fid != rustudio_physics::collision::FIDELITY_BOX {
                             if let Some(mesh) = &sp.mesh_asset {
                                 let scale = |unit: &Vec<(Vec3, Vec3)>| {

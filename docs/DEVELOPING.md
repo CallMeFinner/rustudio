@@ -90,6 +90,9 @@ FindPartOnRayWithIgnoreList", "index Position") with their call counts.
 `RUSTUDIO_HITCH=1` prints every Lua resume over 10 ms (with the engine
 calls inside one over 300 ms) and every engine call over 5 ms, to find
 hitches.
+`RUSTUDIO_BENCH_SLOW=MS` prints `BENCH_SLOW <end> <ms> <work ms>` for each
+measured frame of MS or more, `<end>` in CLOCK_MONOTONIC seconds, so samples
+from `perf record -k CLOCK_MONOTONIC` can be matched to the slow frames.
 The cost of script execution per operation (pure Luau, property reads and
 writes, methods, datatypes, event handlers, task.spawn / defer / wait) is
 measured offline by an ignored engine test, in ns and user-space

@@ -441,6 +441,19 @@ fn thread_cpu_ms() -> f64 {
     0.0
 }
 
+/// CLOCK_MONOTONIC in seconds (perf's `-k CLOCK_MONOTONIC` timestamps).
+fn monotonic_s() -> f64 {
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: a valid timespec out-pointer and a clock id the OS defines.
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0 {
+            return ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9;
+        }
+    }
+    0.0
+}
+
 /// GPU timing (`gpu_timing::take` in render): the bench asks render for the
 /// GPU milliseconds per label and each finished frame's total. Installed once
 /// by `gpu_timing::init`; not installed, the bench reports no GPU figures.
@@ -605,6 +618,14 @@ impl Bench {
                 std::env::var("RUSTUDIO_BENCH_FRAME_SECTIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(8)
             }));
             self.per_frame.push((mi, ms, keep));
+            // (RUSTUDIO_BENCH_SLOW=MS prints each frame over MS with the
+            // CLOCK_MONOTONIC time it ended, to line `perf record -k
+            // CLOCK_MONOTONIC` samples up with the slow frames)
+            static SLOW: std::sync::LazyLock<Option<f32>> =
+                std::sync::LazyLock::new(|| std::env::var("RUSTUDIO_BENCH_SLOW").ok().and_then(|v| v.parse().ok()));
+            if SLOW.is_some_and(|slow| ms >= slow) {
+                eprintln!("BENCH_SLOW {:.6} {ms:.1} {work_ms:.1}", monotonic_s());
+            }
             for (n, t, c) in &frame_sections {
                 match self.totals.iter_mut().find(|e| e.0 == *n) {
                     Some(e) => {
