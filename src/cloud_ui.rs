@@ -1339,20 +1339,21 @@ impl Editor {
         if live.last_collab_status == Some(status) {
             return;
         }
-        if let Some(svc) = live.collaborators_service {
-            let args = rustudio_net::scripts::collaborator_status_request(status);
-            if live
-                .session
-                .send_event(
-                    svc,
-                    "CollaboratorsService".into(),
-                    "CollaboratorStatusUpdateRequestedSignal".into(),
-                    args,
-                )
-                .is_ok()
-            {
-                live.last_collab_status = Some(status);
-            }
+        let (Some(svc), Some(user_id)) = (live.collaborators_service, live.owner_user) else {
+            return;
+        };
+        let args = rustudio_net::scripts::collaborator_status_request(user_id as i64, status);
+        if live
+            .session
+            .send_event(
+                svc,
+                "CollaboratorsService".into(),
+                "CollaboratorStatusUpdateRequestedSignal".into(),
+                args,
+            )
+            .is_ok()
+        {
+            live.last_collab_status = Some(status);
         }
     }
 
@@ -2820,7 +2821,12 @@ impl Editor {
                         self.report_live_conflicts(&mut live);
                     }
                 }
-                LiveEvent::Identity(user) => live.owner_user = Some(user),
+                LiveEvent::Identity(user) => {
+                    live.owner_user = Some(user);
+                    if live.last_collab_status.is_none() && live.collaborators_service.is_some() {
+                        Self::send_collab_status(&mut live, 1);
+                    }
+                }
                 LiveEvent::EditRejected(message) => {
                     live.sync_failed = true;
                     self.fail_live_save(&mut live, "The Team Create server rejected a local edit during the save");

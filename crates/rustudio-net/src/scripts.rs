@@ -49,10 +49,10 @@ pub fn remote_cursor_update(script_guid: &str, payload_json: String) -> Vec<Prop
     ]
 }
 
-/// `CollaboratorsService.CollaboratorStatusUpdateRequestedSignal(newStatus)`
+/// `CollaboratorsService.CollaboratorStatusUpdateRequestedSignal(collaboratorId, newStatus)`
 /// (`0=None, 1=Editing3D, 2=Scripting, 3=PrivateScripting`).
-pub fn collaborator_status_request(status_enum: u32) -> Vec<PropValue> {
-    vec![PropValue::Enum(status_enum)]
+pub fn collaborator_status_request(collaborator_id: i64, status_enum: u32) -> Vec<PropValue> {
+    vec![PropValue::Int64(collaborator_id), PropValue::Enum(status_enum)]
 }
 
 /// Atom positions are zero: replacing the whole draft avoids splitting Unicode.
@@ -94,5 +94,11 @@ mod tests {
             PropValue::String("d41d8cd98f00b204e9800998ecf8427e".into())
         );
         assert_ne!(args[3], replace(7, "guid", "changed", "return 'é'\n")[3]);
+    }
+
+    #[test]
+    fn collaborator_status_request_matches_two_arg_signal_signature() {
+        let args = collaborator_status_request(111067068, 1);
+        assert_eq!(args, vec![PropValue::Int64(111067068), PropValue::Enum(1)]);
     }
 }
