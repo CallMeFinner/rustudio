@@ -3717,6 +3717,12 @@ impl RustudioApp {
             || ed.game.account.busy()
         {
             ctx.request_repaint();
+        } else if let Some(delay) = ed.game.lighting.lightgrid_repaint_delay(ed.game.is_playing()) {
+            if delay.is_zero() {
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(delay);
+            }
         }
         self.watchdog.complete();
     }
