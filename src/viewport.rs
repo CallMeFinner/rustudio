@@ -772,12 +772,20 @@ impl Editor {
     }
 
     pub fn viewport_ui(&mut self, ui: &mut egui::Ui) {
+        self.viewport_ui_inner(ui, false);
+    }
+
+    pub(crate) fn immersive_viewport_ui(&mut self, ui: &mut egui::Ui) {
+        self.viewport_ui_inner(ui, true);
+    }
+
+    fn viewport_ui_inner(&mut self, ui: &mut egui::Ui, immersive: bool) {
         let full = ui.available_rect_before_wrap();
         // Test > Device Simulator: its bar over the view; the 3D view, its
         // tools and picking live in the simulated device's screen; the rest
         // of the panel is letterbox (presses there do nothing).
         let mut sim_actions = Vec::new();
-        let panel = if self.device_sim.shown {
+        let panel = if self.device_sim.shown && !immersive {
             let bar = Rect::from_min_size(full.min, egui::vec2(full.width(), mech::DEVICE_BAR_HEIGHT));
             let playing = self.game.is_playing();
             sim_actions = crate::device_sim::toolbar::toolbar(ui, bar, &self.device_sim, playing, &mut self.ui_rects);
@@ -787,8 +795,8 @@ impl Editor {
         };
         self.game.view_panel = panel;
         let view_area = Rect::from_min_max(panel.min, egui::pos2(panel.max.x - mech::DEVICE_SCROLLBAR, panel.max.y));
-        self.game.device = self.device_sim.view(view_area, ui.ctx().pixels_per_point());
-        self.game.controller_on = self.device_sim.controller;
+        self.game.device = if immersive { None } else { self.device_sim.view(view_area, ui.ctx().pixels_per_point()) };
+        self.game.controller_on = !immersive && self.device_sim.controller;
         let frame_art = self.game.device.as_ref().and_then(|v| rustudio_core::devices::frame_art(&v.device.id));
         let rect = match &self.game.device {
             Some(v) => {
@@ -823,14 +831,14 @@ impl Editor {
         self.game.viewport_rect = rect;
         rustudio_render::grass_temporal::tick(&mut self.game.cam, ui.ctx());
         let selector = self.view_selector_rect(ui.ctx(), rect);
-        let native_view_selector = self.native_tool_loaded(crate::plugin_host::builtin_suite::VIEW_SELECTOR_ID)
+        let native_view_selector = !immersive && self.native_tool_loaded(crate::plugin_host::builtin_suite::VIEW_SELECTOR_ID)
             && self.ui.show_view_selector;
         let driving_play = self.game.play_game_input();
         let ctx = ui.ctx().clone();
         let vp_layer = ui.layer_id();
         let modal_open = ctx.memory(|m| m.top_modal_layer()).is_some();
         let game_settings_open = self.cloud.settings_open;
-        let ui_popup_open = modal_open
+        let ui_popup_open = !immersive && (modal_open
             || self.mobile_ui.menu_open
             || self.mobile_ui.insert_open
             || self.mobile_ui.open_dropdown.is_some()
@@ -842,9 +850,9 @@ impl Editor {
             || self.cloud.settings_open
             || self.plugin_store.ui.open
             || (self.mobile_ui.open_drawer == Some(crate::mobile_ui::MobileDrawer::Scripts)
-                && self.mobile_ui.scripts_fullscreen);
+                && self.mobile_ui.scripts_fullscreen));
         let is_viewport_layer = |p: Pos2| -> bool {
-            if modal_open {
+            if modal_open && !immersive {
                 return false;
             }
             match ctx.layer_id_at(p) {
@@ -1029,7 +1037,7 @@ impl Editor {
         };
         let has_touch = !over_ui_layer && ctx.input(|i| i.any_touches() || i.pointer.any_down());
         let plugin_owns_viewport = self.native_plugins_own_viewport();
-        let pre_handles_computed = !plugin_owns_viewport
+        let pre_handles_computed = !immersive && !plugin_owns_viewport
             && (pointer.is_some() || has_touch || resp.drag_started_by(PointerButton::Primary));
         let handles = if pre_handles_computed {
             self.handles(rect)
@@ -1069,6 +1077,7 @@ impl Editor {
             && !in_play
             && !touch_ui
             && !self.clean_view
+            && !immersive
             && !roblox_dragger_idle
             && !plugin_owns_viewport
         {
@@ -1103,12 +1112,23 @@ impl Editor {
             && self.game.doc.kind == rustudio_core::doc::DocKind::Place
             && std::env::var_os("RUSTUDIO_NO_GRID").is_none()
             && !self.clean_view
+            && !immersive
         {
             scene::grid_lines(&mut lines, self.ui.grid_size);
         }
-        self.native_plugins_viewport_lines(&mut lines);
+        if !immersive {
+            self.native_plugins_viewport_lines(&mut lines);
+        }
         let painter = ui.painter_at(rect);
-        self.game.draw_world(&ctx, &painter, rect, lines, &overlay, self.harness.run.started);
+        if immersive {
+            // Render at the real viewport's physical size (respecting user
+            // Performance resolution, bypassing any device/test size override).
+            let previous = self.game.view_render_size.take();
+            self.game.draw_world(&ctx, &painter, rect, lines, &overlay, self.harness.run.started);
+            self.game.view_render_size = previous;
+        } else {
+            self.game.draw_world(&ctx, &painter, rect, lines, &overlay, self.harness.run.started);
+        }
         self.hud.viewport_drawn |= self.game.viewport_drawn;
 
         let playing = self.game.is_playing();
@@ -1119,7 +1139,7 @@ impl Editor {
         // input plugins hear (src/plugin_host/widgets_ui.rs); a press a
         // CoreGui button, a handle or an active plugin's mouse took is not
         // the selection tool's.
-        let plugin_took = if !playing && show_gui {
+        let plugin_took = if !immersive && !playing && show_gui {
             let took = self.plugin_viewport(&ctx, &painter, rect, &resp);
             self.plugin_keys(&ctx);
             took
@@ -1154,6 +1174,17 @@ impl Editor {
                     rustudio_engine::gui::vf_snap_complete(snap_id, String::new());
                 }
             }
+        }
+        if immersive {
+            let adorn = std::mem::take(&mut self.game.extra_adorn);
+            let highlights = std::mem::take(&mut self.game.extra_highlights);
+            self.game.finish_view_gui(&ctx, rect, dt);
+            self.game.extra_adorn = adorn;
+            self.game.extra_highlights = highlights;
+            // Same game input path, without editor gizmos, selection, context
+            // menus or native plugin tools intercepting clicks.
+            self.game.game_viewport(ui, rect, &resp, gui_took);
+            return;
         }
         self.game.finish_view_gui(&ctx, rect, dt);
         // The frame's rounded screen corners and cut-out, over the picture.

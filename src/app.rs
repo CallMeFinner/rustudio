@@ -243,6 +243,7 @@ pub struct Editor {
     /// ground grid, selection and hover boxes, handles, the drag box, the
     /// tool readout and axis compass): comparison captures (src/control.rs).
     pub clean_view: bool,
+    pub(crate) viewport_fullscreen: crate::viewport_fullscreen::State,
     pub clipboard: Option<Vec<u8>>,
     pub hover: Option<Ref>,
     pub(crate) hover_pick: crate::viewport::HoverPick,
@@ -663,6 +664,7 @@ impl RustudioApp {
             show_constraint_details: false,
             draw_constraints_on_top: true,
             clean_view: false,
+            viewport_fullscreen: Default::default(),
             clipboard: None,
             hover: None,
             hover_pick: Default::default(),
@@ -2075,6 +2077,9 @@ impl Editor {
                 return;
             }
             for &(ks, action) in &global_bindings {
+                if action == "exit_viewport_fullscreen" {
+                    continue;
+                }
                 if i.consume_shortcut(&ks) {
                     fired_global = Some(action);
                     break;
@@ -2991,6 +2996,7 @@ impl eframe::App for RustudioApp {
         if self.ed.game.play_game_input() && ctx.memory(|m| m.focused().is_none()) {
             rustudio_player::keys::PhysicalKeys::keep_tab_for_game(raw);
         }
+        self.ed.fullscreen_input(raw);
         self.ed.game.phys.ingest(raw);
     }
 
@@ -3239,6 +3245,28 @@ impl RustudioApp {
             self.no_ui_frame(ui, &ctx, frame_start, dt);
             return;
         }
+        // The immersive view leaves the complete dock tree and panel registry
+        // untouched. The common Play/plugin/project ticks above still run.
+        self.ed.fullscreen_dispatch(&ctx);
+        let must_leave = self.ed.document_tabs_reset
+            || self.ed.confirm_discard.is_some()
+            || self.ed.project_choice.is_some()
+            || ctx.input(|i| i.viewport().close_requested());
+        if must_leave {
+            self.ed.leave_viewport_fullscreen(&ctx);
+            self.ed.viewport_fullscreen.finish_restoring();
+        }
+        if self.ed.viewport_fullscreen.hiding_chrome() {
+            if self.ed.viewport_fullscreen.take_save_layout() {
+                if let Some(s) = self.layout.as_mut() {
+                    // Persist the original dock/window geometry, never the fullscreen
+                    // rect. This also covers closing/crashing during the view.
+                    s.save(&self.dock, &self.panels, &self.ed);
+                }
+            }
+            self.fullscreen_frame(ui, &ctx, frame_start, dt);
+            return;
+        }
         let ed = &mut self.ed;
         // A folder with several project files: which one to open.
         if let Some((dir, files)) = ed.project_choice.clone() {
@@ -3429,6 +3457,11 @@ impl RustudioApp {
             });
         drop(_dock_scope);
         self.reset_document_tabs();
+        if self.ed.viewport_fullscreen.take_reopen_panels() {
+            for w in &mut self.panels.popped {
+                w.reopen_at_last_geometry();
+            }
+        }
         self.panel_windows(&ctx, &windows, dock_rect);
         self.reset_document_tabs();
         // Window > Explorer / Properties / Output / Avatar Settings toggles
@@ -3565,7 +3598,13 @@ impl RustudioApp {
             .and_then(|(n, _)| self.dock.main_surface()[n].tabs().map(|t| t.to_vec()))
             .unwrap_or_default();
         if let Some(s) = self.layout.as_mut() {
-            s.tick(&ctx, &self.dock, &self.panels, &self.ed);
+            if self.ed.viewport_fullscreen.active() {
+                if self.ed.viewport_fullscreen.take_save_layout() {
+                    s.save(&self.dock, &self.panels, &self.ed);
+                }
+            } else {
+                s.tick(&ctx, &self.dock, &self.panels, &self.ed);
+            }
         }
         let ed = &mut self.ed;
         ed.number_sequence_editor_ui(&ctx);
@@ -3597,7 +3636,9 @@ impl RustudioApp {
         let ctx = ctx.clone();
         let ed = &mut self.ed;
         #[cfg(not(target_arch = "wasm32"))]
-        ed.export_jobs.modal(&ctx, rustudio_core::rustudio_settings::mobile_ui());
+        if !ed.viewport_fullscreen.hiding_chrome() {
+            ed.export_jobs.modal(&ctx, rustudio_core::rustudio_settings::mobile_ui());
+        }
         ed.harness_tick(&ctx);
         #[cfg(unix)]
         ed.control_tick(&ctx);
@@ -3656,6 +3697,34 @@ impl RustudioApp {
             ctx.request_repaint();
         }
         self.watchdog.complete();
+    }
+
+    /// Fullscreen uses the existing viewport renderer, not a second game or
+    /// GPU surface. The root window is resized by eframe/winit as usual.
+    fn fullscreen_frame(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, frame_start: Instant, dt: f32) {
+        let ed = &mut self.ed;
+        {
+            let _p = rustudio_core::bench::scope("scene_sync");
+            ed.game.scene.sync(&mut ed.game.doc);
+        }
+        if (ctx.zoom_factor() - ed.ui.zoom).abs() > 1e-3 {
+            ctx.set_zoom_factor(ed.ui.zoom);
+        }
+        ed.cloud_poll(ctx);
+        // No editor shortcut pass: all ordinary keys belong to the game.
+        ed.game_keys(ctx);
+        self.watchdog.stage("scene synchronization", "fullscreen viewport");
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(theme::BG))
+            .show(ui, |ui| {
+                let _p = rustudio_core::bench::scope("viewport");
+                ed.immersive_viewport_ui(ui);
+            });
+        ed.fullscreen_hint(ctx);
+        ed.user_screenshot_tick(ctx);
+        rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(ctx, ed.game.viewport_rect);
+        self.watchdog.stage("fullscreen viewport", "harness and screenshot readback");
+        self.finish_frame(ctx, frame_start, dt);
     }
 
     /// `--no-ui`: the 3D view alone over the whole window, nothing of the
