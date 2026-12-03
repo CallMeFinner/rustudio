@@ -188,12 +188,6 @@ fn leak(s: &str) -> &'static str {
     Box::leak(s.to_string().into_boxed_str())
 }
 
-fn dump_path() -> std::path::PathBuf {
-    std::env::var_os("RUSTUDIO_API_DUMP")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| rustudio_core::paths::resource("api-dump.json"))
-}
-
 fn parse(text: &str) -> Option<Rules> {
     let v: serde_json::Value = serde_json::from_str(text).ok()?;
     let mut rules = Rules { by_name: FxHashMap::default(), supers: FxHashMap::default() };
@@ -256,7 +250,7 @@ fn parse(text: &str) -> Option<Rules> {
 fn rules() -> Option<&'static Rules> {
     static RULES: OnceLock<Option<Rules>> = OnceLock::new();
     RULES
-        .get_or_init(|| parse(&std::fs::read_to_string(dump_path()).ok()?))
+        .get_or_init(|| parse(&rustudio_core::api::dump_text()?))
         .as_ref()
 }
 

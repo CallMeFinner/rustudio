@@ -10817,6 +10817,24 @@ mod legacy_tests {
         assert!(text.iter().any(|t| t == "debris nil"), "{text:?}");
     }
 
+    /// What version-7f4fdf0456f844a4's CoreScripts read: SocialLibraries'
+    /// TestStyle `Enum.Font.GothamSemibold` (a LegacyName of GothamMedium,
+    /// value 18 [verified: that version's API-Dump.json]) and GraphQL's
+    /// `require(script.Parent.language.source)`, a child module, since
+    /// "source" is no member of ModuleScript there.
+    #[test]
+    fn legacy_font_name_and_a_child_named_source() {
+        let out = run("print(Enum.Font.GothamSemibold == Enum.Font.GothamMedium, Enum.Font.GothamSemibold.Value)\n\
+            local m = Instance.new(\"ModuleScript\")\n\
+            local s = Instance.new(\"ModuleScript\")\n\
+            s.Name = \"source\"\n\
+            s.Parent = m\n\
+            print(m.source == s)\n");
+        let text: Vec<String> = out.iter().map(|(_, t)| t.split("  —").next().unwrap_or("").to_string()).collect();
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+        assert_eq!(text, ["true 18", "true"], "{out:?}");
+    }
+
     /// Require by string (another admin script's `require("./String")`) and a
     /// types-only module that ends `return nil` (round 25).
     #[test]
