@@ -777,6 +777,35 @@ impl Gui {
         }
     }
 
+    /// The GUIs drawn without an image that has since landed (decoded, or
+    /// failed), or that can now start decoding (downloaded, and a decode
+    /// slot free): their objects and the GUI are walked again, as a walk
+    /// each frame while it loaded would have drawn them.
+    fn wake_image_waiters(&mut self, d: &Document, store: &mut AssetStore, doc_dir: Option<&std::path::Path>) {
+        if self.image_waiters.is_empty() {
+            return;
+        }
+        let room = self.images_decoding.len() + self.images_ready.len() < GUI_DECODES_IN_FLIGHT;
+        let landed: Vec<String> = self
+            .image_waiters
+            .keys()
+            .filter(|id| {
+                if self.images.contains_key(id.as_str()) {
+                    return true;
+                }
+                !self.images_decoding.contains(id.as_str()) && room && !matches!(store.content(id, doc_dir), Fetch::Pending)
+            })
+            .cloned()
+            .collect();
+        for id in landed {
+            for (g, r) in self.image_waiters.remove(&id).unwrap_or_default() {
+                self.invalidate_billboard_archive(r);
+                self.cache.remove(&g);
+                self.memo_up(d, r, g);
+            }
+        }
+    }
+
     /// The outside state cached GUIs were drawn with changed: drop those it
     /// touches (hover / press / focus / selection), or all (font atlas).
     fn cache_check(&mut self, ctx: &egui::Context, d: &Document, render_state: Option<&egui_wgpu::RenderState>) {
@@ -949,6 +978,7 @@ impl Gui {
         super::note_text_pass(ctx);
         self.poll_images(ctx);
         self.cache_check(ctx, inp.doc, inp.render_state);
+        self.wake_image_waiters(inp.doc, &mut *inp.store, inp.doc_dir);
         let verify = debug_env(DebugEnv::Verify);
         self.text_fit.begin_frame(ctx, !verify && !inp.fixed_step);
         if self.retry_missing_faces(inp.store) {
@@ -1551,6 +1581,8 @@ impl Gui {
                 None => {
                     self.cache.remove(&g);
                     self.no_cache = None;
+                    self.walk_waits.clear();
+                    self.walk_cur = Some(g);
                     self.walk_vfs.clear();
                     self.walk_reads.clear();
                     self.walk_kids.clear();
@@ -1907,6 +1939,12 @@ impl Gui {
             }
             if let Some(k) = kept.take() {
                 self.cache_verify(d, g, &k, screen_root, &out[out_from..], &self.hits[hits_from..], &citems, &lhits);
+            }
+            for (id, r) in std::mem::take(&mut self.walk_waits) {
+                let at = self.image_waiters.entry(id).or_default();
+                if !at.contains(&(g, r)) {
+                    at.push((g, r));
+                }
             }
             if self.no_cache.is_none() {
                 let (shapes, hits) = if screen_root {
@@ -5249,5 +5287,34 @@ mod device_screen_tests {
             up_events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseButton1Click", _) if *r == btn)),
             "Active=true child Frame must not block MouseButton1Click on parent ImageButton: {up_events:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod image_waiter_tests {
+    use super::*;
+    use rbx_dom_weak::InstanceBuilder;
+
+    /// A GUI drawn without an image is kept until that image lands, then
+    /// walked again; one still decoding keeps waiting.
+    #[test]
+    fn a_gui_waiting_on_an_image_is_walked_again_when_it_lands() {
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        let g = d.insert(root, InstanceBuilder::new("ScreenGui"));
+        let label = d.insert(g, InstanceBuilder::new("ImageLabel"));
+        let mut gui = Gui::default();
+        let mut store = AssetStore::default();
+        for id in ["rbxassetid://1", "rbxassetid://2"] {
+            gui.image_waiters.insert(id.into(), vec![(g, label)]);
+            gui.images_decoding.insert(id.into());
+        }
+        gui.wake_image_waiters(&d, &mut store, None);
+        assert_eq!(gui.image_waiters.len(), 2, "nothing landed yet");
+        gui.images_decoding.remove("rbxassetid://1");
+        gui.images.insert("rbxassetid://1".into(), Img::Failed);
+        gui.wake_image_waiters(&d, &mut store, None);
+        assert!(!gui.image_waiters.contains_key("rbxassetid://1"));
+        assert!(gui.image_waiters.contains_key("rbxassetid://2"));
     }
 }
