@@ -4521,9 +4521,10 @@ fn newindex_routed(
     };
     let canon = info.canon.as_str();
     if info.read_only {
-        // Properties that are only NotScriptable (Scriptability::None, not
-        // PropertyTag::ReadOnly — e.g. TextBox.OverlayNativeInput used by
-        // CoreScripts' ReportAbuse page) are writable by RobloxScript.
+        // Properties that are only NotScriptable or Read-only-to-game-scripts
+        // (`Scriptability::None | Scriptability::Read`, NOT `PropertyTag::ReadOnly`
+        // — e.g. `TextBox.OverlayNativeInput` or `TextChatService.ChatTranslationEnabled`)
+        // are writable by RobloxScript (`security::CORE`).
         let core_ok = security::current(lua) >= security::CORE && {
             let db = doc::db();
             db.classes
@@ -4531,7 +4532,7 @@ fn newindex_routed(
                 .and_then(|c| db.superclasses_iter(c).find_map(|cls| cls.properties.get(canon)))
                 .is_some_and(|p| {
                     !p.tags.contains(&PropertyTag::ReadOnly)
-                        && matches!(p.scriptability, Scriptability::None)
+                        && matches!(p.scriptability, Scriptability::None | Scriptability::Read)
                 })
         };
         if !core_ok {

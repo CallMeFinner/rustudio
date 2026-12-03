@@ -321,7 +321,6 @@ fn studio_engine_feature(feature: &str) -> bool {
             | "EnableDisplayBubble"
             | "EnableChatInputBarConfigurationAutocompleteEnabled"
             | "EnableBubbleChatFromChatService"
-            | "EnableTCSChatTranslation"
             | "DeviceSafeInsetsSupportLuaApp"
             | "GuiHidingApiSupport"
             | "CoreAttributes"

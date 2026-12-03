@@ -687,8 +687,9 @@ fn studio_default(lua: &Lua, class: &str, key: &str) -> mlua::Result<Option<Valu
         ("Player", "ThirdPartyTextChatRestrictionStatus") => enum_val(lua, "ChatRestrictionStatus", "NotRestricted"),
         ("Player", "UnfilteredChat") => b(false),
         ("Player", "VoiceChatVolume") => n(1.0),
-        // TextChatService translation defaults
-        ("TextChatService", "ChatTranslationEnabled") => b(true),
+        // TextChatService translation defaults (disabled in local Studio sessions so
+        // ExpChat does not inject the auto-translation banner into the chat window)
+        ("TextChatService", "ChatTranslationEnabled") => b(false),
         ("TextChatService", "ChatTranslationToggleEnabled") => b(false),
         ("TextChatService", "ChatTranslationFTUXShown") => b(true),
         // BubbleChatConfiguration (measured in Studio)
@@ -837,7 +838,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 enum_val(lua, "LoadCharacterLayeredClothing", "Default")
             })
         }
-        ("TextChatService", "ChatTranslationEnabled") => stored_or(lua, r, key, None, || Ok(Value::Boolean(true))),
+        ("TextChatService", "ChatTranslationEnabled") => stored_or(lua, r, key, None, || Ok(Value::Boolean(false))),
         ("TextChatService", "ChatTranslationToggleEnabled") => stored_or(lua, r, key, None, || Ok(Value::Boolean(false))),
         ("TextChatService", "ChatTranslationFTUXShown") => stored_or(lua, r, key, None, || Ok(Value::Boolean(true))),
         ("Team", "ChildOrder") => {
@@ -1644,7 +1645,7 @@ mod tests {
                 assert(T.ChatVersion == Enum.ChatVersion.TextChatService, "ChatVersion")
                 assert(T.CreateDefaultTextChannels == true, "CreateDefaultTextChannels")
                 assert(T.CreateDefaultCommands == true, "CreateDefaultCommands")
-                assert(T.ChatTranslationEnabled == true, "ChatTranslationEnabled")
+                assert(T.ChatTranslationEnabled == false, "ChatTranslationEnabled")
                 assert(C.LoadDefaultChat == true, "LoadDefaultChat")
                 assert(C.BubbleChatEnabled == false, "BubbleChatEnabled")
 
@@ -1883,5 +1884,48 @@ mod removed_player_tests {
         assert_eq!(sources(&rt), 0);
         let out = rt.leave().output;
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+    }
+
+    #[test]
+    fn core_can_write_chat_translation_enabled_while_user_scripts_cannot() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        d.dom.insert(root, InstanceBuilder::new("TextChatService").with_name("TextChatService"));
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+
+        // Normal game script (GAME identity): read-only.
+        let user_ok: bool = rt
+            .lua
+            .load(
+                r#"
+                local T = game:GetService("TextChatService")
+                local ok, err = pcall(function() T.ChatTranslationEnabled = false end)
+                assert(not ok and tostring(err):find("lacking capability RobloxScript", 1, true), tostring(err))
+                return true
+                "#,
+            )
+            .eval()
+            .expect("user script read-only check");
+        assert!(user_ok);
+
+        // CoreScript (CORE / RobloxScriptSecurity identity): writable.
+        let core_ok: bool = crate::runtime::security::with_main_identity(&rt.lua, crate::runtime::security::CORE, || {
+            rt.lua
+                .load(
+                    r#"
+                    local T = game:GetService("TextChatService")
+                    T.ChatTranslationEnabled = false
+                    assert(T.ChatTranslationEnabled == false, "expected false after CoreScript write")
+                    T.ChatTranslationEnabled = true
+                    assert(T.ChatTranslationEnabled == true, "expected true after CoreScript write")
+                    return true
+                    "#,
+                )
+                .eval()
+                .expect("CoreScript write should succeed")
+        });
+        assert!(core_ok);
     }
 }

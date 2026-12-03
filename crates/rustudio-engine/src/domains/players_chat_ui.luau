@@ -1934,14 +1934,7 @@ local function step_bubbles(dt)
 end
 
 local function show_translation_notice()
-	if welcome_shown then return end
 	welcome_shown = true
-	add_window_line({
-		prefix = "",
-		text = "Roblox automatically translates supported languages in chat",
-		system = true,
-		message_id = "0-translation-notice",
-	})
 end
 
 -- Per-frame UI sync: layout, configuration styling, fade timing, CoreGuiType.Chat.
@@ -1979,11 +1972,6 @@ local function step_ui(dt)
 	if not tcs then return end
 
 	sync_custom_textbox()
-
-	-- Show initial translation notice once in TCS mode (matching Studio's first system line)
-	if not welcome_shown and get_tcs().ChatTranslationEnabled then
-		show_translation_notice()
-	end
 
 	-- Compute responsive appLayout dimensions & alignment matching Studio's ExperienceChat
 	local vp_w, vp_h = R.viewport_size()

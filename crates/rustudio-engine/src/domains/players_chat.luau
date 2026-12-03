@@ -1320,9 +1320,6 @@ local function client_setup(dt)
 	if not client_ready and bar and general then
 		client_ready = true
 		if bar.TargetTextChannel == nil then bar.TargetTextChannel = general end
-		if ui and svc.TextChatService.ChatTranslationEnabled then
-			ui.show_translation_notice()
-		end
 	end
 	-- When ExpChat mounts after TargetTextChannel was already initialized on frame 1,
 	-- re-emit TargetTextChannel once so ExpChat's ChannelTabs store selects the active tab.
