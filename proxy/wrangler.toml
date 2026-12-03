@@ -1,7 +1,8 @@
 name = "rustudio-rbx-proxy"
 main = "src/worker.js"
 compatibility_date = "2025-10-01"
-workers_dev = true
+workers_dev = false
+preview_urls = false
 
 [vars]
 # Comma-separated browser origins allowed to call this proxy cross-origin.
