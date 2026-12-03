@@ -43,7 +43,7 @@ impl SliderSpec {
 
     /// The value at track fraction `t` (0..1), on a tick.
     pub fn value_at(&self, t: f64) -> f64 {
-        let t = t.clamp(0.0, 1.0);
+        let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
         let pos = (t * self.ticks).round() / self.ticks;
         let f = if self.square { pos * pos } else { pos };
         let v = self.min + (self.max - self.min) * f;
@@ -53,6 +53,9 @@ impl SliderSpec {
 
     /// The track fraction of a value.
     pub fn fraction(&self, v: f64) -> f64 {
+        if !v.is_finite() {
+            return 0.0;
+        }
         let f = ((v - self.min) / (self.max - self.min)).clamp(0.0, 1.0);
         if self.square { f.sqrt() } else { f }
     }
@@ -134,7 +137,10 @@ pub fn track(slider: Rect) -> (f32, f32) {
 /// Draws the slider (groove and handle at fraction `t`).
 pub fn paint_slider(painter: &egui::Painter, slider: Rect, t: f64) {
     let (a, b) = track(slider);
-    let cx = a + (b - a) * t as f32;
+    if b <= a || !t.is_finite() {
+        return;
+    }
+    let cx = a + (b - a) * t.clamp(0.0, 1.0) as f32;
     let cy = slider.center().y;
     let groove = Rect::from_min_max(Pos2::new(a, cy), Pos2::new(slider.max.x, cy + 2.0));
     painter.rect_filled(groove, 0.0, HANDLE);
@@ -146,6 +152,9 @@ pub fn paint_slider(painter: &egui::Painter, slider: Rect, t: f64) {
 /// The fraction under the pointer's x on the slider.
 pub fn fraction_at(slider: Rect, x: f32) -> f64 {
     let (a, b) = track(slider);
+    if b <= a + 1e-3 {
+        return 0.0;
+    }
     (((x - a) / (b - a)) as f64).clamp(0.0, 1.0)
 }
 
