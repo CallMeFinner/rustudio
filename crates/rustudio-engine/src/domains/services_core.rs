@@ -327,6 +327,7 @@ fn studio_engine_feature(feature: &str) -> bool {
             | "AvatarChatServiceEnabled"
             | "AddPeoplePageLayoutSettings"
             | "CoreScriptGalleryRetrieval"
+            | "InGameMenuStateStorageKey"
     )
 }
 
