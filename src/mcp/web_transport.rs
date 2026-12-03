@@ -190,21 +190,24 @@ impl WebTransport {
             let inner_vis = inner.clone();
             let cb = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
                 let vis = is_doc_visible();
-                let mut st = inner_vis.borrow_mut();
-                st.visible = vis;
-                let ws_open = st
-                    .ws
-                    .as_ref()
-                    .is_some_and(|a| a.ws.ready_state() == WebSocket::OPEN);
-                if ws_open {
-                    if let Some(a) = &st.ws {
-                        let _ = a.ws.send_with_str(&json!({ "type": "visibility", "visible": vis }).to_string());
+                let (open_ws, repaint_ctx) = {
+                    let mut st = inner_vis.borrow_mut();
+                    st.visible = vis;
+                    let open_ws = st
+                        .ws
+                        .as_ref()
+                        .filter(|a| a.ws.ready_state() == WebSocket::OPEN)
+                        .map(|a| a.ws.clone());
+                    if open_ws.is_none() && vis {
+                        // Returned to foreground on iPhone Safari: reconnect immediately.
+                        st.dirty_reconnect = true;
                     }
-                } else if vis {
-                    // Returned to foreground on iPhone Safari: reconnect immediately.
-                    st.dirty_reconnect = true;
+                    (open_ws, st.ctx.clone())
+                };
+                if let Some(ws) = open_ws {
+                    let _ = ws.send_with_str(&json!({ "type": "visibility", "visible": vis }).to_string());
                 }
-                if let Some(c) = &st.ctx {
+                if let Some(c) = repaint_ctx {
                     c.request_repaint();
                 }
             });
@@ -247,24 +250,32 @@ impl WebTransport {
 
     /// Updates token / require_token / place info and syncs to the relay.
     pub fn sync_settings(&mut self, token: &str, require_token: bool, info: &J, ctx: &egui::Context) {
-        let mut st = self.inner.borrow_mut();
-        st.ctx = Some(ctx.clone());
-        let changed = st.token != token || st.require_token != require_token || st.info != *info;
-        st.token = token.to_string();
-        st.require_token = require_token;
-        st.info = info.clone();
-        if changed {
-            if let Some(a) = &st.ws {
-                if a.ws.ready_state() == WebSocket::OPEN {
-                    let msg = json!({
-                        "type": "settings",
-                        "token": st.token,
-                        "require_token": st.require_token,
-                        "info": st.info,
-                    });
-                    let _ = a.ws.send_with_str(&msg.to_string());
-                }
+        let to_send = {
+            let mut st = self.inner.borrow_mut();
+            st.ctx = Some(ctx.clone());
+            let changed = st.token != token || st.require_token != require_token || st.info != *info;
+            st.token = token.to_string();
+            st.require_token = require_token;
+            st.info = info.clone();
+            if changed {
+                st.ws
+                    .as_ref()
+                    .filter(|a| a.ws.ready_state() == WebSocket::OPEN)
+                    .map(|a| {
+                        let msg = json!({
+                            "type": "settings",
+                            "token": st.token,
+                            "require_token": st.require_token,
+                            "info": st.info,
+                        });
+                        (a.ws.clone(), msg.to_string())
+                    })
+            } else {
+                None
             }
+        };
+        if let Some((ws, payload)) = to_send {
+            let _ = ws.send_with_str(&payload);
         }
     }
 
@@ -350,11 +361,15 @@ impl WebTransport {
     }
 
     fn send_json(&self, v: &J) {
-        let st = self.inner.borrow();
-        if let Some(a) = &st.ws {
-            if a.ws.ready_state() == WebSocket::OPEN {
-                let _ = a.ws.send_with_str(&v.to_string());
-            }
+        let ws = {
+            let st = self.inner.borrow();
+            st.ws
+                .as_ref()
+                .filter(|a| a.ws.ready_state() == WebSocket::OPEN)
+                .map(|a| a.ws.clone())
+        };
+        if let Some(ws) = ws {
+            let _ = ws.send_with_str(&v.to_string());
         }
     }
 
@@ -367,12 +382,14 @@ impl WebTransport {
             }
         };
 
-        // Drop any old socket first.
-        {
+        // Drop any old socket OUTSIDE the RefCell borrow so closing it can never
+        // re-enter `onclose` while `self.inner` is borrowed.
+        let old_ws = {
             let mut st = self.inner.borrow_mut();
-            st.ws = None;
             st.state = WebState::Connecting;
-        }
+            st.ws.take()
+        };
+        drop(old_ws);
 
         let ws = match WebSocket::new(&url) {
             Ok(w) => w,
@@ -386,17 +403,20 @@ impl WebTransport {
         let inner_open = self.inner.clone();
         let ws_open = ws.clone();
         let onopen = Closure::<dyn FnMut(JsValue)>::new(move |_| {
-            let st = inner_open.borrow();
-            let reg = json!({
-                "type": "register",
-                "session": st.session_id,
-                "token": st.token,
-                "require_token": st.require_token,
-                "info": st.info,
-                "visible": st.visible,
-            });
-            let _ = ws_open.send_with_str(&reg.to_string());
-            if let Some(c) = &st.ctx {
+            let (payload, repaint_ctx) = {
+                let st = inner_open.borrow();
+                let reg = json!({
+                    "type": "register",
+                    "session": st.session_id,
+                    "token": st.token,
+                    "require_token": st.require_token,
+                    "info": st.info,
+                    "visible": st.visible,
+                });
+                (reg.to_string(), st.ctx.clone())
+            };
+            let _ = ws_open.send_with_str(&payload);
+            if let Some(c) = repaint_ctx {
                 c.request_repaint();
             }
         });
@@ -524,14 +544,17 @@ impl WebTransport {
         let inner_err = self.inner.clone();
         let onerror = Closure::<dyn FnMut(ErrorEvent)>::new(move |ev: ErrorEvent| {
             let msg = ev.message();
-            let mut st = inner_err.borrow_mut();
-            if matches!(st.state, WebState::Connecting | WebState::Connected) {
-                st.state = WebState::Reconnecting {
-                    attempt: 1,
-                    reason: if msg.is_empty() { "relay connection error".into() } else { msg },
-                };
-            }
-            if let Some(c) = &st.ctx {
+            let repaint_ctx = {
+                let mut st = inner_err.borrow_mut();
+                if matches!(st.state, WebState::Connecting | WebState::Connected) {
+                    st.state = WebState::Reconnecting {
+                        attempt: 1,
+                        reason: if msg.is_empty() { "relay connection error".into() } else { msg },
+                    };
+                }
+                st.ctx.clone()
+            };
+            if let Some(c) = repaint_ctx {
                 c.request_repaint();
             }
         });
@@ -544,15 +567,18 @@ impl WebTransport {
             } else {
                 ev.reason()
             };
-            let mut st = inner_close.borrow_mut();
-            if !matches!(st.state, WebState::Error(_)) {
-                let next = match &st.state {
-                    WebState::Reconnecting { attempt, .. } => attempt.saturating_add(1),
-                    _ => 1,
-                };
-                st.state = WebState::Reconnecting { attempt: next, reason };
-            }
-            if let Some(c) = &st.ctx {
+            let repaint_ctx = {
+                let mut st = inner_close.borrow_mut();
+                if !matches!(st.state, WebState::Error(_)) {
+                    let next = match &st.state {
+                        WebState::Reconnecting { attempt, .. } => attempt.saturating_add(1),
+                        _ => 1,
+                    };
+                    st.state = WebState::Reconnecting { attempt: next, reason };
+                }
+                st.ctx.clone()
+            };
+            if let Some(c) = repaint_ctx {
                 c.request_repaint();
             }
         });

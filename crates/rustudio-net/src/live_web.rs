@@ -7,7 +7,7 @@
 
 #![cfg(target_arch = "wasm32")]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::net::IpAddr;
@@ -119,10 +119,8 @@ struct WsState {
 }
 
 impl WsState {
-    fn wake(&mut self) {
-        if let Some(w) = self.waker.take() {
-            w.wake();
-        }
+    fn take_waker(&mut self) -> Option<Waker> {
+        self.waker.take()
     }
 }
 
@@ -146,9 +144,14 @@ impl WsUdpTransport {
 
         let st_open = state.clone();
         let onopen = Closure::<dyn FnMut()>::new(move || {
-            let mut st = st_open.borrow_mut();
-            st.opened = true;
-            st.wake();
+            let waker = {
+                let mut st = st_open.borrow_mut();
+                st.opened = true;
+                st.take_waker()
+            };
+            if let Some(w) = waker {
+                w.wake();
+            }
         });
         ws.set_onopen(Some(onopen.as_ref().unchecked_ref()));
 
@@ -158,39 +161,58 @@ impl WsUdpTransport {
                 let arr = js_sys::Uint8Array::new(&ab);
                 let mut buf = vec![0u8; arr.length() as usize];
                 arr.copy_to(&mut buf);
-                let mut st = st_msg.borrow_mut();
-                st.incoming.push_back(buf);
-                st.wake();
+                let waker = {
+                    let mut st = st_msg.borrow_mut();
+                    st.incoming.push_back(buf);
+                    st.take_waker()
+                };
+                if let Some(w) = waker {
+                    w.wake();
+                }
             }
         });
         ws.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
 
         let st_err = state.clone();
         let onerror = Closure::<dyn FnMut(ErrorEvent)>::new(move |ev: ErrorEvent| {
-            let mut st = st_err.borrow_mut();
+            // Read JS event properties BEFORE borrowing `state`, and drop the
+            // RefMut BEFORE calling `w.wake()` — on iOS Safari background resume,
+            // WebKit can re-enter `onclose` synchronously during JS calls.
             let msg = ev.message();
-            st.error = Some(if msg.is_empty() {
+            let err_text = if msg.is_empty() {
                 "WebSocket UDP relay error".into()
             } else {
                 format!("WebSocket UDP relay error: {msg}")
-            });
-            st.closed = true;
-            st.wake();
+            };
+            let waker = {
+                let mut st = st_err.borrow_mut();
+                st.error = Some(err_text);
+                st.closed = true;
+                st.take_waker()
+            };
+            if let Some(w) = waker {
+                w.wake();
+            }
         });
         ws.set_onerror(Some(onerror.as_ref().unchecked_ref()));
 
         let st_close = state.clone();
         let onclose = Closure::<dyn FnMut(CloseEvent)>::new(move |ev: CloseEvent| {
-            let mut st = st_close.borrow_mut();
-            st.closed = true;
-            if st.error.is_none() && ev.code() != 1000 {
-                st.error = Some(format!(
-                    "WebSocket UDP relay closed (code {} {})",
-                    ev.code(),
-                    ev.reason()
-                ));
+            let code = ev.code();
+            let reason = ev.reason();
+            let waker = {
+                let mut st = st_close.borrow_mut();
+                st.closed = true;
+                if st.error.is_none() && code != 1000 {
+                    st.error = Some(format!(
+                        "WebSocket UDP relay closed (code {code} {reason})"
+                    ));
+                }
+                st.take_waker()
+            };
+            if let Some(w) = waker {
+                w.wake();
             }
-            st.wake();
         });
         ws.set_onclose(Some(onclose.as_ref().unchecked_ref()));
 
@@ -273,7 +295,7 @@ impl Drop for WsUdpTransport {
 
 struct WaitEventOrTimeout {
     state: Rc<RefCell<WsState>>,
-    fired: Rc<RefCell<bool>>,
+    fired: Rc<Cell<bool>>,
     timer_id: Option<i32>,
     _cb: Option<Closure<dyn FnMut()>>,
     wait_ms: u32,
@@ -283,7 +305,7 @@ impl WaitEventOrTimeout {
     fn new(state: Rc<RefCell<WsState>>, wait_ms: u32) -> Self {
         Self {
             state,
-            fired: Rc::new(RefCell::new(false)),
+            fired: Rc::new(Cell::new(false)),
             timer_id: None,
             _cb: None,
             wait_ms,
@@ -297,7 +319,7 @@ impl Future for WaitEventOrTimeout {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         {
             let st = self.state.borrow();
-            if !st.incoming.is_empty() || st.closed || *self.fired.borrow() {
+            if !st.incoming.is_empty() || st.closed || self.fired.get() {
                 return Poll::Ready(());
             }
         }
@@ -306,8 +328,11 @@ impl Future for WaitEventOrTimeout {
             let fired = self.fired.clone();
             let state = self.state.clone();
             let cb = Closure::<dyn FnMut()>::new(move || {
-                *fired.borrow_mut() = true;
-                state.borrow_mut().wake();
+                fired.set(true);
+                let waker = state.borrow_mut().take_waker();
+                if let Some(w) = waker {
+                    w.wake();
+                }
             });
             if let Some(win) = web_sys::window() {
                 if let Ok(id) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
