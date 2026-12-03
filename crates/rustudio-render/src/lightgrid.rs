@@ -1891,10 +1891,10 @@ fn light_field(
     let size = [0, 1, 2].map(|k| b[k] - a[k] + 1);
     let si = |p: [usize; 3]| ((p[1] - a[1]) * size[2] + p[2] - a[2]) * size[0] + p[0] - a[0];
     let source = [0, 1, 2].map(|k| pos[k].floor() as i32);
-    // In LightingStyle = Soft, only PointLights (kind == 0) run the voxel
-    // shadow sweep; SpotLights (kind == 1) and SurfaceLights (kind == 2)
+    // In LightingStyle = Soft, PointLights (kind == 0) and SpotLights (kind == 1)
+    // run the voxel shadow sweep when Shadows = true; SurfaceLights (kind == 2)
     // propagate through the light grid without per-voxel shadow blocking.
-    let shadowed = l.extra[2] > 0.5 && l.color[3] < 0.5;
+    let shadowed = l.extra[2] > 0.5 && l.color[3] < 1.5;
     let mut shadow = if shadowed { vec![255u8; size.iter().product()] } else { Vec::new() };
     let order: [Vec<usize>; 3] = [0, 1, 2].map(|k| {
         let mut axis: Vec<_> = (a[k]..=b[k]).collect();
@@ -2386,7 +2386,7 @@ impl LocalLights {
         let mut dirty = Vec::new();
         for (l, k) in self.lights.iter().zip(self.kept.iter_mut()) {
             let Some(old) = k else { continue };
-            let shadowed = l.extra[2] > 0.5 && l.color[3] < 0.5;
+            let shadowed = l.extra[2] > 0.5 && l.color[3] < 1.5;
             if !shadowed || !meets(old.bx) {
                 continue;
             }
@@ -2457,7 +2457,7 @@ mod local_tests {
         let size = [0, 1, 2].map(|k| b[k] - a[k] + 1);
         let si = |p: [usize; 3]| ((p[1] - a[1]) * size[2] + p[2] - a[2]) * size[0] + p[0] - a[0];
         let source = [0, 1, 2].map(|k| pos[k].floor() as i32);
-        let shadowed = l.extra[2] > 0.5 && l.color[3] < 0.5;
+        let shadowed = l.extra[2] > 0.5 && l.color[3] < 1.5;
         let mut shadow = if shadowed { vec![255u8; size.iter().product()] } else { Vec::new() };
         let order: [Vec<usize>; 3] = [0, 1, 2].map(|k| {
             let mut axis: Vec<_> = (a[k]..=b[k]).collect();
@@ -2833,13 +2833,44 @@ mod local_tests {
         assert!(decode(&grids[4], [6, 6, 4]) > decode(&grids[2], [6, 6, 4]));
         assert_eq!(decode(&grids[1], [1, 4, 4]), 0.0);
 
-        // Soft SpotLight with Shadows = true matches Shadows = false across an occluding wall
-        // (matching observed LightingStyle = Soft behavior where only PointLights cast voxel shadows).
-        let occ_wall = wall_occ(); // solid wall at x = 6
-        let sh_on = local_lights_dims(&occ_wall, &[make_spot(90.0, 28.0, true)], [16; 3]);
-        let sh_off = local_lights_dims(&occ_wall, &[make_spot(90.0, 28.0, false)], [16; 3]);
-        assert_eq!(sh_on, sh_off, "Soft SpotLight should not be blocked by per-voxel PointLight shadows");
-        assert!(decode(&sh_on, [8, 4, 4]) > 0.2, "SpotLight propagates past thin wall in Soft mode");
+        // Soft SpotLight with Shadows = true is blocked behind a solid occluding wall
+        // (wall_occ places a full solid wall at x = 9), whereas Shadows = false passes through.
+        let occ_wall = wall_occ();
+        let make_wall_spot = |shadows: bool| -> LightRaw {
+            let mut l = make_spot(90.0, 36.0, shadows);
+            l.pos_range = [26.0, 18.0, 18.0, 36.0]; // voxel (6, 4, 4), aiming +X through wall at x = 9
+            l
+        };
+        let sh_on = local_lights_dims(&occ_wall, &[make_wall_spot(true)], [16; 3]);
+        let sh_off = local_lights_dims(&occ_wall, &[make_wall_spot(false)], [16; 3]);
+        assert!(
+            decode(&sh_off, [11, 4, 4]) > 0.2,
+            "Unshadowed SpotLight should pass through the wall at x = 9"
+        );
+        assert!(
+            decode(&sh_on, [11, 4, 4]) < 0.01,
+            "Shadowed SpotLight must be blocked behind a solid wall in Soft mode (got {})",
+            decode(&sh_on, [11, 4, 4])
+        );
+        // On the lit side of the wall, the shadowed SpotLight still illuminates normally.
+        assert!(decode(&sh_on, [7, 4, 4]) > 0.3);
+
+        // Incremental occupancy refresh must also re-evaluate shadowed SpotLights.
+        let (mut inc, mut patched) = LocalLights::build_dims(&empty_occ, &[make_wall_spot(true)], [16; 3]);
+        let patches = inc.refresh_occupancy(&occ_wall, &[([9, 0, 0], [9, 15, 15])]);
+        assert!(!patches.is_empty(), "refresh_occupancy must dirty shadowed SpotLights crossing changed voxels");
+        for p in &patches {
+            let [nx, _, nz] = [16usize; 3];
+            let [w, h, d] = [p.hi[0] - p.lo[0] + 1, p.hi[1] - p.lo[1] + 1, p.hi[2] - p.lo[2] + 1];
+            for y in 0..h {
+                for z in 0..d {
+                    let src = ((y * d + z) * w) * 4;
+                    let dst = (((p.lo[1] + y) * nz + (p.lo[2] + z)) * nx + p.lo[0]) * 4;
+                    patched[dst..dst + w * 4].copy_from_slice(&p.data[src..src + w * 4]);
+                }
+            }
+        }
+        assert_eq!(patched, sh_on, "incremental refresh_occupancy for shadowed SpotLight must match full build");
 
         // Edge cases: Range <= 0 and Angle == 0 must not produce NaN or panic.
         let zero_range = local_lights_dims(&empty_occ, &[make_spot(90.0, 0.0, false)], [16; 3]);
