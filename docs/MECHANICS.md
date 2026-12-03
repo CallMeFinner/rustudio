@@ -666,6 +666,12 @@ Measured:   −1.487 on rustudio's default R15 rig, root 1.99 over the seat's ce
   the seated root at seat · C0 · C1⁻¹ from the weld itself (play.rs), so a
   script editing the SeatWeld moves the sitter as in Roblox. (The old fixed
   1.5-stud offset was only the R6 case.)
+- A jump gets a seated humanoid up only when it can jump: its Jumping
+  state enabled and a jump height (JumpHeight, or JumpPower with
+  UseJumpPower) above 0. Measured in Studio 0.749 with Humanoid.Jump and
+  the PlayerModule's jump action: Jumping disabled keeps it seated, so does
+  JumpHeight 0 with Jumping enabled; JumpHeight 7.2 with Jumping enabled
+  gets it up. Games use this to make Space a car's handbrake.
 
 **Ragdoll**:
 

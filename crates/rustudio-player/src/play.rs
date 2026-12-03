@@ -6861,6 +6861,96 @@ mod respawn_gui_tests {
         );
     }
 
+    /// A seated character stays in its seat when it jumps with its Jumping
+    /// state disabled or with a JumpHeight of 0, and gets up once it can
+    /// jump again (Studio 0.749: a car game's Space as a handbrake).
+    #[test]
+    fn seated_jump_needs_jumping_enabled_and_height() {
+        let mut game = Game::new(None);
+        let ws = game.doc.workspace().unwrap();
+        game.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Seat")
+                .with_name("Seat")
+                .with_property("Size", Variant::Vector3(rbx_types::Vector3::new(2.0, 1.0, 2.0)))
+                .with_property("CFrame", Variant::CFrame(rbx_types::CFrame::new(
+                    rbx_types::Vector3::new(20.0, 1.5, 0.0),
+                    rbx_types::Matrix3::identity(),
+                )))
+                .with_property("Anchored", Variant::Bool(true)),
+        );
+        game.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Floor")
+                .with_property("Size", Variant::Vector3(rbx_types::Vector3::new(200.0, 2.0, 200.0)))
+                .with_property("CFrame", Variant::CFrame(rbx_types::CFrame::new(
+                    rbx_types::Vector3::new(0.0, 0.0, 0.0),
+                    rbx_types::Matrix3::identity(),
+                )))
+                .with_property("Anchored", Variant::Bool(true)),
+        );
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 30);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local hum = game:GetService("Players"):GetPlayers()[1].Character:WaitForChild("Humanoid")
+                workspace.Seat:Sit(hum)
+                hum:SetStateEnabled(Enum.HumanoidStateType.Jumping, false)
+            "#),
+            None
+        );
+        tick(&mut game, 15);
+        let jump = |game: &mut Game, setup: &str| {
+            assert_eq!(
+                game.run_luau(Side::Client, &format!(
+                    "local hum = game.Players.LocalPlayer.Character.Humanoid
+                    {setup}
+                    hum.Jump = true"
+                )),
+                None
+            );
+            tick(game, 20);
+        };
+        let seated = |game: &mut Game| {
+            game.run_luau(Side::Server, r#"
+                local hum = game:GetService("Players"):GetPlayers()[1].Character.Humanoid
+                assert(hum.SeatPart == workspace.Seat, "got up: SeatPart " .. tostring(hum.SeatPart))
+            "#)
+        };
+        // Jumping disabled: stays seated.
+        jump(&mut game, "hum:SetStateEnabled(Enum.HumanoidStateType.Jumping, false)");
+        assert_eq!(seated(&mut game), None);
+        // Jumping enabled, but no jump height: stays seated.
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local hum = game:GetService("Players"):GetPlayers()[1].Character.Humanoid
+                hum:SetStateEnabled(Enum.HumanoidStateType.Jumping, true)
+                hum.UseJumpPower = false
+                hum.JumpHeight = 0
+            "#),
+            None
+        );
+        jump(
+            &mut game,
+            "hum:SetStateEnabled(Enum.HumanoidStateType.Jumping, true) hum.UseJumpPower = false hum.JumpHeight = 0",
+        );
+        assert_eq!(seated(&mut game), None);
+        // Able to jump: gets up.
+        assert_eq!(
+            game.run_luau(Side::Server, "game:GetService('Players'):GetPlayers()[1].Character.Humanoid.JumpHeight = 7.2"),
+            None
+        );
+        jump(&mut game, "hum.JumpHeight = 7.2");
+        assert!(seated(&mut game).is_some(), "a jump that can happen gets the character up");
+    }
+
     /// Custom StarterPlayer.StarterCharacter models keep their authored Motor6D
     /// joints rather than being upgraded to read-only-C0 AnimationConstraints.
     #[test]
