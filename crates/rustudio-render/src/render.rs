@@ -656,6 +656,7 @@ pub mod gpu_check {
         let sample_counts: &[u32] = if caps.sampled_msaa() { &[1, SAMPLES] } else { &[1] };
         for &samples in sample_counts {
             drop(crate::world_gui::WorldGuiPass::new(&device, &queue, DISPLAY_FORMAT, samples));
+            drop(crate::forcefield::ForceFieldPass::new(&device, &queue, HDR_FORMAT, samples));
             drop(crate::highlight::HighlightPass::new(&device, DISPLAY_FORMAT, DEPTH_FORMAT, samples, std::mem::size_of::<Vertex>() as u64));
         }
         // (the render thread's commands, then the GPU; a validation error
@@ -3587,6 +3588,8 @@ pub struct Renderer {
     skin: crate::skin_gpu::SkinGpu,
     /// Highlight instances over the finished image (highlight.rs).
     highlight: [Option<crate::highlight::HighlightPass>; 3],
+    /// ForceField instances rendered into HDR before post-processing (forcefield.rs).
+    forcefield: [Option<crate::forcefield::ForceFieldPass>; 3],
     /// 3D viewport adornments (collaborator camera gizmos, adorn.rs).
     adorn: [Option<crate::adorn::AdornPass>; 3],
     /// The last frame's view-projection (Highlights draw with it).
@@ -4568,6 +4571,7 @@ impl Renderer {
             last_postfx: crate::postfx::PostFxParams::default(),
             world_gui: [None, None, None],
             highlight: [None, None, None],
+            forcefield: [None, None, None],
             adorn: [None, None, None],
             last_view_proj: Mat4::IDENTITY,
             glass_layout,
@@ -6457,6 +6461,50 @@ impl Renderer {
             .post_encoder
             .get_or_insert_with(|| rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport post") }));
         pass.effects(rs, encoder, &t.hdr_view, t.size, &t.depth, batches, fx, tone_curve, self.gui_fog.0, self.gui_fog.1, self.gui_exposure);
+    }
+
+    /// Draws visible `ForceField` instances into the scene HDR target before
+    /// `finish_frame` runs bloom and tone mapping (forcefield.rs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_forcefields(
+        &mut self,
+        rs: &egui_wgpu::RenderState,
+        list: &[crate::forcefield::ForceFieldDraw],
+        cam_pos: Vec3,
+        cam_right: Vec3,
+        cam_up: Vec3,
+        near: f32,
+        time: f32,
+    ) {
+        if list.is_empty() || !self.post_due {
+            return;
+        }
+        let Some(t) = self.target.as_ref() else { return };
+        let slot = sample_slot(t.samples);
+        for (i, other) in self.forcefield.iter_mut().enumerate() {
+            if i != slot {
+                *other = None;
+            }
+        }
+        let pass = self.forcefield[slot]
+            .get_or_insert_with(|| crate::forcefield::ForceFieldPass::new(&rs.device, &rs.queue, HDR_FORMAT, t.samples));
+        let encoder = self
+            .post_encoder
+            .get_or_insert_with(|| rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport post") }));
+        pass.draw(
+            &rs.device,
+            &rs.queue,
+            encoder,
+            &t.depth,
+            &t.hdr_view,
+            self.last_view_proj,
+            cam_pos,
+            cam_right,
+            cam_up,
+            near,
+            time,
+            list,
+        );
     }
 
     /// Records the post chain of the frame `render` recorded (PostFx:

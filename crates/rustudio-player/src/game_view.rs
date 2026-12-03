@@ -78,6 +78,23 @@ impl Game {
         }
         out
     }
+
+    /// This frame's visible `ForceField` instances under Workspace, maintained
+    /// incrementally from the document change journal so adding, removing, or
+    /// toggling `ForceField.Visible` updates live in both Edit and Play modes.
+    fn forcefield_draws(&mut self) -> Vec<rustudio_render::forcefield::ForceFieldDraw> {
+        let refs = {
+            let index = self
+                .forcefield_index
+                .get_or_insert_with(|| rustudio_core::doc::ClassIndex::new(rustudio_core::doc::Reader::ForceFields));
+            index.update(&mut self.doc, |c| c == "ForceField");
+            if index.list().is_empty() {
+                return Vec::new();
+            }
+            index.list().to_vec()
+        };
+        rustudio_render::forcefield::collect_forcefields(&self.doc, &refs)
+    }
 }
 
 /// The corners of a box face's Decal / Texture quad in the part's unit box,
@@ -2996,6 +3013,11 @@ impl Game {
             }
         }
         // SurfaceGuis / BillboardGuis behind the world stay behind it (round 23).
+        let ff = self.forcefield_draws();
+        if !ff.is_empty() {
+            self.forcefield_clock += self.fixed_dt.unwrap_or(dt).clamp(0.0, 0.1);
+            ctx.request_repaint();
+        }
         let mut hl = self.highlight_draws();
         if !self.extra_highlights.is_empty() {
             let room = rustudio_render::highlight::MAX.saturating_sub(hl.len());
@@ -3006,6 +3028,16 @@ impl Game {
             // The same tone curve rule as the 3D view (lighting::tone_curve_on).
             let curve = rustudio_render::lighting::tone_curve_on(&self.doc).then_some(mech::TONE_CURVE);
             r.draw_world_gui(rs, ctx.font_texture_update(), &self.gui.world_batches, self.effects.drawn(), curve);
+            // ForceField energy bubbles in linear HDR before post-processing (forcefield.rs).
+            r.draw_forcefields(
+                rs,
+                &ff,
+                self.cam.pos,
+                self.cam.right(),
+                self.cam.up(),
+                mech::NEAR,
+                self.forcefield_clock,
+            );
             // The post chain over the scene and its effects, on to the
             // render thread with the rest of the frame's commands.
             r.finish_frame(rs);

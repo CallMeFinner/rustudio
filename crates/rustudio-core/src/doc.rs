@@ -138,9 +138,11 @@ pub enum Reader {
     /// The BasePart lists of models scripts move or measure (PivotTo,
     /// GetBoundingBox: crates/rustudio-engine/src/runtime.rs `model_parts`).
     ModelParts = 28,
+    /// ForceField instances under Workspace (crates/rustudio-player/src/game_view.rs).
+    ForceFields = 29,
 }
 
-const JOURNAL_READERS: usize = Reader::ModelParts as usize + 1;
+const JOURNAL_READERS: usize = Reader::ForceFields as usize + 1;
 
 /// Readers that keep only the marks they use in lists of their own
 /// (`Journal::filtered`): their slot there.
@@ -1446,22 +1448,51 @@ impl Document {
             }
         }
         self.ensure_current_camera();
-        // A place saved without LightingStyle: Studio takes it from
-        // Technology (tools/fidelity: Place A, which saves neither, reads Soft
-        // with PrioritizeLightingQuality false; the control place, Future,
-        // reads Realistic with it true; Place B, ShadowMap, Soft with it true).
+        // Unified lighting migration on load: when Lighting has not yet been
+        // marked migrated via `RBX_LightingTechnologyUnifiedMigration`, derive
+        // `LightingStyle` and `PrioritizeLightingQuality` from `Technology`
+        // whenever `LightingStyle` is absent or still at the unmigrated
+        // Realistic default (0) on a Legacy / Voxel / Compatibility / ShadowMap
+        // place, and mark the migration attribute so later script/editor edits
+        // to `LightingStyle` are preserved.
         if let Some(l) = self.find_child(root, "Lighting") {
             if let Some(i) = self.dom.get_by_ref_mut(l) {
                 let key = |k: &str| rbx_dom_weak::ustr(k);
-                if !i.properties.contains_key(&key("LightingStyle")) {
-                    // Neither saved (Place A: its chapel is built at run time)
-                    // reads Soft too; a place Studio already migrated keeps
-                    // the constructor's (lighting_style_default).
-                    let (style, quality) = lighting_style_default(i);
-                    i.properties.insert(key("LightingStyle"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(style)));
-                    if !i.properties.contains_key(&key("PrioritizeLightingQuality")) {
-                        i.properties.insert(key("PrioritizeLightingQuality"), Variant::Bool(quality));
+                let migrated = match i.properties.get(&key("Attributes")) {
+                    Some(Variant::Attributes(a)) => {
+                        matches!(a.get(LIGHTING_MIGRATED_ATTRIBUTE), Some(Variant::Bool(true)))
                     }
+                    _ => false,
+                };
+                if !migrated {
+                    let stored_style = match i.properties.get(&key("LightingStyle")) {
+                        Some(Variant::Enum(e)) => Some(e.to_u32()),
+                        _ => None,
+                    };
+                    let (style, quality) = lighting_style_default(i);
+                    let needs_style_migrate = stored_style.is_none()
+                        || (stored_style == Some(0) && style == 1 && i.properties.contains_key(&key("Technology")));
+                    if needs_style_migrate {
+                        i.properties.insert(
+                            key("LightingStyle"),
+                            Variant::Enum(rbx_dom_weak::types::Enum::from_u32(style)),
+                        );
+                        i.properties.insert(
+                            key("PrioritizeLightingQuality"),
+                            Variant::Bool(quality),
+                        );
+                    } else if !i.properties.contains_key(&key("PrioritizeLightingQuality")) {
+                        i.properties.insert(
+                            key("PrioritizeLightingQuality"),
+                            Variant::Bool(quality),
+                        );
+                    }
+                    let mut attrs = match i.properties.get(&key("Attributes")) {
+                        Some(Variant::Attributes(a)) => a.clone(),
+                        _ => rbx_dom_weak::types::Attributes::new(),
+                    };
+                    attrs.insert(LIGHTING_MIGRATED_ATTRIBUTE.into(), Variant::Bool(true));
+                    i.properties.insert(key("Attributes"), Variant::Attributes(attrs));
                 }
             }
         }
@@ -3437,6 +3468,24 @@ mod studio_defaults_tests {
             let (d, l) = lighting(None, tech);
             assert_eq!((style(&d, l), quality(&d, l)), (e(s), Some(Variant::Bool(q))), "{tech:?}");
         }
+        // Unmigrated place serialized with Technology = Voxel (1) and default
+        // LightingStyle = Realistic (0): ensure_services migrates it to Soft (1)
+        // and sets RBX_LightingTechnologyUnifiedMigration = true so subsequent
+        // edits to LightingStyle are kept.
+        let (mut d, l) = lighting(None, Some(1));
+        if let Some(inst) = d.dom.get_by_ref_mut(l) {
+            inst.properties.insert(ustr("LightingStyle"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0)));
+            inst.properties.insert(ustr("PrioritizeLightingQuality"), Variant::Bool(true));
+        }
+        d.ensure_services();
+        assert_eq!(style(&d, l), e(1));
+        assert_eq!(quality(&d, l), Some(Variant::Bool(false)));
+        // After migration, an explicit change back to Realistic (0) persists.
+        if let Some(inst) = d.dom.get_by_ref_mut(l) {
+            inst.properties.insert(ustr("LightingStyle"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0)));
+        }
+        d.ensure_services();
+        assert_eq!(style(&d, l), e(0));
     }
 
     #[test]

@@ -576,7 +576,7 @@ fn fx_local(l: Light, p: vec3<f32>) -> vec3<f32> {
     if (l.color.w > 0.5) {
         let c = dot(-dir, l.dir.xyz);
         let cone = clamp((c - l.dir.w) / max(1.0 - l.dir.w, 1e-3), 0.0, 1.0);
-        k *= cone * cone;
+        k *= select(cone, cone * cone, tone.sun.x >= 0.5);
         if (l.color.w > 1.5 && c < 0.0) { k = 0.0; }
     }
     return l.color.rgb / FX_LIGHT_INTENSITY * k;

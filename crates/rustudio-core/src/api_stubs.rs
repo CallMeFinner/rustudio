@@ -2487,7 +2487,7 @@ pub static STUBS: [Stub; 6962] = [
     Stub { class: "FloatCurve", member: "SetKeys", kind: Kind::Function, read_only: false, default: "0" },
     Stub { class: "Folder", member: "IconTint", kind: Kind::Property, read_only: false, default: "Color3.new()" },
     Stub { class: "GeneratedFolder", member: "SetPrimaryPart", kind: Kind::Function, read_only: false, default: "nil" },
-    Stub { class: "ForceField", member: "Visible", kind: Kind::Property, read_only: false, default: "false" },
+    Stub { class: "ForceField", member: "Visible", kind: Kind::Property, read_only: false, default: "true" },
     Stub { class: "FriendService", member: "GetPlatformFriends", kind: Kind::Function, read_only: false, default: "{}" },
     Stub { class: "FriendService", member: "FriendsUpdated", kind: Kind::Event, read_only: false, default: "" },
     Stub { class: "FriendsCallingService", member: "EndCall", kind: Kind::Function, read_only: false, default: "nil" },

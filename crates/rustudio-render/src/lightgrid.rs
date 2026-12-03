@@ -1891,7 +1891,10 @@ fn light_field(
     let size = [0, 1, 2].map(|k| b[k] - a[k] + 1);
     let si = |p: [usize; 3]| ((p[1] - a[1]) * size[2] + p[2] - a[2]) * size[0] + p[0] - a[0];
     let source = [0, 1, 2].map(|k| pos[k].floor() as i32);
-    let shadowed = l.extra[2] > 0.5 && l.color[3] < 1.5;
+    // In LightingStyle = Soft, only PointLights (kind == 0) run the voxel
+    // shadow sweep; SpotLights (kind == 1) and SurfaceLights (kind == 2)
+    // propagate through the light grid without per-voxel shadow blocking.
+    let shadowed = l.extra[2] > 0.5 && l.color[3] < 0.5;
     let mut shadow = if shadowed { vec![255u8; size.iter().product()] } else { Vec::new() };
     let order: [Vec<usize>; 3] = [0, 1, 2].map(|k| {
         let mut axis: Vec<_> = (a[k]..=b[k]).collect();
@@ -2383,7 +2386,7 @@ impl LocalLights {
         let mut dirty = Vec::new();
         for (l, k) in self.lights.iter().zip(self.kept.iter_mut()) {
             let Some(old) = k else { continue };
-            let shadowed = l.extra[2] > 0.5 && l.color[3] < 1.5;
+            let shadowed = l.extra[2] > 0.5 && l.color[3] < 0.5;
             if !shadowed || !meets(old.bx) {
                 continue;
             }
@@ -2454,7 +2457,7 @@ mod local_tests {
         let size = [0, 1, 2].map(|k| b[k] - a[k] + 1);
         let si = |p: [usize; 3]| ((p[1] - a[1]) * size[2] + p[2] - a[2]) * size[0] + p[0] - a[0];
         let source = [0, 1, 2].map(|k| pos[k].floor() as i32);
-        let shadowed = l.extra[2] > 0.5 && l.color[3] < 1.5;
+        let shadowed = l.extra[2] > 0.5 && l.color[3] < 0.5;
         let mut shadow = if shadowed { vec![255u8; size.iter().product()] } else { Vec::new() };
         let order: [Vec<usize>; 3] = [0, 1, 2].map(|k| {
             let mut axis: Vec<_> = (a[k]..=b[k]).collect();
@@ -2786,6 +2789,64 @@ mod local_tests {
             "Angle=0 SurfaceLight must illuminate directly ahead of its emitting face"
         );
         assert_eq!(decode(&collimated, [2, 4, 4]), 0.0);
+    }
+
+    #[test]
+    fn soft_spotlight_spread_and_shadow_and_edge_cases() {
+        let empty_occ = Occupancy {
+            origin: [0; 3],
+            planes: std::array::from_fn(|_| vec![0; 16 * 16 * 16]),
+        };
+        let make_spot = |angle_deg: f32, range: f32, shadows: bool| -> LightRaw {
+            let mut l = light(range);
+            l.pos_range = [18.0, 18.0, 18.0, range]; // voxel center (4, 4, 4)
+            l.color = [2.0, 2.0, 2.0, 1.0]; // SpotLight
+            l.dir = [1.0, 0.0, 0.0, (angle_deg.to_radians() * 0.5).cos()];
+            l.extra[2] = if shadows { 1.0 } else { 0.0 };
+            l
+        };
+
+        // Soft SpotLight spread widens monotonically with Angle (30° < 60° < 90° < 120° < 180°).
+        let angles = [30.0, 60.0, 90.0, 120.0, 180.0];
+        let grids: Vec<Vec<u8>> = angles
+            .iter()
+            .map(|&a| local_lights_dims(&empty_occ, &[make_spot(a, 28.0, false)], [16; 3]))
+            .collect();
+        // Along-axis voxel (6, 4, 4) (8 studs ahead) and off-axis voxel (6, 6, 4) (45° off axis):
+        for w in grids.windows(2) {
+            assert!(decode(&w[1], [6, 4, 4]) >= decode(&w[0], [6, 4, 4]));
+            assert!(decode(&w[1], [6, 6, 4]) >= decode(&w[0], [6, 6, 4]));
+        }
+        // In Soft mode, the 3x3x3 voxel filter spreads a 60° SpotLight beyond its sharp geometric
+        // 30° half-angle cone: voxel (6, 6, 4) is 45° off-axis (zero in Realistic direct cone),
+        // yet receives smooth spilled radiance in the Soft lightgrid.
+        let spot60 = &grids[1];
+        let realistic_cos_60 = 30.0f32.to_radians().cos();
+        let off_axis_cos = Vec3::new(2.0, 2.0, 0.0).normalize().x; // 45° off +X
+        assert!(off_axis_cos < realistic_cos_60, "test point must lie outside sharp 60° cone");
+        assert!(
+            decode(spot60, [6, 6, 4]) > 0.05,
+            "Soft 60° SpotLight should smoothly spread into adjacent voxels outside the sharp cone"
+        );
+        // Wide 180° hemisphere lights sideways voxels (4, 6, 4) via filter bleed, and drops to zero
+        // well behind the emitter at (1, 4, 4).
+        assert!(decode(&grids[4], [6, 6, 4]) > decode(&grids[2], [6, 6, 4]));
+        assert_eq!(decode(&grids[1], [1, 4, 4]), 0.0);
+
+        // Soft SpotLight with Shadows = true matches Shadows = false across an occluding wall
+        // (matching observed LightingStyle = Soft behavior where only PointLights cast voxel shadows).
+        let occ_wall = wall_occ(); // solid wall at x = 6
+        let sh_on = local_lights_dims(&occ_wall, &[make_spot(90.0, 28.0, true)], [16; 3]);
+        let sh_off = local_lights_dims(&occ_wall, &[make_spot(90.0, 28.0, false)], [16; 3]);
+        assert_eq!(sh_on, sh_off, "Soft SpotLight should not be blocked by per-voxel PointLight shadows");
+        assert!(decode(&sh_on, [8, 4, 4]) > 0.2, "SpotLight propagates past thin wall in Soft mode");
+
+        // Edge cases: Range <= 0 and Angle == 0 must not produce NaN or panic.
+        let zero_range = local_lights_dims(&empty_occ, &[make_spot(90.0, 0.0, false)], [16; 3]);
+        assert_eq!(decode(&zero_range, [6, 4, 4]), 0.0);
+        let zero_angle = local_lights_dims(&empty_occ, &[make_spot(0.0, 28.0, false)], [16; 3]);
+        assert!(decode(&zero_angle, [6, 4, 4]).is_finite());
+        assert_eq!(decode(&zero_angle, [2, 4, 4]), 0.0);
     }
 
     #[test]

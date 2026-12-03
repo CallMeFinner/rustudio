@@ -211,7 +211,7 @@ impl SceneLight {
         if kind > 0.5 {
             let c = (-dir).dot(axis);
             let cone = ((c - cos_cut) / (1.0 - cos_cut).max(1e-3)).clamp(0.0, 1.0);
-            k *= cone * cone;
+            k *= if self.soft { cone } else { cone * cone };
             if kind > 1.5 && c < 0.0 {
                 k = 0.0;
             }

@@ -436,6 +436,8 @@ pub struct PlaySession {
     /// `mech::PLAY_JOIN_DELAY_S` (with the client's CoreScripts to start).
     join_pending: Option<CoreScriptsLoad>,
     respawn_at: Option<f64>,
+    /// Spawn-protection ForceFields created from SpawnLocation.Duration: (server ref, expire time).
+    spawn_forcefields: Vec<(Ref, f64)>,
     /// The dead character's parts the server took over (lane DEATH): server part → the
     /// client copy's interpolation buffer (physics::hum_body::Handover).
     handover: HashMap<Ref, rustudio_physics::physics::hum_body::Handover>,
@@ -529,6 +531,7 @@ impl PlaySession {
             initial_spawn_frames: None,
             join_pending: None,
             respawn_at: None,
+            spawn_forcefields: Vec::new(),
             handover: HashMap::default(),
             time: 0.0,
             keys_prev: HashSet::new(),
@@ -1272,7 +1275,7 @@ impl Game {
         {
             self.create_player();
             if self.play.as_ref().is_some_and(|s| s.map.streaming()) {
-                let (position, _) = self.character_spawn_point();
+                let (position, _, _) = self.character_spawn_point();
                 if let Some(s) = &mut self.play {
                     s.map.set_streaming_spawn(position);
                 }
@@ -2059,12 +2062,13 @@ impl Game {
     }
 
     /// Where characters appear: the capsule centre above the first enabled
-    /// SpawnLocation, and the yaw they face there: the spawn's own facing,
-    /// as Roblox keeps the SpawnLocation's rotation (about Y) for the root.
-    fn character_spawn_point(&self) -> (Vec3, f32) {
+    /// SpawnLocation, the yaw they face there (the spawn's own rotation about
+    /// Y), and the SpawnLocation's ForceField `Duration` in seconds (default 10,
+    /// or 0 when spawning without a SpawnLocation).
+    fn character_spawn_point(&self) -> (Vec3, f32, f32) {
         // Test Here: where the camera was when the test started.
         if let Some(p) = self.play_here {
-            return (p, 0.0);
+            return (p, 0.0, 0.0);
         }
         let d = &self.doc;
         // A team player spawns on a Neutral spawn or one in the team's colour.
@@ -2096,16 +2100,25 @@ impl Game {
                         } else {
                             0.0
                         };
+                        let duration = match d.prop(i.referent(), "Duration") {
+                            Some(Variant::Int32(v)) => v as f32,
+                            Some(Variant::Int64(v)) => v as f32,
+                            Some(Variant::Float32(v)) => v,
+                            Some(Variant::Float64(v)) => v as f32,
+                            _ => 10.0,
+                        }
+                        .max(0.0);
                         return (
                             top + Vec3::Y
                                 * (mech::CHARACTER_HALF_HEIGHT + mech::CHARACTER_RADIUS + 0.5),
                             yaw,
+                            duration,
                         );
                     }
                 }
             }
         }
-        (Vec3::new(0.0, mech::NO_SPAWN_HEIGHT, 0.0), 0.0)
+        (Vec3::new(0.0, mech::NO_SPAWN_HEIGHT, 0.0), 0.0, 0.0)
     }
 
     /// The Humanoid's settings come from StarterPlayer (Character* properties).
@@ -2335,7 +2348,7 @@ impl Game {
         let rig = Rig::read(&self.doc, m);
         let rig_key = rig::joints_key(&self.doc, m);
 
-        let (start, start_yaw) = self.character_spawn_point();
+        let (start, start_yaw, spawn_ff_duration) = self.character_spawn_point();
         let root_lift =
             rig::root_height(&self.doc, m)
                 - (mech::CHARACTER_HALF_HEIGHT + mech::CHARACTER_RADIUS + mech::CHARACTER_HOVER);
@@ -2412,6 +2425,21 @@ impl Game {
             s.spawns += 1;
         }
         let tools = self.refill_backpack(player, first);
+
+        // SpawnLocation.Duration > 0 grants a temporary ForceField child on the
+        // character model, destroyed automatically when the timer expires.
+        if spawn_ff_duration > 0.0 {
+            let ff = self.doc.dom.insert(
+                m,
+                InstanceBuilder::new("ForceField")
+                    .with_name("ForceField")
+                    .with_property("Visible", true),
+            );
+            self.doc.mark_tree(ff);
+            if let Some(s) = self.play.as_mut() {
+                s.spawn_forcefields.push((ff, s.time + spawn_ff_duration as f64));
+            }
+        }
 
         // Publish the rig and Character ref before spawn callbacks can add children
         // to the rig. Such children follow the rig into the client replica.
@@ -4765,6 +4793,42 @@ impl Game {
         });
         if initial_due && self.character_auto_loads() {
             self.spawn_character();
+        }
+        // Expire temporary SpawnLocation ForceFields once their Duration elapses.
+        let expired_ffs: Vec<Ref> = if let Some(s) = self.play.as_mut() {
+            let now = s.time;
+            let mut due = Vec::new();
+            s.spawn_forcefields.retain(|&(ff, expire_at)| {
+                if now >= expire_at {
+                    due.push(ff);
+                    false
+                } else {
+                    true
+                }
+            });
+            due
+        } else {
+            Vec::new()
+        };
+        if !expired_ffs.is_empty() {
+            let mut removed = Vec::new();
+            for ff in expired_ffs {
+                if self.doc.exists(ff) {
+                    let old_parent = self.doc.dom.get_by_ref(ff).map(|i| i.parent()).unwrap_or(Ref::none());
+                    self.doc.dom.destroy(ff);
+                    self.doc.mark_tree(ff);
+                    self.record(RepOp::Destroy(ff));
+                    removed.push((ff, old_parent));
+                }
+            }
+            if !removed.is_empty() {
+                self.with_side(Side::Server, |rt, _, _| {
+                    for (ff, old_parent) in removed {
+                        rt.notify_parent(ff, old_parent, Ref::none(), Vec::new());
+                    }
+                    rt.dispatch();
+                });
+            }
         }
         self.replicate();
 
