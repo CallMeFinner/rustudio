@@ -5078,8 +5078,15 @@ impl Renderer {
 
         self.pending_upload_bytes += uploaded;
         if self.pending_upload_bytes >= 32 * 1024 * 1024 {
+            // The staging copies go to the GPU now; they are freed once it
+            // has run them. Only a GPU short of memory (low VRAM, or after an
+            // OOM) also waits for that here: the wait held the frame for
+            // as long as the GPU's queued frames took, 8-50 ms on a lobby
+            // whose textures stream in (measured at 2560x1440).
             queue.submit(std::iter::empty());
-            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            if self.caps.is_low_vram() || crate::gpu_health::oom_seen() {
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            }
             self.pending_upload_bytes = 0;
         }
         // An EditableImage texture re-uploaded: into its old slot (the old
