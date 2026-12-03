@@ -126,16 +126,37 @@ local function items(self)
 	return stores[self]
 end
 
+local function is_app_storage(self)
+	return self and self.ClassName == "AppStorageService"
+end
+
 M["LocalStorageService.GetItem"] = function(self, key)
-	return items(self)[str_arg(key, 1)] or ""
+	local k = str_arg(key, 1)
+	if is_app_storage(self) and rs.app_storage_get then
+		local cached = items(self)[k]
+		if cached ~= nil then return cached end
+		local v = rs.app_storage_get(k)
+		if v ~= nil and v ~= "" then
+			items(self)[k] = v
+			return v
+		end
+	end
+	return items(self)[k] or ""
 end
 M["LocalStorageService.SetItem"] = function(self, key, value)
-	str_arg(key, 1)
+	local k = str_arg(key, 1)
 	value = tostring(value)
-	items(self)[key] = value
-	rs.fire(self, "ItemWasSet", key, value)
+	items(self)[k] = value
+	if is_app_storage(self) and rs.app_storage_set then
+		rs.app_storage_set(k, value)
+	end
+	rs.fire(self, "ItemWasSet", k, value)
 end
-M["LocalStorageService.Flush"] = function(self) end
+M["LocalStorageService.Flush"] = function(self)
+	if is_app_storage(self) and rs.app_storage_flush then
+		rs.app_storage_flush()
+	end
+end
 M["LocalStorageService.WhenLoaded"] = function(self, fn)
 	if type(fn) ~= "function" then fail("Argument 1 missing or nil") end
 	task.spawn(fn)
@@ -450,7 +471,7 @@ M["PermissionsService.SetPermissions"] = function() end
 
 local tutorials = {}
 M["UserGameSettings.GetDefaultFramerateCap"] = function() return 60 end
-M["UserGameSettings.GetTutorialState"] = function(_, id) return tutorials[tostring(id)] == true end
+M["UserGameSettings.GetTutorialState"] = function(_, id) return tutorials[tostring(id)] ~= false end
 M["UserGameSettings.SetTutorialState"] = function(_, id, v) tutorials[tostring(id)] = v == true end
 M["UserGameSettings.ResetOnboardingCompleted"] = function() end
 

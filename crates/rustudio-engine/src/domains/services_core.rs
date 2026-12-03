@@ -41,6 +41,24 @@ pub(super) fn install(lua: &Lua, rs: &Table) -> mlua::Result<()> {
         })?,
     )?;
     rs.set("guac_policy", lua.create_function(|lua, bundle: String| Ok(guac_policy(lua, &bundle)))?)?;
+    rs.set(
+        "app_storage_get",
+        lua.create_function(|_, key: String| Ok(app_storage_get(&key)))?,
+    )?;
+    rs.set(
+        "app_storage_set",
+        lua.create_function(|_, (key, val): (String, String)| {
+            app_storage_set(&key, &val);
+            Ok(())
+        })?,
+    )?;
+    rs.set(
+        "app_storage_flush",
+        lua.create_function(|_, ()| {
+            app_storage_flush();
+            Ok(())
+        })?,
+    )?;
     // The calling thread's identity, and f() on a new thread at identity `id`
     // (a GetCore handler runs at its registrant's: __rs_core_get_core).
     rs.set("identity", lua.create_function(|lua, ()| Ok(crate::runtime::security::current(lua)))?)?;
@@ -60,6 +78,62 @@ pub(super) fn install(lua: &Lua, rs: &Table) -> mlua::Result<()> {
 /// GUAC bundles fetched this process (bundle name → its JSON object, None
 /// when the fetch failed).
 static GUAC: std::sync::Mutex<Option<HashMap<String, Option<String>>>> = std::sync::Mutex::new(None);
+
+/// Persistent `AppStorageService` key-value store across Play sessions so
+/// dismissed CoreScript educational tooltips and preferences stay saved.
+static APP_STORAGE: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mutex::new(None);
+
+fn app_storage_init(map: &mut Option<HashMap<String, String>>) -> &mut HashMap<String, String> {
+    map.get_or_insert_with(|| {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !cfg!(test) {
+            let path = rustudio_core::assets::cache_dir().join("core-app-storage.json");
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                if let Ok(parsed) = serde_json::from_str::<HashMap<String, String>>(&text) {
+                    return parsed;
+                }
+            }
+        }
+        HashMap::new()
+    })
+}
+
+fn app_storage_get(key: &str) -> String {
+    let mut guard = APP_STORAGE.lock().unwrap_or_else(|e| e.into_inner());
+    app_storage_init(&mut guard).get(key).cloned().unwrap_or_default()
+}
+
+fn app_storage_set(key: &str, val: &str) {
+    let mut guard = APP_STORAGE.lock().unwrap_or_else(|e| e.into_inner());
+    let map = app_storage_init(&mut guard);
+    if map.get(key).is_some_and(|cur| cur == val) {
+        return;
+    }
+    map.insert(key.to_string(), val.to_string());
+    #[cfg(not(target_arch = "wasm32"))]
+    if !cfg!(test) {
+        let dir = rustudio_core::assets::cache_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("core-app-storage.json");
+        if let Ok(json) = serde_json::to_string_pretty(map) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+}
+
+fn app_storage_flush() {
+    #[cfg(not(target_arch = "wasm32"))]
+    if !cfg!(test) {
+        let mut guard = APP_STORAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let map = app_storage_init(&mut guard);
+        let dir = rustudio_core::assets::cache_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("core-app-storage.json");
+        if let Ok(json) = serde_json::to_string_pretty(map) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+}
 
 /// The GUAC bundle `bundle` (`app-policy`: the policy CoreScripts read through
 /// MemStorageService as `GUAC:<UserId>:<bundle>`), as the player fetches it

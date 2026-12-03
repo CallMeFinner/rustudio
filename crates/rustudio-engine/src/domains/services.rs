@@ -1182,11 +1182,16 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         }
         ("UserGameSettings", "GetOnboardingCompleted") => {
             arg_str(args, 1, "string")?;
-            ok(Value::Boolean(false))
+            let is_core = crate::runtime::security::current(lua) >= crate::runtime::security::CORE;
+            ok(Value::Boolean(is_core))
         }
         ("UserGameSettings", "SetOnboardingCompleted") => {
             arg_str(args, 1, "string")?;
-            Err(rt_err("Invalid onboarding ID"))
+            if crate::runtime::security::current(lua) >= crate::runtime::security::CORE {
+                ok(Value::Nil)
+            } else {
+                Err(rt_err("Invalid onboarding ID"))
+            }
         }
         ("UserGameSettings", "InFullScreen") => {
             let fs = matches!(ugs(lua)?.raw_get::<Value>("Fullscreen")?, Value::Boolean(true));
