@@ -590,8 +590,13 @@ impl Bench {
             let i = instructions();
             let mi = i.saturating_sub(self.instr_last) as f64 / 1e6;
             self.instr_last = i;
-            let mut keep: Vec<(&'static str, f64)> =
-                frame_sections.iter().filter(|e| e.1 > 0.0).map(|(n, t, _)| (*n, *t)).collect();
+            // (counts are not times: a frame's shadow ktris would outrank
+            // every section it spent time in)
+            let mut keep: Vec<(&'static str, f64)> = frame_sections
+                .iter()
+                .filter(|e| e.1 > 0.0 && !e.0.starts_with("count: "))
+                .map(|(n, t, _)| (*n, *t))
+                .collect();
             keep.sort_by(|a, b| b.1.total_cmp(&a.1));
             // (RUSTUDIO_BENCH_FRAME_SECTIONS=N keeps more per frame, to
             // take slow frames apart)
@@ -722,9 +727,9 @@ impl Bench {
                 .worst
                 .iter()
                 .map(|(ms, secs)| {
-                    let mut secs = secs.clone();
+                    let mut secs: Vec<(&str, f64)> = secs.iter().filter(|e| !e.0.starts_with("count: ")).copied().collect();
                     secs.sort_by(|a, b| b.1.total_cmp(&a.1));
-                    let parts: Vec<String> = secs.iter().take(6).map(|(n, t)| format!("{n} {t:.1}")).collect();
+                    let parts: Vec<String> = secs.iter().take(10).map(|(n, t)| format!("{n} {t:.1}")).collect();
                     format!("{ms:.1} ms: {}", parts.join(", "))
                 })
                 .collect::<Vec<_>>(),

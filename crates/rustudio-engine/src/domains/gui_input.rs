@@ -787,6 +787,62 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    // prompts_in_reach(prompts, workspace, origin): step_prompts' first
+    // test of each tracked ProximityPrompt, in the table's order, as a flat
+    // list (prompt, order, position): Enabled, under `workspace`, and its
+    // position (its BasePart's Position, Attachment's WorldPosition or
+    // Model's pivot) within MaxActivationDistance of `origin`. Each member
+    // is read through the instance __index path, as the Lua test it
+    // replaces read them, without a Lua call per member (a lobby's prompts
+    // were most of the GUI input step).
+    g.set(
+        "prompts_in_reach",
+        lua.create_function(|lua, (set, ws, origin): (Table, Value, LVector3)| {
+            let ws = opt_inst(&ws);
+            let out = lua.create_table()?;
+            for pair in set.pairs::<Value, Value>() {
+                let (k, order) = pair?;
+                let Some(p) = opt_inst(&k) else { continue };
+                if matches!(index_entry(lua, p, "Enabled", -1)?, Value::Nil | Value::Boolean(false)) {
+                    continue;
+                }
+                let holder = {
+                    let w = world(lua)?;
+                    let d = w.d();
+                    if !ws.is_some_and(|o| d.is_ancestor(o, p)) {
+                        continue;
+                    }
+                    d.dom
+                        .get_by_ref(p)
+                        .map(|i| i.parent())
+                        .filter(|a| a.is_some())
+                        .and_then(|a| d.class_of(a).map(|c| (a, c)))
+                };
+                let pos = match holder {
+                    Some((a, c)) if rustudio_core::doc::is_a(&c, "BasePart") => {
+                        v3_opt(&index_entry(lua, a, "Position", -1)?).map(|v| v.0)
+                    }
+                    Some((a, c)) if rustudio_core::doc::is_a(&c, "Attachment") => {
+                        v3_opt(&index_entry(lua, a, "WorldPosition", -1)?).map(|v| v.0)
+                    }
+                    Some((a, c)) if rustudio_core::doc::is_a(&c, "Model") => Some(model_pivot(&*world(lua)?, a).pos),
+                    _ => None,
+                };
+                let Some(pos) = pos else { continue };
+                let reach = match index_entry(lua, p, "MaxActivationDistance", -1)? {
+                    Value::Number(n) => n,
+                    Value::Integer(n) => n as f64,
+                    v => return Err(rt_err(format!("attempt to compare number <= {}", crate::cmeta::type_name(&v)))),
+                };
+                if ((pos - origin.0).length() as f64) <= reach {
+                    out.raw_push(k)?;
+                    out.raw_push(order)?;
+                    out.raw_push(LVector3(pos).into_value())?;
+                }
+            }
+            Ok(out)
+        })?,
+    )?;
     // local_player(): Players.LocalPlayer, read here (step_tools asks every
     // frame; svc("Players").LocalPlayer under pcall was 1 ms of each frame in
     // a large place). The Players in the tree, not a destroyed copy
@@ -1113,6 +1169,19 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 9 => "input_styles_restore",
                 10 => "input_styles_pseudo",
                 11 => "input_styles_links",
+                12 => "input_fx",
+                13 => "input_inspect",
+                14 => "input_tracking",
+                15 => "input_topbar",
+                16 => "input_focus",
+                17 => "input_tools",
+                18 => "input_pages",
+                19 => "input_drags",
+                20 => "input_adorns",
+                21 => "input_mouse",
+                22 => "input_prompts",
+                23 => "input_ui_buttons",
+                24 => "input_refresh",
                 _ => return Err(rt_err("unknown GUI step phase")),
             };
             let _scope = rustudio_core::bench::scope(name);

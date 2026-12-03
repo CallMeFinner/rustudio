@@ -527,11 +527,25 @@ impl Gui {
     /// Keeps what ScreenGui `g`'s walk read (`walk_reads`, `walk_kids`) for
     /// `cache_marks`, in place of what its last walk read.
     fn cache_own(&mut self, g: Ref) {
+        let mut reads = std::mem::take(&mut self.walk_reads);
+        let mut kids = std::mem::take(&mut self.walk_kids);
+        reads.push((g, g));
+        // The same reads as its last walk, each still its own (a property
+        // changed, nothing moved: a pulsing badge walks a whole lobby GUI
+        // every frame): the maps already say all this would write.
+        if self.cache_owned.get(&g).is_some_and(|(old_reads, old_kids)| {
+            *old_reads == reads
+                && *old_kids == kids
+                && reads.iter().all(|(x, by)| self.cache_owner.get(x).is_some_and(|o| o.0 == g && o.1 == *by))
+                && kids.iter().all(|x| self.cache_kids.get(x) == Some(&g))
+        }) {
+            reads.clear();
+            kids.clear();
+            (self.walk_reads, self.walk_kids) = (reads, kids);
+            return;
+        }
         self.own_gen = self.own_gen.wrapping_add(1);
         let gen = self.own_gen;
-        let mut reads = std::mem::take(&mut self.walk_reads);
-        let kids = std::mem::take(&mut self.walk_kids);
-        reads.push((g, g));
         for (x, by) in &reads {
             self.cache_owner.insert(*x, (g, *by, gen));
         }
@@ -1061,13 +1075,24 @@ impl Gui {
         // ScreenInsets / DisplayOrder just like PlayerGui.
         if inp.playing && inp.roots == Roots::View && !self.hide_core_gui {
             if let Some(core) = d.find_child(root, "CoreGui") {
-                let mut stack: Vec<Ref> = children(d, core);
-                stack.reverse();
-                while let Some(g) = stack.pop() {
-                    let Some(class) = d.class_of(g) else { continue };
-                    match class.as_str() {
-                        "ScreenGui" => {
+                // (where its GUIs are only changes with the tree: listed
+                // again then, not walked every frame through RobloxGui's
+                // thousands of module Folders)
+                let key = (d.id, d.tree_revision, core);
+                if self.core_plan.as_ref().is_none_or(|p| p.0 != key) {
+                    let mut plan = Vec::new();
+                    for c in children(d, core) {
+                        core_plan(d, c, &mut plan);
+                    }
+                    self.core_plan = Some((key, plan));
+                }
+                let plan = &self.core_plan.as_ref().expect("planned").1;
+                let mut i = 0;
+                while i < plan.len() {
+                    match plan[i] {
+                        CoreNode::Screen { gui: g, end } => {
                             if !boolp(d, g, "Enabled", true) {
+                                i = end;
                                 continue;
                             }
                             let si = enum_u32(d.prop(g, "ScreenInsets"));
@@ -1087,38 +1112,16 @@ impl Gui {
                                 canvas,
                                 abs_offset,
                             });
-                            // Nested ScreenGuis (e.g. CoreGui.ExperienceChat.bubbleChat)
-                            // and BillboardGuis / SurfaceGuis inside CoreGui ScreenGuis.
-                            let mut sub: Vec<Ref> = children(d, g);
-                            sub.reverse();
-                            for c in sub {
-                                match d.class_of(c).as_deref() {
-                                    Some("BillboardGui" | "SurfaceGui") => {
-                                        if boolp(d, c, "Enabled", true)
-                                            && matches!(d.prop(c, "Adornee"), Some(Variant::Ref(a)) if d.exists(a))
-                                        {
-                                            layered.push(c);
-                                        }
-                                    }
-                                    Some("ScreenGui" | "Folder") => stack.push(c),
-                                    _ => {}
-                                }
-                            }
                         }
-                        "BillboardGui" | "SurfaceGui" => {
-                            if boolp(d, g, "Enabled", true)
-                                && matches!(d.prop(g, "Adornee"), Some(Variant::Ref(a)) if d.exists(a))
+                        CoreNode::Layered(c) => {
+                            if boolp(d, c, "Enabled", true)
+                                && matches!(d.prop(c, "Adornee"), Some(Variant::Ref(a)) if d.exists(a))
                             {
-                                layered.push(g);
+                                layered.push(c);
                             }
                         }
-                        "Folder" => {
-                            let mut k = children(d, g);
-                            k.reverse();
-                            stack.extend(k);
-                        }
-                        _ => {}
                     }
+                    i += 1;
                 }
             }
         }
@@ -1569,14 +1572,15 @@ impl Gui {
                     } else {
                         None
                     };
+                    let [n_items, n_hits, n_boxes] = self.walk_sizes.get(&g).copied().unwrap_or_default();
                     let mut w = Walk {
                         gui: self,
                         ctx,
                         input: &mut inp,
-                        items: Vec::new(),
-                        hits: Vec::new(),
+                        items: Vec::with_capacity(n_items),
+                        hits: Vec::with_capacity(n_hits),
                         seq: 0,
-                        boxes: Vec::new(),
+                        boxes: Vec::with_capacity(n_boxes),
                         global_z,
                         abs_offset: root.abs_offset,
                         screen: match root.target {
@@ -1611,6 +1615,10 @@ impl Gui {
                     let mut items = std::mem::take(&mut w.items);
                     let hits = std::mem::take(&mut w.hits);
                     let boxes = std::mem::take(&mut w.boxes);
+                    if self.walk_sizes.len() > 1024 {
+                        self.walk_sizes.clear();
+                    }
+                    self.walk_sizes.insert(g, [items.len(), hits.len(), boxes.len()]);
                     if verify {
                         // The same walk without memos must give the same.
                         let saved = (self.no_cache, self.walk_reads.len(), self.walk_kids.len(), self.walk_vfs.len());
@@ -3955,6 +3963,53 @@ fn contains_pixel_center(lo: f32, hi: f32, ppp: f32) -> bool {
     let lo = lo * ppp - 0.5;
     let hi = hi * ppp - 0.5;
     hi - lo > 1.0 || hi.floor() >= lo.ceil()
+}
+
+/// A CoreGui GUI root, in the order Play draws them (`core_plan`): a
+/// ScreenGui and, up to `end`, what is found inside it (skipped while it is
+/// disabled), or a BillboardGui / SurfaceGui drawn when it is enabled and
+/// adorned.
+#[derive(Clone, Copy)]
+pub(super) enum CoreNode {
+    Screen { gui: Ref, end: usize },
+    Layered(Ref),
+}
+
+/// Lists the CoreGui roots under `g` (a CoreGui child) in the order the
+/// per-frame walk found them: a ScreenGui's BillboardGuis / SurfaceGuis
+/// in reverse child order, then its ScreenGuis and Folders in order, and a
+/// Folder's children in order.
+fn core_plan(d: &Document, g: Ref, plan: &mut Vec<CoreNode>) {
+    let Some(class) = d.class_of(g) else { return };
+    match class.as_str() {
+        "ScreenGui" => {
+            let at = plan.len();
+            plan.push(CoreNode::Screen { gui: g, end: 0 });
+            // Nested ScreenGuis (e.g. CoreGui.ExperienceChat.bubbleChat)
+            // and BillboardGuis / SurfaceGuis inside CoreGui ScreenGuis.
+            let sub = children(d, g);
+            let mut nested = Vec::new();
+            for &c in sub.iter().rev() {
+                match d.class_of(c).as_deref() {
+                    Some("BillboardGui" | "SurfaceGui") => plan.push(CoreNode::Layered(c)),
+                    Some("ScreenGui" | "Folder") => nested.push(c),
+                    _ => {}
+                }
+            }
+            for &c in nested.iter().rev() {
+                core_plan(d, c, plan);
+            }
+            let end = plan.len();
+            plan[at] = CoreNode::Screen { gui: g, end };
+        }
+        "BillboardGui" | "SurfaceGui" => plan.push(CoreNode::Layered(g)),
+        "Folder" => {
+            for c in children(d, g) {
+                core_plan(d, c, plan);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// A Play ScreenGui's canvas: where it is drawn, its size and its

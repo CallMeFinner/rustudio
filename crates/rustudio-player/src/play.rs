@@ -7576,6 +7576,98 @@ mod respawn_gui_tests {
             None
         );
     }
+
+    /// A prompt is offered from its part's Position, its attachment's
+    /// WorldPosition or its model's pivot; not while disabled, out of
+    /// reach, or outside the Workspace (gui_input.rs prompts_in_reach).
+    #[test]
+    fn proximity_prompts_shown_by_their_holders() {
+        let mut game = Game::new(None);
+        let ws = game.doc.workspace().unwrap();
+        game.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Floor")
+                .with_property("Size", Variant::Vector3(rbx_types::Vector3::new(200.0, 2.0, 200.0)))
+                .with_property("Anchored", Variant::Bool(true)),
+        );
+        game.start_play(RunMode::Play, &mut (), false, None);
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 15);
+        assert_eq!(
+            game.run_luau(
+                Side::Client,
+                r#"
+                local root = game:GetService("Players").LocalPlayer.Character:WaitForChild("HumanoidRootPart")
+                local target = root.Position + Vector3.new(0, 1, -6)
+                local cam = workspace.CurrentCamera
+                cam.CameraType = Enum.CameraType.Scriptable
+                cam.CFrame = CFrame.lookAt(root.Position + Vector3.new(0, 2, 4), target)
+                local shown = Instance.new("Folder")
+                shown.Name = "Shown"
+                shown.Parent = workspace
+                game:GetService("ProximityPromptService").PromptShown:Connect(function(p)
+                    local v = Instance.new("BoolValue")
+                    v.Name = p.Name
+                    v.Parent = shown
+                end)
+                local function prompt(name, parent, props)
+                    local p = Instance.new("ProximityPrompt")
+                    p.Name = name
+                    p.RequiresLineOfSight = false
+                    p.Exclusivity = Enum.ProximityPromptExclusivity.AlwaysShow
+                    for k, v in props or {} do p[k] = v end
+                    p.Parent = parent
+                end
+                local function part(at)
+                    local x = Instance.new("Part")
+                    x.Anchored = true
+                    x.CFrame = CFrame.new(at)
+                    return x
+                end
+                local host = part(target)
+                host.Parent = workspace
+                prompt("OnPart", host)
+                prompt("Disabled", host, { Enabled = false })
+                prompt("TooFar", host, { MaxActivationDistance = 1 })
+                local att = Instance.new("Attachment")
+                att.Position = Vector3.new(1, 0, 0)
+                att.Parent = host
+                prompt("OnAttachment", att)
+                local model = Instance.new("Model")
+                local mp = part(target + Vector3.new(-1, 0, 0))
+                mp.Parent = model
+                model.PrimaryPart = mp
+                model.Parent = workspace
+                prompt("OnModel", model)
+                prompt("Outside", Instance.new("Folder"))
+                prompt("FarPart", part(target + Vector3.new(0, 0, -100)))
+                "#,
+            ),
+            None
+        );
+        tick(&mut game, 5);
+        assert_eq!(
+            game.run_luau(
+                Side::Client,
+                r#"
+                local shown = workspace.Shown
+                for _, name in { "OnPart", "OnAttachment", "OnModel" } do
+                    assert(shown:FindFirstChild(name), name .. " not shown")
+                end
+                for _, name in { "Disabled", "TooFar", "Outside", "FarPart" } do
+                    assert(not shown:FindFirstChild(name), name .. " shown")
+                end
+                "#,
+            ),
+            None
+        );
+    }
 }
 
 #[cfg(test)]

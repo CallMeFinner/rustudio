@@ -2031,7 +2031,7 @@ fn signal(lua: &Lua, r: Ref, name: &str) -> mlua::Result<Value> {
 
 /// `inst.key` from a script (the Instance `__index`): the capability
 /// gates first (security.rs), for members a rule names, then `index`.
-fn index_entry(lua: &Lua, r: Ref, key: &str, atom: i32) -> mlua::Result<Value> {
+pub(crate) fn index_entry(lua: &Lua, r: Ref, key: &str, atom: i32) -> mlua::Result<Value> {
     let (class_u, parent) = inst_class(lua, r)?;
     let rt = routes::route(class_u, key, atom);
     if rt.restricted {
@@ -5263,7 +5263,7 @@ fn part_pivot(d: &Document, r: Ref) -> Option<Xform> {
     })
 }
 
-fn model_pivot(w: &World, r: Ref) -> Xform {
+pub(crate) fn model_pivot(w: &World, r: Ref) -> Xform {
     // Roblox: the PrimaryPart's pivot (CFrame · PivotOffset), else the
     // model's own WorldPivotData, else the centre of its parts' bounds.
     let d = w.d();

@@ -3699,26 +3699,23 @@ local function step_prompts()
         local origin = root.Position
         local view = camera.CFrame
         local best_key, best_all = {}, nil
-        for p, order in tracked.ProximityPrompt do
-            if p.Enabled and p:IsDescendantOf(workspace) then
-                local pos = prompt_pos(p)
-                if pos and (pos - origin).Magnitude <= p.MaxActivationDistance then
-                    -- UIOffset only positions the drawn widget. Eligibility
-                    -- and priority use the projected world attachment.
-                    local _, on_screen = camera:WorldToViewportPoint(pos)
-                    local sightline = pos - view.Position
-                    if on_screen and (not p.RequiresLineOfSight or prompt_clear(p, char, view.Position, sightline)) then
-                        local ex = p.Exclusivity
-                        local c = { p = p, order = order, alignment = view.LookVector:Dot(sightline.Unit) }
-                        if ex == Enum.ProximityPromptExclusivity.AlwaysShow then
-                            want[p] = true
-                        elseif ex == Enum.ProximityPromptExclusivity.OneGlobally then
-                            if preferred_prompt(c, best_all) then best_all = c end
-                        else
-                            local k = p.KeyboardKeyCode
-                            if preferred_prompt(c, best_key[k]) then best_key[k] = c end
-                        end
-                    end
+        local cands = G.prompts_in_reach(tracked.ProximityPrompt, workspace, origin)
+        for i = 1, #cands, 3 do
+            local p, order, pos = cands[i], cands[i + 1], cands[i + 2]
+            -- UIOffset only positions the drawn widget. Eligibility
+            -- and priority use the projected world attachment.
+            local _, on_screen = camera:WorldToViewportPoint(pos)
+            local sightline = pos - view.Position
+            if on_screen and (not p.RequiresLineOfSight or prompt_clear(p, char, view.Position, sightline)) then
+                local ex = p.Exclusivity
+                local c = { p = p, order = order, alignment = view.LookVector:Dot(sightline.Unit) }
+                if ex == Enum.ProximityPromptExclusivity.AlwaysShow then
+                    want[p] = true
+                elseif ex == Enum.ProximityPromptExclusivity.OneGlobally then
+                    if preferred_prompt(c, best_all) then best_all = c end
+                else
+                    local k = p.KeyboardKeyCode
+                    if preferred_prompt(c, best_key[k]) then best_key[k] = c end
                 end
             end
         end
@@ -3776,27 +3773,27 @@ end
 
 local last_prune_rev = -1
 local function step_all(dt)
-    refresh_game()
+    G.profile_step(24, refresh_game)
     local tree_rev, style_rev, vw, vh, hover_sig = G.style_state()
     if tree_rev ~= last_prune_rev then
         last_prune_rev = tree_rev
         G.profile_step(1, prune)
     end
-    step_fx()
+    G.profile_step(12, step_fx)
     if not G.is_client() then return end
     local edit = G.is_edit()
-    if not edit then step_inspect() end
-    start_tracking()
-    if not edit then step_topbar() end
-    step_focus()
-    if not edit then step_tools() end
-    step_pages(dt)
-    step_drags()
-    step_adorns()
-    step_mouse()
-    if not edit then step_prompts() end
+    if not edit then G.profile_step(13, step_inspect) end
+    G.profile_step(14, start_tracking)
+    if not edit then G.profile_step(15, step_topbar) end
+    G.profile_step(16, step_focus)
+    if not edit then G.profile_step(17, step_tools) end
+    G.profile_step(18, step_pages, dt)
+    G.profile_step(19, step_drags)
+    G.profile_step(20, step_adorns)
+    G.profile_step(21, step_mouse)
+    if not edit then G.profile_step(22, step_prompts) end
     G.profile_step(2, step_styles, style_rev, vw, vh, hover_sig)
-    step_ui_buttons()
+    G.profile_step(23, step_ui_buttons)
     return styles_dirty
         or next(playing_fx) ~= nil
         or next(tweening) ~= nil
