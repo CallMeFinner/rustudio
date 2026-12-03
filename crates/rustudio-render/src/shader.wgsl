@@ -117,6 +117,7 @@ fn light_index(s: LightSpan, j: u32) -> u32 {
 struct ShadowSlot {
     vp: array<mat4x4<f32>, 6>, // per face (+X, −X, +Y, −Y, +Z, −Z): view-projection
     pos: vec4<f32>,            // light position, w 1 / Range
+    tile: vec4<f32>,           // x fade-in, yz the light's face block in the atlas (uv), w a face's side (lshadow.rs)
 };
 // (Bindings 14, 15, 17 and 21 are left out of the reduced binding set for
 // OpenGL's 16 texture units / WebGL2 & OpenGL 4.0 without storage buffers: render.rs REDUCED_BINDINGS.)
@@ -1203,11 +1204,13 @@ fn light_shadow(slot: i32, world: vec3<f32>) -> f32 {
     let clip = lshadow_slots[slot].vp[f] * vec4<f32>(world, 1.0);
     let w = max(clip.w, 1e-4);
     let ndc = clamp(clip.xy / w, vec2<f32>(-1.0), vec2<f32>(1.0));
-    let k = u32(slot) * 6u + f;
-    let cell = vec2<f32>(f32(k % LSHADOW_COLS), f32(k / LSHADOW_COLS));
-    let uv = (cell + ndc * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5)) * LSHADOW_CELL;
+    // (tile: x the shadow's fade-in, 0 while nothing of this light is drawn;
+    // yz its block of 3 × 2 faces in the atlas, w a face's side: lshadow.rs)
+    let t = lshadow_slots[slot].tile;
+    let cell = vec2<f32>(f32(f % 3u), f32(f / 3u));
+    let uv = t.yz + (cell + ndc * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5)) * t.w;
     let m = textureSampleLevel(lshadow_tex, lshadow_sampler, uv, 0.0);
-    return evsm_visibility(m, 2.0 * (w * abs(pos.w)) - 1.0);
+    return mix(1.0, evsm_visibility(m, 2.0 * (w * abs(pos.w)) - 1.0), t.x);
 //#else
     // Reduced bindings: no light shadow atlas (render.rs skips its pass).
     return 1.0;

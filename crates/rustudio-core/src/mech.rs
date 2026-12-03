@@ -813,8 +813,12 @@ pub const EVSM_BLEED_CUT: f32 = 0.2; // light-bleed reduction: clamp((p − 0.2)
 pub const LSHADOW_TAN_HALF_FOV: f32 = 1.053_774; // each cube face's projection scale 0.94896 = 1/tan(46.5°): 93° faces
 pub const LSHADOW_NEAR: f32 = 0.1; // face near plane (far = Range)
 pub const LSHADOW_ATLAS: u32 = 2048; // rustudio's atlas side (Studio packs faces at 3/32 × 1/20 of its atlas; its size isn't read yet)
-pub const LSHADOW_FACE: u32 = 64; // pixels per face: 32×32 faces on a 2048 atlas (Studio shrinks faces as its atlas fills; estimate. At 128 px only 42 lights fit and the rest were marched through the voxel grid: a game lobby measured has 77 shadowed lights in reach)
-pub const LSHADOW_MAX_LIGHTS: usize = 128; // shadowed lights at once: Studio's 128 slots; (2048/64)² faces / 6 = 170 fit
+pub const LSHADOW_FACE: u32 = 64; // pixels per small face; a light whose Studio chart is 256 px or more gets faces twice this (lshadow.rs big_faces). Studio's charts are 128-384 px; half of that here (estimate: a 2048 atlas holds a lobby's ~80 shadowed lights at 64 px; at 128 px only 42 fit)
+pub const LSHADOW_MAX_LIGHTS: usize = 128; // shadowed lights at once: Studio's 128 slots; a 2048 atlas has 10 × 16 = 160 blocks of six 64 px faces
+pub const LSHADOW_UPDATES_MIN: usize = 2; // lights whose shadow faces are brought up to date per frame at quality level 1: Studio's FInt RenderLocalLightUpdatesMin (lshadow.rs)
+pub const LSHADOW_UPDATES_MAX: usize = 8; // ... at level 21 (linear between): FInt RenderLocalLightUpdatesMax
+pub const LSHADOW_FADE_IN_S: f32 = 0.5; // a newly drawn light's shadow fades in: FInt RenderLocalLightFadeInMs 500
+pub const LSHADOW_ATLAS_USE: f32 = 0.65; // big faces only while the atlas stays this full: Studio's FInt RenderMaxShadowAtlasUsageBeforeDownscale 650 ‰
 // The sun's shadow cascades (sun_shadow.rs; docs/MECHANICS.md "Sun shadow cascades").
 pub const SUN_CASCADE_SPLITS: [f32; 5] = [1e-5, 20.0, 45.0, 140.0, 600.0]; // view depths the four cascades span
 pub const SUN_CASCADE_TILES: [u32; 4] = [384, 768, 1024, 2048]; // texels across each cascade's tile (a running Studio's atlas matrices)
