@@ -9927,6 +9927,36 @@ mod tests {
     }
 
     #[test]
+    fn a_held_input_action_keeps_its_state_through_garbage_collection() {
+        // The action is looked up by name each time and no script holds it:
+        // its state outlives a collection (it read 0 with W still held).
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local ctx = Instance.new("InputContext", workspace)
+            ctx.Name = "Ctx"
+            local throttle = Instance.new("InputAction", ctx)
+            throttle.Name = "Throttle"
+            throttle.Type = Enum.InputActionType.Direction1D
+            Instance.new("InputBinding", throttle).Up = Enum.KeyCode.W
+        "#).exec().unwrap();
+        rt.step(1.0 / 60.0);
+        rt.lua.load(r#"__rs_input_event("Begin", "Keyboard", "W", 0, 0, 0, 0, 0, false)"#).exec().unwrap();
+        rt.lua.load("assert(workspace.Ctx.Throttle:GetState() == 1)").exec().unwrap();
+        rt.lua.gc_collect().unwrap();
+        rt.lua.gc_collect().unwrap();
+        rt.lua.load(r#"assert(workspace.Ctx.Throttle:GetState() == 1, "after a collection: " .. tostring(workspace.Ctx.Throttle:GetState()))"#)
+            .exec()
+            .unwrap();
+        // A destroyed action's state goes.
+        rt.lua.load("workspace.Ctx.Throttle:Destroy()").exec().unwrap();
+        rt.step(1.0 / 60.0);
+    }
+
+    #[test]
     fn input_actions_keep_gamepad_sticks_and_other_held_bindings() {
         let rt = Runtime::new().unwrap();
         let mut w = World::new(Document::new_place(), RunMode::Play);
