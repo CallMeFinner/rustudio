@@ -254,6 +254,9 @@ pub struct World {
     /// with.
     pub abs_seen: HashMap<Ref, ext::AbsBox>,
     pub scroll_seen: HashMap<Ref, ([f32; 2], [f32; 2])>,
+    /// TextBounds of listened text objects as scripts last saw them: what
+    /// `ext::fire_layout_changes` compares the new layout with.
+    pub text_seen: HashMap<Ref, [f32; 2]>,
     pub viewport_seen: Option<[f32; 2]>,
     /// The simulated device and its pad as scripts last saw them
     /// (`ext::fire_device_changes`), and a CurrentScreenOrientation change
@@ -274,6 +277,8 @@ pub struct World {
     /// `ext::fire_layout_changes` checks them each pass without reading the
     /// class of every listened GUI.
     pub scroll_listening: rustc_hash::FxHashSet<Ref>,
+    /// The TextLabels / TextButtons / TextBoxes among `gui_listening`.
+    pub text_listening: rustc_hash::FxHashSet<Ref>,
     pub layout_listening: rustc_hash::FxHashSet<Ref>,
     /// Newly listened GUI objects and the listened objects drawn last pass.
     pub listen_new: rustc_hash::FxHashSet<Ref>,
@@ -866,6 +871,7 @@ impl World {
             class_watches: Vec::new(),
             abs_seen: HashMap::new(),
             scroll_seen: HashMap::new(),
+            text_seen: HashMap::new(),
             viewport_seen: None,
             device_seen: None,
             pad_seen: None,
@@ -875,6 +881,7 @@ impl World {
             layout_gen_seen: 0,
             gui_listening: Default::default(),
             scroll_listening: Default::default(),
+            text_listening: Default::default(),
             layout_listening: Default::default(),
             listen_new: Default::default(),
             abs_laid: Default::default(),
@@ -969,6 +976,9 @@ impl World {
             if class == "ScrollingFrame" {
                 self.scroll_listening.insert(r);
             }
+            if matches!(class.as_str(), "TextLabel" | "TextButton" | "TextBox") {
+                self.text_listening.insert(r);
+            }
             if first && seed_box {
                 ext::seed_unlaid(self, r);
             }
@@ -983,6 +993,8 @@ impl World {
     fn forget_layout_listener(&mut self, r: Ref) {
         self.gui_listening.remove(&r);
         self.scroll_listening.remove(&r);
+        self.text_listening.remove(&r);
+        self.text_seen.remove(&r);
         self.layout_listening.remove(&r);
         self.layout_content.remove(&r);
         self.listen_new.remove(&r);

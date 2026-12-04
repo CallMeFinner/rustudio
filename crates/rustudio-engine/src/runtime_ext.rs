@@ -4448,6 +4448,10 @@ pub(crate) fn seed_unlaid(w: &mut World, r: Ref) {
     if class == "ScrollingFrame" {
         w.scroll_seen.entry(r).or_insert(([0.0; 2], [0.0; 2]));
     }
+    // Undrawn text has no TextBounds yet: its first layout is a change.
+    if matches!(class.as_str(), "TextLabel" | "TextButton" | "TextBox") {
+        w.text_seen.entry(r).or_insert([0.0; 2]);
+    }
 }
 
 /// Computes a ScrollingFrame's `(AbsoluteCanvasSize, AbsoluteWindowSize)` to
@@ -4761,6 +4765,31 @@ pub(crate) fn abs_now(w: &mut World, r: Ref) -> AbsBox {
 thread_local! {
     /// Box reads `abs_now` worked out rather than kept.
     static ABS_WORKED_OUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// TextBounds as a script reads it: the drawn text while it is current,
+/// else measured now in the object's box (Studio lays it out on the read),
+/// else (not measurable yet) estimated from the text length and TextSize.
+pub(crate) fn text_bounds_read(w: &mut World, r: Ref) -> [f32; 2] {
+    let drawn = w.input.gui_layout.get(&r).and_then(|b| b.text);
+    let measured = match drawn {
+        Some(t) if !text_dirty(w, r) => Some(t),
+        _ => {
+            let b = abs_now(w, r);
+            text_bounds_kept(w, r, b.size).or(drawn)
+        }
+    };
+    if let Some(t) = measured {
+        return t;
+    }
+    let d = w.d();
+    let text = match d.prop(r, "Text") {
+        Some(Variant::String(s)) => s,
+        _ => String::new(),
+    };
+    let size = rustudio_render::scene::f32_of(d.prop(r, "TextSize")).unwrap_or(14.0);
+    let width = text.chars().count() as f32 * size * mech::TEXT_WIDTH_PER_SIZE;
+    [width, if text.is_empty() { 0.0 } else { size }]
 }
 
 /// `gui::text_bounds_now` for a read in a box of `size` (right after
@@ -5571,6 +5600,9 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
 
         let listen_new = std::mem::take(&mut w.listen_new);
         let mut boxes = Vec::new();
+        // Listened text objects whose TextBounds may have changed: the drawn
+        // ones, and the undrawn ones whose box is checked below.
+        let mut texts = Vec::new();
         let mut laid = std::mem::take(&mut w.abs_laid);
         // Undrawn listened GUIs (a game's hidden menus and stored templates:
         // ~3,000 GUIs listened in a large game) are checked against the
@@ -5591,6 +5623,9 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 if w.abs_seen.get(&r) != Some(&now) {
                     boxes.push((r, Some(now)));
                 }
+                if w.text_listening.contains(&r) {
+                    texts.push(r);
+                }
             } else {
                 let was_laid = laid.remove(&r);
                 if all
@@ -5602,6 +5637,9 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                     }
                 {
                     boxes.push((r, None));
+                    if w.text_listening.contains(&r) {
+                        texts.push(r);
+                    }
                 }
             }
         }
@@ -5630,6 +5668,19 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 }
             } else {
                 changed_boxes.insert(r);
+            }
+        }
+        // TextBounds: Roblox fires its Changed / GetPropertyChangedSignal when
+        // the text, font or box re-measures it (a pill sized from TextBounds
+        // after a Text change stayed at its first width).
+        for r in texts {
+            // (as the boxes: a seeded zero waits until it is inside a LayerCollector)
+            if w.text_seen.get(&r) == Some(&[0.0; 2]) && layer_collector(&w, r).is_none() {
+                continue;
+            }
+            let now = text_bounds_read(&mut w, r);
+            if w.text_seen.insert(r, now).is_some_and(|old| old != now) {
+                fires.push((r, "TextBounds"));
             }
         }
 
@@ -5712,6 +5763,10 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         if w.scroll_seen.len() > w.listening.len() {
             let World { scroll_seen, listening, .. } = &mut *w;
             scroll_seen.retain(|r, _| listening.contains(r));
+        }
+        if w.text_seen.len() > w.listening.len() {
+            let World { text_seen, listening, .. } = &mut *w;
+            text_seen.retain(|r, _| listening.contains(r));
         }
         // Camera.ViewportSize, then GuiService.TopbarInset, then the boxes
         // (Studio's order when the view resizes or a device is switched).
@@ -6321,36 +6376,16 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         }
     }
     if key == "TextBounds" && matches!(class, "TextLabel" | "TextButton" | "TextBox") {
-        let measured = {
+        let t = {
             let mut w = world(lua)?;
-            let drawn = w.input.gui_layout.get(&r).and_then(|b| b.text);
-            match drawn {
-                Some(t) if !text_dirty(&mut w, r) => Some(t),
-                _ => {
-                    // Not drawn with this text / box yet: measured now, as
-                    // Studio does on the read.
-                    let b = abs_now(&mut w, r);
-                    text_bounds_kept(&mut w, r, b.size).or(drawn)
-                }
+            let t = text_bounds_read(&mut w, r);
+            // (what the script saw: a later layout that differs fires Changed)
+            if w.text_listening.contains(&r) {
+                w.text_seen.insert(r, t);
             }
+            t
         };
-        if let Some(t) = measured {
-            return Ok(Some(Value::UserData(
-                lua.create_userdata(LVector2(glam::Vec2::new(t[0], t[1])))?,
-            )));
-        }
-        // Not drawn yet: estimate from the text length and TextSize.
-        let w = world(lua)?;
-        let d = w.d();
-        let text = match d.prop(r, "Text") {
-            Some(Variant::String(s)) => s,
-            _ => String::new(),
-        };
-        let size = rustudio_render::scene::f32_of(d.prop(r, "TextSize")).unwrap_or(14.0);
-        let width = text.chars().count() as f32 * size * mech::TEXT_WIDTH_PER_SIZE;
-        return Ok(Some(Value::UserData(lua.create_userdata(LVector2(
-            glam::Vec2::new(width, if text.is_empty() { 0.0 } else { size }),
-        ))?)));
+        return Ok(Some(Value::UserData(lua.create_userdata(LVector2(glam::Vec2::new(t[0], t[1])))?)));
     }
     if key == "LocalTransparencyModifier" && doc::is_a(class, "BasePart") {
         // Client-only (never saved): 0 until a script sets it.
@@ -8915,6 +8950,51 @@ mod tests {
         rt.dispatch();
         lua.load(r#"
             assert(abs_fires == 1, "expected 1 AbsoluteSize fire, got " .. abs_fires)
+        "#).exec().unwrap();
+    }
+
+    /// A pill sized from TextBounds (`Size = TextBounds.X + padding` on
+    /// GetPropertyChangedSignal("TextBounds")) follows a later Text change,
+    /// as in Roblox; resizing the box in the handler does not fire again.
+    #[test]
+    fn text_bounds_change_fires_after_text_change() {
+        crate::gui::prime_text_measure();
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.side = crate::runtime::Side::Client;
+        w.input.view_size = [1280.0, 800.0];
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        let lua = &rt.lua;
+        lua.load(r#"
+            screen = Instance.new("ScreenGui", workspace)
+            label = Instance.new("TextLabel", screen)
+            label.Size = UDim2.fromOffset(260, 30)
+            label.TextSize = 20
+            fires, changed = {}, 0
+            local function fit() label.Size = UDim2.fromOffset(label.TextBounds.X + 28, 30) end
+            label:GetPropertyChangedSignal("TextBounds"):Connect(function()
+                table.insert(fires, label.TextBounds.X)
+                fit()
+            end)
+            label.Changed:Connect(function(p) if p == "TextBounds" then changed += 1 end end)
+            fit()
+            first = label.TextBounds.X
+        "#).exec().unwrap();
+        fire_layout_changes(lua).unwrap();
+        rt.dispatch();
+        lua.load(r#"
+            assert(#fires == 0, "fired with no change: " .. #fires)
+            label.Text = "Meadow  ·  8 m"
+        "#).exec().unwrap();
+        for _ in 0..2 {
+            fire_layout_changes(lua).unwrap();
+            rt.dispatch();
+        }
+        lua.load(r#"
+            assert(#fires == 1 and changed == 1, "fires " .. #fires .. " changed " .. changed)
+            assert(fires[1] > first, fires[1] .. " vs " .. first)
+            assert(math.abs(label.AbsoluteSize.X - (fires[1] + 28)) < 0.5, "pill " .. label.AbsoluteSize.X)
         "#).exec().unwrap();
     }
 
