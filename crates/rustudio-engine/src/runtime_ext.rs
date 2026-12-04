@@ -2162,10 +2162,18 @@ fn cast_swept_once(
         // hit it). MeshParts: their mesh's triangles, when the mesh is here.
         let mut normal: Option<Vec3> = None;
         let mut touch: Option<Vec3> = None;
+        // The filter is asked once the part's box is met and before its
+        // exact shape is: an excluded part (a car's own body, under its
+        // wheels' casts) cost a convex sweep for nothing. None: not asked yet.
+        let mut passes: Option<bool> = None;
+        let mut filtered = |r: Ref| !*passes.get_or_insert_with(|| filter.passes(d, r));
         let t = if p.cvx != 0 {
             // Studio's collision pieces: the grown box only narrows down (a
             // probe may start inside the box yet outside every piece).
             if ray.hit_obb(&p.xf, p.size + grow * 2.0).is_none_or(|t| best.is_some_and(|(bt, ..)| t >= bt)) {
+                return;
+            }
+            if filtered(p.r) {
                 return;
             }
             let scale = rustudio_physics::physics_mesh::scale(p.initial, p.size);
@@ -2205,7 +2213,7 @@ fn cast_swept_once(
             };
             match probe {
                 Some((kind, size, rot)) => {
-                    if best.is_some_and(|(bt, ..)| t >= bt) {
+                    if best.is_some_and(|(bt, ..)| t >= bt) || filtered(p.r) {
                         return;
                     }
                     let start = rustudio_core::math::Xform { pos: ray.origin, rot };
@@ -2231,6 +2239,9 @@ fn cast_swept_once(
             let Some(_) = ray.hit_obb(&p.xf, p.size) else {
                 return;
             };
+            if filtered(p.r) {
+                return;
+            }
             // Borrowed when stored as MeshId; else the canonical lookup
             // (MeshContent and other stored names).
             let owned;
@@ -2285,7 +2296,7 @@ fn cast_swept_once(
         if t < 0.0 || t > len || best.is_some_and(|(bt, ..)| t >= bt) {
             return;
         }
-        if filter.passes(d, p.r) {
+        if !filtered(p.r) {
             *best = Some((t, *p, normal, touch));
         }
     };
@@ -9401,6 +9412,44 @@ mod tests {
             print(table.concat(s, " "))
         "#);
         assert!(out.iter().any(|l| l.starts_with("A B C nilBC BCD  ")), "{out:?}");
+    }
+
+    /// A cast asks its filter before a part's exact shape: excluded parts
+    /// of every shape (a ball, a wedge, a cylinder and a block, in a model
+    /// under the cast, as a car's body sits over its wheels' casts) are
+    /// passed over by rays, sphere, block and part casts, and an unfiltered
+    /// cast still meets the nearest of them.
+    #[test]
+    fn casts_pass_over_excluded_parts_of_every_shape() {
+        let (out, _) = run(r#"
+            local function part(name, shape, y, parent)
+                local p = Instance.new("Part") p.Name = name p.Anchored = true p.Shape = shape
+                p.Size = Vector3.new(6, 2, 6) p.Position = Vector3.new(800, y, 0) p.Parent = parent
+                return p
+            end
+            local floor = part("Floor", Enum.PartType.Block, 0, workspace)
+            local body = Instance.new("Model") body.Parent = workspace
+            local inner = Instance.new("Folder") inner.Parent = body
+            part("Ball", Enum.PartType.Ball, 4, inner)
+            part("Wedge", Enum.PartType.Wedge, 7, body)
+            part("Cylinder", Enum.PartType.Cylinder, 10, inner)
+            part("Block", Enum.PartType.Block, 13, body)
+            local probe = Instance.new("Part") probe.Shape = Enum.PartType.Ball probe.Size = Vector3.new(1, 1, 1)
+            probe.Anchored = true probe.Position = Vector3.new(800, 20, 0) probe.Parent = workspace
+            local ex = RaycastParams.new() ex.FilterDescendantsInstances = { body, probe }
+            local all = RaycastParams.new() all.FilterDescendantsInstances = { probe }
+            local o, d = Vector3.new(800, 20, 0), Vector3.new(0, -30, 0)
+            local function name(r) return r and r.Instance.Name or "nil" end
+            local s = {}
+            for _, params in { ex, all } do
+                table.insert(s, name(workspace:Raycast(o, d, params)))
+                table.insert(s, name(workspace:Spherecast(o, 0.5, d, params)))
+                table.insert(s, name(workspace:Blockcast(CFrame.new(o), Vector3.new(1, 1, 1), d, params)))
+                table.insert(s, name(workspace:Shapecast(probe, d, params)))
+            end
+            print(table.concat(s, " "))
+        "#);
+        assert!(out.iter().any(|l| l.starts_with("Floor Floor Floor Floor Block Block Block Block  ")), "{out:?}");
     }
 
     /// A part far out saturates its cell indices; the width must not wrap
