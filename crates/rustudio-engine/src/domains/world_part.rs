@@ -76,6 +76,19 @@ pub struct Graph {
     /// Part → the joint its place in its assembly's member order came from
     /// when last keyed (`MemberKeys`).
     best: HashMap<Ref, Ref>,
+    /// Part → its own mass (`part_mass`), kept until the part changes (its
+    /// CFrame and velocities aside) or moves in the tree. A car's drive code
+    /// reads its chassis' AssemblyMass and AssemblyCenterOfMass every step,
+    /// and each read worked every member's mass out again (~1 µs a part).
+    masses: std::cell::RefCell<HashMap<Ref, rustudio_physics::physics::PMass>>,
+}
+
+/// Property changes that leave a part's own mass as it was.
+fn massless_change(name: &str) -> bool {
+    matches!(
+        name,
+        "CFrame" | "AssemblyLinearVelocity" | "AssemblyAngularVelocity" | "Velocity" | "RotVelocity"
+    )
 }
 
 fn rigid_joint(class: &str) -> bool {
@@ -428,6 +441,9 @@ impl Graph {
             match *m {
                 doc::Mark::Prop(r, name) => {
                     let n = name.as_str();
+                    if !massless_change(n) {
+                        self.masses.get_mut().remove(&r);
+                    }
                     if structural_prop(n) {
                         self.touch(d, r, &mut dj, &mut dp);
                     } else if n == "Size" && self.in_multi(r) {
@@ -436,6 +452,13 @@ impl Graph {
                     }
                 }
                 doc::Mark::Tree(r) => {
+                    let masses = self.masses.get_mut();
+                    if !masses.is_empty() {
+                        masses.remove(&r);
+                        for x in d.subtree(r) {
+                            masses.remove(&x);
+                        }
+                    }
                     self.touch(d, r, &mut dj, &mut dp);
                     for x in d.subtree(r) {
                         self.touch(d, x, &mut dj, &mut dp);
@@ -1363,9 +1386,34 @@ pub fn assembly_mass(d: &Document, r: Ref) -> (f32, Vec3, Mat3) {
         let mut m = 0.0;
         let mut c = Vec3::ZERO;
         let mut info = Vec::new();
+        let mut masses = g.masses.borrow_mut();
+        if masses.len() > 200_000 {
+            masses.clear();
+        }
         for p in &parts {
-            let pm = rustudio_physics::physics::part_mass(d, *p);
-            let em = eff_mass(d, g, *p);
+            let pm = match masses.get(p) {
+                Some(pm) => *pm,
+                None => {
+                    let pm = rustudio_physics::physics::part_mass(d, *p);
+                    // Worked out every time: a character's mesh Head (it
+                    // weighs its mesh, which may still be loading) and an
+                    // accessory's Handle (weightless while a Humanoid is
+                    // beside the accessory).
+                    let keep = d.dom.get_by_ref(*p).is_some_and(|i| {
+                        i.name != "Head" && !d.class_of(i.parent()).is_some_and(|c| doc::is_a(c.as_str(), "Accoutrement"))
+                    });
+                    if keep {
+                        masses.insert(*p, pm);
+                    }
+                    pm
+                }
+            };
+            // (eff_mass with the part's own mass known)
+            let em = if boolp(d, *p, "Massless", false) && g.root(d, *p) != *p && !anchored(d, *p) {
+                0.0
+            } else {
+                pm.mass
+            };
             let x = xf(d, *p, "CFrame").unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
             let wc = x.apply(pm.com);
             m += em;
@@ -2625,6 +2673,71 @@ mod tests {
             let diff = with_graph(d, |g| g.diff(&build(d)));
             let last: i64 = rt.lua.globals().get("last").unwrap_or(0);
             assert!(diff.is_empty(), "step {i} (kind {last}): {}", diff.join("\n"));
+        }
+    }
+
+    /// AssemblyMass keeps each part's own mass between reads; every change
+    /// that weighs (size, shape, material, custom density, Massless, welds,
+    /// parts leaving, a character's accessory Handle and its Humanoid) is
+    /// seen by the next read, which matches the masses worked out afresh.
+    #[test]
+    fn cached_assembly_mass_follows_every_change() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local m = Instance.new('Model') m.Parent = workspace
+            local function part(parent)
+                local p = Instance.new('Part') p.Size = Vector3.new(2, 2, 2) p.Parent = parent
+                return p
+            end
+            local function weld(a, b)
+                local w = Instance.new('WeldConstraint') w.Part0 = a w.Part1 = b w.Parent = a
+                return w
+            end
+            local a, b, c = part(m), part(m), part(m)
+            weld(a, b)
+            local bc = weld(b, c)
+            local hum
+            local acc = Instance.new('Accessory')
+            local handle = part(acc)
+            weld(handle, a)
+            _G.root = a
+            _G.edits = {
+                function() a.Size = Vector3.new(4, 2, 2) end,
+                function() b.Material = Enum.Material.Metal end,
+                function() c.Shape = Enum.PartType.Ball end,
+                function() c.CustomPhysicalProperties = PhysicalProperties.new(3, 0.3, 0.5) end,
+                function() b.Massless = true end,
+                function() b.Massless = false end,
+                function() bc.Enabled = false end,
+                function() bc.Enabled = true end,
+                function() part(m).Parent = nil end,
+                function() acc.Parent = m end,
+                function() hum = Instance.new('Humanoid') hum.Parent = m end,
+                function() hum:Destroy() end,
+                function() handle.Size = Vector3.new(1, 1, 1) end,
+                function() c.Parent = game.ReplicatedStorage end,
+                function() a.CFrame = CFrame.new(5, 0, 0) end,
+            }
+        "#).exec().unwrap();
+        let edits: mlua::Table = rt.lua.globals().get("edits").unwrap();
+        let root: mlua::Value = rt.lua.globals().get("root").unwrap();
+        let root = crate::runtime::opt_inst(&root).unwrap();
+        let fresh = |d: &Document| {
+            with_graph(d, |g| g.assembly(root).iter().map(|p| eff_mass(d, g, *p)).sum::<f32>())
+        };
+        for (i, edit) in edits.sequence_values::<mlua::Function>().enumerate() {
+            {
+                let w = rt.world_mut().unwrap();
+                let d = w.d();
+                assert!((assembly_mass(d, root).0 - fresh(d)).abs() < 1e-4, "before edit {i}");
+            }
+            edit.unwrap().call::<()>(()).unwrap();
+            let w = rt.world_mut().unwrap();
+            let d = w.d();
+            let (cached, want) = (assembly_mass(d, root).0, fresh(d));
+            assert!((cached - want).abs() < 1e-4, "edit {i}: cached {cached}, afresh {want}");
         }
     }
 
