@@ -1466,7 +1466,7 @@ local function adorn_hit(a, o, d)
         return ray_cylinder(o, d, base, a.Radius, a.InnerRadius, a.Height, a.Angle)
     end
     if a:IsA("ConeHandleAdornment") then
-        return ray_box(o, d, base, Vector3.new(a.Radius * 2, a.Radius * 2, a.Height))
+        return ray_box(o, d, base * CFrame.new(0, 0, -a.Height / 2), Vector3.new(a.Radius * 2, a.Radius * 2, a.Height))
     end
     if a:IsA("PyramidHandleAdornment") then
         return ray_box(o, d, base * CFrame.new(0, 0, -a.Height / 2), Vector3.new(a.Size, a.Size, a.Height))

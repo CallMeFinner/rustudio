@@ -7662,7 +7662,15 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             } else {
                 "Deactivated"
             };
-            world(lua)?.fire(this, ev, vec![]);
+            let mut w = world(lua)?;
+            w.fire(this, ev, vec![]);
+            if w.side == Side::Client && w.has_peer {
+                w.outbox.push(RemoteMsg {
+                    inst: this,
+                    kind: RemoteKind::ToolEvent(ev),
+                    args: Vec::new(),
+                });
+            }
             none()
         }
         "AddTag" | "RemoveTag" | "HasTag" | "GetTags" => {

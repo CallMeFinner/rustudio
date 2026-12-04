@@ -124,6 +124,8 @@ pub enum RemoteKind {
     Invoke(u64),
     /// The server's answer to an invoke: (id, ok).
     Reply(u64, bool),
+    /// Client-side Tool:Activate() / Tool:Deactivate() replicated to the server.
+    ToolEvent(&'static str),
 }
 
 /// A remote call waiting to be delivered to the other side.
@@ -1001,7 +1003,20 @@ impl World {
         self.abs_laid.remove(&r);
     }
 
+    pub fn conn_seq(&self) -> u64 {
+        self.conn_seq
+    }
+
     pub fn fire(&mut self, r: Ref, name: &str, args: Vec<Value>) {
+        self.fire_at_seq(r, name, args, self.conn_seq);
+    }
+
+    /// Fires an event as of connection sequence `seq`: only connections made
+    /// at or before `seq` receive it (used by deferred host signals such as
+    /// `Selection.SelectionChanged`, where a script calling `Selection:Set({})`
+    /// and then `Selection.SelectionChanged:Connect(...)` must not observe its
+    /// own preceding `Set`).
+    pub fn fire_at_seq(&mut self, r: Ref, name: &str, args: Vec<Value>, seq: u64) {
         rustudio_core::telemetry::fired(name);
         if name == "Changed" || name.starts_with("Tag") {
             domains::services::on_fire(self, r, name, &args);
@@ -1011,9 +1026,9 @@ impl World {
             return;
         }
         if self.signal_mode.defers(name, &args) {
-            self.events.push((r, name.to_string(), args, self.conn_seq, self.defer_depth));
+            self.events.push((r, name.to_string(), args, seq, self.defer_depth));
         } else {
-            self.now.push((r, name.to_string(), args, self.conn_seq));
+            self.now.push((r, name.to_string(), args, seq));
         }
     }
 
@@ -2484,6 +2499,7 @@ fn joint_pose_property(class: &str, name: &str) -> bool {
     match name {
         "Anchored" => doc::is_a(class, "BasePart"),
         "C0" | "C1" | "Enabled" | "Part0" | "Part1" => domains::world::part::poses_immediately(class),
+        "Attachment0" | "Attachment1" => class == "RigidConstraint",
         _ => false,
     }
 }
@@ -3113,7 +3129,7 @@ fn set_parent_opts(lua: &Lua, r: Ref, new_parent: Ref, replicate: bool, stop_scr
         }
         let was_in = w.mode == RunMode::Edit && w.d().records_change(r);
         let in_ws = |d: &Document, p: Ref| p.is_some() && d.workspace().is_some_and(|ws| p == ws || d.is_ancestor(ws, p));
-        let enters_ws = w.mode != RunMode::Edit && !in_ws(w.d(), old) && in_ws(w.d(), new_parent);
+        let enters_ws = !in_ws(w.d(), old) && in_ws(w.d(), new_parent);
         let lost = primary_parts_leaving(&w, r, old, new_parent);
         let root = w.d().dom.root_ref();
         if replicate && w.mode != RunMode::Edit && (w.side == Side::Client || !w.has_peer)
@@ -3744,8 +3760,8 @@ fn store_prop_in_world(
     let before = (w.mode == RunMode::Edit && name != "Source" && w.d().records_change(r))
         .then(|| w.d().dom.get_by_ref(r).map(|i| i.properties.clone()))
         .flatten();
-    let old_frame = if w.mode != RunMode::Edit && matches!(name, "C0" | "C1") {
-        w.d().prop_key(r, key)
+    let old_frame = if matches!(name, "C0" | "C1") {
+        w.d().prop_key(r, key).or_else(|| Some(Variant::CFrame(rbx_dom_weak::types::CFrame::identity())))
     } else {
         None
     };
@@ -3881,8 +3897,10 @@ fn store_prop_in_world(
             weld_rejoined(&mut w, r);
         }
         if pose_joints
-            && w.mode != RunMode::Edit
-            && matches!(name, "Anchored" | "C0" | "C1" | "Enabled" | "Part0" | "Part1")
+            && matches!(
+                name,
+                "Anchored" | "C0" | "C1" | "Enabled" | "Part0" | "Part1" | "Attachment0" | "Attachment1"
+            )
             && w.d().class_of(r).is_some_and(|class| joint_pose_property(class.as_str(), name))
         {
             let moves = domains::world::part::joint_property_moves(w.d(), r, name, old_frame.as_ref());
@@ -3998,6 +4016,8 @@ pub(crate) fn store_attachment_cframe(lua: &Lua, r: Ref, key: &str, new_local: X
     if w.side == Side::Server && w.has_peer {
         w.record(RepOp::Prop(r, "CFrame".to_string()));
     }
+    let rigid_moves = domains::world::part::attachment_rigid_moves(w.d(), r);
+    apply_assembly_pose(&mut w, rigid_moves);
     if !w.listening.contains(&r) && !w.item_changed && !rustudio_core::telemetry::on() {
         return Ok(());
     }
@@ -4585,12 +4605,12 @@ fn newindex_routed(
     }
     if class == "Humanoid" && canon == "Health" {
         let max = match world(lua)?.d().prop(r, "MaxHealth") {
-            Some(Variant::Float32(m)) => m,
+            Some(Variant::Float32(m)) => m.max(0.0),
             _ => 100.0,
         };
         let old = match existing {
             Some(Variant::Float32(h)) => h,
-            _ => 100.0,
+            _ => max,
         };
         let new = match v {
             Variant::Float32(h) => h.clamp(0.0, max),
@@ -6179,9 +6199,16 @@ fn call_method_routed(
                     .is_some_and(|p| d.find_child(p, "ForceField").is_some())
             };
             if !shielded {
-                let h = match world(lua)?.d().prop(this, "Health") {
-                    Some(Variant::Float32(h)) => h as f64,
-                    _ => 100.0,
+                let h = {
+                    let w = world(lua)?;
+                    let d = w.d();
+                    match d.prop(this, "Health") {
+                        Some(Variant::Float32(h)) => h as f64,
+                        _ => match d.prop(this, "MaxHealth") {
+                            Some(Variant::Float32(m)) => m as f64,
+                            _ => 100.0,
+                        },
+                    }
                 };
                 newindex(lua, this, "Health", Value::Number(h - dmg))?;
             }
@@ -7895,6 +7922,12 @@ impl Runtime {
     pub fn fire_bare(&self, r: Ref, name: &str, args: Vec<Value>) {
         if let Some(mut w) = self.lua.app_data_mut::<World>() {
             w.fire(r, name, args);
+        }
+    }
+
+    pub fn fire_at_seq(&self, r: Ref, name: &str, args: Vec<Value>, seq: u64) {
+        if let Some(mut w) = self.lua.app_data_mut::<World>() {
+            w.fire_at_seq(r, name, args, seq);
         }
     }
 

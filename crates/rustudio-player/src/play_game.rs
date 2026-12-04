@@ -2635,7 +2635,8 @@ impl Game {
         let info = self.play_hotbar();
         if !core_scripts && self.show_core_gui && backpack_on && !info.is_empty() {
             let doc_dir = self.doc.path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
-            let rects = self.gui.draw_hotbar(&ctx, &painter, &mut self.assets, doc_dir.as_deref(), rect, &info);
+            let hotbar_rect = if self.device.is_none() { self.native_safe_rect(rect) } else { rect };
+            let rects = self.gui.draw_hotbar(&ctx, &painter, &mut self.assets, doc_dir.as_deref(), hotbar_rect, &info);
             for (n, r) in rects.into_iter().enumerate() {
                 let click = ui.interact(r, ui.id().with(("slot", n)), egui::Sense::click());
                 if click.clicked() {
@@ -2730,36 +2731,57 @@ impl Game {
                     }
                 }
                 if !menu {
+                    let mut make_touch_ptr = |gpos: egui::Pos2, click: bool| -> Pointer {
+                        let win_pos = self.gui_pos_to_window(gpos);
+                        let ray = self.cam.ray(rect, win_pos);
+                        let mut tap_ptr = Pointer {
+                            origin: ray.origin,
+                            dir: ray.dir,
+                            hit: None,
+                            click: None,
+                            xy: self.view_xy(win_pos),
+                            view: self.script_view_size(),
+                            side,
+                        };
+                        if !threaded {
+                            tap_ptr = self.resolve_play_pointer(tap_ptr);
+                        }
+                        if click {
+                            if threaded {
+                                ray_clicks.push((tap_ptr, 1));
+                            } else if let Some((r, at)) = tap_ptr.click {
+                                clicks.push((r, at, 1));
+                            }
+                        }
+                        tap_ptr
+                    };
                     for (ev, gpe) in &touch_events {
                         if *gpe {
                             continue;
                         }
-                        if let crate::touch::TouchEvent::Tap { positions } = ev {
-                            if let Some(&gpos) = positions.first() {
-                                let win_pos = self.gui_pos_to_window(gpos);
-                                let ray = self.cam.ray(rect, win_pos);
-                                let mut tap_ptr = Pointer {
-                                    origin: ray.origin,
-                                    dir: ray.dir,
-                                    hit: None,
-                                    click: None,
-                                    xy: self.view_xy(win_pos),
-                                    view: self.script_view_size(),
-                                    side,
-                                };
-                                if !threaded {
-                                    tap_ptr = self.resolve_play_pointer(tap_ptr);
+                        match ev {
+                            crate::touch::TouchEvent::Tap { positions } => {
+                                if let Some(&gpos) = positions.first() {
+                                    pointer = Some(make_touch_ptr(gpos, true));
+                                    touch_pointer_override = true;
                                 }
-                                if threaded {
-                                    ray_clicks.push((tap_ptr, 1));
-                                } else if let Some((r, at)) = tap_ptr.click {
-                                    clicks.push((r, at, 1));
-                                }
-                                pointer = Some(tap_ptr);
-                                touch_pointer_override = true;
+                                buttons.push((1, true));
+                                buttons.push((1, false));
                             }
-                            buttons.push((1, true));
-                            buttons.push((1, false));
+                            crate::touch::TouchEvent::LongPress { positions, state } => match state {
+                                crate::touch::GestureState::Begin => {
+                                    if let Some(&gpos) = positions.first() {
+                                        pointer = Some(make_touch_ptr(gpos, false));
+                                        touch_pointer_override = true;
+                                    }
+                                    buttons.push((1, true));
+                                }
+                                crate::touch::GestureState::End => {
+                                    buttons.push((1, false));
+                                }
+                                crate::touch::GestureState::Change => {}
+                            },
+                            _ => {}
                         }
                     }
                 }
@@ -2860,7 +2882,10 @@ impl Game {
         let vy = gpos.y + mech::GUI_TOP_INSET;
         match &self.device {
             Some(v) => v.to_window(egui::pos2(vx + v.safe.left, vy + v.safe.top)),
-            None => egui::pos2(self.viewport_rect.min.x + vx, self.viewport_rect.min.y + vy),
+            None => {
+                let [l, t, _, _] = self.active_native_safe_insets(self.viewport_rect);
+                egui::pos2(self.viewport_rect.min.x + l + vx, self.viewport_rect.min.y + t + vy)
+            }
         }
     }
 
