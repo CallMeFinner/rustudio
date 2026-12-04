@@ -922,6 +922,14 @@ use Studio's own wording:
 The box takes each   part's half size through the absolute   rotation matrix: the parts' real extents, not   their centres. rustudio's `model_pivot` fallback did the centres only;   now the extents (two parts 10 and 2 studs long at x 0 and 10: pivot x 3,   was 5). (With a PrimaryPart rustudio keeps the documented   PrimaryPart.CFrame · PivotOffset.)
 - Setter: records an undo step when the value changes , applies it through the model's virtual setter, then   raises the property-changed signal for WorldPivot (descriptor ). rustudio now fires Changed("WorldPivot") /   GetPropertyChangedSignal("WorldPivot") after storing it (PrimaryPart's   PivotOffset, else WorldPivotData).
 
+**BasePart pivot**: a part's pivot is CFrame · PivotOffset, as in Roblox.
+`BasePart:GetPivot()` returns it, `BasePart:PivotTo(target)` sets
+CFrame = target · PivotOffset⁻¹, and a DragDetector on a part drags that
+pivot. rustudio used the part's CFrame for all three, so a mesh with a
+PivotOffset 17 studs up (pivot at its top) landed 17 studs too high.
+Source: Roblox docs (PVInstance:PivotTo, BasePart.PivotOffset); test
+`part_pivot_to_and_get_pivot_use_the_pivot_offset`.
+
 **UserInputService:GetGamepadConnected** (registration, implementation): the UserInputType is looked up (FNV-1a over its 4 bytes: basis 0xcbf29ce484222325, prime 0x100000001b3) in the service's gamepad table; found → that entry's connected byte, not found → false. No error for non-gamepad values. rustudio: Gamepad1…8 against the pads its device scan saw, else false.
 
 **Tween.PlaybackState** (registration, category "Behavior"):

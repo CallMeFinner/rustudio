@@ -5215,20 +5215,25 @@ pub fn process_start() -> Instant {
     *START.get_or_init(Instant::now)
 }
 
+/// A BasePart's pivot (Roblox): its CFrame · PivotOffset.
+fn part_pivot(d: &Document, r: Ref) -> Option<Xform> {
+    let Some(Variant::CFrame(cf)) = d.prop(r, "CFrame") else {
+        return None;
+    };
+    let frame = Xform::from_cframe(&cf);
+    Some(match d.prop(r, "PivotOffset") {
+        Some(Variant::CFrame(o)) => compose(&frame, &Xform::from_cframe(&o)),
+        _ => frame,
+    })
+}
+
 fn model_pivot(w: &World, r: Ref) -> Xform {
     // Roblox: the PrimaryPart's pivot (CFrame · PivotOffset), else the
     // model's own WorldPivotData, else the centre of its parts' bounds.
     let d = w.d();
     if let Some(Variant::Ref(pp)) = d.prop(r, "PrimaryPart") {
-        if let Some(Variant::CFrame(cf)) = d.prop(pp, "CFrame") {
-            let off = match d.prop(pp, "PivotOffset") {
-                Some(Variant::CFrame(o)) => Xform::from_cframe(&o),
-                _ => Xform {
-                    pos: Vec3::ZERO,
-                    rot: glam::Mat3::IDENTITY,
-                },
-            };
-            return compose(&Xform::from_cframe(&cf), &off);
+        if let Some(pivot) = part_pivot(d, pp) {
+            return pivot;
         }
     }
     if let Some(Variant::OptionalCFrame(Some(cf))) = d
@@ -5285,8 +5290,14 @@ fn primary_part_frame(lua: &Lua, model: Ref, method: &str) -> mlua::Result<(Ref,
 fn pivot_to(lua: &Lua, r: Ref, target: Xform) -> mlua::Result<()> {
     let (class, _, _) = inst_meta(lua, r)?;
     if doc::is_a(&class, "BasePart") {
+        // The pivot (CFrame · PivotOffset) lands on target: CFrame = target · PivotOffset⁻¹.
+        let offset = match world(lua)?.d().prop(r, "PivotOffset") {
+            Some(Variant::CFrame(o)) => Some(Xform::from_cframe(&o)),
+            _ => None,
+        };
+        let frame = offset.map_or(target, |o| compose(&target, &o.inverse()));
         let before = part_xform(lua, r).ok();
-        store_prop(lua, r, "CFrame", Variant::CFrame(target.to_cframe()))?;
+        store_prop(lua, r, "CFrame", Variant::CFrame(frame.to_cframe()))?;
         return carry_assembly(lua, r, before);
     }
     move_model(lua, r, target, None, doc::is_a(&class, "Model"))
@@ -6085,11 +6096,16 @@ fn call_method_routed(
         }
         "GetPivot" => {
             let (class, _, _) = inst_meta(lua, this)?;
+            let w = world(lua)?;
             let xf = if doc::is_a(&class, "BasePart") {
-                part_xform(lua, this)?
+                part_pivot(w.d(), this).unwrap_or(Xform {
+                    pos: Vec3::ZERO,
+                    rot: glam::Mat3::IDENTITY,
+                })
             } else {
-                model_pivot(&*world(lua)?, this)
+                model_pivot(&w, this)
             };
+            drop(w);
             one(LCFrame(xf).into_lua(lua)?)
         }
         "PivotTo" | "SetPrimaryPartCFrame" => {
@@ -10394,6 +10410,29 @@ mod tests {
         "#);
         assert!(
             out.iter().any(|(level, line)| *level == Level::Info && line.starts_with("legacy primary part frame")),
+            "{out:?}"
+        );
+    }
+
+    /// A BasePart's pivot is CFrame · PivotOffset (Roblox): PivotTo puts that
+    /// point on the target, so the part's CFrame is target · PivotOffset⁻¹.
+    #[test]
+    fn part_pivot_to_and_get_pivot_use_the_pivot_offset() {
+        let out = run(r#"
+            local function near(a, b) return (a.Position - b.Position).Magnitude < 1e-3 and (a.LookVector - b.LookVector).Magnitude < 1e-4 and (a.UpVector - b.UpVector).Magnitude < 1e-4 end
+            local p = Instance.new("Part", workspace)
+            p.Anchored = true
+            p.PivotOffset = CFrame.new(0, 17.34, 0) * CFrame.Angles(0, 0.5, 0)
+            local target = CFrame.new(120, 60, 0) * CFrame.Angles(0, 1.2, 0)
+            p:PivotTo(target)
+            assert(near(p.CFrame, target * p.PivotOffset:Inverse()), "PivotTo: " .. tostring(p.CFrame))
+            assert(near(p:GetPivot(), target), "GetPivot: " .. tostring(p:GetPivot()))
+            p.CFrame = CFrame.new(1, 2, 3)
+            assert(near(p:GetPivot(), CFrame.new(1, 2, 3) * p.PivotOffset), "GetPivot after CFrame")
+            print("part pivot offset")
+        "#);
+        assert!(
+            out.iter().any(|(level, line)| *level == Level::Info && line.starts_with("part pivot offset")),
             "{out:?}"
         );
     }
