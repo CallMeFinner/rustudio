@@ -614,11 +614,17 @@ impl Signals {
     }
 }
 
-fn prune_layout_listener(lua: &Lua, r: Ref) {
+/// After a connection or waiter on `r` went away: with none left, `r` is
+/// no longer listened to, so its writes take the quiet path and its fires
+/// queue nothing (`fire_at_seq`), as before anything connected. (It stayed
+/// listened to until Destroy: a GUI object React-lua once connected
+/// Changed on paid the full write path, ~4.6x a quiet one, for good.)
+fn prune_listener(lua: &Lua, r: Ref) {
     if let Ok(mut w) = world(lua) {
-        if (w.gui_listening.contains(&r) || w.layout_listening.contains(&r))
-            && signals(lua).is_ok_and(|s| !s.has_listener(r))
+        if w.listening.contains(&r)
+            && signals(lua).is_ok_and(|s| !s.has_listener(r) && !s.destroyed_ancestry.contains_key(&r))
         {
+            w.listening.remove(&r);
             w.forget_layout_listener(r);
         }
     }
@@ -1245,7 +1251,7 @@ impl UserData for LConn {
                                         s.remove_connections(&this.key, true, |c| c.id == this.id);
                                     }
                                 }
-                                prune_layout_listener(lua, this.key.0);
+                                prune_listener(lua, this.key.0);
                                 Ok(true)
                             })?;
                             Ok(Value::Function(crate::cmeta::method(
@@ -2239,6 +2245,28 @@ pub(crate) fn native_call(lua: &Lua, r: Ref, name: &str, atom: i32, args: &[NArg
     let instance = w.d().dom.get_by_ref(r)?;
     let class_u = instance.class;
     let rt = routes::route(class_u, name, atom);
+    // WaitForChild on a child that is there: the Lua implementation
+    // (`__rs_lua_methods.WaitForChild`) answers FindFirstChild's child at
+    // once, without waiting; answered here without entering Lua. A missing
+    // child (or a FindFirstChild a domain or gate takes) goes to Lua.
+    if let Disp::LuaMethod("WaitForChild", _) = rt.disp {
+        let Some(NArg::Str(child, _)) = args.first() else { return None };
+        if rt.restricted || args.len() > 2 || !routes::find_first_child_core(class_u) {
+            return None;
+        }
+        drop(w);
+        let found = match find_named_child_plain(lua, r, child) {
+            Ok(Some(c)) => Some((c, true)),
+            // (an aliased service may be made: not quiet)
+            Ok(None) => match find_named_child(lua, r, child) {
+                Ok(c) => c.map(|c| (c, false)),
+                Err(e) => return Some(Err(e)),
+            },
+            Err(e) => return Some(Err(e)),
+        }?;
+        rustudio_core::telemetry::touch(class_u.as_str(), name);
+        return Some(Ok((Fv::Inst(found.0), found.1)));
+    }
     let Disp::Method(m, _) = rt.disp else { return None };
     if rt.restricted || rt.overridable || rt.method.domains != 0 {
         return None;
@@ -2488,7 +2516,7 @@ fn brightness_write(lua: &Lua, r: Ref, atom: i32, value: f32) -> Option<mlua::Re
 
 /// A written value read straight off the Lua stack (`typed_write`).
 #[derive(Clone, Copy)]
-pub(crate) enum FastVal {
+pub(crate) enum FastVal<'a> {
     Num(f64),
     Bool(bool),
     Vec3(Vec3),
@@ -2497,6 +2525,8 @@ pub(crate) enum FastVal {
     Color3([f32; 3]),
     UDim(LUDim),
     UDim2(LUDim2),
+    /// A Lua string's bytes (a string property: Text, a Value's Value…).
+    Str(&'a [u8]),
 }
 
 fn joint_pose_property(class: &str, name: &str) -> bool {
@@ -2525,7 +2555,7 @@ fn camera_zoom_opposite(class: &str, property: &str) -> Option<&'static str> {
 /// looking the World up again; an unchanged value is not stored again
 /// (it fires nothing either way). Some(quiet): done (quiet: nothing can
 /// have been fired); None: take the full path.
-pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal) -> Option<mlua::Result<bool>> {
+pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal<'_>) -> Option<mlua::Result<bool>> {
     if domains::route_check_on() {
         return None;
     }
@@ -2573,12 +2603,24 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal)
         return Some(store_prop_in_world(lua, w, r, *CFRAME, value, true).map(|_| no_dispatch));
     }
     let canon = info.canon.as_str();
-    if key == "FontSize" || canon == "Disabled" || (canon == "Health" && class == "Humanoid")
+    // (A plugin writing Source asks the store first: newindex_entry.)
+    if key == "FontSize" || canon == "Disabled" || canon == "Source" || (canon == "Health" && class == "Humanoid")
         || camera_zoom_opposite(class, canon).is_some()
     {
         return None;
     }
     let (ty, _) = info.ty?;
+    // The same text again: nothing to convert or store (React-lua writes
+    // every prop of an element it updates).
+    if let (VariantType::String, FastVal::Str(b)) = (ty, val) {
+        if matches!(instance.properties.get(&info.canon), Some(Variant::String(s)) if s.as_bytes() == b) {
+            rustudio_core::telemetry::touch(class, key);
+            if !info.acts {
+                crate::lua_bridge::plain_write(lua, class, canon);
+            }
+            return Some(Ok(w.now.is_empty()));
+        }
+    }
     let value = match (ty, val) {
         (VariantType::Float32, FastVal::Num(n)) => {
             let f = n as f32;
@@ -2610,6 +2652,11 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal)
         (VariantType::UDim2, FastVal::UDim2(x)) => {
             Variant::UDim2(UDim2::new(UDim::new(x.x.scale, x.x.offset), UDim::new(x.y.scale, x.y.offset)))
         }
+        // (As lua_text: invalid UTF-8 keeps its valid runs.)
+        (VariantType::String, FastVal::Str(b)) => Variant::String(match std::str::from_utf8(b) {
+            Ok(t) => t.to_owned(),
+            Err(_) => b.utf8_chunks().map(|c| c.valid()).collect(),
+        }),
         _ => return None,
     };
     rustudio_core::telemetry::touch(class, key);
@@ -4345,6 +4392,8 @@ fn newindex_routed(
             .ok_or_else(|| rt_err(&format!("Invalid value \"{name}\" for enum FontSize")))?;
         return newindex(lua, r, "TextSize", Value::Number(px));
     }
+    // Any callback member of the API dump (GuiService.SendCoreUiNotification,
+    // which NotificationScript2 assigns): kept for whatever invokes it.
     if matches!(rt.disp, Disp::Callback) {
         return set_callback(lua, r, key, value);
     }
@@ -4834,7 +4883,7 @@ fn stop_script_callbacks(lua: &Lua, set: &HashSet<Ref>, include_retired: bool) {
         s.waiters = waiters;
     }
     for r in changed {
-        prune_layout_listener(lua, r);
+        prune_listener(lua, r);
     }
     retain_scheduled(lua, |th| !thread_runs_any(lua, th, set));
     retain_invokes(lua, |th| !thread_runs_any(lua, th, set));
@@ -5266,8 +5315,13 @@ fn part_pivot(d: &Document, r: Ref) -> Option<Xform> {
 pub(crate) fn model_pivot(w: &World, r: Ref) -> Xform {
     // Roblox: the PrimaryPart's pivot (CFrame · PivotOffset), else the
     // model's own WorldPivotData, else the centre of its parts' bounds.
+    // (Keys interned once: interning them per read was a fifth of a
+    // ten-part model's GetPivot.)
+    static KEYS: std::sync::LazyLock<[rbx_dom_weak::Ustr; 4]> =
+        std::sync::LazyLock::new(|| [ustr("PrimaryPart"), ustr("WorldPivotData"), ustr("CFrame"), ustr("Size")]);
+    let [k_primary, k_pivot, k_cframe, k_size] = *KEYS;
     let d = w.d();
-    if let Some(Variant::Ref(pp)) = d.prop(r, "PrimaryPart") {
+    if let Some(Variant::Ref(pp)) = d.prop_key(r, k_primary) {
         if let Some(pivot) = part_pivot(d, pp) {
             return pivot;
         }
@@ -5275,7 +5329,7 @@ pub(crate) fn model_pivot(w: &World, r: Ref) -> Xform {
     if let Some(Variant::OptionalCFrame(Some(cf))) = d
         .dom
         .get_by_ref(r)
-        .and_then(|i| i.properties.get(&ustr("WorldPivotData")).cloned())
+        .and_then(|i| i.properties.get(&k_pivot).cloned())
     {
         return Xform::from_cframe(&cf);
     }
@@ -5286,9 +5340,9 @@ pub(crate) fn model_pivot(w: &World, r: Ref) -> Xform {
     let mut any = false;
     for i in d.dom.descendants_of(r) {
         if doc::is_a(&i.class, "BasePart") {
-            if let Some(Variant::CFrame(cf)) = d.prop(i.referent(), "CFrame") {
+            if let Some(Variant::CFrame(cf)) = d.prop_key(i.referent(), k_cframe) {
                 let xf = Xform::from_cframe(&cf);
-                let half = match d.prop(i.referent(), "Size") {
+                let half = match d.prop_key(i.referent(), k_size) {
                     Some(Variant::Vector3(s)) => Vec3::new(s.x, s.y, s.z) * 0.5,
                     _ => Vec3::ZERO,
                 };
@@ -10478,6 +10532,63 @@ mod tests {
         assert!(has("order Gun,Knife "), "{out:?}");
         assert!(has("timeout nil "), "{out:?}");
         assert!(has("renamed Renamed "), "{out:?}");
+    }
+
+    /// The last handler leaving an instance stops it being listened to
+    /// (writes take the quiet path again); a remaining one keeps it.
+    #[test]
+    fn disconnecting_the_last_handler_stops_listening() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        let env = crate::globals_parity::harness_env(&rt.lua).unwrap();
+        let p: Value = rt
+            .lua
+            .load(
+                r#"local l = Instance.new("TextLabel")
+                l.Parent = workspace
+                local n = 0
+                local a = l:GetPropertyChangedSignal("Text"):Connect(function() n += 1 end)
+                local b = l.Changed:Connect(function() end)
+                a:Disconnect()
+                l.Text = "x"
+                _G.keep = function() return n, b end
+                return l"#,
+            )
+            .set_environment(env.clone())
+            .eval()
+            .unwrap();
+        let r = opt_inst(&p).unwrap();
+        assert!(world(&rt.lua).unwrap().listening.contains(&r));
+        rt.lua.load(r#"local _, b = _G.keep() b:Disconnect()"#).set_environment(env).exec().unwrap();
+        assert!(!world(&rt.lua).unwrap().listening.contains(&r));
+        rt.leave();
+    }
+
+    /// String properties written from the stack (`typed_write`) store,
+    /// fire and read back as the full path does; WaitForChild on a child
+    /// that is there answers it at once.
+    #[test]
+    fn string_writes_and_present_wait_for_child_match_the_full_path() {
+        let out = run(r#"
+            local l = Instance.new("TextLabel")
+            l.Parent = workspace
+            local seen = {}
+            l:GetPropertyChangedSignal("Text"):Connect(function() table.insert(seen, l.Text) end)
+            l.Text = "a"
+            l.Text = "a"
+            l.Text = "b\255c"
+            local v = Instance.new("StringValue")
+            v.Value = "x"
+            l.Name = "Label"
+            print("seen " .. table.concat(seen, ",") .. " " .. #l.Text .. " " .. v.Value)
+            print("wfc " .. tostring(workspace:WaitForChild("Label") == l) .. " " .. tostring(workspace:WaitForChild("Label", 1) == l))
+            print("bad " .. tostring(pcall(function() return workspace:WaitForChild(nil) end)))
+        "#);
+        let has = |want: &str| out.iter().any(|(_, s)| s.starts_with(want));
+        assert!(has("seen a,bc 2 x"), "{out:?}");
+        assert!(has("wfc true true"), "{out:?}");
+        assert!(has("bad false"), "{out:?}");
     }
 
     #[test]

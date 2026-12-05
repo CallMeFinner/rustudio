@@ -346,6 +346,7 @@ pub(super) fn is_a(class: rbx_dom_weak::Ustr, base: &str, base_atom: i32) -> boo
 struct TraversalRoutes {
     is_a: bool,
     get_children: bool,
+    find_first_child: bool,
 }
 
 /// Cache the two core route decisions together. Recursive walks ask both
@@ -368,12 +369,18 @@ fn traversal_routes(class: rbx_dom_weak::Ustr) -> TraversalRoutes {
                         && !rt.restricted
                         && !rt.overridable
                 };
-                TraversalRoutes { is_a: core("IsA"), get_children: core("GetChildren") }
+                TraversalRoutes { is_a: core("IsA"), get_children: core("GetChildren"), find_first_child: core("FindFirstChild") }
             })
         });
         last.set(Some((class, flags)));
         flags
     })
+}
+
+/// Whether `class`'s FindFirstChild is the core one (no domain, override
+/// or gate): what the Lua WaitForChild's first lookup reaches.
+pub(super) fn find_first_child_core(class: rbx_dom_weak::Ustr) -> bool {
+    traversal_routes(class).find_first_child
 }
 
 /// The route for `class.key`; `atom` is the key's Luau atom (or negative:
@@ -872,6 +879,13 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
                 let val = match ffi::lua_type(l, 3) {
                     ffi::LUA_TNUMBER => Some(FastVal::Num(ffi::lua_tonumber(l, 3))),
                     ffi::LUA_TBOOLEAN => Some(FastVal::Bool(ffi::lua_toboolean(l, 3) != 0)),
+                    // (the string stays on the stack for the whole write;
+                    // Name is newindex_routed's own)
+                    ffi::LUA_TSTRING if key != "Name" => {
+                        let mut len = 0usize;
+                        let p = ffi::lua_tolstring(l, 3, &mut len);
+                        Some(FastVal::Str(std::slice::from_raw_parts(p as *const u8, len)))
+                    }
                     ffi::LUA_TVECTOR => {
                         let v = ffi::lua_tovector(l, 3);
                         Some(FastVal::Vec3(glam::Vec3::new(*v, *v.add(1), *v.add(2))))

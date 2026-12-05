@@ -283,7 +283,7 @@ pub(crate) fn deliver_filtered(lua: &Lua, r: Ref, name: &str, args: &[Value], co
         (funcs, waiters, removed)
     };
     if removed {
-        super::prune_layout_listener(lua, key.0);
+        super::prune_listener(lua, key.0);
     }
     for (f, ident) in funcs {
         let th = domains::assets_cloud::scene::create_thread(lua, f.clone())
@@ -327,7 +327,7 @@ fn deliver(lua: &Lua, key: &(Ref, String), args: &[Value], seq: u64) {
         (funcs, now.into_iter().map(|(_, t)| t).collect::<Vec<Thread>>(), removed)
     };
     if removed {
-        super::prune_layout_listener(lua, key.0);
+        super::prune_listener(lua, key.0);
     }
     // Work count for the bench: handlers and waiters resumed.
     rustudio_core::bench::add("dis_resumes", 0.0, (funcs.len() + waiters.len()) as u64);
