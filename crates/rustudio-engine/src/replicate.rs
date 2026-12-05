@@ -4,7 +4,7 @@
 //! client; property changes, creations, reparents and destroys stream over;
 //! client changes stay on the client.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use rustudio_core::time::{Duration, Instant};
 
 use rbx_dom_weak::types::{Ref, Variant};
@@ -71,14 +71,14 @@ pub struct RepMap {
     held: VecDeque<(u64, RemoteMsg)>,
     /// Client Ref properties whose server target hasn't reached the client
     /// yet: server target -> (client instance, property).
-    pending_refs: HashMap<Ref, Vec<(Ref, String)>>,
+    pending_refs: rustc_hash::FxHashMap<Ref, Vec<(Ref, String)>>,
     /// Targets that arrived since the last flush of `pending_refs`.
     arrived: Vec<Ref>,
     /// Client Animator track slots that changed (crate::anim_replicate).
     anim_dirty: Vec<(Ref, usize)>,
     /// Server parts whose client copy the hand-over buffer moves (play.rs
     /// `handover_frame`, lane DEATH): their physics moves are not copied over.
-    pub buffered: HashSet<Ref>,
+    pub buffered: rustc_hash::FxHashSet<Ref>,
     /// Frame time average (µs) and this frame's replication time.
     frame_ema_us: f64,
     frame_used: Duration,
@@ -297,8 +297,9 @@ pub fn replicated(server: &Document, r: Ref) -> bool {
 
 fn builder_of(dom: &WeakDom, r: Ref) -> Option<InstanceBuilder> {
     let i = dom.get_by_ref(r)?;
-    // (the map itself: the copy keeps sharing its class's common values)
-    Some(InstanceBuilder::new(i.class).with_name(i.name.clone()).with_prop_map(i.properties.clone()))
+    // (the map itself: the copy keeps sharing its class's common values;
+    // `empty`, not `new`: no class-name string made only to be replaced)
+    Some(InstanceBuilder::empty().with_class(i.class).with_name(i.name.clone()).with_prop_map(i.properties.clone()))
 }
 
 /// Copies a server subtree into the client DOM (parent `parent`, may be
