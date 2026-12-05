@@ -3235,11 +3235,13 @@ impl Game {
                 seen,
             )
         };
-        let usable = |doc: &Document, r: Ref| {
+        let seat_part = |doc: &Document, r: Ref| {
             doc.class_of(r)
                 .is_some_and(|c| c == "Seat" || c == "VehicleSeat")
                 && doc.dom.get_by_ref(r).is_some_and(|i| i.parent().is_some())
-                && !matches!(doc.prop(r, "Disabled"), Some(Variant::Bool(true)))
+        };
+        let usable = |doc: &Document, r: Ref| {
+            seat_part(doc, r) && !matches!(doc.prop(r, "Disabled"), Some(Variant::Bool(true)))
         };
         // The client's Sit going from true to false (its LocalScript stood up).
         let client_sit = matches!(self.owned_humanoid_prop(humanoid, "Sit"), Some(Variant::Bool(true)));
@@ -3251,12 +3253,7 @@ impl Game {
             // (a seat filled by someone else's SeatWeld may stay Disabled:
             // Roblox ejects when Disabled is set, not while it is true)
             let by_weld = self.play.as_ref().and_then(|s| s.character.as_ref()).is_some_and(|c| c.dynamic.seat_by_weld);
-            let held = if by_weld {
-                self.doc.class_of(seat).is_some_and(|c| c == "Seat" || c == "VehicleSeat")
-                    && self.doc.dom.get_by_ref(seat).is_some_and(|i| i.parent().is_some())
-            } else {
-                usable(&self.doc, seat)
-            };
+            let held = if by_weld { seat_part(&self.doc, seat) } else { usable(&self.doc, seat) };
             let gone = !held
                 || self.doc.find_named(seat, "SeatWeld").is_none()
                 || client_stood
@@ -3354,7 +3351,13 @@ impl Game {
                 (None, None) => None,
             }
         };
-        let pick = asked.filter(|r| usable(&self.doc, *r)).or(touched)?;
+        // Seat:Sit takes a Disabled seat too: it checks the humanoid (alive,
+        // with a torso, in Workspace), the seat's Occupant and SeatWeld,
+        // never Disabled [verified: matches Roblox]; a game that disables its car
+        // seats for touch seats its driver with Sit from a prompt.
+        let asked = asked.filter(|r| seat_part(&self.doc, *r));
+        let by_sit = asked.is_some_and(|r| !usable(&self.doc, r));
+        let pick = asked.or(touched)?;
         self.with_side(Side::Server, |rt, _, _| {
             rt.spawn_global(
                 "__rs_seat",
@@ -3364,7 +3367,8 @@ impl Game {
         });
         if let Some(ch) = self.play.as_mut().and_then(|s| s.character.as_mut()) {
             ch.seat = Some(pick);
-            ch.dynamic.seat_by_weld = false;
+            // (held like a weld's: Disabled was already true when it sat)
+            ch.dynamic.seat_by_weld = by_sit;
         }
         // Mirror the character's new seated CFrames onto the client document
         // right away so that when SeatWeld replicates to the client,
@@ -7731,6 +7735,52 @@ mod respawn_gui_tests {
                 assert(car.DriveSeat.Occupant ~= nil, "seated")
                 assert(car.Chassis.Motor.AngularVelocity == 0, "the server's motors stay")
                 assert(car.Chassis.Position.Z < -4, "the car drove forward: " .. tostring(car.Chassis.Position))
+            "#),
+            None
+        );
+    }
+
+    /// Seat:Sit seats a humanoid in a Disabled seat, and it stays seated
+    /// (as in Roblox, which never reads Disabled there).
+    #[test]
+    fn sit_takes_a_disabled_seat() {
+        let mut game = Game::new(None);
+        let ws = game.doc.workspace().unwrap();
+        for (name, class, size, pos) in [
+            ("Seat", "Seat", (2.0, 1.0, 2.0), (20.0, 1.5, 0.0)),
+            ("Floor", "Part", (200.0, 2.0, 200.0), (0.0, 0.0, 0.0)),
+        ] {
+            let b = InstanceBuilder::new(class)
+                .with_name(name)
+                .with_property("Size", Variant::Vector3(rbx_types::Vector3::new(size.0, size.1, size.2)))
+                .with_property("CFrame", Variant::CFrame(rbx_types::CFrame::new(
+                    rbx_types::Vector3::new(pos.0, pos.1, pos.2),
+                    rbx_types::Matrix3::identity(),
+                )))
+                .with_property("Anchored", Variant::Bool(true));
+            game.doc.dom.insert(ws, if class == "Seat" { b.with_property("Disabled", Variant::Bool(true)) } else { b });
+        }
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 30);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                workspace.Seat:Sit(game:GetService("Players"):GetPlayers()[1].Character:WaitForChild("Humanoid"))
+            "#),
+            None
+        );
+        tick(&mut game, 30);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local hum = game:GetService("Players"):GetPlayers()[1].Character.Humanoid
+                assert(workspace.Seat.Disabled, "still disabled")
+                assert(hum.SeatPart == workspace.Seat, "SeatPart " .. tostring(hum.SeatPart))
+                assert(workspace.Seat.Occupant == hum, "Occupant " .. tostring(workspace.Seat.Occupant))
             "#),
             None
         );
