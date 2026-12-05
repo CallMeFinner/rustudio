@@ -31,8 +31,12 @@ fn fresh() -> Runtime {
     rt
 }
 
+/// `src`'s cases, as a script's code: `script` is an instance (signal
+/// handlers' threads are attributed to, and reused for, a script's).
 fn load(rt: &Runtime, src: &str) -> Table {
     let env = harness_env(&rt.lua).unwrap();
+    let script: Value = rt.lua.load("local s = Instance.new('Folder') s.Name = 'BenchScript' s.Parent = game:GetService('ServerScriptService') return s").eval().unwrap();
+    env.raw_set("script", script).unwrap();
     rt.lua.load(src).set_name("=bench").set_environment(env).call::<Table>(()).unwrap()
 }
 

@@ -287,34 +287,66 @@ fn state_of(th: &Thread) -> *mut ffi::lua_State {
     th.to_pointer() as *mut ffi::lua_State
 }
 
+/// Thread data bit: the thread was handed to a script (`coroutine.running`),
+/// so a reference to it may be kept; set beside the identity (`id + 1`).
+/// A spare handler thread is reused only without it (scene::recycle).
+const EXPOSED: usize = 1 << 16;
+
 unsafe fn ident_of(l: *mut ffi::lua_State) -> u8 {
-    match unsafe { ffi::lua_getthreaddata(l) } as usize {
+    match unsafe { ffi::lua_getthreaddata(l) } as usize & !EXPOSED {
         0 => GAME,
         n => (n - 1) as u8,
     }
 }
 
+/// Changes `l`'s identity, keeping its exposed bit.
 unsafe fn set_ident(l: *mut ffi::lua_State, id: u8) {
-    unsafe { ffi::lua_setthreaddata(l, (id as usize + 1) as *mut std::ffi::c_void) }
+    let exposed = unsafe { ffi::lua_getthreaddata(l) } as usize & EXPOSED;
+    unsafe { ffi::lua_setthreaddata(l, (exposed | (id as usize + 1)) as *mut std::ffi::c_void) }
 }
 
-/// Luau's thread-creation callback: a new thread takes its parent's identity.
+/// `coroutine.running`, as Luau's (`corunning`: the thread, nil on the main
+/// thread), marking the thread exposed first.
+unsafe extern "C-unwind" fn running(l: *mut ffi::lua_State) -> std::ffi::c_int {
+    unsafe {
+        if ffi::lua_pushthread(l) != 0 {
+            ffi::lua_pushnil(l);
+        } else {
+            let data = ffi::lua_getthreaddata(l) as usize;
+            ffi::lua_setthreaddata(l, (data | EXPOSED) as *mut std::ffi::c_void);
+        }
+        1
+    }
+}
+
+/// Whether a script may hold `th` (it called `coroutine.running` on it).
+pub fn exposed(th: &Thread) -> bool {
+    unsafe { ffi::lua_getthreaddata(state_of(th)) as usize & EXPOSED != 0 }
+}
+
+/// Luau's thread-creation callback: a new thread takes its parent's identity
+/// (not its exposed bit: nothing has handed the new thread out yet).
 unsafe extern "C-unwind" fn userthread(parent: *mut ffi::lua_State, child: *mut ffi::lua_State) {
     if !parent.is_null() {
-        unsafe { ffi::lua_setthreaddata(child, ffi::lua_getthreaddata(parent)) }
+        let data = unsafe { ffi::lua_getthreaddata(parent) } as usize & !EXPOSED;
+        unsafe { ffi::lua_setthreaddata(child, data as *mut std::ffi::c_void) }
     } else {
         // Destroyed: drop it from the per-script thread map.
         crate::runtime::domains::assets_cloud::scene::thread_died(unsafe { ffi::lua_callbacks(child) } as usize, child as usize);
     }
 }
 
-/// Installs the inheritance callback (once per VM, before any script runs).
+/// Installs the inheritance callback and the exposure-marking
+/// `coroutine.running` (once per VM, before any script or prelude runs:
+/// `coroutine.running` is the only way Luau hands out the running thread).
 pub fn install_thread_hook(lua: &Lua) -> mlua::Result<()> {
     unsafe {
         lua.exec_raw::<()>((), |state| {
             (*ffi::lua_callbacks(state)).userthread = Some(userthread);
-        })
+        })?;
     }
+    let f = unsafe { lua.exec_raw::<mlua::Function>((), |l| ffi::lua_pushcclosurek(l, running, c"running".as_ptr(), 0, None))? };
+    lua.globals().get::<mlua::Table>("coroutine")?.raw_set("running", f)
 }
 
 /// The running thread's identity.
@@ -332,6 +364,11 @@ pub fn set_thread(th: &Thread, id: u8) {
 
 pub fn set(th: &Thread, id: u8) {
     unsafe { set_ident(state_of(th), id) }
+}
+
+/// A reused spare thread's identity, with no exposed bit (scene::recycle).
+pub(crate) fn set_fresh(th: &Thread, id: u8) {
+    unsafe { ffi::lua_setthreaddata(state_of(th), (id as usize + 1) as *mut std::ffi::c_void) }
 }
 
 pub fn of(th: &Thread) -> u8 {

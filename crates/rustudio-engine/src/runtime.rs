@@ -10591,6 +10591,38 @@ mod tests {
         assert!(has("bad false"), "{out:?}");
     }
 
+    /// Handler threads are reused only when nothing can tell: a thread a
+    /// handler stored (coroutine.running) stays its own and dead, an error
+    /// or a yield inside a handler leaves later handlers and the yielded
+    /// one unaffected.
+    #[test]
+    fn reused_handler_threads_are_invisible() {
+        let out = run(r#"
+            local be = Instance.new("BindableEvent")
+            local kept, order = {}, {}
+            be.Event:Connect(function(k)
+                if k == "keep" then table.insert(kept, coroutine.running()) end
+                if k == "err" then error("boom") end
+                if k == "yield" then task.wait() table.insert(order, "resumed") end
+                table.insert(order, k)
+            end)
+            for _, k in {"plain", "keep", "plain", "err", "plain", "keep", "yield", "plain", "plain"} do
+                be:Fire(k)
+            end
+            task.wait()
+            task.wait()
+            print("kept " .. #kept .. " " .. tostring(kept[1] ~= kept[2]) .. " "
+                .. coroutine.status(kept[1]) .. " " .. coroutine.status(kept[2]))
+            print("order " .. table.concat(order, ","))
+            print("main " .. tostring(coroutine.running() ~= nil))
+        "#);
+        let has = |want: &str| out.iter().any(|(_, s)| s.starts_with(want));
+        assert!(has("kept 2 true dead dead"), "{out:?}");
+        assert!(has("order plain,keep,plain,plain,keep,plain,plain,resumed,yield"), "{out:?}");
+        assert!(out.iter().any(|(_, s)| s.contains("boom")), "{out:?}");
+        assert!(has("main true"), "{out:?}");
+    }
+
     #[test]
     fn native_attribute_reads_keep_luau_types() {
         let out = run(r#"

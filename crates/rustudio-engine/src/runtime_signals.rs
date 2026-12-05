@@ -339,20 +339,28 @@ fn deliver(lua: &Lua, key: &(Ref, String), args: &[Value], seq: u64) {
         funcs.reverse();
     }
     for (f, ident) in funcs {
-        // A handler runs at its connector's identity, not the firer's.
-        let th = domains::assets_cloud::scene::create_thread(lua, f.clone())
-            .inspect(|th| super::security::set(th, ident));
+        // A handler runs at its connector's identity, not the firer's, on a
+        // spare thread when there is one (scene::handler_thread).
+        let th = domains::assets_cloud::scene::handler_thread(lua, f.clone(), ident);
         match th {
-            Ok(th) if rustudio_core::bench::lua_prof_on() => rustudio_core::bench::lua_timed(
-                f.to_pointer() as usize ^ name_key(&key.1),
-                || format!("{} {}", function_label(&f), key.1),
-                || resume(lua, &th, args.to_vec()),
-            ),
-            Ok(th) => crate::script_profiler::with_entry(
-                crate::script_profiler::EntryKind::Event,
-                || (Some(function_label(&f)), Some(key.1.to_string())),
-                || resume(lua, &th, args.to_vec()),
-            ),
+            Ok((th, reusable)) => {
+                if rustudio_core::bench::lua_prof_on() {
+                    rustudio_core::bench::lua_timed(
+                        f.to_pointer() as usize ^ name_key(&key.1),
+                        || format!("{} {}", function_label(&f), key.1),
+                        || resume(lua, &th, args.to_vec()),
+                    )
+                } else {
+                    crate::script_profiler::with_entry(
+                        crate::script_profiler::EntryKind::Event,
+                        || (Some(function_label(&f)), Some(key.1.to_string())),
+                        || resume(lua, &th, args.to_vec()),
+                    )
+                }
+                if reusable {
+                    domains::assets_cloud::scene::recycle(lua, th);
+                }
+            }
             Err(e) => report(lua, &e),
         }
     }
