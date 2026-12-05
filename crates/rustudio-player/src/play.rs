@@ -5691,10 +5691,12 @@ mod client_start_order_tests {
         client(&mut game, "local s = _G.st assert(s.fa.BackgroundTransparency == 0.5 and s.fb.BackgroundTransparency == 0.5)");
     }
 
-    /// What a script builds in a frame's timers is styled in that frame,
-    /// before it is drawn: React mounts rows from the scheduler's task.delay,
-    /// and a restyle only at the next frame's start drew them for one frame
-    /// in their class defaults (a light grey flash on a dark list).
+    /// What a script builds during a frame (React mounts rows from the
+    /// scheduler's task.delay(0), or a RenderStepped handler) is styled when
+    /// that frame is drawn. The drawn state is read at the next frame's
+    /// PreAnimation, its first event, before any of its own work; styled only
+    /// at the next frame's domain step, the rows drew one frame in their
+    /// class defaults (a light grey flash on a dark list).
     #[test]
     fn stylesheet_styles_what_scripts_make_in_the_same_frame() {
         let mut game = Game::new(None);
@@ -5716,19 +5718,20 @@ mod client_start_order_tests {
         "##);
         tick(&mut game, 3);
         client(&mut game, r#"
+            local rs = game:GetService("RunService")
+            _G.seen = {}
             local function row(key)
                 local f = Instance.new("Frame") f:AddTag("big") f.Parent = _G.st.g
-                _G.st[key] = f
+                rs.PreAnimation:Once(function() _G.seen[key] = f.BackgroundTransparency end)
             end
-            task.spawn(function() task.wait() row("timer") end)
-            game:GetService("RunService").RenderStepped:Once(function() row("render") end)
+            task.delay(0, function() row("timer") end)
+            rs.RenderStepped:Once(function() row("render") end)
         "#);
-        tick(&mut game, 1);
+        tick(&mut game, 3);
         client(&mut game, r#"
             for _, key in { "timer", "render" } do
-                local f = _G.st[key]
-                assert(f, key .. " ran")
-                assert(f.BackgroundTransparency == 0.5, key .. ": styled in its first frame: " .. f.BackgroundTransparency)
+                local seen = _G.seen[key]
+                assert(seen == 0.5, key .. ": drawn styled in its first frame: " .. tostring(seen))
             end
         "#);
     }
@@ -5788,19 +5791,21 @@ mod client_start_order_tests {
             local corner = s.c:FindFirstChildOfClass("UICorner")
             assert(corner and corner.CornerRadius == UDim.new(0, 8), "pseudo child")
             s.c:RemoveTag("round")
-            s.c.BackgroundTransparency = 0.9
+            s.c.BackgroundTransparency = 0.875
         "#);
         tick(&mut game, 2);
         client(&mut game, r#"
             local s = _G.st
-            assert(s.c:FindFirstChildOfClass("UICorner") == nil, "pseudo child removed")
-            assert(s.c.BackgroundTransparency == 0.9, "script override: " .. s.c.BackgroundTransparency)
+            local corner = s.c:FindFirstChildOfClass("UICorner")
+            local state = "UICorner=" .. tostring(corner and corner.Name) .. " BackgroundTransparency=" .. s.c.BackgroundTransparency
+            assert(corner == nil, "pseudo child removed: " .. state)
+            assert(s.c.BackgroundTransparency == 0.875, "script override: " .. state)
             s.plain:AddTag("card")
         "#);
         tick(&mut game, 2);
         client(&mut game, r#"
             local s = _G.st
-            assert(s.c.BackgroundTransparency == 0.9, "override kept: " .. s.c.BackgroundTransparency)
+            assert(s.c.BackgroundTransparency == 0.875, "override kept: " .. s.c.BackgroundTransparency)
             assert(s.plain.BackgroundTransparency == 0.25, "newly matched: " .. s.plain.BackgroundTransparency)
             s.c.BackgroundTransparency = 0
         "#);
