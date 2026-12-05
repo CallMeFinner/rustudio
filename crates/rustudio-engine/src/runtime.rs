@@ -6547,18 +6547,11 @@ end
 function Signal:Connect(fn) return connect(self, fn, false) end
 function Signal:Once(fn) return connect(self, fn, true) end
 Signal.connect = Signal.Connect
--- The calling script (level 3: past this function and the named C method
--- function, cmeta) must sit under an Actor; checked before anything else.
-local getfenv, rawget_, typeof_ = getfenv, rawget, typeof
-local function under_actor(level)
-    local ok, env = pcall(getfenv, level + 1)
-    local s = ok and type(env) == "table" and env.script
-    if typeof_(s) ~= "Instance" then return false end
-    local ok2, a = pcall(function() return s:FindFirstAncestorWhichIsA("Actor") end)
-    return ok2 and a ~= nil
-end
+-- ConnectParallel needs a caller running in an Actor's VM (globals_parity.rs
+-- actor_vm): a script under an Actor, or a module one of them required
+-- (which may sit anywhere); checked before anything else.
 function Signal:ConnectParallel(fn)
-    if not under_actor(2) then error("Scripts that connect in parallel must be rooted under an Actor.", 0) end
+    if not __rs_caller_vm() then error("Scripts that connect in parallel must be rooted under an Actor.", 0) end
     return connect(self, fn, false)
 end
 function Signal:Wait()
@@ -6601,6 +6594,8 @@ end
 
 -- One module cache per identity: a command-bar require (identity 1) must
 -- not hand game scripts its result, and Studio runs the module again.
+-- These are the main VM's; an Actor's VM has its own (globals_parity.rs
+-- actor_vm), where a module runs again.
 local loaded_by, loading_by = {}, {}
 local asset_modules, asset_loading = {}, {}
 local NIL_RESULT = newproxy(false) -- a module that returned nil, cached
@@ -6690,10 +6685,13 @@ local function require_impl(m, script)
         error("Attempted to call require with invalid argument(s).", 0)
     end
     local ident = rs_identity()
-    local loaded, loading = loaded_by[ident], loading_by[ident]
+    local vm = __rs_caller_vm()
+    local by, loading_of = loaded_by, loading_by
+    if vm then by, loading_of = vm.loaded_by, vm.loading_by end
+    local loaded, loading = by[ident], loading_of[ident]
     if not loaded then
         loaded, loading = {}, {}
-        loaded_by[ident], loading_by[ident] = loaded, loading
+        by[ident], loading_of[ident] = loaded, loading
     end
     local v = loaded[m]
     if v == FAILED then error("Requested module experienced an error while loading", 0) end
@@ -6708,7 +6706,7 @@ local function require_impl(m, script)
         error("Requested module experienced an error while loading", 0)
     end
     loading[m] = running()
-    local f = rs_load_module(m)
+    local f = rs_load_module(m, vm)
     local memoryCategory = __ac_scene_mem_begin(m)
     local mod_tb = nil
     local res = table.pack(xpcall(f, function(err)
@@ -7401,9 +7399,8 @@ impl Runtime {
                 })
             },
         )?;
-        let rs_load_module = lua.create_function(|lua, m: LInst| {
-            let shared: Table = lua.named_registry_value("rustudio_shared")?;
-            compile_script(lua, m.0, &shared)
+        let rs_load_module = lua.create_function(|lua, (m, vm): (LInst, Option<Table>)| {
+            compile_script(lua, m.0, vm.as_ref())
         })?;
         let rs_index = lua.create_function(|lua, (this, key, atom): (LInst, mlua::LuaString, Option<i32>)| {
             let key = key.to_str()?;
@@ -8102,7 +8099,23 @@ impl Runtime {
             }
             return;
         }
-        let started = compile_script(lua, r, &self.shared)
+        // A script under an Actor runs in that Actor's VM
+        // (globals_parity::actor_vm).
+        let actor = world(lua).ok().and_then(|w| {
+            let d = w.d();
+            let mut cur = d.dom.get_by_ref(r)?.parent();
+            while let Some(i) = d.dom.get_by_ref(cur) {
+                if i.class == "Actor" {
+                    return Some(cur);
+                }
+                cur = i.parent();
+            }
+            None
+        });
+        let started = actor
+            .map(|a| crate::globals_parity::actor_vm(lua, a))
+            .transpose()
+            .and_then(|vm| compile_script(lua, r, vm.as_ref()))
             .and_then(|f| domains::assets_cloud::scene::create_thread(lua,f))
             .inspect(|th| security::set(th, ident));
         match started {
@@ -9041,8 +9054,9 @@ fn native_drain(lua: &Lua) {
     }
 }
 
-/// Compiles a script's Source with `script` bound in its own environment.
-fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
+/// Compiles a script's Source with `script` bound in its own environment,
+/// in Luau VM `vm` (`globals_parity::actor_vm`; None: the main one).
+fn compile_script(lua: &Lua, r: Ref, vm: Option<&Table>) -> mlua::Result<Function> {
     let (source, name, core) = {
         let w = world(lua)?;
         let src = match w.d().prop(r, "Source") {
@@ -9059,8 +9073,7 @@ fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
     // public globals) and flagged safe for Luau's fast paths (fastcall
     // builtins, pairs/ipairs loops, pcall), as Roblox's sandboxed script
     // envs are; Luau clears it itself if the script calls getfenv/setfenv.
-    let _ = shared;
-    let env = crate::globals_parity::new_env(lua, Some(inst_value(lua, r)?))?;
+    let env = crate::globals_parity::new_env_in(lua, Some(inst_value(lua, r)?), vm)?;
     // A Script inside a loaded plugin's tree also gets `plugin`.
     domains::script_env(lua, r, &env)?;
     // A module from Studio's data model patch (CorePackages, RobloxGui's
@@ -11384,19 +11397,60 @@ mod legacy_tests {
         );
     }
 
-    /// A disabled script starts when a script enables it (round 26:
-    /// Place B Newer's music GUI Handler), once.
+    /// Scripts under an Actor run in a VM of their own: its `_G` and
+    /// `shared`, and its own run of each module they require (and the
+    /// modules those require), shared by the Actor's scripts.
     #[test]
-    fn enabling_a_script_starts_it() {
+    fn actor_scripts_have_their_own_vm() {
+        let module = |name: &str, src: &str| {
+            InstanceBuilder::new("ModuleScript").with_name(name).with_property("Source", src.to_string())
+        };
+        let script = |name: &str, src: &str| {
+            InstanceBuilder::new("Script").with_name(name).with_property("Source", src.to_string())
+        };
         let mut d = Document::new_place();
-        let sss = d
-            .find_child(d.dom.root_ref(), "ServerScriptService")
-            .unwrap();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
         d.dom.insert(
             sss,
-            InstanceBuilder::new("Script")
-                .with_name("Later")
-                .with_property("Disabled", true)
+            module("L", "shared.loads = (shared.loads or 0) + 1\n\
+                local par = pcall(function() game.Changed:ConnectParallel(function() end) end)\n\
+                return { n = shared.loads, main = shared.Main, inner = require(script.Inner), par = par }")
+                .with_child(module("Inner", "return { main = shared.Main }")),
+        );
+        let main = d.dom.insert(
+            sss,
+            script("Main", "shared.Main = true; _G.g = 1\n\
+                local m = require(script.Parent.L)\n\
+                shared.mainmod = m\n\
+                print('main', m.n, m.main, m.inner.main, m.par)"),
+        );
+        let actor = d.dom.insert(sss, InstanceBuilder::new("Actor").with_name("A"));
+        let x = d.dom.insert(
+            actor,
+            script("X", "local m = require(game.ServerScriptService.L)\n\
+                print('actor', m.n, m.main, m.inner.main, _G.g, shared.mainmod, script:GetActor() == script.Parent, m.par)"),
+        );
+        let y = d.dom.insert(actor, script("Y", "local m = require(game.ServerScriptService.L)\nprint('same', m.n, shared.loads)"));
+        // A main-VM script asking after the Actor loaded it, from a
+        // spawned thread: the main VM's result.
+        let z = d.dom.insert(
+            sss,
+            script("Z", "task.spawn(function() local m = require(script.Parent.L) print('mainagain', m.n, m == shared.mainmod) end)"),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        for s in [main, x, y, z] {
+            rt.run_script(s);
+        }
+        rt.step(1.0 / 60.0);
+        let out = rt.leave().output;
+        let text: Vec<&str> = out.iter().map(|(_, t)| t.as_str()).collect();
+        assert!(text.iter().any(|t| t.starts_with("main 1 true true false")), "{text:?}");
+        assert!(text.iter().any(|t| t.starts_with("actor 1 nil nil nil nil true true")), "{text:?}");
+        assert!(text.iter().any(|t| t.starts_with("mainagain 1 true")), "{text:?}");
+        assert!(text.iter().any(|t| t.starts_with("same 1 1")), "{text:?}");
+    }
 
     /// A ViewportFrame keeps a copy of its CurrentCamera's view, also for a
     /// Camera nothing parents, kept up as the camera changes and reset when
@@ -11446,6 +11500,20 @@ mod legacy_tests {
         assert_eq!(view("View"), ([1.0, 2.0, 3.0], 20.0));
         assert_eq!(view("Other"), ([0.0, 0.0, 0.0], 70.0));
     }
+
+    /// A disabled script starts when a script enables it (round 26:
+    /// Place B Newer's music GUI Handler), once.
+    #[test]
+    fn enabling_a_script_starts_it() {
+        let mut d = Document::new_place();
+        let sss = d
+            .find_child(d.dom.root_ref(), "ServerScriptService")
+            .unwrap();
+        d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script")
+                .with_name("Later")
+                .with_property("Disabled", true)
                 .with_property("Source", "print('later ran')".to_string()),
         );
         let s = d.dom.insert(
