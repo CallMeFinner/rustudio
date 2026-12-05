@@ -799,8 +799,53 @@ fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool) 
     let elapsed = start.elapsed();
     map.frame_used += elapsed;
     crate::anim_replicate::sync(&client.lua, std::mem::take(&mut map.anim_dirty));
+    seat_occupants(client, &created);
     note_server_humanoids(client, &created);
     created
+}
+
+/// A SeatWeld arriving under a Seat / VehicleSeat seats its humanoid on this
+/// side at once, as each Roblox peer derives Occupant itself (the API dump
+/// tags Seat.Occupant NotReplicated) from a Weld named SeatWeld added under
+/// the seat whose Part1 is a humanoid's body part [verified: matches
+/// Roblox; library.luau `__rs_seated`]. The server's remote calls sent
+/// after the weld then find the seat filled: a game's vehicle script,
+/// started by the server right
+/// after it seats the driver, drives only `while seat.Occupant`, and read nil
+/// there (the client's copy got Occupant a frame later) [verified: a
+/// networked session].
+fn seat_occupants(client: &Runtime, created: &[Ref]) {
+    if created.is_empty() {
+        return;
+    }
+    let seated: Vec<(Ref, Ref)> = {
+        let Some(w) = client.world_mut() else { return };
+        let d = w.d();
+        created
+            .iter()
+            .filter_map(|&c| {
+                let i = d.dom.get_by_ref(c)?;
+                if i.name != "SeatWeld" || !rustudio_core::doc::is_a(&i.class, "Weld") {
+                    return None;
+                }
+                let seat = i.parent();
+                if !d.class_of(seat).is_some_and(|k| k == "Seat" || k == "VehicleSeat") {
+                    return None;
+                }
+                let Some(Variant::Ref(part)) = d.prop(c, "Part1") else { return None };
+                let model = d.dom.get_by_ref(part)?.parent();
+                let humanoid = d.dom.get_by_ref(model)?.children().iter().copied().find(|k| d.class_of(*k).is_some_and(|k| k == "Humanoid"))?;
+                Some((seat, humanoid))
+            })
+            .collect()
+    };
+    let name = |n: &str| client.lua.create_string(n).map(mlua::Value::String);
+    for (seat, humanoid) in seated {
+        if let (Ok(occupant), Ok(seat_part)) = (name("Occupant"), name("SeatPart")) {
+            client.spawn_global("__rs_set_raw", vec![client.inst(seat), occupant, client.inst(humanoid)]);
+            client.spawn_global("__rs_set_raw", vec![client.inst(humanoid), seat_part, client.inst(seat)]);
+        }
+    }
 }
 
 /// Humanoids the server made (replicated here), for the client's
@@ -1201,6 +1246,31 @@ mod tests {
         }
         drop(w);
         c.dispatch();
+    }
+
+    /// A SeatWeld the server adds under a VehicleSeat fills the client's
+    /// seat as it arrives, before the server's next remote call: a driver
+    /// script the server starts right after seating reads `seat.Occupant`.
+    #[test]
+    fn a_replicated_seat_weld_fills_the_seat_on_arrival() {
+        let (s, c, mut map) = pair();
+        s.lua.load(r#"
+            local car = Instance.new("Model") car.Name = "Car"
+            local seat = Instance.new("VehicleSeat") seat.Name = "Seat" seat.Parent = car
+            local ch = Instance.new("Model") ch.Name = "Ch"
+            local root = Instance.new("Part") root.Name = "HumanoidRootPart" root.Parent = ch
+            Instance.new("Humanoid").Parent = ch
+            ch.Parent = workspace car.Parent = workspace
+        "#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        s.lua.load(r#"
+            local w = Instance.new("Weld") w.Name = "SeatWeld"
+            w.Part0 = workspace.Car.Seat w.Part1 = workspace.Ch.HumanoidRootPart
+            w.Parent = workspace.Car.Seat
+        "#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        let got: String = c.lua.load("return tostring(workspace.Car.Seat.Occupant) .. ' ' .. tostring(workspace.Ch.Humanoid.SeatPart)").eval().unwrap();
+        assert_eq!(got, "Humanoid Seat");
     }
 
     #[test]
