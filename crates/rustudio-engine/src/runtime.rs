@@ -12265,6 +12265,59 @@ mod weld_offset_tests {
         assert!(out.iter().any(|(_, s)| s.starts_with("RESUMED 1 ")), "{out:?}");
     }
 
+    /// A game script's SetCore reaches a CoreScript handler at the
+    /// CoreScript's identity: the chat CoreScript's CoreGuiChatConnections
+    /// handler calls GetEngineFeature (LocalUser), which failed "The current
+    /// thread cannot call 'GetEngineFeature'" on the caller's thread. A
+    /// handler's error reaches the caller in Roblox's words.
+    #[test]
+    fn set_core_runs_its_handler_at_the_registrants_identity() {
+        let mut d = Document::new_place();
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        let p = d.dom.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+        let pg = d.dom.insert(p, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let s = d.dom.insert(
+            pg,
+            InstanceBuilder::new("LocalScript").with_property(
+                "Source",
+                r#"
+                    local sg = game:GetService("StarterGui")
+                    print("SET", pcall(function() sg:SetCore("Probe", 7) end))
+                    print("ID", pcall(function() return game:GetEngineFeature("X") end))
+                    local ok, e = pcall(function() sg:SetCore("Broken", 1) end)
+                    print("BROKEN", ok, e)
+                "#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        let f = rt.lua.load(r#"
+            local sg = game:GetService("StarterGui")
+            sg:RegisterSetCore("Probe", function(v)
+                print("HANDLER", v, game:GetEngineFeature("X"))
+            end)
+            sg:RegisterSetCore("Broken", function() error("nope", 0) end)
+        "#).into_function().unwrap();
+        let th = rt.lua.create_thread(f).unwrap();
+        crate::runtime::security::set(&th, crate::runtime::security::CORE);
+        th.resume::<()>(()).unwrap();
+        rt.run_script(s);
+        rt.step(1.0 / 60.0);
+        let out = rt.leave().output;
+        assert!(out.iter().any(|(_, s)| s.starts_with("HANDLER 7 false")), "{out:?}");
+        assert!(out.iter().any(|(_, s)| s.starts_with("SET true")), "{out:?}");
+        // (the game script itself still lacks the capability)
+        assert!(out.iter().any(|(_, s)| s.starts_with("ID false") && s.contains("lacking capability")), "{out:?}");
+        assert!(
+            out.iter().any(|(_, s)| s.starts_with("BROKEN false SetCore: Unexpected error while invoking callback: nope")),
+            "{out:?}"
+        );
+    }
+
     #[test]
     fn get_last_input_type_defaults_to_device_kind() {
         let out = run(|_| {}, r#"
