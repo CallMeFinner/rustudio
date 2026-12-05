@@ -1160,35 +1160,6 @@ fn fs_hdr_curve_add(in: VOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// The effects' buffer: encodes linear HDR into Studio's R10G10B10A2 scene
-/// encoding e = sqrt(clamp(L * 0.25 * exposure, 0, 1)) and decodes back via
-/// L = e^2 / (0.25 * exposure) once effects are blended.
-const FX_SHADER: &str = r#"
-@group(0) @binding(0) var src: texture_2d<f32>;
-struct FxTone { data: array<vec4<f32>, 4> };
-@group(0) @binding(1) var<uniform> tone: FxTone;
-struct VOut { @builtin(position) pos: vec4<f32> };
-@vertex
-fn vs(@builtin(vertex_index) i: u32) -> VOut {
-    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-    var o: VOut;
-    o.pos = vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
-    return o;
-}
-@fragment
-fn fs_in(in: VOut) -> @location(0) vec4<f32> {
-    let c = textureLoad(src, vec2<i32>(in.pos.xy), 0);
-    let k = tone.data[3].w;
-    return vec4<f32>(sqrt(clamp(max(c.rgb, vec3<f32>(0.0)) * k, vec3<f32>(0.0), vec3<f32>(1.0))), 1.0);
-}
-@fragment
-fn fs_out(in: VOut) -> @location(0) vec4<f32> {
-    let c = textureLoad(src, vec2<i32>(in.pos.xy), 0);
-    let k = max(tone.data[3].w, 1e-6);
-    return vec4<f32>((c.rgb * c.rgb) / k, 1.0);
-}
-"#;
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TextureRevision {
     Static,
@@ -1248,17 +1219,11 @@ pub struct WorldGuiPass {
     particle_pipeline: wgpu::RenderPipeline,
     sparkles_pipeline: wgpu::RenderPipeline,
     curve_add_pipeline: wgpu::RenderPipeline,
-    /// Direct-to-HDR fallback pipelines when `fx_tex` cannot be allocated.
-    hdr_fx_pipeline: wgpu::RenderPipeline,
-    hdr_strip_pipeline: wgpu::RenderPipeline,
-    hdr_particle_pipeline: wgpu::RenderPipeline,
-    hdr_sparkles_pipeline: wgpu::RenderPipeline,
-    hdr_curve_add_pipeline: wgpu::RenderPipeline,
     /// SurfaceGuis kept on the GPU (`SurfaceRun`): their pipelines into the
-    /// shown view (`draw`), the effects buffer and the HDR fallback; the
+    /// shown view (`draw`) and the R10G10B10A2 scene buffer (`effects`); the
     /// kept meshes; and the frame's placements (a storage binding: never
     /// empty).
-    surface_pipelines: [wgpu::RenderPipeline; 3],
+    surface_pipelines: [wgpu::RenderPipeline; 2],
     surface: SurfaceStore,
     places: wgpu::Buffer,
     /// The frame's local lights (render.rs lights_buf) and how many.
@@ -1278,19 +1243,12 @@ pub struct WorldGuiPass {
     pub(crate) font_texture_update: Option<(u64, Option<[u32; 4]>)>,
     /// Untextured effects: one white texel.
     white: wgpu::BindGroup,
-    fx_bgl: wgpu::BindGroupLayout,
-    fx_in: wgpu::RenderPipeline,
-    fx_out: wgpu::RenderPipeline,
-    fx_tex: Option<([u32; 2], wgpu::TextureView)>,
-    /// Frame at which to retry allocating `fx_tex` after an OOM fallback.
-    fx_tex_retry_at: u64,
     /// Last `gpu_health::oom_epoch()` reacted to by purging optional mips.
     last_oom_epoch: u64,
 }
 
-/// The scene's HDR format (render.rs HDR_FORMAT) and Studio's R10G10B10A2
-/// effects blend target (`e = sqrt(clamp(L * 0.25 * exposure, 0, 1))`).
-const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Studio's R10G10B10A2 sqrt-encoded scene target
+/// (`e = sqrt(clamp(L * 0.25 * exposure, 0, 1))`, render.rs `SCENE_FORMAT`).
 const FX_BUF_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgb10a2Unorm;
 
 /// Uniform-array capacities when the adapter has no storage buffers (OpenGL 4.0):
@@ -1901,75 +1859,10 @@ impl WorldGuiPass {
         let particle_pipeline = fx_into("effects particles", FX_BUF_FORMAT, "vs_particle", "fs_fx_particle", std::mem::size_of::<FxParticle>(), wgpu::VertexStepMode::Instance, &particle_attrs);
         let sparkles_pipeline = fx_into("effects sparkles", FX_BUF_FORMAT, "vs_sparkles", "fs_fx_sparkles", std::mem::size_of::<FxParticle>(), wgpu::VertexStepMode::Instance, &particle_attrs);
         let curve_add_pipeline = fx_into("effects curve add", FX_BUF_FORMAT, "vs_sparkles", "fs_fx_curve_add", std::mem::size_of::<FxParticle>(), wgpu::VertexStepMode::Instance, &particle_attrs);
-        let hdr_fx_pipeline = fx_into("world gui effects hdr", HDR_FORMAT, "vs", "fs_hdr_gui", std::mem::size_of::<GuiVertex>(), wgpu::VertexStepMode::Vertex, &attrs);
-        let hdr_strip_pipeline = fx_into("effects strips hdr", HDR_FORMAT, "vs_strip", "fs_hdr_strip", std::mem::size_of::<FxVertex>(), wgpu::VertexStepMode::Vertex, &strip_attrs);
-        let hdr_particle_pipeline = fx_into("effects particles hdr", HDR_FORMAT, "vs_particle", "fs_hdr_particle", std::mem::size_of::<FxParticle>(), wgpu::VertexStepMode::Instance, &particle_attrs);
-        let hdr_sparkles_pipeline = fx_into("effects sparkles hdr", HDR_FORMAT, "vs_sparkles", "fs_hdr_sparkles", std::mem::size_of::<FxParticle>(), wgpu::VertexStepMode::Instance, &particle_attrs);
-        let hdr_curve_add_pipeline = fx_into("effects curve add hdr", HDR_FORMAT, "vs_sparkles", "fs_hdr_curve_add", std::mem::size_of::<FxParticle>(), wgpu::VertexStepMode::Instance, &particle_attrs);
         let surface_pipelines = [
             surface_pipeline,
             fx_into("world gui surfaces effects", FX_BUF_FORMAT, "vs_surface", "fs_fx_gui", std::mem::size_of::<SurfaceVertex>(), wgpu::VertexStepMode::Vertex, &surface_attrs),
-            fx_into("world gui surfaces hdr", HDR_FORMAT, "vs_surface", "fs_hdr_gui", std::mem::size_of::<SurfaceVertex>(), wgpu::VertexStepMode::Vertex, &surface_attrs),
         ];
-        let fx_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("world gui effects buffer"),
-            source: wgpu::ShaderSource::Wgsl(FX_SHADER.into()),
-        });
-        let fx_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("world gui effects buffer"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let fx_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("world gui effects buffer"),
-            bind_group_layouts: &[Some(&fx_bgl)],
-            immediate_size: 0,
-        });
-        let full = |label: &str, entry: &str, fmt: wgpu::TextureFormat| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&fx_layout),
-                vertex: wgpu::VertexState {
-                    module: &fx_module,
-                    entry_point: Some("vs"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &fx_module,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState { format: fmt, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: crate::pipeline_cache::current(),
-            })
-        };
-        let fx_in = full("world gui effects in", "fs_in", FX_BUF_FORMAT);
-        let fx_out = full("world gui effects out", "fs_out", HDR_FORMAT);
         let no_lights = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("effects no lights"),
             size: if storage_buffers {
@@ -2018,11 +1911,6 @@ impl WorldGuiPass {
             particle_pipeline,
             sparkles_pipeline,
             curve_add_pipeline,
-            hdr_fx_pipeline,
-            hdr_strip_pipeline,
-            hdr_particle_pipeline,
-            hdr_sparkles_pipeline,
-            hdr_curve_add_pipeline,
             surface_pipelines,
             surface: SurfaceStore { slot_cap: (!storage_buffers).then_some(UNIFORM_MAX_PLACES), ..Default::default() },
             places: device.create_buffer(&wgpu::BufferDescriptor {
@@ -2046,11 +1934,6 @@ impl WorldGuiPass {
             glass: Default::default(),
             tex_groups: Default::default(),
             font_texture_update: None,
-            fx_bgl,
-            fx_in,
-            fx_out,
-            fx_tex: None,
-            fx_tex_retry_at: 0,
             last_oom_epoch: crate::gpu_health::oom_epoch(),
             sun_atlas: device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("unshadowed GUI fallback"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
@@ -2801,34 +2684,8 @@ impl WorldGuiPass {
         crate::gpu_timing::submit(&rs.device, &rs.queue, "gpu: world gui", [enc]);
     }
 
-    fn try_alloc_fx_tex(device: &wgpu::Device, size: [u32; 2]) -> Option<([u32; 2], wgpu::TextureView)> {
-        let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("world gui effects buffer"),
-            size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: FX_BUF_FORMAT,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        if let Some(err) = crate::gpu_caps::pop_error_scope(oom) {
-            crate::gpu_health::mark_oom("world gui effects buffer", &err.to_string());
-            None
-        } else {
-            Some((size, tex.create_view(&Default::default())))
-        }
-    }
-
-    /// Draws world GUIs and effects into the scene's HDR image `hdr`
-    /// (linear light, before postprocessing), recorded into `enc` (the
-    /// frame's post encoder), blended in the
-    /// square root of linear light as Studio blends them: the image is
-    /// copied into that space, the effects drawn over it far to near, and
-    /// squared back. If VRAM is too tight for the intermediate buffer, falls
-    /// back to drawing directly into `hdr` so particles, beams, trails,
-    /// sparkles, and world GUIs keep rendering.
+    /// Draws world GUIs and effects directly into the scene's R10G10B10A2
+    /// sqrt-encoded buffer `hdr` (before postprocessing), recorded into `enc`.
     #[allow(clippy::too_many_arguments)]
     pub fn effects(
         &mut self,
@@ -2848,39 +2705,22 @@ impl WorldGuiPass {
         if !fx_any && batches.iter().all(GuiBatch::is_empty) {
             return;
         }
-        let device = &rs.device;
+        let _ = size;
         self.sync_oom_pressure();
-        // Drop any outdated `fx_tex` BEFORE allocating the new size so old and
-        // new buffers never coexist in VRAM. If allocation still hits OOM,
-        // purge optional mip copies and retry once; if still OOM, fall back to
-        // direct-to-HDR rendering (zero extra VRAM) instead of stopping effects.
-        let resized = self.fx_tex.as_ref().is_some_and(|(s, _)| *s != size);
-        if resized {
-            self.fx_tex = None;
-        }
-        if self.fx_tex.is_none() && (resized || self.frame >= self.fx_tex_retry_at) {
-            if let Some(tex) = Self::try_alloc_fx_tex(device, size) {
-                self.fx_tex = Some(tex);
-            } else {
-                self.purge_mips();
-                if let Some(tex) = Self::try_alloc_fx_tex(device, size) {
-                    self.fx_tex = Some(tex);
-                } else {
-                    self.fx_tex_retry_at = self.frame.saturating_add(120);
-                }
-            }
-        }
         let up = {
             let _b = rustudio_core::bench::scope("fx_upload");
             self.upload(rs, enc, depth, batches, fx, tone_curve, fog, fog_rgb, exposure)
         };
         let Some(up) = up else { return };
         let _b = rustudio_core::bench::scope("fx_encode");
-        let mut step = |label: &str, view: &wgpu::TextureView, f: &mut dyn FnMut(&mut wgpu::RenderPass<'_>)| {
+        // The main scene target (`hdr`) is already Studio's R10G10B10A2_UNORM
+        // sqrt-encoded buffer, so world GUIs and effects blend directly into it
+        // with zero intermediate texture VRAM or encode/decode passes.
+        {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some(label),
+                label: Some("effects"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
+                    view: hdr,
                     resolve_target: None,
                     depth_slice: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
@@ -2890,56 +2730,19 @@ impl WorldGuiPass {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            f(&mut pass);
-        };
-        if let Some((_, buf)) = self.fx_tex.as_ref() {
-            let source = |v: &wgpu::TextureView| {
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("world gui effects buffer"),
-                    layout: &self.fx_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(v) },
-                        wgpu::BindGroupEntry { binding: 1, resource: self.tone_buf.as_entire_binding() },
-                    ],
-                })
-            };
-            let (from_hdr, from_buf) = (source(hdr), source(buf));
-            step("effects in", buf, &mut |p| {
-                p.set_pipeline(&self.fx_in);
-                p.set_bind_group(0, &from_hdr, &[]);
-                p.draw(0..3, 0..1);
-            });
-            step("effects", buf, &mut |p| {
-                self.record(
-                    p,
-                    [&self.fx_pipeline, &self.strip_pipeline, &self.particle_pipeline, &self.sparkles_pipeline, &self.surface_pipelines[1], &self.curve_add_pipeline],
-                    &up,
-                )
-            });
-            step("effects out", hdr, &mut |p| {
-                p.set_pipeline(&self.fx_out);
-                p.set_bind_group(0, &from_buf, &[]);
-                p.draw(0..3, 0..1);
-            });
-        } else {
-            // Direct-to-HDR fallback: zero extra texture VRAM, keeps all
-            // particles, beams, trails, sparkles, and world GUIs rendering.
-            step("effects direct hdr", hdr, &mut |p| {
-                self.record(
-                    p,
-                    [
-                        &self.hdr_fx_pipeline,
-                        &self.hdr_strip_pipeline,
-                        &self.hdr_particle_pipeline,
-                        &self.hdr_sparkles_pipeline,
-                        &self.surface_pipelines[2],
-                        &self.hdr_curve_add_pipeline,
-                    ],
-                    &up,
-                )
-            });
+            self.record(
+                &mut pass,
+                [
+                    &self.fx_pipeline,
+                    &self.strip_pipeline,
+                    &self.particle_pipeline,
+                    &self.sparkles_pipeline,
+                    &self.surface_pipelines[1],
+                    &self.curve_add_pipeline,
+                ],
+                &up,
+            );
         }
-        drop(step);
         crate::gpu_timing::mark(enc, "gpu: world gui effects");
     }
 }

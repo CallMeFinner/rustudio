@@ -366,27 +366,30 @@ fn main() {
                 if will_load_core {
                     rustudio_core::studio_vfs::end_bg_load();
                 }
+                let probe = document
+                    .create_element("canvas")
+                    .ok()
+                    .and_then(|el| el.dyn_into::<web_sys::HtmlCanvasElement>().ok());
+                let webgl2_ok = probe
+                    .as_ref()
+                    .and_then(|c| c.get_context("webgl2").ok().flatten())
+                    .is_some();
+                let webgpu_present = web_sys::window()
+                    .and_then(|w| js_sys::Reflect::get(&w.navigator(), &"gpu".into()).ok())
+                    .is_some_and(|v| !v.is_undefined() && !v.is_null());
+                let secure = web_sys::window()
+                    .map(|w| w.is_secure_context())
+                    .unwrap_or(false);
+                log::error!(
+                    "Failed to start Rustudio Web (secureContext={secure}, navigator.gpu={webgpu_present}, webgl2={webgl2_ok}): {err:?}"
+                );
                 if let Some(loading) = document.get_element_by_id("loading_overlay") {
-                    let probe = document
-                        .create_element("canvas")
-                        .ok()
-                        .and_then(|el| el.dyn_into::<web_sys::HtmlCanvasElement>().ok());
-                    let webgl2_ok = probe
-                        .as_ref()
-                        .and_then(|c| c.get_context("webgl2").ok().flatten())
-                        .is_some();
-                    let webgpu_present = web_sys::window()
-                        .and_then(|w| js_sys::Reflect::get(&w.navigator(), &"gpu".into()).ok())
-                        .is_some_and(|v| !v.is_undefined() && !v.is_null());
-                    let secure = web_sys::window()
-                        .map(|w| w.is_secure_context())
-                        .unwrap_or(false);
                     let hint = if !webgl2_ok && !webgpu_present {
                         "<p><strong>WebGPU and WebGL2 are both unavailable in this browser.</strong></p>\
                          <ul>\
                            <li>In <strong>LibreWolf</strong>: Settings → LibreWolf → enable <em>WebGL</em> (or set <code>webgl.disabled = false</code> in <code>about:config</code>).</li>\
                            <li>In <strong>Firefox</strong>: check <code>about:support</code> → Graphics, ensure <code>webgl.disabled</code> is <code>false</code>.</li>\
-                           <li>In <strong>Chromium / Chrome / Brave</strong>: enable Hardware Acceleration in Settings, or enable <code>chrome://flags/#enable-unsafe-webgpu</code>.</li>\
+                           <li>In <strong>Chromium / Chrome / Edge / Brave</strong>: enable Hardware / Graphics Acceleration in Settings, or enable <code>chrome://flags/#enable-unsafe-webgpu</code>.</li>\
                          </ul>"
                     } else if !webgl2_ok {
                         "<p><strong>WebGL2 context creation failed</strong> (WebGPU adapter was unavailable and WebGL2 returned null). Check browser GPU / hardware acceleration settings.</p>"

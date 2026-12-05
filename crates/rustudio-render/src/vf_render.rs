@@ -650,18 +650,18 @@ impl Renderer {
             };
             let viewport = self.pipelines(self.probe_samples);
             for r in &opaque_runs {
-                pass.set_pipeline(if self.culls_back(r.0 .0) { &viewport.opaque } else { &viewport.opaque_two_sided });
+                pass.set_pipeline(if self.culls_back(r.0 .0) { &viewport.linear_opaque } else { &viewport.linear_opaque_two_sided });
                 draw(&mut pass, r.0, r.1..r.2);
             }
             for r in &see_runs {
                 let cull = self.culls_back(r.0 .0);
                 pass.set_pipeline(if raw[r.1 as usize].extra[3] == super::DECAL_TEX_MODE {
                     // (on the face's plane, by Studio's decal depth bias)
-                    &viewport.decal_color[0][usize::from(cull)]
+                    &viewport.linear_decal_color[usize::from(cull)]
                 } else if cull {
-                    &viewport.transparent_culled
+                    &viewport.linear_transparent_culled
                 } else {
-                    &viewport.transparent
+                    &viewport.linear_transparent
                 });
                 draw(&mut pass, r.0, r.1..r.2);
             }

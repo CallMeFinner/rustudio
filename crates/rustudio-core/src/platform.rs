@@ -12,7 +12,7 @@ pub fn resident_bytes() -> Option<u64> {
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         Some(pages * u64::try_from(page).ok()?)
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         // SAFETY: task_info on our own task, into a buffer of the size given.
         unsafe {
@@ -58,7 +58,7 @@ pub fn resident_bytes() -> Option<u64> {
                 .then_some(pmc.working_set_size as u64)
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios", windows)))]
     {
         None
     }
@@ -99,7 +99,11 @@ pub fn low_memory() -> bool {
             })
             .is_some_and(|available| available < 256 * 1024)
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "ios")]
+    {
+        crate::ios_ffi::low_memory()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "ios")))]
     {
         false
     }
@@ -208,6 +212,8 @@ fn trash_item(path: &Path) -> Result<Option<std::path::PathBuf>, String> {
 pub fn fallback_font_files() -> &'static [&'static str] {
     if cfg!(target_os = "macos") {
         &["/System/Library/Fonts/Apple Symbols.ttf", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"]
+    } else if cfg!(target_os = "ios") {
+        &["/System/Library/Fonts/Core/AppleSymbols.ttf", "/System/Library/Fonts/Core/SFUI.ttf"]
     } else {
         &[
             "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",

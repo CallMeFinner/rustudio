@@ -302,7 +302,7 @@ impl Editor {
                                                 {
                                                     crate::android_bridge::clipboard_set(c);
                                                     ui.ctx().copy_text(c.clone());
-                                                    if cfg!(target_os = "android") || cfg!(target_arch = "wasm32") {
+                                                    if cfg!(any(target_os = "android", target_os = "ios")) || cfg!(target_arch = "wasm32") {
                                                         crate::android_bridge::open_url(
                                                             rustudio_account::quick_login::CONFIRM_URL,
                                                         );

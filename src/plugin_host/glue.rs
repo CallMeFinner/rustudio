@@ -4,6 +4,9 @@
 
 use std::path::PathBuf;
 
+#[cfg(target_os = "ios")]
+use rustudio_core::ios_dialog as rfd;
+
 use crate::app::{Editor, Level};
 use crate::file_dialog::{Kind, Purpose};
 use crate::plugin_host::native::{NativeHostCtx, NativePluginRequest, NativeViewportCtx};
@@ -85,7 +88,7 @@ impl Editor {
                         let _ = std::process::Command::new("open").arg(&dir).spawn();
                         #[cfg(target_os = "windows")]
                         let _ = std::process::Command::new("explorer").arg(&dir).spawn();
-                        #[cfg(all(unix, not(target_os = "macos")))]
+                        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
                         let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
                     }
                     #[cfg(target_arch = "wasm32")]

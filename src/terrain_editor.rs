@@ -14,6 +14,9 @@
 use egui::{Color32, Pos2, Rect, Stroke};
 use glam::Vec3;
 use rbx_dom_weak::types::{BinaryString, Ref, Variant};
+
+#[cfg(target_os = "ios")]
+use rustudio_core::ios_dialog as rfd;
 use rbx_dom_weak::ustr;
 
 use crate::app::Editor;

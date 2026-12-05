@@ -54,6 +54,7 @@ pub fn run(
     // wl_surface.frame callback (the exact display refresh). A second timer on
     // top of wl_surface.frame drifts past vblank and drops frames to half rate.
     let pace_refresh = !is_wayland(&event_loop)
+        && !cfg!(target_os = "ios")
         && options.wgpu_options.surface.present_mode == eframe::egui_wgpu::wgpu::PresentMode::Mailbox;
     let app_handle = RefCell::new(None);
     let initialized = Cell::new(false);
@@ -81,6 +82,7 @@ pub fn run(
         idle_since: None,
         redraw_wanted: None,
         modifiers: ModifiersState::empty(),
+        suspended: false,
     })?;
     // create_native logs its initialization error before exiting the loop.
     // Preserve a failing exit status even though it only exposes winit's result.
@@ -117,6 +119,9 @@ struct NativeLoop<'a> {
     /// (`Ctrl+V` / `Cmd+V` / `Ctrl+Shift+V`) before `egui-winit` drops them
     /// when the clipboard holds only custom binary MIME data.
     modifiers: ModifiersState,
+    /// True between `suspended()` and `resumed()`. On iOS, submitting Metal
+    /// command buffers while backgrounded terminates the app immediately.
+    suspended: bool,
 }
 
 /// How long an asked-for redraw may stay undrawn before the window counts as hidden.
@@ -124,13 +129,16 @@ const HIDDEN_AFTER: Duration = Duration::from_millis(250);
 
 impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        self.suspended = false;
         self.eframe.resumed(event_loop);
     }
 
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        self.suspended = true;
         self.root_window = None;
         self.wheel_received = None;
         self.last_wheel = None;
+        self.redraw_wanted = None;
         self.eframe.suspended(event_loop);
     }
 
@@ -178,6 +186,9 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
             _ => {}
         }
         let redraw = matches!(event, WindowEvent::RedrawRequested);
+        if cfg!(target_os = "ios") && self.suspended && redraw {
+            return;
+        }
         if redraw && self.root_window.is_none() {
             self.root_window = Some(id);
         }
@@ -257,6 +268,10 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if cfg!(target_os = "ios") && self.suspended {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
         let s = rustudio_core::bench::scope("loop_about_to_wait");
         self.eframe.about_to_wait(event_loop);
         if event_loop.exiting() {

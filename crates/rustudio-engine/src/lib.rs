@@ -13,6 +13,7 @@
 
 pub mod lua_bridge;
 pub mod bytecode_cache;
+pub mod bytecode_dump;
 pub mod env_probe;
 pub mod game_avatar;
 pub mod cmeta;

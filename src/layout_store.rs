@@ -33,6 +33,7 @@ pub enum SavedTab {
     Properties,
     Output,
     Drafts,
+    Bytecode,
     AvatarSettings,
     TerrainEditor,
     AnimationEditor,
@@ -53,6 +54,7 @@ impl SavedTab {
             Tab::Properties => SavedTab::Properties,
             Tab::Output => SavedTab::Output,
             Tab::Drafts => SavedTab::Drafts,
+            Tab::Bytecode => SavedTab::Bytecode,
             Tab::AvatarSettings => SavedTab::AvatarSettings,
             Tab::TerrainEditor => SavedTab::TerrainEditor,
             Tab::Toolbox => SavedTab::Toolbox,
@@ -75,6 +77,7 @@ impl SavedTab {
             SavedTab::Properties => Tab::Properties,
             SavedTab::Output => Tab::Output,
             SavedTab::Drafts => Tab::Drafts,
+            SavedTab::Bytecode => Tab::Bytecode,
             SavedTab::AvatarSettings => Tab::AvatarSettings,
             SavedTab::TerrainEditor => Tab::TerrainEditor,
             SavedTab::AnimationEditor => return None,
@@ -130,6 +133,12 @@ pub struct Layout {
     pub grid_size: Option<f32>,
     pub show_gui: Option<bool>,
     pub show_core_gui: Option<bool>,
+    #[serde(default)]
+    pub show_view_selector: Option<bool>,
+    #[serde(default)]
+    pub show_fly_pad: Option<bool>,
+    #[serde(default)]
+    pub orientation_mode: Option<u8>,
     #[serde(default)]
     pub show_welds: Option<bool>,
     #[serde(default)]
@@ -278,6 +287,9 @@ impl Layout {
         if let Some(v) = self.grid_size.and_then(finite).filter(|v| *v > 0.0) { ed.ui.grid_size = v; }
         if let Some(v) = self.show_gui { ed.ui.show_gui = v; }
         if let Some(v) = self.show_core_gui { ed.ui.show_core_gui = v; }
+        if let Some(v) = self.show_view_selector { ed.ui.show_view_selector = v; }
+        if let Some(v) = self.show_fly_pad { ed.mobile_ui.show_fly_pad = v; }
+        if let Some(v) = self.orientation_mode { crate::android_bridge::set_orientation(v); }
         if let Some(v) = self.show_welds { ed.show_welds = v; }
         if let Some(v) = self.show_constraint_details { ed.show_constraint_details = v; }
         if let Some(v) = self.draw_constraints_on_top { ed.draw_constraints_on_top = v; }
@@ -448,6 +460,9 @@ impl Saver {
             grid_size: Some(ed.ui.grid_size),
             show_gui: Some(ed.ui.show_gui),
             show_core_gui: Some(ed.ui.show_core_gui_saved.unwrap_or(ed.ui.show_core_gui)),
+            show_view_selector: Some(ed.ui.show_view_selector),
+            show_fly_pad: Some(ed.mobile_ui.show_fly_pad),
+            orientation_mode: Some(crate::android_bridge::orientation_mode()),
             show_welds: Some(ed.show_welds),
             show_constraint_details: Some(ed.show_constraint_details),
             draw_constraints_on_top: Some(ed.draw_constraints_on_top),
@@ -588,10 +603,13 @@ mod tests {
         };
         assert!(layout.panels(&main).popped.is_empty());
         let old: Layout = serde_json::from_str(r#"{"version":1,"zoom":1.25}"#).unwrap();
-        assert!(old.popped.is_empty() && old.homes.is_empty() && old.wrap_text.is_none() && old.show_core_gui.is_none());
-        let saved: Layout = serde_json::from_str(r#"{"version":1,"wrap_text":false,"show_core_gui":false}"#).unwrap();
+        assert!(old.popped.is_empty() && old.homes.is_empty() && old.wrap_text.is_none() && old.show_core_gui.is_none() && old.show_view_selector.is_none() && old.show_fly_pad.is_none() && old.orientation_mode.is_none());
+        let saved: Layout = serde_json::from_str(r#"{"version":1,"wrap_text":false,"show_core_gui":false,"show_view_selector":false,"show_fly_pad":false,"orientation_mode":1}"#).unwrap();
         assert_eq!(saved.wrap_text, Some(false));
         assert_eq!(saved.show_core_gui, Some(false));
+        assert_eq!(saved.show_view_selector, Some(false));
+        assert_eq!(saved.show_fly_pad, Some(false));
+        assert_eq!(saved.orientation_mode, Some(1));
     }
 
     #[test]

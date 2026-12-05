@@ -3,6 +3,9 @@
 
 use std::path::PathBuf;
 
+#[cfg(target_os = "ios")]
+use rustudio_core::ios_dialog as rfd;
+
 use crate::app::Editor;
 use crate::project::FileKind;
 use crate::project_config::{kind_label, LineEndings, LuaExt, ProjectConfig, SyncRule, KINDS};

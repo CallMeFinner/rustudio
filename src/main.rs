@@ -14,6 +14,9 @@
 #[global_allocator]
 static ALLOC: rustudio_core::profiler::alloc::CountingAlloc = rustudio_core::profiler::alloc::CountingAlloc;
 
+#[cfg(target_os = "ios")]
+use rustudio_core::ios_dialog as rfd;
+
 fn should_show_startup_dialog() -> bool {
     if std::env::var_os("RUSTUDIO_NO_DIALOG").is_some() {
         return false;

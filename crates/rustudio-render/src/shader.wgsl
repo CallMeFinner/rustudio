@@ -162,7 +162,8 @@ fn glass_scene_at(world: vec3<f32>, normal: vec3<f32>, alpha: f32) -> vec4<f32> 
             behind = min(behind, g.ssao.z / z);
         }
     }
-    return textureSampleLevel(glass_scene, sky_sampler, uv + offset * clamp(behind - projected.w, 0.0, 1.0), 0.0);
+    let s = textureSampleLevel(glass_scene, sky_sampler, uv + offset * clamp(behind - projected.w, 0.0, 1.0), 0.0);
+    return vec4<f32>(scene_dec(s.rgb), s.a);
 }
 
 fn sq(c: vec3<f32>) -> vec3<f32> {
@@ -545,11 +546,11 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     let px_ang = max(length(dpdx(dir)), length(dpdy(dir)));
     var c = sky_color_lod_k(dir, 0.0, sky_level(dir));
     if (under_water()) {
-        return vec4<f32>(fog_rgb(), 1.0);
+        return vec4<f32>(scene_enc(fog_rgb()), 1.0);
     }
     c += night_stars(dir, px_ang);
     c = add_sun_disc(c, dir);
-    return vec4<f32>(c, 1.0);
+    return vec4<f32>(scene_enc(c), 1.0);
 }
 
 // ---------------------------------------------------------------- parts
@@ -854,15 +855,20 @@ fn sun_visibility(world: vec3<f32>, n: vec3<f32>) -> f32 {
     return sun_visibility_at(world, n, world);
 }
 
-fn sun_visibility_at(world: vec3<f32>, n: vec3<f32>, receiver: vec3<f32>) -> f32 {
+fn sun_visibility_with_voxel(world: vec3<f32>, receiver: vec3<f32>, voxel: f32) -> f32 {
     if (g.bloom.z < 0.5) { return 1.0; }
-    let voxel = light_grid_sun(world, n);
     if (g.sun_color.w > 0.5 && g.env_spec.z <= 0.5) { return voxel; }
     let mapped = sun_shadow_map(receiver);
     if (mapped < 0.0) { return voxel; }
     // Captured Soft/ShadowMap grass FS4438 _645..740 uses the same
     // distance hand-off when the map gate is enabled (cb0[53].x > 0).
     return mix(mapped, voxel, clamp((length(world - g.cam_pos.xyz) - SUN_DIST) * HYBRID_LERP_SLOPE, 0.0, 1.0));
+}
+
+fn sun_visibility_at(world: vec3<f32>, n: vec3<f32>, receiver: vec3<f32>) -> f32 {
+    if (g.bloom.z < 0.5) { return 1.0; }
+    let voxel = light_grid_sun(world, n);
+    return sun_visibility_with_voxel(world, receiver, voxel);
 }
 
 /// The cascades alone (sun_shadow.rs): the first whose sphere holds the
@@ -1376,40 +1382,32 @@ fn fs_decal_depth(in: PartOut) -> @location(0) vec4<f32> {
     return vec4<f32>(0.0);
 }
 
-// See-through surfaces blend as Studio's do: in its scene buffer, which
-// holds e = sqrt(clamp(L x 0.25 x exposure)) (R10G10B10A2; the composite
-// decodes 4 e^2 / exposure: neon_over_scene), so a layer mixes into what's behind it by its
-// alpha in that encoding, not in linear light (white at Transparency 0.5
-// over black shows as 135, not 182; checks/alpha-hosts). Decals and
-// see-through parts are drawn into a copy of the scene in that encoding
-// (fs_see_encode, then fs_part_enc, then fs_see_decode: render.rs).
+// Studio's scene buffer holds e = sqrt(clamp(L x 0.25 x exposure)) in
+// R10G10B10A2_UNORM (the composite decodes 4 e^2), so opaque draws, decals,
+// and see-through parts render directly into one MSAA scene target and blend
+// in Studio's square-root encoding without separate encode/decode passes.
+// Linear callers (env probes, ViewportFrames) use fs_part with ENC_OUT = false.
 var<private> ENC_OUT: bool = false;
 // 0 = ordinary premultiplied/encoded output, 1 = alpha-to-coverage opaque cutout
 // (MSAA: un-premultiplied RGB + raw alpha), 2 = hard alpha-test (1x MSAA / probe).
 var<private> CUTOUT_OUT: u32 = 0u;
-// The encoding's exponent on rustudio's linear light: Studio's own is a
-// square root, but 0.525 fits its pixels (131 probe cells within 4 levels
-// but the alpha-to-coverage ones; 0.5 left them 3 levels dark on average,
-// up to 9), i.e. Studio's linear light grows a little faster than colour².
-const SEE_Q: f32 = 0.525;
 
 fn see_k() -> f32 {
     return 0.25 * max(g.params.y, 1e-4);
 }
 
-/// Linear light -> Studio's scene encoding.
-fn see_enc(c: vec3<f32>) -> vec3<f32> {
-    return pow(clamp(c * see_k(), vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(SEE_Q));
+/// Linear light -> Studio's R10G10B10A2 sqrt scene encoding.
+fn scene_enc(c: vec3<f32>) -> vec3<f32> {
+    return sqrt(clamp(max(c, vec3<f32>(0.0)) * see_k(), vec3<f32>(0.0), vec3<f32>(1.0)));
 }
 
-/// Studio's encoded scene -> linear light.
-fn see_dec(e: vec3<f32>) -> vec3<f32> {
-    return pow(clamp(e, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / SEE_Q)) / see_k();
+/// Studio's R10G10B10A2 sqrt scene encoding -> linear light.
+fn scene_dec(e: vec3<f32>) -> vec3<f32> {
+    return (e * e) / see_k();
 }
 
-/// A see-through fragment: colour c (linear, not premultiplied) weighted by
-/// w, alpha a; premultiplied, linear or (fs_part_enc) encoded. The encoded
-/// alpha marks the pixel covered (fs_see_decode), so never quite 0.
+/// A part fragment: colour c (linear, not premultiplied) weighted by w,
+/// alpha a; premultiplied, linear or (fs_part_enc) sqrt-encoded.
 fn see_out(c: vec3<f32>, w: f32, a: f32) -> vec4<f32> {
     if (CUTOUT_OUT == 1u) {
         if (a <= 0.004) {
@@ -1424,7 +1422,7 @@ fn see_out(c: vec3<f32>, w: f32, a: f32) -> vec4<f32> {
         return vec4<f32>(c, 1.0);
     }
     if (ENC_OUT) {
-        return vec4<f32>(see_enc(c) * w, max(a, 1.0 / 1024.0));
+        return vec4<f32>(scene_enc(c) * w, a);
     }
     return vec4<f32>(c * w, a);
 }
@@ -1450,27 +1448,6 @@ fn fs_part_cutout(in: PartOut) -> @location(0) vec4<f32> {
 fn fs_part_cutout_test(in: PartOut) -> @location(0) vec4<f32> {
     CUTOUT_OUT = 2u;
     return part_shade(in);
-}
-
-@group(1) @binding(0) var see_scene: texture_multisampled_2d<f32>;
-
-/// The scene (per sample) into the see-through encoding; alpha 0 = no
-/// see-through layer over it yet.
-@fragment
-fn fs_see_encode(@builtin(position) p: vec4<f32>, @builtin(sample_index) s: u32) -> @location(0) vec4<f32> {
-    let l = textureLoad(see_scene, vec2<i32>(p.xy), i32(s)).rgb;
-    return vec4<f32>(see_enc(max(l, vec3<f32>(0.0))), 0.0);
-}
-
-/// Back to linear light where a see-through layer drew; elsewhere the scene
-/// keeps its own value (also above the encoding's ceiling).
-@fragment
-fn fs_see_decode(@builtin(position) p: vec4<f32>, @builtin(sample_index) s: u32) -> @location(0) vec4<f32> {
-    let e = textureLoad(see_scene, vec2<i32>(p.xy), i32(s));
-    if (e.a <= 0.0) {
-        discard;
-    }
-    return vec4<f32>(see_dec(e.rgb), 1.0);
 }
 
 /// Studio's 4×4-stud checkerboard placeholder for empty/unloaded MeshParts.
@@ -1574,7 +1551,7 @@ fn low_light(world: vec3<f32>, n: vec3<f32>, nl: f32, lobe: f32, use_shadow_map:
 // The lowest solid-part pipeline has no transparent branches, normal maps
 // or per-pixel light lists. Opaque fragments can keep early depth testing.
 fn shade_opaque_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
-    if (g.perf.y > 0.5) { return vec4<f32>(0.02, 0.03, 0.02, 1.0); }
+    if (g.perf.y > 0.5) { return vec4<f32>(scene_enc(vec3<f32>(0.02, 0.03, 0.02)), 1.0); }
     let pd = unpack_part(in);
     let in_world = pd.world;
     let in_normal = pd.normal;
@@ -1637,7 +1614,7 @@ fn shade_opaque_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
     if (g.fog.z > 0.5) {
         color = mix(color, fog_rgb_at(in_world), fog_amount(length(in_world - g.cam_pos.xyz)));
     }
-    return vec4<f32>(color, 1.0);
+    return vec4<f32>(scene_enc(color), 1.0);
 }
 
 @fragment
@@ -1719,7 +1696,10 @@ const SPEC_DEBUG_VIEWS: bool = true;
 fn part_shade(in: PartOut) -> vec4<f32> {
     // RUSTUDIO_PROBE_FLAT: the raster alone (overdraw, depth, MSAA), with no
     // shading: a measurement switch, not a quality level.
-    if (g.perf.y > 0.5) { return vec4<f32>(0.02, 0.03, 0.02, 1.0); }
+    if (g.perf.y > 0.5) {
+        let flat_c = vec3<f32>(0.02, 0.03, 0.02);
+        return vec4<f32>(select(flat_c, scene_enc(flat_c), ENC_OUT), 1.0);
+    }
     let pd = unpack_part(in);
     let in_world = pd.world;
     let in_normal = pd.normal;
@@ -1772,15 +1752,17 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     // its byte value, then squared. The part colour is squared already.
     // An untiled Decal clamps at the image's edges (a skinned mesh's
     // projection reaches past them: skin.rs decal_base); tiled Textures repeat.
-    let decal_clamp = SPEC_TEXTURED && pd.decal_clamp;
-    let edge_px = 0.5 / vec2<f32>(textureDimensions(tex));
-    let suv = select(in_uv, clamp(in_uv, edge_px, vec2<f32>(1.0) - edge_px), decal_clamp);
-    let t_s = textureSample(tex, tex_sampler, suv);
-    let t_raw = select(1.055 * pow(max(t_s.rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055), 12.92 * t_s.rgb, t_s.rgb <= vec3<f32>(0.0031308));
-    let t = vec4<f32>(t_raw * t_raw, t_s.a);
-    let emask = textureSample(emissive_tex, tex_sampler, in_uv).r;
-    let sa = textureSample(surface_tex, tex_sampler, in_uv);
     let mode = select(0u, u32(pd.extra.w + 0.5), SPEC_TEXTURED);
+    var t_raw = vec3<f32>(1.0);
+    var t = vec4<f32>(1.0);
+    if (mode != 0u) {
+        let decal_clamp = SPEC_TEXTURED && pd.decal_clamp;
+        let edge_px = 0.5 / vec2<f32>(textureDimensions(tex));
+        let suv = select(in_uv, clamp(in_uv, edge_px, vec2<f32>(1.0) - edge_px), decal_clamp);
+        let t_s = textureSampleGrad(tex, tex_sampler, suv, udx, udy);
+        t_raw = select(1.055 * pow(max(t_s.rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055), 12.92 * t_s.rgb, t_s.rgb <= vec3<f32>(0.0031308));
+        t = vec4<f32>(t_raw * t_raw, t_s.a);
+    }
     if (SPEC_SPECIAL_KINDS && kind == 6.0) {
         // DefaultUnifiedForcefieldFS: the texture encodes pulse phase in
         // red (not albedo), with a minimum 5% rim coverage. No lighting.
@@ -1840,6 +1822,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     var mat_rough = -1.0;
     var mat_metal = 0.0;
     if (!(spec_pred(4u, g.perf.w > 0.5) && cheap_material) && (mode == 1u || mode >= 3u) && textureDimensions(surface_tex).x > 1u) {
+        let sa = textureSampleGrad(surface_tex, tex_sampler, in_uv, udx, udy);
         mat_rough = sa.b;
         mat_metal = sa.a;
         let det = udx.x * udy.y - udx.y * udy.x;
@@ -2087,8 +2070,9 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         // because the glass pipeline uses blend: None.
         let l = normalize(g.sun_dir.xyz);
         let ndl = max(dot(n, l), 0.0);
-        let shadow = select(1.0, sun_shadow(in_world, geo_n), ndl > 0.0);
-        let sv = light_grid(in_world, geo_n);
+        let lg = light_grid_channels(in_world, geo_n);
+        let sv = lg.x;
+        let shadow = select(1.0, sun_visibility_with_voxel(in_world, in_world, lg.y) * sun_cover(), ndl > 0.0);
         c = base * (g.ambient.rgb + g.outdoor.rgb * sv * sky_gain()
             + g.sun_color.rgb * g.sun_dir.w * ndl * shadow * sun_cover());
         if (spec_pred(4u, g.perf.w > 0.5)) {
@@ -2097,11 +2081,12 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     } else {
         let l = normalize(g.sun_dir.xyz);
         let ndl = max(dot(n, l), 0.0);
-        let shadow = select(1.0, sun_shadow(in_world, geo_n), ndl > 0.0);
         // Studio's skylight scales OutdoorAmbient and the sky's diffuse
         // light (SkyAmbient, AmbientCube[0..5] in the FS): the light grid,
-        // parts and terrain alike.
-        let sv = light_grid(in_world, geo_n);
+        // parts and terrain alike. Fetch skylight (.x) and coarse sun (.y) once.
+        let lg = light_grid_channels(in_world, geo_n);
+        let sv = lg.x;
+        let shadow = select(1.0, sun_visibility_with_voxel(in_world, in_world, lg.y) * sun_cover(), ndl > 0.0);
         let is_glass = SPEC_SPECIAL_KINDS && kind > 2.5 && kind < 3.5;
         // Studio's HQ part FS (DefaultUnifiedFlatOpaqueFS / TiledFS /
         // PlasticReflectionFS variant 3, Studio measurements "Environment light
@@ -2157,7 +2142,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         let voxel_sun = spec_pred(16u, g.sun_color.w > 0.5) && !spec_pred(32u, g.env_spec.z > 0.5);
         var back = select(0.0, -nl, nl < 0.0 && g.bloom.z < 0.5);
         if (voxel_sun && nl < 0.0) {
-            back = -nl * sun_shadow(in_world, geo_n);
+            back = -nl * select(1.0, lg.y, g.bloom.z >= 0.5) * sun_cover();
         }
         // LQ TiledFS.0 uses AmbientColorNoIBL / SkyAmbientNoIBL and
         // geometric (vertex) normals, with no environment BRDF contribution.
@@ -2178,7 +2163,8 @@ fn part_shade(in: PartOut) -> vec4<f32> {
             else if (dm > 9.5) { dl = vec3<f32>(light_grid_sun(in_world, n)); }
             else if (dm > 8.5) { dl = vec3<f32>(max(sun_shadow_map(in_world), 0.0)); }
             else if (dm > 7.5) { dl = light - local.diffuse - (kd - fs * sS * kd) * sun_light; }
-            return vec4<f32>(dl * 0.25, 1.0);
+            let dbg = dl * 0.25;
+            return vec4<f32>(select(dbg, scene_enc(dbg), ENC_OUT), 1.0);
         }
         var albedo = base;
         if (reflective) {
@@ -2216,6 +2202,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     // SurfaceAppearance emission: ColorMap x EmissiveMask x EmissiveTint x
     // EmissiveStrength, unlit.
     if ((mode == 1u || mode >= 3u) && any(pd.emissive > vec3<f32>(0.0))) {
+        let emask = textureSampleGrad(emissive_tex, tex_sampler, in_uv, udx, udy).r;
         c += t.rgb * emask * pd.emissive;
     }
     // Debug views (RUSTUDIO_SHADE_DEBUG): world normal, or surface colour.
@@ -2315,7 +2302,7 @@ fn scene_world(px: vec2<f32>) -> vec3<f32> {
 fn scene_rgb(px: vec2<f32>) -> vec3<f32> {
     let size = vec2<i32>(textureDimensions(scene_color));
     let c = clamp(vec2<i32>(px), vec2<i32>(0), size - vec2<i32>(1));
-    return textureLoad(scene_color, c, 0).rgb;
+    return scene_dec(textureLoad(scene_color, c, 0).rgb);
 }
 
 // SmoothWaterFSUnified.7: eight bounded screen-space reflection steps.
@@ -2412,9 +2399,11 @@ fn fs_water(in: PartOut) -> @location(0) vec4<f32> {
     // SmoothWaterFSUnified: the reflection blend deliberately stays unnormalized.
     let nr = mix(up, nm, 0.25);
     // The lit water colour (as the LQ shader: no N·L).
-    let shadow = sun_shadow(in_world, up);
-    let lit = pd.color.rgb * (g.ambient.rgb + g.outdoor.rgb * light_grid(in_world, up) * sky_gain()
-        + env_cube(nm, light_grid(in_world, up))
+    let lg = light_grid_channels(in_world, up);
+    let water_sky = lg.x;
+    let shadow = sun_visibility_with_voxel(in_world, in_world, lg.y) * sun_cover();
+    let lit = pd.color.rgb * (g.ambient.rgb + g.outdoor.rgb * water_sky * sky_gain()
+        + env_cube(nm, water_sky)
         + g.sun_color.rgb * g.sun_dir.w * shadow * WATER_SUN);
     // Refraction: the scene behind, offset by the ripples (0.05 of the
     // view), unless what's there is in front of the water.
@@ -2437,7 +2426,7 @@ fn fs_water(in: PartOut) -> @location(0) vec4<f32> {
         let under = mix(refr, lit, cover);
         let reflected = reflect(-v, nr);
         let tint = mix(g.sky_grad[1].rgb, g.sky_grad[0].rgb, clamp(reflected.y * 1.5882353, 0.0, 1.0));
-        let env = sky_color(reflected) * tint * light_grid(in_world, up);
+        let env = sky_color(reflected) * tint * water_sky;
         let fres = clamp((clamp(0.78 - 2.5 * abs(dot(nr, v)), 0.0, 1.0) + 0.3) * pd.emissive.x, 0.0, 1.0);
         c = mix(under, water_reflection(in_world, reflected, env), fres);
         // Sun glint: GGX, roughness 0.089 + 0.911 × the map's .x, F0 0.02.
@@ -2457,7 +2446,7 @@ fn fs_water(in: PartOut) -> @location(0) vec4<f32> {
     if (g.fog.z > 0.5) {
         c = mix(c, fog_rgb_at(in_world), fog_amount(water_d));
     }
-    return vec4<f32>(c, 1.0);
+    return vec4<f32>(scene_enc(c), 1.0);
 }
 
 // ------------------------------------------------------------- terrain
@@ -2668,7 +2657,7 @@ fn fs_grass(in: GrassOut) -> @location(0) vec4<f32> {
     if (TERRAIN_CAPTURE_ID) {
         return vec4<f32>(0.0, 1.0, 0.0, 1.0);
     }
-    if (g.perf.z > 0.5) { return vec4<f32>(0.02, 0.03, 0.02, 1.0); }
+    if (g.perf.z > 0.5) { return vec4<f32>(scene_enc(vec3<f32>(0.02, 0.03, 0.02)), 1.0); }
     let albedo = grass_blade_albedo(u32(round(in.palette_x)));
     let cheap = TERRAIN_LOW || (g.perf.w > 0.5 && g.perf.x < 1.5);
     if (cheap) {
@@ -2685,13 +2674,14 @@ fn fs_grass(in: GrassOut) -> @location(0) vec4<f32> {
         if (g.fog.z > 0.5) {
             c = mix(c, fog_rgb_at(in.world), fog_amount(length(in.world - g.cam_pos.xyz)));
         }
-        return vec4<f32>(c, 1.0);
+        return vec4<f32>(scene_enc(c), 1.0);
     }
     // SHQ grass variants 3/7: single light_grid + single sun_shadow, no terrain
     // texture fetches, height blend, tangent frame, BRDF LUT, or local lights.
     let grid_n = vec3<f32>(0.0, 1.0, 0.0);
-    let sv = light_grid(in.world, grid_n);
-    let grass_shadow = select(1.0, sun_shadow(in.world, grid_n), g.env_spec.z > 0.5);
+    let lg = light_grid_channels(in.world, grid_n);
+    let sv = lg.x;
+    let grass_shadow = select(1.0, sun_visibility_with_voxel(in.world, in.world, lg.y) * sun_cover(), g.env_spec.z > 0.5);
     var grass_indoor = vec3<f32>(0.0);
     var grass_sky = vec3<f32>(0.0);
     for (var i = 0u; i < 6u; i += 1u) {
@@ -2709,7 +2699,7 @@ fn fs_grass(in: GrassOut) -> @location(0) vec4<f32> {
     if (g.fog.z > 0.5) {
         grass_c = mix(grass_c, fog_rgb_at(in.world), fog_amount(length(in.world - g.cam_pos.xyz)));
     }
-    return vec4<f32>(grass_c, 1.0);
+    return vec4<f32>(scene_enc(grass_c), 1.0);
 }
 
 fn ycocg(c: vec3<f32>) -> vec3<f32> {
@@ -2783,8 +2773,7 @@ fn terrain_sample(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, pal: u32, cheap: 
 
 override TERRAIN_LOW: bool = false;
 
-@fragment
-fn fs_terrain(in: TerrainOut) -> @location(0) vec4<f32> {
+fn terrain_shade(in: TerrainOut) -> vec4<f32> {
     let in_world = in.t0.xyz;
     let in_normal = in.t1.xyz;
     let in_uv2 = vec2<f32>(in.t0.w, in.t1.w);
@@ -2902,13 +2891,13 @@ fn fs_terrain(in: TerrainOut) -> @location(0) vec4<f32> {
 
     let l = normalize(g.sun_dir.xyz);
     let ndl = max(dot(n, l), 0.0);
+    // The light grid's skylight (.x) and coarse sun (.y) in a single 3D lookup.
     // Bound terrain FS event271 _1136: world - Lamp0Dir * bits981668463
     // before both cascade selection and matrix lookup.
-    let shadow = select(1.0, sun_visibility_at(in_world, n0,
-        in_world + g.sun_dir.xyz * bitcast<f32>(981668463u)) * sun_cover(), ndl > 0.0);
-    // The light grid's skylight (SmoothCluster FS HQ: LightGridSkylight .x
-    // scales SkyAmbient and the sky's share of the ambient cube).
-    let sv = light_grid(in_world, n0);
+    let lg = light_grid_channels(in_world, n0);
+    let sv = lg.x;
+    let shadow = select(1.0, sun_visibility_with_voxel(in_world,
+        in_world + g.sun_dir.xyz * bitcast<f32>(981668463u), lg.y) * sun_cover(), ndl > 0.0);
     // FS HQ blends dielectric F0 with the squared albedo by metalness.
     // Apply the environment BRDF (PrecomputedBRDF at roughness,
     // N·V), the sun's Schlick Fresnel at L·H; both take their share from the
@@ -2955,6 +2944,19 @@ fn fs_terrain(in: TerrainOut) -> @location(0) vec4<f32> {
         c = vec3<f32>(sv);
     }
     return vec4<f32>(c, 1.0);
+}
+
+@fragment
+fn fs_terrain(in: TerrainOut) -> @location(0) vec4<f32> {
+    return terrain_shade(in);
+}
+
+@fragment
+fn fs_terrain_enc(in: TerrainOut) -> @location(0) vec4<f32> {
+    if (TERRAIN_CAPTURE_ID) {
+        return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+    }
+    return vec4<f32>(scene_enc(terrain_shade(in).rgb), 1.0);
 }
 
 struct SunPass {
@@ -3075,7 +3077,7 @@ fn fs_line(in: LineOut) -> LineFrag {
         let d = length(in.world - g.cam_pos.xyz);
         fade = 1.0 - clamp((d - 80.0) / 260.0, 0.0, 1.0);
     }
-    o.color = vec4<f32>(sq(in.color.rgb), a * fade);
+    o.color = vec4<f32>(scene_enc(sq(in.color.rgb)), a * fade);
     return o;
 }
 
@@ -3635,9 +3637,15 @@ fn ssao_load(uv: vec2<f32>) -> vec4<f32> {
     return textureLoad(ssao_in, p, 0);
 }
 
-// Full → half resolution: the nearest of each 2×2.
+struct SsaoDownOut {
+    @location(0) depth: vec4<f32>,
+    @location(1) scene: vec4<f32>,
+};
+
+// Full → half resolution: the nearest depth of each 2×2, plus the half-res
+// encoded scene target (Studio event 358 RGBA8_UNORM, hardware linear filter).
 @fragment
-fn fs_ssao_down(in: PostOut) -> @location(0) vec4<f32> {
+fn fs_ssao_down(in: PostOut) -> SsaoDownOut {
     let dims = vec2<i32>(textureDimensions(ssao_depth_ms)) - vec2<i32>(1);
     let p = vec2<i32>(in.pos.xy) * 2;
     var m = 1.0;
@@ -3646,7 +3654,10 @@ fn fs_ssao_down(in: PostOut) -> @location(0) vec4<f32> {
             m = min(m, ssao_lin(textureLoad(ssao_depth_ms, min(p + vec2<i32>(i, j), dims), 0)));
         }
     }
-    return vec4<f32>(m, 0.0, 0.0, 1.0);
+    var out: SsaoDownOut;
+    out.depth = vec4<f32>(m, 0.0, 0.0, 1.0);
+    out.scene = vec4<f32>(textureSampleLevel(ssao_scene, sky_sampler, in.uv, 0.0).rgb, 1.0);
+    return out;
 }
 
 // Bound native draw390: view-space hemisphere visibility, four directions
@@ -3719,34 +3730,9 @@ fn fs_ssao_blur_y(in: PostOut) -> @location(0) vec4<f32> {
 // The occlusion at full resolution (SSAOCompositFS): the half-resolution
 // value, or where its depth isn't this pixel's, the mean of the neighbours
 // 2 pixels away that match; faded out by Lighting's linear fog; multiplies
-// the scene (blend Zero, Src).
-// Bound event358 downsamples encoded scene with a linear sampler. Native
-// event498 samples that half-resolution scene with a linear sampler again.
-fn ssao_encoded_pixel(pixel: vec2<i32>) -> vec3<f32> {
-    let dims = vec2<i32>(textureDimensions(ssao_scene));
-    let c = textureLoad(ssao_scene, clamp(pixel, vec2<i32>(0), dims-1), 0).rgb;
-    return round(sqrt(clamp(c * g.params.y * 0.25, vec3<f32>(0.0), vec3<f32>(1.0))) * 255.0) / 255.0;
-}
-fn ssao_encoded_half(pixel: vec2<i32>) -> vec3<f32> {
-    let full = vec2<f32>(textureDimensions(ssao_scene));
-    let half = vec2<f32>((textureDimensions(ssao_scene) + 1u) / 2u);
-    let position = (vec2<f32>(clamp(pixel, vec2<i32>(0), vec2<i32>(half)-1)) + 0.5) * full / half - 0.5;
-    let p = vec2<i32>(floor(position));
-    let t = fract(position);
-    let c = mix(mix(ssao_encoded_pixel(p), ssao_encoded_pixel(p + vec2<i32>(1,0)), t.x),
-        mix(ssao_encoded_pixel(p + vec2<i32>(0,1)), ssao_encoded_pixel(p + vec2<i32>(1,1)), t.x), t.y);
-    // Native event358 target4755 is RGBA8 UNORM.
-    return round(c * 255.0) / 255.0;
-}
-fn ssao_encoded_scene(uv: vec2<f32>) -> vec3<f32> {
-    let half = vec2<f32>((textureDimensions(ssao_scene) + 1u) / 2u);
-    let p = uv * half - 0.5;
-    let q = vec2<i32>(floor(p));
-    let t = fract(p);
-    return mix(mix(ssao_encoded_half(q), ssao_encoded_half(q + vec2<i32>(1,0)), t.x),
-        mix(ssao_encoded_half(q + vec2<i32>(0,1)), ssao_encoded_half(q + vec2<i32>(1,1)), t.x), t.y);
-}
-
+// the sqrt-encoded R10G10B10A2 scene directly (blend Zero, Src).
+// Native event 498 samples the half-resolution RGBA8_UNORM encoded scene
+// (written by fs_ssao_down) with a single hardware linear tap.
 @fragment
 fn fs_ssao_apply(in: PostOut) -> @location(0) vec4<f32> {
     if (g.ssao.w < 0.5) { return vec4<f32>(1.0); }
@@ -3797,14 +3783,14 @@ fn fs_ssao_apply(in: PostOut) -> @location(0) vec4<f32> {
         y = fog_amount(dist);
     }
     let a = (1.0 - y) * max(ao, 0.5) + y;
-    // Native draw498 operates on sqrt(scene * exposure / 4).
-    // Its blend multiplies that encoded scene; our HDR buffer is linear.
-    let encoded = ssao_encoded_scene(in.uv);
+    // Native draw498 operates on sqrt(scene * exposure / 4) and multiplies
+    // the sqrt-encoded scene buffer directly by q.
+    let encoded = textureSampleLevel(ssao_scene, sky_sampler, in.uv, 0.0).rgb;
     let visibility = max(a, 0.5);
     let q = max(vec3<f32>(visibility), visibility * (
         visibility * (visibility * (encoded * 2.0404 - 0.3324)
             + (encoded * -4.7951 + 0.6417)) + (encoded * 2.7552 + 0.6903)));
-    return vec4<f32>(q * q, 1.0);
+    return vec4<f32>(q, 1.0);
 }
 
 

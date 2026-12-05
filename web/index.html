@@ -57,6 +57,9 @@
               }
             });
           });
+          el.addEventListener("focus", () => {
+            inputBlurredFlag = false;
+          });
           // iOS Safari stops repeating Backspace when an <input> is empty (hasText == false).
           // eframe clears el.value to "" on Backspace/Enter/special keydowns, so holding
           // Backspace only fires once. Keep a zero-width sentinel ("\u200B") in el.value
@@ -96,7 +99,10 @@
               synth.__rswSyntheticBs = true;
               el.dispatchEvent(synth);
             };
-            el.addEventListener("focus", () => queueMicrotask(seedZws));
+            el.addEventListener("focus", () => {
+              inputBlurredFlag = false;
+              queueMicrotask(seedZws);
+            });
             queueMicrotask(seedZws);
             document.addEventListener("touchend", () => queueMicrotask(seedZws), { passive: true });
             el.addEventListener("compositionstart", () => {
@@ -1220,22 +1226,78 @@
         // Capture WebGPU validation/OOM/internal errors and live buffer/texture
         // byte totals with zero per-frame error-scope or Promise overhead.
         try {
-          if (window.GPUAdapter && GPUAdapter.prototype && GPUAdapter.prototype.requestDevice) {
-            let gpuErrCount = 0;
-            const seenGpuErr = new Set();
-            const logGpuErr = (gTag, err) => {
-              if (!enabled || !err) return;
-              const kind = (err.constructor && err.constructor.name) || "GPUError";
-              const msg = err.message || String(err);
-              const key = `${gTag}|${kind}|${msg}`;
-              if (seenGpuErr.has(key) || ++gpuErrCount > 40) return;
-              seenGpuErr.add(key);
-              record("webgpu", `${gTag} -> ${kind}: ${msg}`, true);
-            };
+          let gpuErrCount = 0;
+          const seenGpuErr = new Set();
+          const logGpuErr = (gTag, err) => {
+            if (!enabled || !err) return;
+            const kind = (err.constructor && err.constructor.name) || "GPUError";
+            const msg = err.message || String(err);
+            const key = `${gTag}|${kind}|${msg}`;
+            if (seenGpuErr.has(key) || ++gpuErrCount > 40) return;
+            seenGpuErr.add(key);
+            record("webgpu", `${gTag} -> ${kind}: ${msg}`, true);
+          };
 
+          if (window.GPU && GPU.prototype && GPU.prototype.requestAdapter) {
+            const origRequestAdapter = GPU.prototype.requestAdapter;
+            GPU.prototype.requestAdapter = async function (...args) {
+              const opts = args[0] && typeof args[0] === "object"
+                ? `pref=${args[0].powerPreference || "default"} fallback=${!!args[0].forceFallbackAdapter}`
+                : "default";
+              const slowTimer = enabled
+                ? setTimeout(() => {
+                    if (enabled) record("webgpu", `requestAdapter(${opts}) -> still pending after 10s`, true);
+                  }, 10000)
+                : 0;
+              try {
+                const adapter = await origRequestAdapter.apply(this, args);
+                if (slowTimer) clearTimeout(slowTimer);
+                if (enabled) {
+                  if (!adapter) {
+                    record("webgpu", `requestAdapter(${opts}) -> null`, true);
+                  } else {
+                    let infoStr = "";
+                    try {
+                      const info = adapter.info;
+                      if (info) {
+                        const parts = [info.vendor, info.architecture, info.device, info.description].filter(Boolean);
+                        infoStr = parts.join(" / ");
+                      }
+                    } catch {}
+                    const fb = Boolean(adapter.isFallbackAdapter);
+                    record(
+                      "webgpu",
+                      `requestAdapter(${opts}) -> ok${infoStr ? ` (${infoStr})` : ""}${fb ? " [fallback]" : ""}`,
+                      fb
+                    );
+                  }
+                }
+                return adapter;
+              } catch (err) {
+                if (slowTimer) clearTimeout(slowTimer);
+                logGpuErr(`requestAdapter(${opts})`, err);
+                throw err;
+              }
+            };
+          }
+
+          if (window.GPUAdapter && GPUAdapter.prototype && GPUAdapter.prototype.requestDevice) {
             const origRequestDevice = GPUAdapter.prototype.requestDevice;
             GPUAdapter.prototype.requestDevice = async function (...args) {
-              const dev = await origRequestDevice.apply(this, args);
+              const slowTimer = enabled
+                ? setTimeout(() => {
+                    if (enabled) record("webgpu", "requestDevice -> still pending after 10s", true);
+                  }, 10000)
+                : 0;
+              let dev;
+              try {
+                dev = await origRequestDevice.apply(this, args);
+                if (slowTimer) clearTimeout(slowTimer);
+              } catch (err) {
+                if (slowTimer) clearTimeout(slowTimer);
+                logGpuErr("requestDevice", err);
+                throw err;
+              }
               try {
                 dev.addEventListener("uncapturederror", (ev) => logGpuErr("uncaptured", ev && ev.error));
                 if (dev.lost && dev.lost.then) {

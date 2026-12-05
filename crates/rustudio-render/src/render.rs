@@ -21,7 +21,11 @@ use wgpu::util::DeviceExt;
 
 use rustudio_core::math::Xform;
 
-/// The scene is lit in linear light into this target...
+/// Main viewport scene buffer: Studio's R10G10B10A2_UNORM holding
+/// `sqrt(clamp(L * 0.25 * exposure, 0, 1))`, cutting MSAA bandwidth in half
+/// and blending opaque, decals, and see-through parts in one pass.
+const SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgb10a2Unorm;
+/// Linear HDR float format for env probes, ViewportFrames, and PostFx buffers.
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// ...and the post pass writes display values (gamma 2.0) here.
 const DISPLAY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -651,7 +655,7 @@ pub mod gpu_check {
         let sample_counts: &[u32] = if caps.sampled_msaa() { &[1, SAMPLES] } else { &[1] };
         for &samples in sample_counts {
             drop(crate::world_gui::WorldGuiPass::new(&device, &queue, DISPLAY_FORMAT, samples));
-            drop(crate::forcefield::ForceFieldPass::new(&device, &queue, HDR_FORMAT, samples));
+            drop(crate::forcefield::ForceFieldPass::new(&device, &queue, SCENE_FORMAT, samples));
             drop(crate::highlight::HighlightPass::new(&device, DISPLAY_FORMAT, DEPTH_FORMAT, samples, std::mem::size_of::<Vertex>() as u64));
         }
         // (the render thread's commands, then the GPU; a validation error
@@ -1216,63 +1220,6 @@ mod gpu_tests {
 
 }
 
-#[cfg(test)]
-mod see_bounds_tests {
-    use super::SeeBounds;
-    use glam::{Mat4, Vec3};
-
-    /// A camera at the origin looking down -Z (90° vertical field, square view).
-    fn bounds() -> SeeBounds {
-        let vp = Mat4::perspective_rh(std::f32::consts::FRAC_PI_2, 1.0, 0.1, 1000.0);
-        SeeBounds::new(vp, [320, 320])
-    }
-
-    fn covers(rects: &[[u32; 4]], x: u32, y: u32) -> bool {
-        rects.iter().any(|r| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3])
-    }
-
-    #[test]
-    fn nothing_marks_nothing() {
-        assert!(bounds().rects().is_empty());
-    }
-
-    #[test]
-    fn a_small_part_marks_only_the_tiles_under_it() {
-        let mut b = bounds();
-        b.add_sphere(Vec3::new(0.0, 0.0, -10.0), 1.0);
-        let rects = b.rects();
-        // centre covered, merged into one rectangle, far corners not
-        assert_eq!(rects.len(), 1, "{rects:?}");
-        assert!(covers(&rects, 160, 160));
-        assert!(!covers(&rects, 5, 5) && !covers(&rects, 315, 315));
-        let area: u32 = rects.iter().map(|r| r[2] * r[3]).sum();
-        assert!(area < 320 * 320 / 8, "{rects:?}");
-    }
-
-    #[test]
-    fn a_part_reaching_behind_the_camera_marks_everything() {
-        let mut b = bounds();
-        b.add_sphere(Vec3::new(0.0, 0.0, -0.5), 2.0);
-        assert_eq!(b.rects(), vec![[0, 0, 320, 320]]);
-    }
-
-    #[test]
-    fn a_part_outside_the_view_marks_nothing() {
-        let mut b = bounds();
-        b.add_sphere(Vec3::new(500.0, 0.0, -10.0), 1.0);
-        assert!(b.rects().is_empty());
-    }
-
-    #[test]
-    fn two_parts_mark_two_regions() {
-        let mut b = bounds();
-        b.add_sphere(Vec3::new(-6.0, 6.0, -10.0), 0.5);
-        b.add_sphere(Vec3::new(6.0, -6.0, -10.0), 0.5);
-        let rects = b.rects();
-        assert!(covers(&rects, 64, 64) && covers(&rects, 256, 256), "{rects:?}");
-        assert!(!covers(&rects, 160, 160) && !covers(&rects, 256, 64), "{rects:?}");
-    }
-}
 
 #[cfg(test)]
 mod sky_env_tests {
@@ -1816,117 +1763,6 @@ pub fn sphere_visible(planes: &[glam::Vec4; 5], c: Vec3, r: f32) -> bool {
     planes.iter().all(|p| p.truncate().dot(c) + p.w >= -r)
 }
 
-/// The pixels a frame's decals and see-through parts can cover: the
-/// see-through encode and decode passes (SeeThrough) only run there, since
-/// outside every layer they change nothing (encode writes alpha 0, decode
-/// keeps alpha-0 samples as they are). Kept as a TILES x TILES mask of the
-/// view: each item marks the tiles under its screen rectangle. Conservative:
-/// an item's bounding sphere (its box's, as frustum culling uses), plus a
-/// margin; a box behind or across the camera plane, or a skinned mesh,
-/// marks the whole view.
-/// RUSTUDIO_SEE_FULL=1: always the whole view.
-struct SeeBounds {
-    view_proj: Mat4,
-    size: [u32; 2],
-    rows: [u32; SeeBounds::TILES],
-}
-
-impl SeeBounds {
-    const TILES: usize = 32;
-    /// Pixels added on each side (MSAA samples and rasterisation at the edge).
-    const MARGIN: f32 = 4.0;
-
-    fn new(view_proj: Mat4, size: [u32; 2]) -> Self {
-        static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let mut b = SeeBounds { view_proj, size, rows: [0; Self::TILES] };
-        if *FULL.get_or_init(|| std::env::var_os("RUSTUDIO_SEE_FULL").is_some()) {
-            b.set_full();
-        }
-        b
-    }
-
-    fn set_full(&mut self) {
-        self.rows = [u32::MAX; Self::TILES];
-    }
-
-    /// The tile column / row holding pixel coordinate `v` of `extent`.
-    fn tile(v: f32, extent: u32) -> usize {
-        ((v / extent as f32 * Self::TILES as f32).floor().max(0.0) as usize).min(Self::TILES - 1)
-    }
-
-    fn add_box(&mut self, lo: Vec3, hi: Vec3) {
-        if self.rows[0] == u32::MAX && self.rows.iter().all(|r| *r == u32::MAX) {
-            return;
-        }
-        if !(lo.is_finite() && hi.is_finite()) {
-            self.set_full();
-            return;
-        }
-        let (w, h) = (self.size[0] as f32, self.size[1] as f32);
-        let (mut a, mut b) = (glam::Vec2::splat(f32::MAX), glam::Vec2::splat(f32::MIN));
-        for i in 0..8 {
-            let c = Vec3::new(
-                if i & 1 == 0 { lo.x } else { hi.x },
-                if i & 2 == 0 { lo.y } else { hi.y },
-                if i & 4 == 0 { lo.z } else { hi.z },
-            );
-            let clip = self.view_proj * c.extend(1.0);
-            if !(clip.w > 1e-3) {
-                self.set_full();
-                return;
-            }
-            let p = glam::Vec2::new((clip.x / clip.w * 0.5 + 0.5) * w, (0.5 - clip.y / clip.w * 0.5) * h);
-            a = a.min(p);
-            b = b.max(p);
-        }
-        a -= glam::Vec2::splat(Self::MARGIN);
-        b += glam::Vec2::splat(Self::MARGIN);
-        if b.x < 0.0 || b.y < 0.0 || a.x >= w || a.y >= h {
-            return;
-        }
-        let (c0, c1) = (Self::tile(a.x, self.size[0]), Self::tile(b.x, self.size[0]));
-        let (r0, r1) = (Self::tile(a.y, self.size[1]), Self::tile(b.y, self.size[1]));
-        let mask = ((1u64 << (c1 + 1)) - (1u64 << c0)) as u32;
-        for row in &mut self.rows[r0..=r1] {
-            *row |= mask;
-        }
-    }
-
-    fn add_sphere(&mut self, c: Vec3, r: f32) {
-        let r = Vec3::splat(r);
-        self.add_box(c - r, c + r);
-    }
-
-    /// The marked tiles as scissor rectangles (x, y, width, height): runs of
-    /// tiles along a row, merged with the same run on the rows below.
-    fn rects(&self) -> Vec<[u32; 4]> {
-        let edge = |i: usize, extent: u32| (i as u64 * extent as u64 / Self::TILES as u64) as u32;
-        let mut out: Vec<([u32; 4], usize)> = Vec::new();
-        for (r, &bits) in self.rows.iter().enumerate() {
-            let mut c = 0;
-            while c < Self::TILES {
-                if bits & (1 << c) == 0 {
-                    c += 1;
-                    continue;
-                }
-                let c0 = c;
-                while c < Self::TILES && bits & (1 << c) != 0 {
-                    c += 1;
-                }
-                let (x0, x1) = (edge(c0, self.size[0]), edge(c, self.size[0]));
-                let (y0, y1) = (edge(r, self.size[1]), edge(r + 1, self.size[1]));
-                match out.iter_mut().find(|(o, last)| *last + 1 == r && o[0] == x0 && o[2] == x1 - x0) {
-                    Some((o, last)) => {
-                        o[3] = y1 - o[1];
-                        *last = r;
-                    }
-                    None => out.push(([x0, y0, x1 - x0, y1 - y0], r)),
-                }
-            }
-        }
-        out.into_iter().map(|(o, _)| o).filter(|o| o[2] > 0 && o[3] > 0).collect()
-    }
-}
 
 fn box_distance(p: Vec3, lo: Vec3, hi: Vec3) -> f32 {
     (p.clamp(lo, hi) - p).length()
@@ -2693,122 +2529,33 @@ impl Mesh {
     }
 }
 
-/// The pipelines that draw decals and see-through parts (linear, or into
-/// the see-through encoding).
-struct SeePipes {
-    transparent: wgpu::RenderPipeline,
-    transparent_culled: wgpu::RenderPipeline,
-    glass: wgpu::RenderPipeline,
-    glass_culled: wgpu::RenderPipeline,
-}
-
-/// Studio blends see-through surfaces in its scene buffer's encoding,
-/// e = sqrt(clamp(L x 0.25 x exposure)) (shader.wgsl see_enc), not in linear
-/// light. Frames with decals or see-through parts copy the MSAA scene into
-/// that encoding (per sample), draw them there, and decode the pixels they
-/// covered back (the rest keep their linear value, highlights above the
-/// encoding's ceiling too). The copy and the decode run only over the
-/// screen tiles those layers can cover (SeeBounds), not the whole view.
-/// RUSTUDIO_LINEAR_BLEND=1 blends in linear light as before (for comparisons).
-struct SeeThrough {
-    layout: wgpu::BindGroupLayout,
-    encode: wgpu::RenderPipeline,
-    decode: wgpu::RenderPipeline,
-    linear: bool,
-}
-
-impl SeeThrough {
-    fn new(device: &wgpu::Device, shader: &wgpu::ShaderModule, globals: &wgpu::BindGroupLayout, ms: wgpu::MultisampleState) -> Self {
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("see-through scene"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: ms.count > 1,
-                },
-                count: None,
-            }],
-        });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("see-through"),
-            bind_group_layouts: &[Some(globals), Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipe = |label: &str, fs: &str, depth: bool| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&pl),
-                vertex: wgpu::VertexState { module: shader, entry_point: Some("vs_post"), compilation_options: Default::default(), buffers: &[] },
-                primitive: Default::default(),
-                depth_stencil: depth.then(|| wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(false),
-                    depth_compare: Some(wgpu::CompareFunction::Always),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: ms,
-                fragment: Some(wgpu::FragmentState {
-                    module: shader,
-                    entry_point: Some(fs),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-                }),
-                multiview_mask: None,
-                cache: crate::pipeline_cache::current(),
-            })
-        };
-        SeeThrough {
-            encode: pipe("see-through encode", "fs_see_encode", false),
-            // (in the pass that also draws the editor's lines: with depth)
-            decode: pipe("see-through decode", "fs_see_decode", true),
-            layout,
-            linear: std::env::var_os("RUSTUDIO_LINEAR_BLEND").is_some(),
-        }
-    }
-
-    fn bind(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("see-through scene"),
-            layout: &self.layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) }],
-        })
-    }
-}
-
 struct Target {
     samples: u32,
     size: [u32; 2],
     msaa: wgpu::TextureView,
-    /// The MSAA scene in the see-through encoding (SeeThrough), and the bind
-    /// groups reading the scene (encode) and it (decode).
-    see: wgpu::TextureView,
-    see_encode_bg: wgpu::BindGroup,
-    see_decode_bg: wgpu::BindGroup,
     depth: wgpu::TextureView,
-    /// The resolved scene in linear light.
+    /// The resolved scene in Studio's R10G10B10A2_UNORM sqrt encoding.
     hdr: wgpu::Texture,
     hdr_view: wgpu::TextureView,
-    /// The opaque scene's colour, copied for the water pass to look through.
+    /// The opaque scene's colour, copied for the water / glass split pass.
     scene_copy: wgpu::Texture,
     water_bg: wgpu::BindGroup,
     water_depth: wgpu::TextureView,
     glass_bg: wgpu::BindGroup,
     glass_depth: wgpu::TextureView,
-    /// SSAO at half resolution: the AO depth, then (occlusion, depth) ping-
-    /// ponged through the blurs; a bind group per pass (depth + its input).
+    /// SSAO at half resolution: the AO depth, the half-res RGBA8_UNORM encoded
+    /// scene (Studio event 358), then (occlusion, depth) ping-ponged through
+    /// the blurs; a bind group per pass (down, main, blur_x, blur_y, apply).
     ssao_depth_view: wgpu::TextureView,
+    ssao_scene_half_view: wgpu::TextureView,
     ssao_views: [wgpu::TextureView; 2],
-    ssao_bgs: [wgpu::BindGroup; 4],
+    ssao_bgs: [wgpu::BindGroup; 5],
     /// The tone-mapped image egui shows.
     display: wgpu::Texture,
     display_view: wgpu::TextureView,
-    /// Auxiliary target textures (`msaa` if separate, `see`, `depth`,
-    /// `water_depth`, `glass_depth`, `ssao_*`) kept so `BrowserWebGpu` can
-    /// explicitly `.destroy()` them on resize instead of waiting on JS GC.
+    /// Auxiliary target textures (`msaa` if separate, `depth`, `water_depth`,
+    /// `glass_depth`, `ssao_*`) kept so `BrowserWebGpu` can explicitly
+    /// `.destroy()` them on resize instead of waiting on JS GC.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     owned_textures: Vec<wgpu::Texture>,
 }
@@ -2831,10 +2578,8 @@ struct ViewportPipelines {
     sky: wgpu::RenderPipeline,
     opaque: wgpu::RenderPipeline,
     opaque_two_sided: wgpu::RenderPipeline,
-    cutout: wgpu::RenderPipeline,
-    cutout_two_sided: wgpu::RenderPipeline,
     opaque_low: Option<[[wgpu::RenderPipeline; 2]; 2]>,
-    /// fs_part specialised (shader.wgsl SPEC_*) for runs of untextured,
+    /// fs_part_enc specialised (shader.wgsl SPEC_*) for runs of untextured,
     /// non-glass/water/ForceField parts in a frame without a debug view:
     /// [cull back, two-sided].
     opaque_plain: Option<[wgpu::RenderPipeline; 2]>,
@@ -2851,13 +2596,12 @@ struct ViewportPipelines {
     decal_depth_culled: wgpu::RenderPipeline,
     /// Decals and Textures (Studio's decal technique: on the face's own
     /// plane, winning its depth test by a depth bias): their opaque-texel
-    /// depth [two-sided, cull back], and their colour [linear, encoded]
-    /// [two-sided, cull back].
+    /// depth [two-sided, cull back], and their colour [two-sided, cull back].
     decal_depth_biased: [wgpu::RenderPipeline; 2],
-    decal_color: [[wgpu::RenderPipeline; 2]; 2],
+    decal_color: [wgpu::RenderPipeline; 2],
     /// Decals on parts opaque_low draws, lit as that face (shader.wgsl
-    /// shade_decal_low): [no shadow map, shadow map] [linear, encoded].
-    decal_low: Option<[[wgpu::RenderPipeline; 2]; 2]>,
+    /// shade_decal_low): [no shadow map, shadow map].
+    decal_low: Option<[wgpu::RenderPipeline; 2]>,
     lines: wgpu::RenderPipeline,
     ssao_layout: wgpu::BindGroupLayout,
     ssao_down: wgpu::RenderPipeline,
@@ -2869,8 +2613,16 @@ struct ViewportPipelines {
     terrain_low: Option<wgpu::RenderPipeline>,
     grass: wgpu::RenderPipeline,
     grass_low: Option<wgpu::RenderPipeline>,
-    see_pipes: SeePipes,
-    see: SeeThrough,
+    /// Linear HDR_FORMAT (Rgba16Float) pipelines for env probe capture and
+    /// ViewportFrames (which need full alpha / linear radiance).
+    linear_opaque: wgpu::RenderPipeline,
+    linear_opaque_two_sided: wgpu::RenderPipeline,
+    linear_cutout: wgpu::RenderPipeline,
+    linear_cutout_two_sided: wgpu::RenderPipeline,
+    linear_terrain: wgpu::RenderPipeline,
+    linear_transparent: wgpu::RenderPipeline,
+    linear_transparent_culled: wgpu::RenderPipeline,
+    linear_decal_color: [wgpu::RenderPipeline; 2],
 }
 
 // Some OpenGL drivers lack the color-buffer-float extension that wgpu
@@ -2937,7 +2689,7 @@ impl ViewportPipelines {
             mask: !0,
             alpha_to_coverage_enabled: false,
         };
-        let make_c = |label: &str,
+        let make_fmt = |label: &str,
                     vs: &str,
                     fs: &str,
                     buffers: &[Option<wgpu::VertexBufferLayout>],
@@ -2947,7 +2699,8 @@ impl ViewportPipelines {
                     depth_compare: wgpu::CompareFunction,
                     blend: Option<wgpu::BlendState>,
                     constants: &[(&str, f64)],
-                    bias: wgpu::DepthBiasState| {
+                    bias: wgpu::DepthBiasState,
+                    format: wgpu::TextureFormat| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(if fs.starts_with("fs_part") || fs.starts_with("fs_decal") { &part_layout } else { &layout }),
@@ -2975,7 +2728,7 @@ impl ViewportPipelines {
                     entry_point: Some(fs),
                     compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: HDR_FORMAT,
+                        format,
                         blend,
                         write_mask: if fs == "fs_decal_depth" { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL },
                     })],
@@ -2983,6 +2736,19 @@ impl ViewportPipelines {
                 multiview_mask: None,
                 cache: crate::pipeline_cache::current(),
             })
+        };
+        let make_c = |label: &str,
+                    vs: &str,
+                    fs: &str,
+                    buffers: &[Option<wgpu::VertexBufferLayout>],
+                    topology: wgpu::PrimitiveTopology,
+                    cull: Option<wgpu::Face>,
+                    depth_write: bool,
+                    depth_compare: wgpu::CompareFunction,
+                    blend: Option<wgpu::BlendState>,
+                    constants: &[(&str, f64)],
+                    bias: wgpu::DepthBiasState| {
+            make_fmt(label, vs, fs, buffers, topology, cull, depth_write, depth_compare, blend, constants, bias, SCENE_FORMAT)
         };
         let make = |label: &str,
                     vs: &str,
@@ -2994,6 +2760,18 @@ impl ViewportPipelines {
                     depth_compare: wgpu::CompareFunction,
                     blend: Option<wgpu::BlendState>| {
             make_c(label, vs, fs, buffers, topology, cull, depth_write, depth_compare, blend, &[], Default::default())
+        };
+        let make_linear = |label: &str,
+                    vs: &str,
+                    fs: &str,
+                    buffers: &[Option<wgpu::VertexBufferLayout>],
+                    topology: wgpu::PrimitiveTopology,
+                    cull: Option<wgpu::Face>,
+                    depth_write: bool,
+                    depth_compare: wgpu::CompareFunction,
+                    blend: Option<wgpu::BlendState>,
+                    bias: wgpu::DepthBiasState| {
+            make_fmt(label, vs, fs, buffers, topology, cull, depth_write, depth_compare, blend, &[], bias, HDR_FORMAT)
         };
         use wgpu::CompareFunction as C;
         use wgpu::PrimitiveTopology as T;
@@ -3011,7 +2789,7 @@ impl ViewportPipelines {
         let opaque = make(
             "parts",
             "vs_part",
-            "fs_part",
+            "fs_part_enc",
             &[Some(vertex_layout.clone()), Some(instance_layout.clone())],
             T::TriangleList,
             Some(wgpu::Face::Back),
@@ -3022,6 +2800,29 @@ impl ViewportPipelines {
         let opaque_two_sided = make(
             "parts-two-sided",
             "vs_part",
+            "fs_part_enc",
+            &[Some(vertex_layout.clone()), Some(instance_layout.clone())],
+            T::TriangleList,
+            None,
+            true,
+            C::Greater,
+            None,
+        );
+        let linear_opaque = make_linear(
+            "parts-linear",
+            "vs_part",
+            "fs_part",
+            &[Some(vertex_layout.clone()), Some(instance_layout.clone())],
+            T::TriangleList,
+            Some(wgpu::Face::Back),
+            true,
+            C::Greater,
+            None,
+            Default::default(),
+        );
+        let linear_opaque_two_sided = make_linear(
+            "parts-linear-two-sided",
+            "vs_part",
             "fs_part",
             &[Some(vertex_layout.clone()), Some(instance_layout.clone())],
             T::TriangleList,
@@ -3029,6 +2830,7 @@ impl ViewportPipelines {
             true,
             C::Greater,
             None,
+            Default::default(),
         );
         let make_cutout = |label: &str, cull: Option<wgpu::Face>| {
             let fs = if samples > 1 { "fs_part_cutout" } else { "fs_part_cutout_test" };
@@ -3072,8 +2874,8 @@ impl ViewportPipelines {
                 cache: crate::pipeline_cache::current(),
             })
         };
-        let cutout = make_cutout("parts-cutout", Some(wgpu::Face::Back));
-        let cutout_two_sided = make_cutout("parts-cutout-two-sided", None);
+        let linear_cutout = make_cutout("parts-cutout", Some(wgpu::Face::Back));
+        let linear_cutout_two_sided = make_cutout("parts-cutout-two-sided", None);
         // The debug views stay compiled in: without them ANV fuses some of
         // the lighting's shared products differently (one test-place pixel's
         // green rounded a step lower, deterministically); with them every
@@ -3127,22 +2929,47 @@ impl ViewportPipelines {
             make_c("decal opaque texel depth (biased)", "vs_part", "fs_decal_depth", &part_buffers,
                 T::TriangleList, cull, true, C::Greater, None, &[], decal_bias)
         });
-        let decal_color = ["fs_part", "fs_part_enc"].map(|fs| {
-            [None, Some(wgpu::Face::Back)].map(|cull| {
-                make_c("decal colour", "vs_part", fs, &part_buffers, T::TriangleList, cull, false, C::GreaterEqual,
+        let decal_color = [None, Some(wgpu::Face::Back)].map(|cull| {
+            make_c("decal colour", "vs_part", "fs_part_enc", &part_buffers, T::TriangleList, cull, false, C::GreaterEqual,
+                Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), &[], decal_bias)
+        });
+        let linear_decal_color = [None, Some(wgpu::Face::Back)].map(|cull| {
+            make_linear("decal colour linear", "vs_part", "fs_part", &part_buffers, T::TriangleList, cull, false, C::GreaterEqual,
+                Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), decal_bias)
+        });
+        let decal_low = (samples == 1).then(|| {
+            ["fs_decal_low_enc", "fs_decal_low_shadowed_enc"].map(|fs| {
+                make_c(fs, "vs_decal_low", fs, &part_buffers, T::TriangleList, None, false, C::GreaterEqual,
                     Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), &[], decal_bias)
             })
         });
-        let decal_low = (samples == 1).then(|| {
-            [["fs_decal_low", "fs_decal_low_enc"], ["fs_decal_low_shadowed", "fs_decal_low_shadowed_enc"]].map(|pair| {
-                pair.map(|fs| {
-                    make_c(fs, "vs_decal_low", fs, &part_buffers, T::TriangleList, None, false, C::GreaterEqual,
-                        Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), &[], decal_bias)
-                })
-            })
-        });
+        let pm = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
         let transparent = make(
             "parts-transparent",
+            "vs_part",
+            "fs_part_enc",
+            &[Some(vertex_layout.clone()), Some(instance_layout.clone())],
+            T::TriangleList,
+            None,
+            false,
+            C::GreaterEqual,
+            pm,
+        );
+        // See-through built-in shapes show their front faces only, as in
+        // Studio (round 19: from inside a translucent part it draws nothing).
+        let transparent_culled = make(
+            "parts-transparent-culled",
+            "vs_part",
+            "fs_part_enc",
+            &[Some(vertex_layout.clone()), Some(instance_layout.clone())],
+            T::TriangleList,
+            Some(wgpu::Face::Back),
+            false,
+            C::GreaterEqual,
+            pm,
+        );
+        let linear_transparent = make_linear(
+            "parts-transparent-linear",
             "vs_part",
             "fs_part",
             &[Some(vertex_layout.clone()), Some(instance_layout.clone())],
@@ -3150,12 +2977,11 @@ impl ViewportPipelines {
             None,
             false,
             C::GreaterEqual,
-            Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            pm,
+            Default::default(),
         );
-        // See-through built-in shapes show their front faces only, as in
-        // Studio (round 19: from inside a translucent part it draws nothing).
-        let transparent_culled = make(
-            "parts-transparent-culled",
+        let linear_transparent_culled = make_linear(
+            "parts-transparent-culled-linear",
             "vs_part",
             "fs_part",
             &[Some(vertex_layout.clone()), Some(instance_layout.clone())],
@@ -3163,28 +2989,18 @@ impl ViewportPipelines {
             Some(wgpu::Face::Back),
             false,
             C::GreaterEqual,
-            Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            pm,
+            Default::default(),
         );
         // GlassTransparentFS already composites the opaque scene. Replace RGB
         // and preserve its energy-derived alpha; ordinary transparents remain
         // premultiplied One / OneMinusSrcAlpha.
-        let glass = make("glass-composite", "vs_part", "fs_part",
+        let glass = make("glass-composite", "vs_part", "fs_part_enc",
             &[Some(vertex_layout.clone()), Some(instance_layout.clone())],
             T::TriangleList, None, false, C::Greater, None);
-        let glass_culled = make("glass-composite-culled", "vs_part", "fs_part",
+        let glass_culled = make("glass-composite-culled", "vs_part", "fs_part_enc",
             &[Some(vertex_layout.clone()), Some(instance_layout.clone())],
             T::TriangleList, Some(wgpu::Face::Back), false, C::Greater, None);
-        // The same four, drawing into the see-through encoding (shader.wgsl
-        // see_out; SeeThrough below).
-        let pm = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
-        let parts = [Some(vertex_layout.clone()), Some(instance_layout.clone())];
-        let see_pipes = SeePipes {
-            transparent: make("parts-transparent-enc", "vs_part", "fs_part_enc", &parts, T::TriangleList, None, false, C::GreaterEqual, pm),
-            transparent_culled: make("parts-transparent-culled-enc", "vs_part", "fs_part_enc", &parts, T::TriangleList, Some(wgpu::Face::Back), false, C::GreaterEqual, pm),
-            glass: make("glass-composite-enc", "vs_part", "fs_part_enc", &parts, T::TriangleList, None, false, C::Greater, None),
-            glass_culled: make("glass-composite-culled-enc", "vs_part", "fs_part_enc", &parts, T::TriangleList, Some(wgpu::Face::Back), false, C::Greater, None),
-        };
-        let see = SeeThrough::new(device, &shader, &bgl, ms);
         let water = crate::water::WaterPass::new(
             device,
             queue,
@@ -3192,7 +3008,7 @@ impl ViewportPipelines {
             &bgl,
             &tex_layout,
             &[Some(vertex_layout.clone()), Some(instance_layout.clone())],
-            HDR_FORMAT,
+            SCENE_FORMAT,
             samples,
         );
         let terrain_vertex_layout = wgpu::VertexBufferLayout {
@@ -3205,8 +3021,8 @@ impl ViewportPipelines {
             bind_group_layouts: &[Some(&bgl), Some(&terrain_bgl)],
             immediate_size: 0,
         });
-        let terrain_pipeline = |constants: &[(&str, f64)]| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(if constants.is_empty() { "terrain" } else { "terrain-low" }),
+        let terrain_pipeline = |label: &str, fs: &str, format: wgpu::TextureFormat, constants: &[(&str, f64)]| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
             layout: Some(&terrain_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
@@ -3232,10 +3048,10 @@ impl ViewportPipelines {
             multisample: ms,
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("fs_terrain"),
+                entry_point: Some(fs),
                 compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: HDR_FORMAT,
+                    format,
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -3243,8 +3059,9 @@ impl ViewportPipelines {
             multiview_mask: None,
             cache: crate::pipeline_cache::current(),
         });
-        let terrain = terrain_pipeline(&[]);
-        let terrain_low = (samples == 1).then(|| terrain_pipeline(&[("TERRAIN_LOW", 1.0)]));
+        let terrain = terrain_pipeline("terrain", "fs_terrain_enc", SCENE_FORMAT, &[]);
+        let linear_terrain = terrain_pipeline("terrain-linear", "fs_terrain", HDR_FORMAT, &[]);
+        let terrain_low = (samples == 1).then(|| terrain_pipeline("terrain-low", "fs_terrain_enc", SCENE_FORMAT, &[("TERRAIN_LOW", 1.0)]));
         let grass_pipeline = |constants: &[(&str, f64)]| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(if constants.is_empty() { "grass" } else { "grass-low" }),
             layout: Some(&terrain_layout),
@@ -3272,7 +3089,7 @@ impl ViewportPipelines {
                 entry_point: Some("fs_grass"),
                 compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: HDR_FORMAT,
+                    format: SCENE_FORMAT,
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -3306,8 +3123,14 @@ impl ViewportPipelines {
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
-                    binding: 2, visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None,
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
                 },
             ],
         });
@@ -3316,7 +3139,7 @@ impl ViewportPipelines {
             bind_group_layouts: &[Some(&bgl), Some(&ssao_layout)],
             immediate_size: 0,
         });
-        let ssao_pipe = |label: &str, fs: &str, format: wgpu::TextureFormat, blend: Option<wgpu::BlendState>| {
+        let ssao_pipe_targets = |label: &str, fs: &str, targets: &[Option<wgpu::ColorTargetState>]| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&ssao_pl),
@@ -3333,27 +3156,33 @@ impl ViewportPipelines {
                     module: &shader,
                     entry_point: Some(fs),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
+                    targets,
                 }),
                 multiview_mask: None,
                 cache: crate::pipeline_cache::current(),
             })
         };
+        let ssao_pipe = |label: &str, fs: &str, format: wgpu::TextureFormat, blend: Option<wgpu::BlendState>| {
+            ssao_pipe_targets(label, fs, &[Some(wgpu::ColorTargetState {
+                format,
+                blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })])
+        };
         let (depth_format, ao_format) = post_float_formats(device);
         let glass_resolve = ssao_pipe("glass depth", "fs_glass_depth", depth_format, None);
-        let ssao_down = ssao_pipe("ssao depth", "fs_ssao_down", depth_format, None);
+        let ssao_down = ssao_pipe_targets("ssao depth", "fs_ssao_down", &[
+            Some(wgpu::ColorTargetState { format: depth_format, blend: None, write_mask: wgpu::ColorWrites::ALL }),
+            Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL }),
+        ]);
         let ssao_main = ssao_pipe("ssao", "fs_ssao", ao_format, None);
         let ssao_blur_x = ssao_pipe("ssao blur across", "fs_ssao_blur_x", ao_format, None);
         let ssao_blur_y = ssao_pipe("ssao blur down", "fs_ssao_blur_y", ao_format, None);
-        // SSAOApply: the scene × the occlusion.
+        // SSAOApply: the sqrt-encoded scene × the occlusion.
         let ssao_apply = ssao_pipe(
             "ssao apply",
             "fs_ssao_apply",
-            HDR_FORMAT,
+            SCENE_FORMAT,
             Some(wgpu::BlendState {
                 color: wgpu::BlendComponent {
                     src_factor: wgpu::BlendFactor::Zero,
@@ -3382,8 +3211,6 @@ impl ViewportPipelines {
             sky,
             opaque,
             opaque_two_sided,
-            cutout,
-            cutout_two_sided,
             opaque_low,
             opaque_plain,
             plain_spec: Default::default(),
@@ -3408,8 +3235,14 @@ impl ViewportPipelines {
             terrain_low,
             grass,
             grass_low,
-            see_pipes,
-            see,
+            linear_opaque,
+            linear_opaque_two_sided,
+            linear_cutout,
+            linear_cutout_two_sided,
+            linear_terrain,
+            linear_transparent,
+            linear_transparent_culled,
+            linear_decal_color,
         }
     }
 }
@@ -3490,9 +3323,9 @@ fn opaque_part_pipeline(
         multisample: *ms,
         fragment: Some(wgpu::FragmentState {
             module: shader,
-            entry_point: Some("fs_part"),
+            entry_point: Some("fs_part_enc"),
             compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
-            targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            targets: &[Some(wgpu::ColorTargetState { format: SCENE_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
         }),
         multiview_mask: None,
         cache: crate::pipeline_cache::current(),
@@ -3556,7 +3389,7 @@ fn supports_two_samples(rs: &egui_wgpu::RenderState) -> bool {
     if !rs.device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES) {
         return false;
     }
-    [HDR_FORMAT, DEPTH_FORMAT, crate::highlight::MASK_FORMAT].into_iter().all(|format| {
+    [SCENE_FORMAT, DEPTH_FORMAT, crate::highlight::MASK_FORMAT].into_iter().all(|format| {
         let flags = rs.adapter.get_texture_format_features(format).flags;
         flags.sample_count_supported(2)
             && (format == DEPTH_FORMAT || flags.contains(Flags::MULTISAMPLE_RESOLVE))
@@ -4917,7 +4750,9 @@ impl Renderer {
     fn read_hdr_layer(&self, rs: &egui_wgpu::RenderState, texture: &wgpu::Texture, size: [u32; 2], layer: u32) -> Option<(u32,u32,Vec<u8>)> {
         crate::render_thread::wait();
         let [w, h] = size;
-        let row = (w * 8).div_ceil(256) * 256;
+        let encoded_10a2 = texture.format() == SCENE_FORMAT;
+        let bpp = if encoded_10a2 { 4 } else { 8 };
+        let row = (w * bpp).div_ceil(256) * 256;
         let buf = rs.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("read HDR"),
             size: (row * h) as u64,
@@ -4960,9 +4795,39 @@ impl Renderer {
         rx.recv().ok()?.ok()?;
         let data = slice.get_mapped_range().ok()?;
         let mut out = Vec::with_capacity((w * h * 8) as usize);
-        for y in 0..h {
-            let o = (y * row) as usize;
-            out.extend_from_slice(&data[o..o + (w * 8) as usize]);
+        if encoded_10a2 {
+            let inv_k = 4.0 / self.gui_exposure.max(1e-4);
+            let f32_to_f16 = |v: f32| -> u16 {
+                let bits = v.to_bits();
+                let sign = ((bits >> 16) & 0x8000) as u16;
+                let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+                let mant = bits & 0x007f_ffff;
+                if exp <= 0 {
+                    sign
+                } else if exp >= 31 {
+                    sign | 0x7c00
+                } else {
+                    sign | ((exp as u16) << 10) | ((mant >> 13) as u16)
+                }
+            };
+            for y in 0..h {
+                let o = (y * row) as usize;
+                for px in data[o..o + (w * 4) as usize].chunks_exact(4) {
+                    let word = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                    let r = (word & 0x3ff) as f32 / 1023.0;
+                    let g = ((word >> 10) & 0x3ff) as f32 / 1023.0;
+                    let b = ((word >> 20) & 0x3ff) as f32 / 1023.0;
+                    let a = ((word >> 30) & 0x3) as f32 / 3.0;
+                    for c in [r * r * inv_k, g * g * inv_k, b * b * inv_k, a] {
+                        out.extend_from_slice(&f32_to_f16(c).to_le_bytes());
+                    }
+                }
+            }
+        } else {
+            for y in 0..h {
+                let o = (y * row) as usize;
+                out.extend_from_slice(&data[o..o + (w * 8) as usize]);
+            }
         }
         drop(data);
         buf.unmap();
@@ -6286,7 +6151,7 @@ impl Renderer {
         let mut owned_textures: Vec<wgpu::Texture> = Vec::with_capacity(8);
         let hdr = tex(
             "viewport-hdr",
-            HDR_FORMAT,
+            SCENE_FORMAT,
             1,
             wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
@@ -6296,18 +6161,12 @@ impl Renderer {
         let msaa_view = if samples == 1 {
             hdr_view.clone()
         } else {
-            let t = tex("viewport-msaa", HDR_FORMAT, samples,
-                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING);
+            let t = tex("viewport-msaa", SCENE_FORMAT, samples,
+                wgpu::TextureUsages::RENDER_ATTACHMENT);
             let v = t.create_view(&Default::default());
             owned_textures.push(t);
             v
         };
-        let see_tex = tex("viewport-see-through", HDR_FORMAT, samples,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING);
-        let see_view = see_tex.create_view(&Default::default());
-        owned_textures.push(see_tex);
-        let see_encode_bg = viewport.see.bind(device, &msaa_view);
-        let see_decode_bg = viewport.see.bind(device, &see_view);
         let depth = tex(
             "viewport-depth",
             DEPTH_FORMAT,
@@ -6317,7 +6176,7 @@ impl Renderer {
         );
         let scene_copy = tex(
             "viewport-scene-copy",
-            HDR_FORMAT,
+            SCENE_FORMAT,
             1,
             wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         );
@@ -6359,28 +6218,30 @@ impl Renderer {
             v
         };
         let ssao_depth_view = half_float("ssao depth", depth_format);
+        let ssao_scene_half_view = half_float("ssao scene half", wgpu::TextureFormat::Rgba8Unorm);
         let ssao_views = [
             half_float("ssao a", ao_format),
             half_float("ssao b", ao_format),
         ];
-        let ssao_bg = |label: &str, input: &wgpu::TextureView| {
+        let ssao_bg = |label: &str, input: &wgpu::TextureView, scene: &wgpu::TextureView| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(label),
                 layout: &viewport.ssao_layout,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&depth_view) },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(input) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&scene_copy.create_view(&Default::default())) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(scene) },
                 ],
             })
         };
-        // down (input unused) → a … occlusion reads the depth → a, blur
-        // across a → b, blur down b → a, apply reads a.
+        // down reads hdr_view (writes depth + half-res RGBA8_UNORM scene);
+        // main/blur read half-res AO; apply reads half-res scene (1 linear tap).
         let ssao_bgs = [
-            ssao_bg("ssao down", &ssao_views[1]),
-            ssao_bg("ssao", &ssao_depth_view),
-            ssao_bg("ssao blur across", &ssao_views[0]),
-            ssao_bg("ssao blur down", &ssao_views[1]),
+            ssao_bg("ssao down", &ssao_views[1], &hdr_view),
+            ssao_bg("ssao", &ssao_depth_view, &ssao_scene_half_view),
+            ssao_bg("ssao blur across", &ssao_views[0], &ssao_scene_half_view),
+            ssao_bg("ssao blur down", &ssao_views[1], &ssao_scene_half_view),
+            ssao_bg("ssao apply", &ssao_views[0], &ssao_scene_half_view),
         ];
         let display = tex(
             "viewport",
@@ -6422,9 +6283,6 @@ impl Renderer {
             samples,
             size,
             msaa: msaa_view,
-            see: see_view,
-            see_encode_bg,
-            see_decode_bg,
             depth: depth_view,
             hdr,
             hdr_view,
@@ -6434,6 +6292,7 @@ impl Renderer {
             glass_bg,
             glass_depth,
             ssao_depth_view,
+            ssao_scene_half_view,
             ssao_views,
             ssao_bgs,
             display,
@@ -6515,7 +6374,7 @@ impl Renderer {
             }
         }
         let pass = self.forcefield[slot]
-            .get_or_insert_with(|| crate::forcefield::ForceFieldPass::new(&rs.device, &rs.queue, HDR_FORMAT, t.samples));
+            .get_or_insert_with(|| crate::forcefield::ForceFieldPass::new(&rs.device, &rs.queue, SCENE_FORMAT, t.samples));
         let encoder = self
             .post_encoder
             .get_or_insert_with(|| rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport post") }));
@@ -6531,6 +6390,7 @@ impl Renderer {
             cam_up,
             near,
             time,
+            self.gui_exposure,
             list,
         );
     }
@@ -6871,7 +6731,6 @@ impl Renderer {
                 _ => static_ranges.push((pass, key, start, end, lod)),
             }
         };
-        let mut see_bounds = SeeBounds::new(Mat4::from_cols_array_2d(&frame.globals.view_proj), size);
         for b in &self.st.batches {
             if !box_visible(&planes, b.lo, b.hi) {
                 stats.culled_batches += 1;
@@ -6893,9 +6752,6 @@ impl Renderer {
             stats.lod_skipped += (b.count - n) as usize;
             if n == 0 {
                 continue;
-            }
-            if b.pass == Pass::Decal || b.pass == Pass::Cutout {
-                see_bounds.add_box(b.lo, b.hi);
             }
             let straddles_frustum = !box_inside(&planes, b.lo, b.hi);
             let straddles_dist = frame.quality.is_some() && {
@@ -7063,23 +6919,10 @@ impl Renderer {
                         false
                     });
                 let raw = to_raw(d, item.bias);
-                // (a skinned mesh's vertices can leave its box)
-                let see_bound = |b: &mut SeeBounds| {
-                    if self.meshes.get(mesh_slot(d)).is_some_and(|m| m.storage) {
-                        b.set_full();
-                    }
-                    b.add_sphere(d.xf.pos, rad);
-                };
                 match pass_of(d) {
                     Some(Pass::Opaque) => dyn_opaque.push((draw_key(d), raw, rad)),
-                    Some(Pass::Cutout) => {
-                        see_bound(&mut see_bounds);
-                        dyn_cutout.push((draw_key(d), raw, rad))
-                    }
-                    Some(Pass::Decal) => {
-                        see_bound(&mut see_bounds);
-                        dyn_decal.push((draw_key(d), raw))
-                    }
+                    Some(Pass::Cutout) => dyn_cutout.push((draw_key(d), raw, rad)),
+                    Some(Pass::Decal) => dyn_decal.push((draw_key(d), raw)),
                     // A see-through union is drawn two-sided (its winding
                     // isn't trusted): from inside its box every face Studio
                     // would draw faces away, so nothing shows (Place B's
@@ -7098,13 +6941,9 @@ impl Renderer {
                         }
                     }
                     None if solid_host && d.tex_mode == TexMode::Decal && d.texture.is_some() => {
-                        see_bound(&mut see_bounds);
                         surface_decals.push((dist, draw_key(d), raw))
                     }
-                    None => {
-                        see_bound(&mut see_bounds);
-                        blended.push((dist, draw_key(d), raw))
-                    }
+                    None => blended.push((dist, draw_key(d), raw)),
                 }
             }
         }
@@ -7122,7 +6961,6 @@ impl Renderer {
         sort_stable_by(blended, |a, b| transparent_order(a.2.extra[0], a.0, b.2.extra[0], b.0));
         // Back to front; equal distances keep source order (stable sort).
         sort_stable_by(surface_decals, |a, b| b.0.total_cmp(&a.0));
-        let see_rects = see_bounds.rects();
         let raw = &mut scratch.raw;
         raw.reserve(
             dyn_opaque.len()
@@ -7336,7 +7174,7 @@ impl Renderer {
                         queue,
                         globals_layout,
                         &shader_source(self.reduced, self.caps.storage_buffers(), full_mat_params(&self.caps)),
-                        HDR_FORMAT,
+                        SCENE_FORMAT,
                         DEPTH_FORMAT,
                         samples,
                     )
@@ -7960,27 +7798,27 @@ impl Renderer {
                             if !box_visible(&face_planes, b.lo, b.hi) {
                                 continue;
                             }
-                            pass.set_pipeline(if self.culls_back(b.key.0) { &pv.opaque } else { &pv.opaque_two_sided });
+                            pass.set_pipeline(if self.culls_back(b.key.0) { &pv.linear_opaque } else { &pv.linear_opaque_two_sided });
                             draw_uncounted(&mut pass, b.key, b.start..b.start + b.count, 0);
                         }
                         for b in self.st.batches.iter().filter(|b| b.pass == Pass::Cutout) {
                             if !box_visible(&face_planes, b.lo, b.hi) {
                                 continue;
                             }
-                            pass.set_pipeline(if self.culls_back(b.key.0) { &pv.cutout } else { &pv.cutout_two_sided });
+                            pass.set_pipeline(if self.culls_back(b.key.0) { &pv.linear_cutout } else { &pv.linear_cutout_two_sided });
                             draw_uncounted(&mut pass, b.key, b.start..b.start + b.count, 0);
                         }
                         pass.set_vertex_buffer(1, self.instance_buf.slice(..));
                         for r in &opaque_runs {
-                            pass.set_pipeline(if self.culls_back(r.0.0) { &pv.opaque } else { &pv.opaque_two_sided });
+                            pass.set_pipeline(if self.culls_back(r.0.0) { &pv.linear_opaque } else { &pv.linear_opaque_two_sided });
                             draw_uncounted(&mut pass, r.0, r.1..r.2, 0);
                         }
                         for r in &cutout_runs {
-                            pass.set_pipeline(if self.culls_back(r.0.0) { &pv.cutout } else { &pv.cutout_two_sided });
+                            pass.set_pipeline(if self.culls_back(r.0.0) { &pv.linear_cutout } else { &pv.linear_cutout_two_sided });
                             draw_uncounted(&mut pass, r.0, r.1..r.2, 0);
                         }
                         if !self.terrain_chunks.is_empty() {
-                            pass.set_pipeline(&pv.terrain);
+                            pass.set_pipeline(&pv.linear_terrain);
                             pass.set_bind_group(1, &self.terrain_bg, &[]);
                             for c in self.terrain_chunks.values() {
                                 if box_visible(&face_planes, c.lo, c.hi) {
@@ -7997,32 +7835,20 @@ impl Renderer {
             }
         }
         crate::gpu_timing::mark(&mut encoder, "gpu: env probe");
-        // Decals, then see-through parts back to front.
-        let linear_pipes = SeePipes {
-            transparent: viewport.transparent.clone(),
-            transparent_culled: viewport.transparent_culled.clone(),
-            glass: viewport.glass.clone(),
-            glass_culled: viewport.glass_culled.clone(),
-        };
-        // Studio's encoded blend (SeeThrough), when anything blends this frame.
+        // The main scene target is Studio's sqrt-encoded R10G10B10A2_UNORM, so
+        // opaque draws, decals, cutouts, and see-through parts render directly
+        // into one MSAA target and blend in Studio's sqrt encoding with no
+        // separate encode/decode passes.
         let has_cutout = !cutout_runs.is_empty()
             || static_ranges.iter().any(|r| r.0 == Pass::Cutout);
-        let has_pre_split_see = !surface_decal_runs.is_empty() || has_cutout;
-        let encoded = !viewport.see.linear
-            && (has_pre_split_see
-                || !decal_runs.is_empty()
-                || !blend_runs.is_empty()
-                || static_ranges.iter().any(|r| r.0 == Pass::Decal));
-        let pipes = if encoded { &viewport.see_pipes } else { &linear_pipes };
-        let enc = usize::from(encoded);
         // A Decal / Texture on a solid host is lit as the face under it is
         // drawn (opaque_pipe): with opaque_low's light at a low profile,
-        // else with fs_part's.
+        // else with fs_part_enc's.
         let surface_decal_pipe = frame
             .quality
             .filter(|profile| profile.detail() < 2.0)
             .zip(viewport.decal_low.as_ref())
-            .map_or(&viewport.decal_color[enc][0], |(profile, low)| &low[usize::from(profile.shadow_tile_divisor() != 0)][enc]);
+            .map_or(&viewport.decal_color[0], |(profile, low)| &low[usize::from(profile.shadow_tile_divisor() != 0)]);
         let surface_decals = |pass: &mut wgpu::RenderPass, calls: &mut usize| {
             if !surface_decal_runs.is_empty() {
                 unbind();
@@ -8037,25 +7863,25 @@ impl Renderer {
             if has_cutout {
                 // Opaque SurfaceAppearance AlphaMode=Transparency (Cutout) parts:
                 // opaque texels (>= 0.5) wrote scene depth in decal_depth; color
-                // blends in Studio's sqrt-encoded pass (before split water/glass
+                // blends in Studio's sqrt-encoded scene (before split water/glass
                 // copy so foliage shows through glass and water).
                 unbind();
                 pass.set_bind_group(2, &target.glass_bg, &[]);
                 pass.set_vertex_buffer(1, self.static_buf.slice(..));
                 for r in static_ranges.iter().filter(|r| r.0 == Pass::Cutout) {
                     pass.set_pipeline(if self.culls_back(r.1 .0) {
-                        &pipes.transparent_culled
+                        &viewport.transparent_culled
                     } else {
-                        &pipes.transparent
+                        &viewport.transparent
                     });
                     draw(pass, r.1, r.2..r.3, r.4, calls);
                 }
                 pass.set_vertex_buffer(1, self.instance_buf.slice(..));
                 for r in &cutout_runs {
                     pass.set_pipeline(if self.culls_back(r.0 .0) {
-                        &pipes.transparent_culled
+                        &viewport.transparent_culled
                     } else {
-                        &pipes.transparent
+                        &viewport.transparent
                     });
                     draw_scene_dynamic(pass, r.0, r.1..r.2, calls);
                 }
@@ -8066,7 +7892,7 @@ impl Renderer {
         let see_through = |pass: &mut wgpu::RenderPass, calls: &mut usize| {
             unbind();
             pass.set_bind_group(2, &target.glass_bg, &[]);
-            pass.set_pipeline(&pipes.transparent);
+            pass.set_pipeline(&viewport.transparent);
             pass.set_vertex_buffer(1, self.static_buf.slice(..));
             for r in static_ranges.iter().filter(|r| r.0 == Pass::Decal) {
                 draw(pass, r.1, r.2..r.3, r.4, calls);
@@ -8077,13 +7903,13 @@ impl Renderer {
             }
             for r in &blend_runs {
                 pass.set_pipeline(if r.1 < glass_end {
-                    if self.culls_back(r.0 .0) { &pipes.glass_culled } else { &pipes.glass }
+                    if self.culls_back(r.0 .0) { &viewport.glass_culled } else { &viewport.glass }
                 } else if raw[r.1 as usize].extra[3] == DECAL_TEX_MODE {
-                    &viewport.decal_color[enc][usize::from(self.culls_back(r.0 .0))]
+                    &viewport.decal_color[usize::from(self.culls_back(r.0 .0))]
                 } else if self.culls_back(r.0 .0) {
-                    &pipes.transparent_culled
+                    &viewport.transparent_culled
                 } else {
-                    &pipes.transparent
+                    &viewport.transparent
                 });
                 draw_scene_dynamic(pass, r.0, r.1..r.2, calls);
             }
@@ -8115,72 +7941,6 @@ impl Renderer {
             })
             .forget_lifetime()
         };
-        // The see-through encoding: the MSAA scene copied in (per sample),
-        // then a pass drawing into it with the scene's depth.
-        let see_begin = |encoder: &mut wgpu::CommandEncoder| {
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("see-through encode"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &target.see,
-                        depth_slice: None,
-                        resolve_target: None,
-                        // (not cleared: only the tiles written below are
-                        // drawn into and decoded, SeeBounds)
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(&viewport.see.encode);
-                pass.set_bind_group(0, &self.globals_bg, &[]);
-                pass.set_bind_group(1, &target.see_encode_bg, &[]);
-                for &[x, y, w, h] in &see_rects {
-                    pass.set_scissor_rect(x, y, w, h);
-                    pass.draw(0..3, 0..1);
-                }
-            }
-            crate::gpu_timing::mark(encoder, "gpu: see-through encode (bounded)");
-            let mut pass = encoder
-                .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("see-through"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &target.see,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-                    })],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &target.depth,
-                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
-                        stencil_ops: None,
-                    }),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                })
-                .forget_lifetime();
-            pass.set_bind_group(0, &self.globals_bg, &[]);
-            pass.set_bind_group(2, &target.glass_bg, &[]);
-            pass
-        };
-        // ... and the covered pixels decoded back into the scene (resolved);
-        // the pass stays open for the editor's lines.
-        let see_end = |encoder: &mut wgpu::CommandEncoder, last: bool| {
-            let mut pass = scene_pass(encoder, "see-through decode", false, last, true);
-            pass.set_pipeline(&viewport.see.decode);
-            pass.set_bind_group(0, &self.globals_bg, &[]);
-            pass.set_bind_group(1, &target.see_decode_bg, &[]);
-            for &[x, y, w, h] in &see_rects {
-                pass.set_scissor_rect(x, y, w, h);
-                pass.draw(0..3, 0..1);
-            }
-            // (the editor's lines follow over the whole view)
-            pass.set_scissor_rect(0, 0, target.size[0], target.size[1]);
-            pass
-        };
         let lines = |pass: &mut wgpu::RenderPass| {
             if !frame.lines.is_empty() {
                 pass.set_bind_group(0, &self.globals_bg, &[]);
@@ -8192,10 +7952,10 @@ impl Renderer {
             }
         };
         {
-            // The encoded blends read MSAA directly. Resolve here only
-            // when a later pass already needs the single-sample snapshot.
-            let resolve = !encoded || (split && !has_pre_split_see);
-            let mut pass = scene_pass(&mut encoder, "viewport", true, !split && !encoded, resolve);
+            // When `!split`, the entire scene (opaque, terrain, grass, sky,
+            // cutouts, decals, see-through, lines) renders in one MSAA pass
+            // and discards the MSAA color buffer after resolving to `hdr_view`.
+            let mut pass = scene_pass(&mut encoder, "viewport", true, !split, true);
             pass.set_bind_group(2, &target.glass_bg, &[]);
             pass.set_bind_group(0, &self.globals_bg, &[]);
             pass.set_bind_group(1, &self.textures[0], &[]);
@@ -8246,7 +8006,7 @@ impl Renderer {
                 pass.set_pipeline(opaque_pipe(r.0, &raw[r.1 as usize..r.2 as usize]));
                 draw_scene_dynamic(&mut pass, r.0, r.1..r.2, &mut calls);
             }
-            // Terrain chunks and decoration grass in view.
+            // Terrain chunks (front-to-back for early-Z) and decoration grass in view.
             if !self.terrain_chunks.is_empty() || !self.terrain_grass.is_empty() {
                 let use_low = globals.perf[3] > 0.5 && globals.perf[0] < 1.5;
                 pass.set_bind_group(1, &self.terrain_bg, &[]);
@@ -8257,16 +8017,28 @@ impl Renderer {
                         &viewport.terrain
                     };
                     pass.set_pipeline(terrain);
-                    for c in self.terrain_chunks.values() {
-                        if box_visible(&planes, c.lo, c.hi)
-                            && (frame.quality.is_none() || box_distance(cam, c.lo, c.hi) <= draw_distance)
-                            && !self.occlusion.is_occluded(c.lo, c.hi)
-                        {
-                            rustudio_core::bench::perf::draw(rustudio_core::bench::perf::SCENE, 1, (c.count / 3) as u64);
-                            draw_top::add(0, usize::MAX, (c.count / 3) as u64, 1);
-                            pass.set_vertex_buffer(0, c.vbuf.slice(..));
-                            pass.draw(0..c.count, 0..1);
-                        }
+                    let mut terrain_order: Vec<(f32, &TerrainChunk)> = self
+                        .terrain_chunks
+                        .values()
+                        .filter_map(|c| {
+                            if !box_visible(&planes, c.lo, c.hi) {
+                                return None;
+                            }
+                            let dist = box_distance(cam, c.lo, c.hi);
+                            if (frame.quality.is_some() && dist > draw_distance)
+                                || self.occlusion.is_occluded(c.lo, c.hi)
+                            {
+                                return None;
+                            }
+                            Some((dist, c))
+                        })
+                        .collect();
+                    terrain_order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                    for (_, c) in terrain_order {
+                        rustudio_core::bench::perf::draw(rustudio_core::bench::perf::SCENE, 1, (c.count / 3) as u64);
+                        draw_top::add(0, usize::MAX, (c.count / 3) as u64, 1);
+                        pass.set_vertex_buffer(0, c.vbuf.slice(..));
+                        pass.draw(0..c.count, 0..1);
                     }
                 }
                 if !self.terrain_grass.is_empty() {
@@ -8347,8 +8119,8 @@ impl Renderer {
                 unbind();
             }
             // Opaque authored decal texels and opaque cutout SurfaceAppearance
-            // texels (>= 0.5) contribute scene depth while keeping the encoded
-            // color pass for Studio-accurate blending on fractional edges.
+            // texels (>= 0.5) contribute scene depth while blending fractional
+            // edges directly in Studio's sqrt-encoded scene target.
             if has_cutout {
                 pass.set_vertex_buffer(1, self.static_buf.slice(..));
                 for r in static_ranges.iter().filter(|r| r.0 == Pass::Cutout) {
@@ -8380,26 +8152,14 @@ impl Renderer {
                     draw_dynamic_uncounted(&mut pass, r.0, r.1..r.2);
                 }
             }
-            if !encoded {
-                surface_decals(&mut pass, &mut calls);
-                if !split {
-                    lines(&mut pass);
-                    see_through(&mut pass, &mut calls);
-                }
+            surface_decals(&mut pass, &mut calls);
+            if !split {
+                see_through(&mut pass, &mut calls);
+                lines(&mut pass);
             }
         }
-        crate::gpu_timing::mark(&mut encoder, "gpu: scene (opaque, terrain, unencoded blends)");
+        crate::gpu_timing::mark(&mut encoder, "gpu: scene (opaque, terrain, blends)");
         drop(r_scope);
-        // Decals on solid hosts and opaque cutout SurfaceAppearances belong to
-        // the opaque scene: draw before terrain water and glass read it.
-        if encoded && split && has_pre_split_see {
-            let mut pass = see_begin(&mut encoder);
-            surface_decals(&mut pass, &mut calls);
-            drop(pass);
-            crate::gpu_timing::mark(&mut encoder, "gpu: see-through draws");
-            drop(see_end(&mut encoder, false));
-            crate::gpu_timing::mark(&mut encoder, "gpu: see-through decode (bounded)");
-        }
         if split {
             let u = viewport.water.uniforms(&frame.water, target.size);
             queue.write_buffer(&viewport.water.buf, 0, bytemuck::bytes_of(&u));
@@ -8480,29 +8240,12 @@ impl Renderer {
                 pass.set_bind_group(1, &target.ssao_bgs[0], &[]);
                 pass.draw(0..3, 0..1);
             }
-            if !encoded {
+            {
                 let mut pass = scene_pass(&mut encoder, "see-through", false, true, true);
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 see_through(&mut pass, &mut calls);
                 lines(&mut pass);
             }
-        }
-        if encoded {
-            let mut pass = see_begin(&mut encoder);
-            if !split {
-                surface_decals(&mut pass, &mut calls);
-            }
-            see_through(&mut pass, &mut calls);
-            drop(pass);
-            crate::gpu_timing::mark(&mut encoder, "gpu: see-through draws");
-            let mut pass = see_end(&mut encoder, true);
-            lines(&mut pass);
-            drop(pass);
-            crate::gpu_timing::mark(&mut encoder, "gpu: see-through decode (bounded)");
-        }
-        // (only when something ran: an empty span would still read a few
-        // nanoseconds of "see-through" in frames without any)
-        if split || encoded {
             crate::gpu_timing::mark(&mut encoder, "gpu: water, glass, split see-through");
         }
         stats.draw_calls = calls;
@@ -8513,16 +8256,40 @@ impl Renderer {
             || rustudio_core::rustudio_settings::performance_value("ssao") != "off",
             |profile| profile.ssao(),
         ) {
-            // The apply pass is the only reader of this snapshot.
-            encoder.copy_texture_to_texture(target.hdr.as_image_copy(), target.scene_copy.as_image_copy(),
-                wgpu::Extent3d { width: target.size[0], height: target.size[1], depth_or_array_layers: 1 });
-            crate::gpu_timing::mark(&mut encoder, "gpu: scene copy");
-            let steps: [(&str, &wgpu::RenderPipeline, usize, &wgpu::TextureView, bool); 5] = [
-                ("ssao depth", &viewport.ssao_down, 0, &target.ssao_depth_view, true),
+            // Downsample depth + encoded scene to half-res RGBA8_UNORM in one MRT pass
+            // (matching Studio event 358 without copying the full-res scene buffer).
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("ssao depth"),
+                    color_attachments: &[
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &target.ssao_depth_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store },
+                        }),
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &target.ssao_scene_half_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                        }),
+                    ],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&viewport.ssao_down);
+                pass.set_bind_group(0, &self.globals_bg, &[]);
+                pass.set_bind_group(1, &target.ssao_bgs[0], &[]);
+                pass.draw(0..3, 0..1);
+            }
+            let steps: [(&str, &wgpu::RenderPipeline, usize, &wgpu::TextureView, bool); 4] = [
                 ("ssao", &viewport.ssao_main, 1, &target.ssao_views[0], true),
                 ("ssao blur across", &viewport.ssao_blur_x, 2, &target.ssao_views[1], true),
                 ("ssao blur down", &viewport.ssao_blur_y, 3, &target.ssao_views[0], true),
-                ("ssao apply", &viewport.ssao_apply, 2, &target.hdr_view, false),
+                ("ssao apply", &viewport.ssao_apply, 4, &target.hdr_view, false),
             ];
             for (label, pipeline, bg, view, clear) in steps {
                 if label == "ssao apply" && (std::env::var_os("RUSTUDIO_TERRAIN_CAPTURE_NO_AO").is_some() || std::env::var_os("RUSTUDIO_TERRAIN_CAPTURE_ID").is_some()) { continue; }

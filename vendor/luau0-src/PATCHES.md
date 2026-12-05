@@ -30,6 +30,17 @@ segfaulted in `Luau::CodeGen::compileInternal`; without native code the
 "function" was a string. Seen with a game's LocalScript whose
 bytecode had been through a lossy UTF-8 conversion.
 
+## luau_compile_dump and luau_codegen_get_assembly (2026-12-04)
+
+`luau/Compiler/include/luacode.h`, `luau/Compiler/src/lcode.cpp`: `luau_compile_dump` /
+`luau_free_dump` expose `Luau::BytecodeBuilder`'s built-in disassembler (`dumpEverything`,
+`dumpSourceRemarks`), raw bytecode, and function/instruction counts for rustudio's
+Bytecode dock panel.
+
+`luau/CodeGen/include/luacodegen.h`, `luau/CodeGen/src/lcodegen.cpp`:
+`luau_codegen_get_assembly` / `luau_codegen_free` expose `Luau::CodeGen::getAssembly`
+to inspect native IR and x86_64/ARM64 assembly in the Bytecode dock panel.
+
 ## Earlier patches
 
 Also marked `rustudio:`: `lua_setcfunctionname` (a C closure's debug

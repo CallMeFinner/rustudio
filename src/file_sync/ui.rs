@@ -21,6 +21,9 @@
 use egui::{Align, Color32, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use rustudio_engine::theme;
 
+#[cfg(target_os = "ios")]
+use rustudio_core::ios_dialog as rfd;
+
 use super::diff::{self, Row};
 use super::plan::{Line, MapRow};
 use super::settings::{AskDeletes, Initial, LogLevel, Prompts};

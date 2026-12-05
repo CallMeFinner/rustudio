@@ -101,6 +101,11 @@ pub struct PropertiesState {
     select_all_pending: bool,
     /// Frame number on which `editing` was opened (avoids closing on the opening click).
     edit_open_frame: u64,
+    /// Last observed soft-keyboard height (dp) in `properties_ui`, used to
+    /// scroll the active edited row back into view when the mobile keyboard opens.
+    last_ime_h: f32,
+    /// True on the frame the soft keyboard grew/opened in `properties_ui`.
+    ime_grew_this_frame: bool,
     /// The word a double-click selected, held until the button is released
     /// (egui would otherwise select on release and flash a caret on press).
     /// Quick presses counted toward double/triple click: frame, count, time, place.
@@ -841,6 +846,44 @@ impl PropertiesState {
     pub fn editing_active(&self) -> bool {
         self.editing.is_some()
     }
+
+    pub fn editing_just_opened(&self, frame_no: u64) -> bool {
+        self.editing.is_some() && frame_no <= self.edit_open_frame.saturating_add(2)
+    }
+}
+
+/// Ensures `PlatformOutput::ime` is populated while a property text edit is
+/// active or opening. Without this:
+/// 1. On the opening tap frame, `TextEdit` has not rendered yet so `o.ime` would
+///    be `None`, causing `eframe` (Web) to blur `text_agent` or `egui-winit`
+///    (iOS) to toggle `set_ime_allowed(false)` when switching between rows.
+/// 2. On the frame the mobile keyboard opens and shrinks the Properties drawer,
+///    a row near the bottom (like `Size`) can momentarily fall below the
+///    `ScrollArea` clip rect before `scroll_to_rect` takes effect on the next
+///    frame; `egui::TextEdit` skips setting `o.ime` when `!is_rect_visible`,
+///    which immediately closes the soft keyboard (`resignFirstResponder` / `blur`).
+fn ensure_ime_output(ctx: &egui::Context, rect: Rect, clip: Rect) {
+    let clipped = if rect.is_positive() {
+        let inter = rect.intersect(clip);
+        if inter.is_positive() { inter } else { rect }
+    } else {
+        clip
+    };
+    let ime_r = if clipped.is_positive() {
+        clipped
+    } else {
+        Rect::from_min_size(Pos2::ZERO, Vec2::splat(1.0))
+    };
+    ctx.output_mut(|o| {
+        if o.ime.is_none() {
+            o.ime = Some(egui::output::IMEOutput {
+                rect: ime_r,
+                cursor_rect: ime_r,
+                should_interrupt_composition: false,
+                purpose: egui::IMEPurpose::Normal,
+            });
+        }
+    });
 }
 
 impl Editor {
@@ -858,6 +901,9 @@ impl Editor {
     pub fn properties_ui(&mut self, ui: &mut egui::Ui) {
         let _p = rustudio_core::bench::scope("properties_build");
         self.props.enum_popup_open = false;
+        let ime_h = crate::android_bridge::ime_height_dp(ui.ctx().pixels_per_point());
+        self.props.ime_grew_this_frame = ime_h > self.props.last_ime_h + 1.0;
+        self.props.last_ime_h = ime_h;
         // Studio: the filter field always, its shortcut in the hint; the
         // selection's class and name are in the panel's title.
         let filter_hint = if cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui() {
@@ -873,6 +919,9 @@ impl Editor {
         );
         if filter_resp.clicked() || filter_resp.gained_focus() {
             crate::android_bridge::show_keyboard_now();
+            ensure_ime_output(ui.ctx(), filter_resp.rect, ui.clip_rect());
+        } else if filter_resp.has_focus() {
+            ensure_ime_output(ui.ctx(), filter_resp.rect, ui.clip_rect());
         }
         ui.add_space(2.0);
         self.props.drawn.clear();
@@ -2883,6 +2932,9 @@ impl Editor {
         if plus {
             self.props.editing = Some(("tag:new".into(), String::new()));
             self.props.edit_open_frame = self.game.frame_no;
+            let eid = egui::Id::new(("prop_edit", "tag:new"));
+            p.ui.ctx().memory_mut(|m| m.request_focus(eid));
+            ensure_ime_output(p.ui.ctx(), p.ui.max_rect(), p.ui.clip_rect());
             crate::android_bridge::show_keyboard_now();
         }
         if self.props.editing.as_ref().is_some_and(|(k, _)| k == "tag:new") {
@@ -3337,6 +3389,10 @@ fn text_cell_on(
             // (and `owns_ime_events(eid)`) is already true — egui 0.36
             // collapses any non-empty cursor selection when `!owns_ime_events`.
             ctx.memory_mut(|m| m.request_focus(eid));
+            ensure_ime_output(&ctx, v, p.ui.clip_rect());
+            if rustudio_core::rustudio_settings::mobile_ui() && v.is_positive() {
+                p.ui.scroll_to_rect(v.expand2(Vec2::new(0.0, 28.0)), Some(egui::Align::Center));
+            }
             crate::android_bridge::show_keyboard_now();
             props.drag = None;
             props.edit_layout = None;
@@ -3488,6 +3544,16 @@ fn text_cell_on(
         props.editing = None;
         props.select_all_pending = false;
         return Some(text);
+    }
+    if mobile && v.is_positive()
+        && (frame_no <= props.edit_open_frame + 2
+            || props.ime_grew_this_frame
+            || (!p.ui.is_rect_visible(v) && resp.changed()))
+    {
+        p.ui.scroll_to_rect(v.expand2(Vec2::new(0.0, 28.0)), Some(egui::Align::Center));
+    }
+    if keep_focus || ctx.memory(|m| m.has_focus(eid)) {
+        ensure_ime_output(&ctx, if resp.rect.is_positive() { resp.rect } else { v }, p.ui.clip_rect());
     }
     props.editing = Some((key.to_string(), text));
     None
@@ -4416,5 +4482,42 @@ mod tests {
         assert_eq!(super::box_off(), rustudio_engine::theme::defaults::PANEL_ALT);
         assert_eq!(super::dropdown_bg(false), rustudio_engine::theme::defaults::PANEL_ALT);
         assert_eq!(super::dropdown_bg(true), rustudio_engine::theme::defaults::ACTIVE_TAB);
+    }
+
+    /// Regression test: tapping a property value cell must keep `platform_output.ime`
+    /// populated on the opening tap frame AND on subsequent frames even if the
+    /// mobile soft keyboard shrinks the Properties drawer clip rect above the row
+    /// before `scroll_to_rect` takes effect — otherwise `egui-winit` / `eframe`
+    /// immediately closes the OS keyboard right after opening.
+    #[test]
+    fn text_cell_keeps_ime_alive_on_open_and_when_clipped_by_keyboard() {
+        let mut props = super::PropertiesState::default();
+        let ctx = egui::Context::default();
+        let key = "Size";
+        let initial = "105.562, 22.928, 104.537";
+        let cell_rect = egui::Rect::from_min_size(egui::pos2(120.0, 280.0), egui::vec2(180.0, 20.0));
+
+        // Frame 1: user taps Size near the bottom of the drawer.
+        let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut p = super::Painter { ui, width: 300.0, x0: 0.0 };
+            assert!(super::text_cell_on(&mut props, 1, &mut p, key, cell_rect, initial, false, true).is_none());
+        });
+        out1.textures_delta.clear();
+        assert!(
+            out1.platform_output.ime.is_some(),
+            "IME must be requested on the opening tap frame so the keyboard stays open"
+        );
+
+        // Frame 2: soft keyboard opens and shrinks the drawer's clip rect above `cell_rect`.
+        let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_clip_rect(egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(300.0, 180.0)));
+            let mut p = super::Painter { ui, width: 300.0, x0: 0.0 };
+            assert!(super::text_cell_on(&mut props, 2, &mut p, key, cell_rect, initial, false, false).is_none());
+        });
+        out2.textures_delta.clear();
+        assert!(
+            out2.platform_output.ime.is_some(),
+            "IME must stay populated even when the edited row is momentarily clipped below the shrunk drawer"
+        );
     }
 }

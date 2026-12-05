@@ -1397,7 +1397,7 @@ pub fn mobile_ui() -> bool {
     match MOBILE_UI_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
         1 => false,
         2 => true,
-        _ => false,
+        _ => cfg!(any(target_os = "android", target_os = "ios")),
     }
 }
 

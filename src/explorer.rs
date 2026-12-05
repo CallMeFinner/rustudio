@@ -1304,6 +1304,10 @@ impl Editor {
                     actions.push(RowAction::OpenScript(r));
                     ui.close();
                 }
+                if item(ui, "View Bytecode", true) {
+                    actions.push(RowAction::ViewBytecode(r));
+                    ui.close();
+                }
             }
             let eff_sel: Vec<Ref> = if selected {
                 self.game.doc.selection.clone()
@@ -1475,6 +1479,10 @@ impl Editor {
             RowAction::OpenScript(r) => {
                 self.open_script.push(r);
             }
+            RowAction::ViewBytecode(r) => {
+                self.bytecode_panel.inspect_script(r, false);
+                self.ui.panel_requests.push((crate::app::Tab::Bytecode, Some(true)));
+            }
             RowAction::ToggleShowDevelopmentGui => {
                 let next = !self.starter_gui_shown();
                 self.set_starter_gui_shown(next);
@@ -1513,6 +1521,7 @@ enum RowAction {
     Action(&'static str),
     SelectChildren(Ref),
     OpenScript(Ref),
+    ViewBytecode(Ref),
     ToggleShowDevelopmentGui,
     AddonContextAction(String, Ref, Vec<Ref>),
 }

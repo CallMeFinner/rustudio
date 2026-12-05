@@ -32,6 +32,10 @@ pub mod studio_content;
 pub mod studio_vfs;
 pub mod paths;
 pub mod platform;
+#[cfg(target_os = "ios")]
+pub mod ios_ffi;
+#[cfg(target_os = "ios")]
+pub mod ios_dialog;
 pub mod time;
 pub mod task;
 pub mod assets;

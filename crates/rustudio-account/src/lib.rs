@@ -99,6 +99,8 @@ impl_from!(
     toml::ser::Error
 );
 #[cfg(not(target_arch = "wasm32"))]
-impl_from!(ureq::Error, keyring::Error);
+impl_from!(ureq::Error);
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+impl_from!(keyring::Error);
 
 pub type Result<T> = std::result::Result<T, Error>;

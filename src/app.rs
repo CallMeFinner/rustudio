@@ -5,6 +5,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use rustudio_core::time::Instant;
 
+#[cfg(target_os = "ios")]
+use rustudio_core::ios_dialog as rfd;
+
 use egui::RichText;
 use egui_dock::{DockArea, DockState, TabViewer};
 use glam::Vec3;
@@ -59,6 +62,8 @@ pub enum Tab {
     Output,
     /// Native Team Create Script Drafts panel (Window > Script > Drafts).
     Drafts,
+    /// Luau Bytecode inspector panel (Window > Script > Bytecode).
+    Bytecode,
     /// Studio's Avatar Settings (File > Avatar Settings).
     AvatarSettings,
     /// Studio's Terrain Editor (Home / View > Terrain Editor).
@@ -95,6 +100,7 @@ impl Tab {
             Tab::Properties => "Properties",
             Tab::Output => "Output",
             Tab::Drafts => "Drafts",
+            Tab::Bytecode => "Bytecode",
             Tab::AvatarSettings => "Avatar Settings",
             Tab::TerrainEditor => "Terrain Editor",
             Tab::Toolbox => "Toolbox",
@@ -273,6 +279,8 @@ pub struct Editor {
     pub hover: Option<Ref>,
     pub(crate) hover_pick: crate::viewport::HoverPick,
     pub drag: Option<GizmoDrag>,
+    /// Two-finger pinch-to-scale gesture in main editing (`src/viewport.rs`).
+    pub pinch_scale: Option<crate::viewport::PinchScaleDrag>,
     /// Native 2D GUI gizmo drag state (src/gui_gizmo.rs).
     pub gui_gizmo: crate::gui_gizmo::GuiGizmoState,
     pub marquee: Option<egui::Pos2>,
@@ -391,6 +399,8 @@ pub struct Editor {
     pub collaborate: crate::collaborate_ui::CollaborateState,
     /// Native Team Create Drafts panel state (src/drafts_panel.rs).
     pub drafts_panel: crate::drafts_panel::DraftsPanelState,
+    /// Luau Bytecode inspector panel state (src/bytecode_panel.rs).
+    pub bytecode_panel: crate::bytecode_panel::BytecodePanelState,
     /// Requests switching to the main viewport tab.
     pub switch_to_viewport: bool,
     /// Opt-in customizable touch-first Mobile Studio UI & Edit fly pad.
@@ -751,6 +761,7 @@ impl RustudioApp {
             hover: None,
             hover_pick: Default::default(),
             drag: None,
+            pinch_scale: None,
             gui_gizmo: Default::default(),
             marquee: None,
             marquee_base: Vec::new(),
@@ -816,6 +827,7 @@ impl RustudioApp {
             game_settings: Default::default(),
             collaborate: Default::default(),
             drafts_panel: Default::default(),
+            bytecode_panel: Default::default(),
             switch_to_viewport: false,
             mobile_ui: crate::mobile_ui::MobileUiState::default(),
             command_evals: Vec::new(),
@@ -1193,9 +1205,11 @@ impl Editor {
         self.game.edit_audio.reset();
         self.game.scene = Scene::default();
         self.drag = None;
+        self.pinch_scale = None;
         self.hover = None;
         self.open_script.clear();
         self.scripts = Default::default();
+        self.bytecode_panel.clear();
         self.explorer = ExplorerState::default();
         self.explorer.expand_defaults(&self.game.doc);
         if !self.game.use_saved_camera() {
@@ -2333,6 +2347,7 @@ impl Editor {
         }
 
         let viewport_busy = self.drag.is_some()
+            || self.pinch_scale.is_some()
             || self.part_drag.is_some()
             || ctx.input(|i| i.pointer.secondary_down() || i.pointer.middle_down());
         let mut triggered_menu: Vec<&'static str> = Vec::new();
@@ -2553,6 +2568,7 @@ impl Editor {
             self.exit_lock_tool();
         } else {
             self.drag = None;
+        self.pinch_scale = None;
             self.part_drag = None;
             self.marquee = None;
             if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers) {
@@ -3055,6 +3071,7 @@ impl TabViewer for Viewer<'_> {
             Tab::Output if self.window.is_none() => self.ed.docked_panel(ui, *tab, Editor::output_ui),
             Tab::Output => self.ed.output_ui(ui),
             Tab::Drafts => self.ed.drafts_panel_ui(ui),
+            Tab::Bytecode => self.ed.bytecode_panel_ui(ui),
             Tab::AvatarSettings => self.ed.avatar_settings_ui(ui),
             Tab::TerrainEditor => self.ed.terrain_editor_ui(ui),
             Tab::Plugin(n) => self.ed.plugin_widget_ui(ui, *n),
@@ -3449,14 +3466,20 @@ impl eframe::App for RustudioApp {
                 // on 1440p/4K screens, which would otherwise fail validation and
                 // panic on Surface::get_current_texture).
                 // Cap egui/epaint's font atlas texture side to 4096px on mobile
-                // browsers (iOS Safari reports 8192px, which lets epaint grow
-                // the font atlas to 8192x8192 = 256 MB GPU + 256 MB WASM, while
-                // 2048x2048 fills up too fast when walking past 3D BillboardGuis).
-                if rustudio_core::rustudio_settings::mobile_ui() {
-                    let capped = raw.max_texture_side.unwrap_or(4096).min(4096);
-                    raw.max_texture_side = Some(capped);
-                }
-                if let Some(max_side) = raw.max_texture_side.filter(|&m| m >= 256) {
+                // browsers (iOS Safari / mobile WebGPU can report 8192px, which
+                // lets epaint grow the font atlas to 8192x8192 = 256 MB GPU +
+                // 256 MB WASM), WITHOUT raising a smaller GPU limit (e.g. 2048px
+                // on mobile WebGL2) when `eframe` leaves `raw.max_texture_side`
+                // as `None` on frames 2+.
+                clamp_mobile_max_texture_side(
+                    raw,
+                    ctx.input(|i| i.max_texture_side),
+                    rustudio_core::rustudio_settings::mobile_ui(),
+                );
+                let clamp_max_side = raw
+                    .max_texture_side
+                    .or_else(|| Some(ctx.input(|i| i.max_texture_side)));
+                if let Some(max_side) = clamp_max_side.filter(|&m| m >= 256) {
                     let max_u32 = max_side.min(u32::MAX as usize) as u32;
                     let max_f = max_u32 as f32;
                     if phys_w > max_f || phys_h > max_f {
@@ -3712,6 +3735,11 @@ impl RustudioApp {
         for p in crate::macos::take_opened() {
             ed.request(PendingAction::Open(Some(p)));
         }
+        // Files opened from iOS Files / AirDrop / Share Sheet.
+        #[cfg(target_os = "ios")]
+        while let Some(p) = rustudio_core::ios_ffi::take_pending_open_url() {
+            ed.request(PendingAction::Open(Some(p)));
+        }
         ed.poll_file_dialogs();
         ed.poll_model_imports();
         #[cfg(not(target_arch = "wasm32"))]
@@ -3886,7 +3914,7 @@ impl RustudioApp {
             for t in popped {
                 if self.dock.find_tab(&t).is_none()
                     && native_tab_enabled(t, &self.ed)
-                    && !matches!(t, Tab::AvatarSettings | Tab::TerrainEditor | Tab::Toolbox | Tab::AssetManager | Tab::FileSync | Tab::Assistant | Tab::ControllerEmulator)
+                    && !matches!(t, Tab::AvatarSettings | Tab::TerrainEditor | Tab::Toolbox | Tab::AssetManager | Tab::FileSync | Tab::Assistant | Tab::ControllerEmulator | Tab::Bytecode)
                 {
                     crate::panels::place(&mut self.dock, t, &self.panels.homes);
                 }
@@ -3959,7 +3987,11 @@ impl RustudioApp {
             ed.mcp_windows(&ctx);
             ed.file_sync_popover_ui(&ctx);
             if let Some(s) = self.layout.as_mut() {
-                s.tick(&ctx, &self.dock, &self.panels, &self.ed);
+                if std::mem::take(&mut self.ed.ui.layout_dirty) {
+                    s.save(&self.dock, &self.panels, &self.ed);
+                } else {
+                    s.tick(&ctx, &self.dock, &self.panels, &self.ed);
+                }
             }
             crate::studio_settings::tick();
             rustudio_core::rustudio_settings::tick();
@@ -4149,6 +4181,7 @@ impl RustudioApp {
             (Tab::Properties, "Properties"),
             (Tab::Output, "Output"),
             (Tab::Drafts, "Drafts"),
+            (Tab::Bytecode, "Bytecode"),
             (Tab::AvatarSettings, "Avatar Settings"),
             (Tab::TerrainEditor, "Terrain Editor"),
             (Tab::Toolbox, "Toolbox"),
@@ -4202,6 +4235,8 @@ impl RustudioApp {
                 if self.ed.viewport_fullscreen.take_save_layout() {
                     s.save(&self.dock, &self.panels, &self.ed);
                 }
+            } else if std::mem::take(&mut self.ed.ui.layout_dirty) {
+                s.save(&self.dock, &self.panels, &self.ed);
             } else {
                 s.tick(&ctx, &self.dock, &self.panels, &self.ed);
             }
@@ -4979,5 +5014,59 @@ mod dock_tabs_tests {
             total_w < 500.0,
             "two compact document tabs should not span a 1200px screen (got {total_w})"
         );
+    }
+}
+
+/// Clamp `raw.max_texture_side` to at most 4096px on mobile browsers without
+/// ever raising a lower device limit (such as 2048px on mobile WebGL2) when
+/// `eframe` leaves `raw.max_texture_side` as `None` after frame 1.
+#[cfg(any(target_arch = "wasm32", test))]
+fn clamp_mobile_max_texture_side(
+    raw: &mut egui::RawInput,
+    current_max_side: usize,
+    mobile_ui: bool,
+) {
+    const MOBILE_MAX_ATLAS_SIDE: usize = 4096;
+    if !mobile_ui {
+        return;
+    }
+    if let Some(max_side) = raw.max_texture_side.as_mut() {
+        *max_side = (*max_side).min(MOBILE_MAX_ATLAS_SIDE);
+    } else if current_max_side > MOBILE_MAX_ATLAS_SIDE {
+        raw.max_texture_side = Some(MOBILE_MAX_ATLAS_SIDE);
+    }
+}
+
+#[cfg(test)]
+mod mobile_max_texture_side_tests {
+    use super::clamp_mobile_max_texture_side;
+
+    #[test]
+    fn never_raises_2048_webgl2_limit_on_subsequent_frames() {
+        let mut frame1 = egui::RawInput { max_texture_side: Some(2048), ..Default::default() };
+        clamp_mobile_max_texture_side(&mut frame1, 2048, true);
+        assert_eq!(frame1.max_texture_side, Some(2048));
+
+        // On frames 2+, eframe leaves `raw.max_texture_side` as `None`.
+        let mut frame2 = egui::RawInput { max_texture_side: None, ..Default::default() };
+        clamp_mobile_max_texture_side(&mut frame2, 2048, true);
+        assert_eq!(frame2.max_texture_side, None);
+    }
+
+    #[test]
+    fn clamps_8192_mobile_limit_down_to_4096() {
+        let mut frame1 = egui::RawInput { max_texture_side: Some(8192), ..Default::default() };
+        clamp_mobile_max_texture_side(&mut frame1, 2048, true);
+        assert_eq!(frame1.max_texture_side, Some(4096));
+
+        // If mobile_ui activates on a later frame while ctx still holds 8192:
+        let mut later = egui::RawInput { max_texture_side: None, ..Default::default() };
+        clamp_mobile_max_texture_side(&mut later, 8192, true);
+        assert_eq!(later.max_texture_side, Some(4096));
+
+        // Desktop mode leaves 8192 untouched.
+        let mut desktop = egui::RawInput { max_texture_side: Some(8192), ..Default::default() };
+        clamp_mobile_max_texture_side(&mut desktop, 8192, false);
+        assert_eq!(desktop.max_texture_side, Some(8192));
     }
 }

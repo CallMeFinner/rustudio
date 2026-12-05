@@ -42,10 +42,11 @@ pub enum MobileDrawer {
     Assistant,
     Rigs,
     Profiler,
+    Controller,
 }
 
 impl MobileDrawer {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Explorer,
         Self::Properties,
         Self::Output,
@@ -58,6 +59,7 @@ impl MobileDrawer {
         Self::Assistant,
         Self::Rigs,
         Self::Profiler,
+        Self::Controller,
     ];
 
     pub fn label(self) -> &'static str {
@@ -74,6 +76,7 @@ impl MobileDrawer {
             Self::Assistant => "AI",
             Self::Rigs => "Rigs",
             Self::Profiler => "Perf",
+            Self::Controller => "Pad",
         }
     }
 
@@ -91,6 +94,7 @@ impl MobileDrawer {
             Self::Assistant => "AI Assistant",
             Self::Rigs => "Rig Builder",
             Self::Profiler => "MicroProfiler",
+            Self::Controller => "Controller Emulator",
         }
     }
 
@@ -108,6 +112,7 @@ impl MobileDrawer {
             Self::Assistant => "sparkles",
             Self::Rigs => "user-plus",
             Self::Profiler => "activity",
+            Self::Controller => "rs-virtual-controller",
         }
     }
 
@@ -132,6 +137,7 @@ impl MobileDrawer {
             MobileAction::DrawerAssistant => Some(Self::Assistant),
             MobileAction::DrawerRigs => Some(Self::Rigs),
             MobileAction::DrawerProfiler => Some(Self::Profiler),
+            MobileAction::DrawerController => Some(Self::Controller),
             _ => None,
         }
     }
@@ -330,6 +336,12 @@ pub struct MobileUiState {
     pub altitude_touch: Option<(egui::TouchId, f32)>,
     /// Secondary touch finger looking around the viewport while the fly pad is held.
     pub look_touch: Option<(egui::TouchId, Pos2)>,
+    /// Active non-pad, non-gizmo touch fingers on the 3D viewport (used for
+    /// 2-finger pinch-to-scale and 2-finger pan in main editing).
+    pub viewport_touches: Vec<(egui::TouchId, Pos2)>,
+    /// Suppress single-finger look rotation after a multi-touch gesture until
+    /// all remaining fingers lift, so releasing one finger never whips the camera.
+    pub suppress_look_until_no_touches: bool,
     /// Expanded interactive touch zone of the left-thumb dynamic fly joystick.
     pub joystick_zone_rect: Rect,
     /// Expanded interactive touch zone of the right-thumb Up/Down altitude buttons.
@@ -434,6 +446,8 @@ impl Default for MobileUiState {
             joystick_mouse_origin: None,
             altitude_touch: None,
             look_touch: None,
+            viewport_touches: Vec::new(),
+            suppress_look_until_no_touches: false,
             joystick_zone_rect: Rect::NOTHING,
             altitude_zone_rect: Rect::NOTHING,
             box_select_mode: false,
@@ -727,7 +741,7 @@ impl Editor {
         self.mobile_ui.altitude_zone_rect = Rect::NOTHING;
 
         let mobile_on = rustudio_core::rustudio_settings::mobile_ui();
-        if !cfg!(target_os = "android") && !mobile_on {
+        if !cfg!(any(target_os = "android", target_os = "ios")) && !mobile_on {
             return;
         }
         let customizing = mobile_on && self.mobile_ui.customize_mode;
@@ -741,6 +755,9 @@ impl Editor {
             || self.mobile_ui.menu_open
             || self.mobile_ui.insert_open
             || self.mobile_ui.open_dropdown.is_some()
+            || self.device_sim.popup.is_some()
+            || self.device_sim.calibrating.is_some()
+            || self.device_sim.manage.is_some()
             || self.ui.studio_settings.open
             || self.ui.debug_report.open
             || self.plugin_bar.shortcuts.open
@@ -756,11 +773,11 @@ impl Editor {
             self.mobile_ui.altitude_touch = None;
             return;
         }
-        let rect = self.game.viewport_rect;
+        let screen = ctx.content_rect();
+        let rect = if self.game.device.is_some() { screen } else { self.game.viewport_rect };
         if !rect.is_positive() || rect.width() < 260.0 || rect.height() < 180.0 {
             return;
         }
-        let screen = ctx.content_rect();
         let portrait = screen.height() > screen.width();
         let anim_open = self.mobile_ui.open_drawer == Some(MobileDrawer::Anim);
         let wide_bottom_open = self
@@ -1275,6 +1292,15 @@ impl Editor {
             self.plugin_store.ui.open = false;
             return true;
         }
+        if self.device_sim.manage.take().is_some() {
+            return true;
+        }
+        if self.device_sim.calibrating.take().is_some() {
+            return true;
+        }
+        if self.device_sim.popup.take().is_some() {
+            return true;
+        }
         if self.mobile_ui.editing_dropdown_id.take().is_some() {
             return true;
         }
@@ -1320,6 +1346,9 @@ impl Editor {
             return true;
         }
         if self.mobile_ui.open_drawer.is_some() {
+            if self.mobile_ui.open_drawer == Some(MobileDrawer::Controller) {
+                self.device_sim.controller = false;
+            }
             self.mobile_ui.open_drawer = None;
             return true;
         }
@@ -1455,6 +1484,15 @@ impl Editor {
 
         if playing {
             self.mobile_play_top_pill(ctx, screen, insets);
+            if self.device_sim.shown {
+                let sim_actions = self.mobile_device_sim_bar(ctx, screen, insets, portrait, true);
+                self.device_sim_windows(ctx, self.game.view_panel, sim_actions);
+            } else if self.device_sim.calibrating.is_some() || self.device_sim.manage.is_some() {
+                self.device_sim_windows(ctx, self.game.view_panel, Vec::new());
+            }
+            if self.device_sim.controller {
+                self.mobile_play_controller_sheet(ctx, screen, insets, portrait);
+            }
             if self.mobile_ui.play_output_open || self.mobile_ui.anims.play_output > 0.005 {
                 self.mobile_play_output_sheet(ctx, screen, insets, ime_h, portrait);
             }
@@ -1477,10 +1515,20 @@ impl Editor {
 
         // 3. Active Drawer & popovers (rendered while open or animating closed).
         if !self.mobile_ui.customize_mode {
+            if !self.mobile_chrome_hidden() {
+                if self.device_sim.shown && !self.mobile_ui.hud_hidden {
+                    let sim_actions = self.mobile_device_sim_bar(ctx, screen, insets, portrait, false);
+                    self.device_sim_windows(ctx, self.game.view_panel, sim_actions);
+                } else if self.device_sim.calibrating.is_some() || self.device_sim.manage.is_some() {
+                    self.device_sim_windows(ctx, self.game.view_panel, Vec::new());
+                }
+            }
             if self.mobile_ui.open_drawer.is_some() || self.mobile_ui.anims.drawer > 0.005 {
                 self.mobile_active_drawer(ctx, screen, insets, ime_h, portrait);
             } else {
                 self.mobile_ui.widget_rects.remove("mobile_drawer_sheet");
+                self.mobile_ui.was_ime_open = ime_h > 40.0;
+                let _ = android_bridge::take_input_blurred();
             }
             if self.mobile_ui.box_select_mode || self.mobile_ui.anims.box_select > 0.005 {
                 self.mobile_box_select_banner(ctx, screen, insets);
@@ -2437,6 +2485,585 @@ impl Editor {
         }
     }
 
+    pub(crate) fn mobile_open_controller_drawer(&mut self) {
+        let prev = self.mobile_ui.open_drawer;
+        self.mobile_ui.open_drawer = Some(MobileDrawer::Controller);
+        self.mobile_ui.scripts_fullscreen = false;
+        self.mobile_ui.wide_drawer_fullscreen = false;
+        self.mobile_ui.anim_split_view = false;
+        self.mobile_ui.open_dropdown = None;
+        self.mobile_ui.context_popover = None;
+        self.mobile_ui.menu_open = false;
+        self.mobile_ui.insert_open = false;
+        if prev.is_none() {
+            self.mobile_ui.anims.drawer = self.mobile_ui.anims.drawer.max(0.08);
+            self.mobile_ui.anims.last_drawer = Some(MobileDrawer::Controller);
+        }
+    }
+
+    /// Layout decision for the floating Mobile Device Simulator bar, shared with
+    /// `mobile_device_sim_panel` so the simulated viewport hugs the bar tightly
+    /// without wasting a second row when the top HUD row has room.
+    fn mobile_device_sim_bar_layout(
+        &self,
+        screen: Rect,
+        insets: [f32; 4],
+        portrait: bool,
+        playing: bool,
+    ) -> (bool, f32, f32, f32, f32) {
+        use crate::device_sim::toolbar::{right_buttons, BarButton};
+
+        let left_safe = screen.min.x + insets[0].max(6.0);
+        let right_safe = screen.max.x - insets[2].max(6.0);
+        if playing {
+            let right_bound = if portrait {
+                right_safe
+            } else {
+                (screen.max.x - insets[2].max(16.0) - 216.0).max(left_safe + 200.0)
+            };
+            let top_y = screen.min.y + insets[1] + if portrait { 52.0 } else { 10.0 };
+            return (false, left_safe, right_bound, top_y, top_y);
+        }
+
+        let top_band_limit = screen.min.y + insets[1] + 150.0;
+        let row1_limit = screen.min.y + insets[1] + 44.0;
+        let mut hud_bottom = 0.0f32;
+        let mut left_max_x = 0.0f32;
+        let mut right_min_x = f32::MAX;
+        let mut row1_cy: Option<f32> = None;
+        for id in ["play_pill", "top_left", "top_right", "tools"] {
+            if let Some(r) = self.mobile_ui.widget_rects.get(id) {
+                if r.is_positive() && r.min.y < top_band_limit && r.max.y < top_band_limit {
+                    hud_bottom = hud_bottom.max(r.max.y);
+                    if !portrait && r.min.y < row1_limit {
+                        if matches!(id, "top_left" | "tools") {
+                            left_max_x = left_max_x.max(r.max.x);
+                        } else {
+                            right_min_x = right_min_x.min(r.min.x);
+                        }
+                        if row1_cy.is_none() {
+                            row1_cy = Some(r.center().y);
+                        }
+                    }
+                }
+            }
+        }
+        let row1_cy = row1_cy.unwrap_or(screen.min.y + insets[1].max(4.0) + 24.0);
+        let hud_bottom = if hud_bottom > screen.min.y {
+            hud_bottom
+        } else {
+            screen.min.y + insets[1].max(4.0) + if portrait { 94.0 } else { 52.0 }
+        };
+
+        // In Landscape Edit mode, dock the compact bar inline into the gap
+        // between Tools and Play whenever it fits comfortably (eliminates the
+        // second toolbar row and gives the simulated viewport +46pt height).
+        if !portrait && left_max_x > 0.0 && right_min_x < f32::MAX {
+            let gap = (right_min_x - left_max_x - 8.0).max(0.0);
+            // Inline mode omits Scaling (available inside the Device Picker popup)
+            // when the device also has Rotate/Back, keeping the bar <= 152px wide
+            // so it fits cleanly between Tools and Play on landscape phones.
+            let inline_btns = right_buttons(self.device_sim.current())
+                .into_iter()
+                .filter(|b| {
+                    !matches!(
+                        b,
+                        BarButton::Touch | BarButton::Lan | BarButton::Quality | BarButton::Auto | BarButton::Scaling
+                    )
+                })
+                .count()
+                + 1; // +1 for Close (x)
+            let min_inline_w = 8.0
+                + 18.0
+                + 42.0
+                + 5.0
+                + (inline_btns as f32) * 22.0
+                + (inline_btns.saturating_sub(1) as f32) * 2.0;
+            if gap >= min_inline_w {
+                return (true, left_max_x + 4.0, right_min_x - 4.0, row1_cy, hud_bottom);
+            }
+        }
+
+        // Row 2 fallback (Portrait or narrow Landscape): center cleanly over the
+        // unobstructed viewport width, clear of the Panels Dock and right drawers.
+        let right_bound = if portrait {
+            right_safe
+        } else {
+            let wide_bottom = self
+                .mobile_ui
+                .open_drawer
+                .is_some_and(MobileDrawer::is_wide_bottom_in_landscape);
+            let mut r = right_safe;
+            if let Some(dock) = self
+                .mobile_ui
+                .widget_rects
+                .get("drawers")
+                .filter(|d| d.is_positive() && d.height() > d.width())
+            {
+                r = r.min(dock.min.x - 6.0);
+            } else {
+                r = r.min(right_safe - 60.0);
+            }
+            if self.mobile_ui.open_drawer.is_some() && !wide_bottom {
+                if let Some(sheet) = self
+                    .mobile_ui
+                    .widget_rects
+                    .get("mobile_drawer_sheet")
+                    .filter(|s| s.is_positive())
+                {
+                    r = r.min(sheet.min.x - 6.0);
+                }
+            }
+            r.max(left_safe + 200.0)
+        };
+        (false, left_safe, right_bound, hud_bottom + 8.0, hud_bottom)
+    }
+
+    /// Computes the unobstructed area for the Device Simulator frame inside the
+    /// full-bleed Mobile UI viewport, clear of safe insets, floating HUD bars,
+    /// the Mobile Device Simulator bar, and any open drawer/play sheet.
+    pub(crate) fn mobile_device_sim_panel(&self, full: Rect, ctx: &egui::Context, playing: bool) -> Rect {
+        let insets = android_bridge::safe_insets_dp(ctx.pixels_per_point());
+        let portrait = full.height() > full.width();
+        let left = full.min.x + insets[0].max(4.0);
+        let mut right = full.max.x - insets[2].max(4.0);
+        let (inline_top, _, _, bar_y, top_hud_bottom) =
+            self.mobile_device_sim_bar_layout(full, insets, portrait, playing);
+        let bar_h = self
+            .mobile_ui
+            .widget_rects
+            .get("mobile_device_sim_bar")
+            .filter(|r| r.is_positive())
+            .map_or(36.0, |r| r.height());
+        let top;
+        let mut bottom = if portrait {
+            full.max.y - insets[3].max(6.0)
+        } else {
+            // In landscape, use full vertical height down to 4px margin (matching
+            // `play_safe_insets_dp` which sets bottom = 0 in landscape).
+            full.max.y - 4.0
+        };
+        if playing {
+            top = bar_y + bar_h + 4.0;
+            if self.device_sim.controller || self.mobile_ui.play_output_open {
+                if portrait {
+                    let sheet_h = (full.height() * 0.40).clamp(160.0, 340.0);
+                    bottom = (bottom - sheet_h - 4.0).max(top + 120.0);
+                } else {
+                    let sheet_w = (full.width() * 0.42).clamp(260.0, 400.0);
+                    right = (right - sheet_w - 6.0).max(left + 160.0);
+                }
+            }
+        } else if self.mobile_ui.hud_hidden {
+            top = full.min.y + insets[1].max(4.0);
+        } else if portrait {
+            top = bar_y + bar_h + 4.0;
+            if let Some(sheet) = self
+                .mobile_ui
+                .widget_rects
+                .get("mobile_drawer_sheet")
+                .filter(|_| self.mobile_ui.open_drawer.is_some())
+            {
+                bottom = (sheet.min.y - 4.0).max(top + 120.0);
+            } else if let Some(dock) = self
+                .mobile_ui
+                .widget_rects
+                .get("drawers")
+                .filter(|d| d.is_positive() && d.width() > d.height())
+            {
+                bottom = (dock.min.y - 4.0).max(top + 120.0);
+            } else {
+                bottom = (bottom - 52.0).max(top + 120.0);
+            }
+        } else {
+            top = if inline_top {
+                top_hud_bottom + 4.0
+            } else {
+                bar_y + bar_h + 4.0
+            };
+            let wide_bottom = self
+                .mobile_ui
+                .open_drawer
+                .is_some_and(MobileDrawer::is_wide_bottom_in_landscape);
+            if let Some(dock) = self
+                .mobile_ui
+                .widget_rects
+                .get("drawers")
+                .filter(|d| d.is_positive() && d.height() > d.width())
+            {
+                right = right.min(dock.min.x - 4.0);
+            } else {
+                right = (right - 56.0).max(left + 160.0);
+            }
+            if self.mobile_ui.open_drawer.is_some() {
+                if wide_bottom {
+                    if let Some(sheet) = self
+                        .mobile_ui
+                        .widget_rects
+                        .get("mobile_drawer_sheet")
+                        .filter(|s| s.is_positive())
+                    {
+                        bottom = (sheet.min.y - 4.0).max(top + 120.0);
+                    }
+                } else if let Some(sheet) = self
+                    .mobile_ui
+                    .widget_rects
+                    .get("mobile_drawer_sheet")
+                    .filter(|s| s.is_positive())
+                {
+                    right = right.min(sheet.min.x - 4.0);
+                } else {
+                    let slide = self.mobile_ui.drawer_slide();
+                    let drawer_w = (full.width() * 0.38).clamp(250.0, 360.0) * slide;
+                    right = (full.max.x - insets[2].max(4.0) - drawer_w - 60.0).max(left + 160.0);
+                }
+            }
+        }
+        let mut rect = Rect::from_min_max(
+            Pos2::new(left, top),
+            Pos2::new(right.max(left + 80.0), bottom.max(top + 80.0)),
+        );
+        // `DeviceView::layout` reserves 17pt on every edge around framed devices
+        // for desktop letterbox breathing room. On mobile we already keep clean
+        // bounds from the HUD, so reclaim 11pt per side in FitToWindow mode
+        // (leaving a crisp ~6pt visual gap around the phone bezel).
+        if self.device_sim.scaling == rustudio_player::device_view::Scaling::FitToWindow
+            && self.device_sim.current().is_some_and(|d| d.frame.is_some())
+        {
+            rect = rect.expand(11.0);
+        }
+        rect
+    }
+
+    /// Touch-first floating glass Device Simulator bar for Mobile UI (Edit & Play).
+    fn mobile_device_sim_bar(
+        &mut self,
+        ctx: &egui::Context,
+        screen: Rect,
+        insets: [f32; 4],
+        portrait: bool,
+        playing: bool,
+    ) -> Vec<String> {
+        use crate::device_sim::toolbar::{form_icon, form_key, left_slots, right_buttons, BarButton, LeftSlot};
+        use crate::device_sim::Popup;
+        use rustudio_core::devices::FormButton;
+
+        let mut out = Vec::new();
+        let (inline_top, left_bound, right_bound, bar_y, _) =
+            self.mobile_device_sim_bar_layout(screen, insets, portrait, playing);
+        let avail_w = (right_bound - left_bound).max(120.0);
+        let device = self.device_sim.current().cloned();
+        let wide = !inline_top && avail_w >= 460.0;
+        let show_forms = !inline_top && (wide || device.is_none());
+        let btn_h = if inline_top { 24.0 } else { 28.0 };
+        let btn_w = if inline_top { 22.0 } else { 28.0 };
+        let show_pill_icon = !inline_top || avail_w >= 176.0;
+        let touch = ctx.input(|i| i.has_touch_screen());
+        let sim_form = self.device_sim.form();
+        let sim_popup = self.device_sim.popup;
+        let sim_controller = self.device_sim.controller;
+
+        let mut area = egui::Area::new(egui::Id::new("mobile_device_sim_bar"))
+            .order(egui::Order::Middle)
+            .sense(Sense::click_and_drag());
+        if inline_top {
+            let center_x = (left_bound + right_bound) * 0.5;
+            area = area.pivot(Align2::CENTER_CENTER).fixed_pos(Pos2::new(center_x, bar_y));
+        } else if playing && !portrait {
+            area = area.fixed_pos(Pos2::new(left_bound, bar_y));
+        } else {
+            let center_x = (left_bound + right_bound) * 0.5;
+            area = area.pivot(Align2::CENTER_TOP).fixed_pos(Pos2::new(center_x, bar_y));
+        }
+
+        let pill_pad = if inline_top { 5.0 } else { 8.0 };
+        let pill_gap = if inline_top { 3.0 } else { 5.0 };
+        let pill_icon = if inline_top { 12.0 } else { 14.0 };
+        let pill_font_sz = if inline_top { 11.5 } else { 12.5 };
+        let dev_pill = |ui: &mut egui::Ui,
+                        id: &str,
+                        icon: &str,
+                        text: &str,
+                        open: bool,
+                        dim: bool,
+                        max_text_w: f32|
+         -> egui::Response {
+            let font = FontId::proportional(pill_font_sz);
+            let mut job = egui::text::LayoutJob::single_section(
+                text.to_string(),
+                egui::TextFormat::simple(font, Color32::WHITE),
+            );
+            job.wrap = egui::text::TextWrapping::truncate_at_width(max_text_w.max(36.0));
+            let galley = ui.painter().layout_job(job);
+            let icon_part = if show_pill_icon { pill_icon + pill_gap } else { 0.0 };
+            let w = pill_pad + icon_part + galley.size().x + pill_gap + 9.0 + pill_pad;
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(w, btn_h), Sense::click());
+            let (bg, fg) = if open {
+                (theme::accent(), Color32::WHITE)
+            } else if resp.hovered() {
+                (glass_ink(34), theme::text())
+            } else {
+                (glass_ink(22), if dim { theme::text_dim() } else { theme::text() })
+            };
+            ui.painter().rect_filled(r, CornerRadius::same(12), bg);
+            let mut x = r.min.x + pill_pad;
+            if show_pill_icon {
+                rustudio_engine::ti::paint(
+                    ui.painter(),
+                    Rect::from_center_size(Pos2::new(x + pill_icon * 0.5, r.center().y), Vec2::splat(pill_icon)),
+                    icon,
+                    fg,
+                );
+                x += pill_icon + pill_gap;
+            }
+            let mut fg_job = egui::text::LayoutJob::single_section(
+                text.to_string(),
+                egui::TextFormat::simple(FontId::proportional(pill_font_sz), fg),
+            );
+            fg_job.wrap = egui::text::TextWrapping::truncate_at_width(max_text_w.max(36.0));
+            let fg_galley = ui.painter().layout_job(fg_job);
+            ui.painter().galley(
+                Pos2::new(x, r.center().y - fg_galley.size().y * 0.5),
+                fg_galley,
+                fg,
+            );
+            rustudio_engine::ti::paint(
+                ui.painter(),
+                Rect::from_center_size(Pos2::new(r.max.x - pill_pad - 4.5, r.center().y), Vec2::splat(9.0)),
+                "chevron-down",
+                fg,
+            );
+            let _ = id;
+            resp
+        };
+
+        let icon_glyph = if inline_top { 13.0 } else { 15.0 };
+        let bar_icon = |ui: &mut egui::Ui,
+                        icon: &str,
+                        enabled: bool,
+                        on: bool,
+                        tip: &str|
+         -> egui::Response {
+            let (r, resp) = ui.allocate_exact_size(
+                Vec2::new(btn_w, btn_h),
+                if enabled { Sense::click() } else { Sense::hover() },
+            );
+            let fill = if on {
+                theme::accent()
+            } else if enabled && resp.hovered() {
+                glass_ink(32)
+            } else {
+                glass_ink(16)
+            };
+            ui.painter().rect_filled(r, CornerRadius::same(if inline_top { 8 } else { 10 }), fill);
+            let col = if !enabled {
+                theme::text().gamma_multiply(0.35)
+            } else if on {
+                Color32::WHITE
+            } else {
+                theme::text()
+            };
+            rustudio_engine::ti::paint(
+                ui.painter(),
+                Rect::from_center_size(r.center(), Vec2::splat(icon_glyph)),
+                icon,
+                col,
+            );
+            if touch { resp } else { resp.on_hover_text(tip) }
+        };
+
+        let frame_margin = if inline_top { Margin::symmetric(4, 4) } else { Margin::symmetric(6, 4) };
+        let item_gap = if inline_top { 2.0 } else { 4.0 };
+        let hide_inline_scaling = inline_top && avail_w < 196.0;
+        let kept_right: Vec<BarButton> = right_buttons(device.as_ref())
+            .into_iter()
+            .filter(|b| {
+                !matches!(b, BarButton::Touch | BarButton::Lan | BarButton::Quality | BarButton::Auto)
+                    && !(hide_inline_scaling && *b == BarButton::Scaling)
+            })
+            .collect();
+        let right_btn_total = kept_right.len() + if playing { 0 } else { 1 };
+        let ui_rects = &mut self.ui_rects;
+        let bar_resp = area.show(ctx, |ui| {
+            glass_frame(frame_margin, if inline_top { 14 } else { 16 }, 0.90).show(ui, |ui| {
+                ui.set_max_width((avail_w - f32::from(frame_margin.left + frame_margin.right)).max(116.0));
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(item_gap, 0.0);
+                    let dev_name = device.as_ref().map_or("Current device", |d| d.name.as_str());
+                    let buttons_w = (right_btn_total as f32) * btn_w
+                        + (right_btn_total.saturating_sub(1) as f32) * item_gap
+                        + if show_forms { 3.0 * (btn_w + item_gap) } else { 0.0 };
+                    let pill_chrome = pill_pad * 2.0
+                        + if show_pill_icon { pill_icon + pill_gap } else { 0.0 }
+                        + pill_gap
+                        + 9.0;
+                    let overhead = f32::from(frame_margin.left + frame_margin.right)
+                        + pill_chrome
+                        + (item_gap * 2.0 + 3.0)
+                        + buttons_w;
+                    let max_pill_text = if wide {
+                        160.0
+                    } else {
+                        (avail_w - overhead).clamp(38.0, 148.0)
+                    };
+
+                    if show_forms {
+                        for slot in left_slots(sim_form) {
+                            match slot {
+                                LeftSlot::Pill => {
+                                    let resp = dev_pill(
+                                        ui,
+                                        "pill",
+                                        form_icon(sim_form),
+                                        dev_name,
+                                        sim_popup == Some(Popup::Devices),
+                                        false,
+                                        max_pill_text,
+                                    );
+                                    ui_rects.insert("devsim.pill", resp.rect);
+                                    if resp.clicked() {
+                                        android_bridge::haptic(HapticKind::Tick);
+                                        out.push("device_popup:devices".into());
+                                    }
+                                }
+                                LeftSlot::Form(b) => {
+                                    let (key, tip) = match b {
+                                        FormButton::Mobile => ("devsim.form.mobile", "Switch to Phone"),
+                                        FormButton::Desktop => ("devsim.form.desktop", "Switch to Desktop"),
+                                        FormButton::Console => ("devsim.form.console", "Switch to Console"),
+                                        FormButton::Headset => ("devsim.form.headset", "Switch to Headset"),
+                                    };
+                                    let resp = bar_icon(ui, form_icon(b), true, false, tip);
+                                    ui_rects.insert(key, resp.rect);
+                                    if resp.clicked() {
+                                        android_bridge::haptic(HapticKind::Tick);
+                                        out.push(format!("device_form:{}", form_key(b)));
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let resp = dev_pill(
+                            ui,
+                            "pill",
+                            form_icon(sim_form),
+                            dev_name,
+                            sim_popup == Some(Popup::Devices),
+                            false,
+                            max_pill_text,
+                        );
+                        ui_rects.insert("devsim.pill", resp.rect);
+                        if resp.clicked() {
+                            android_bridge::haptic(HapticKind::Tick);
+                            out.push("device_popup:devices".into());
+                        }
+                    }
+
+                    // Thin vertical divider between device selector and action controls.
+                    let (sr, _) = ui.allocate_exact_size(Vec2::new(3.0, btn_h - 8.0), Sense::hover());
+                    ui.painter().vline(sr.center().x, sr.y_range(), Stroke::new(1.0, glass_ink(26)));
+
+                    for b in &kept_right {
+                        let (key, icon, tip, enabled, on, action) = match b {
+                            BarButton::Rotate => ("devsim.rotate", "rotate-dot", "Rotate", true, false, "device_rotate"),
+                            BarButton::Back => ("devsim.back", "circle-chevron-left", "Mock Android back", playing, false, "device_back"),
+                            BarButton::Controller => ("devsim.controller", "rs-virtual-controller", "Controller Emulator", true, sim_controller, "device_controller"),
+                            _ => ("devsim.scaling", "adjustments-horizontal", "Display scaling", true, sim_popup == Some(Popup::Scaling), "device_popup:scaling"),
+                        };
+                        let resp = bar_icon(ui, icon, enabled, on, tip);
+                        ui_rects.insert(key, resp.rect);
+                        if enabled && resp.clicked() {
+                            android_bridge::haptic(HapticKind::Tick);
+                            out.push(action.into());
+                        }
+                    }
+
+                    if !playing {
+                        let resp = bar_icon(ui, "x", true, false, "Close Device Simulator");
+                        if resp.clicked() {
+                            android_bridge::haptic(HapticKind::Tick);
+                            out.push("device_simulator".into());
+                        }
+                    }
+                });
+            });
+        });
+        if bar_resp.response.rect.is_positive() {
+            self.mobile_ui
+                .widget_rects
+                .insert("mobile_device_sim_bar".into(), bar_resp.response.rect);
+        }
+        out
+    }
+
+    /// Floating Controller Emulator sheet shown during Mobile Playtest when
+    /// `self.device_sim.controller` is enabled.
+    fn mobile_play_controller_sheet(
+        &mut self,
+        ctx: &egui::Context,
+        screen: Rect,
+        insets: [f32; 4],
+        portrait: bool,
+    ) {
+        let top_clear = screen.min.y + insets[1] + if portrait { 94.0 } else { 52.0 };
+        let bottom_edge = (screen.max.y - insets[3].max(8.0)).max(top_clear + 140.0);
+        let sheet_rect = if portrait {
+            let h = (screen.height() * 0.38).clamp(180.0, 320.0);
+            let top = (bottom_edge - h).max(top_clear);
+            Rect::from_min_max(
+                Pos2::new(screen.min.x + insets[0].max(6.0), top),
+                Pos2::new(screen.max.x - insets[2].max(6.0), bottom_edge),
+            )
+        } else {
+            let w = (screen.width() * 0.42).clamp(260.0, 400.0);
+            let right = screen.max.x - insets[2].max(8.0);
+            let left = (right - w).max(screen.min.x + insets[0].max(8.0));
+            Rect::from_min_max(Pos2::new(left, top_clear), Pos2::new(right, bottom_edge))
+        };
+        let mut close = false;
+        egui::Area::new(egui::Id::new("mobile_play_controller_sheet"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(sheet_rect.min)
+            .constrain(false)
+            .interactable(true)
+            .sense(Sense::click_and_drag())
+            .show(ctx, |ui| {
+                glass_frame(Margin::same(10), 16, 0.94).show(ui, |ui| {
+                    let inner_w = (sheet_rect.width() - 20.0).max(160.0);
+                    let inner_h = (sheet_rect.height() - 20.0).max(120.0);
+                    ui.set_min_size(Vec2::new(inner_w, inner_h));
+                    ui.set_max_size(Vec2::new(inner_w, inner_h));
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                            rustudio_engine::ti::paint(ui.painter(), ir, "rs-virtual-controller", theme::accent());
+                            ui.label(
+                                RichText::new("Controller Emulator")
+                                    .size(14.0)
+                                    .strong()
+                                    .color(theme::text()),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if icon_pill(ui, "x", 26.0, false, theme::text(), "Close Controller Emulator").clicked() {
+                                    close = true;
+                                }
+                            });
+                        });
+                        ui.separator();
+                        let body_rect = ui.available_rect_before_wrap();
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect), |ui| {
+                            ui.set_clip_rect(body_rect);
+                            self.controller_emulator_ui(ui);
+                        });
+                    });
+                });
+            });
+        if close {
+            android_bridge::haptic(HapticKind::Tick);
+            self.device_sim.controller = false;
+        }
+    }
+
     fn execute_mobile_action(&mut self, ctx: &egui::Context, action: MobileAction) {
         match action {
             MobileAction::Menu => {
@@ -2512,6 +3139,7 @@ impl Editor {
                 android_bridge::haptic(HapticKind::Tick);
                 self.game.snap_move = !self.game.snap_move;
                 self.game.snap_rotate = self.game.snap_move;
+                self.ui.layout_dirty = true;
             }
             MobileAction::CycleSnapStep => {
                 android_bridge::haptic(HapticKind::Tick);
@@ -2521,6 +3149,7 @@ impl Editor {
                     .map_or(0, |i| (i + 1) % SNAP_STEPS.len());
                 self.game.move_inc = SNAP_STEPS[idx];
                 self.game.snap_move = true;
+                self.ui.layout_dirty = true;
             }
             MobileAction::Focus => {
                 android_bridge::haptic(HapticKind::Click);
@@ -2536,6 +3165,7 @@ impl Editor {
             MobileAction::ToggleFlyPad => {
                 android_bridge::haptic(HapticKind::Tick);
                 self.mobile_ui.show_fly_pad = !self.mobile_ui.show_fly_pad;
+                self.ui.layout_dirty = true;
             }
             MobileAction::Duplicate => {
                 android_bridge::haptic(HapticKind::Click);
@@ -2588,12 +3218,18 @@ impl Editor {
             | MobileAction::DrawerAssets
             | MobileAction::DrawerAssistant
             | MobileAction::DrawerRigs
-            | MobileAction::DrawerProfiler => {
+            | MobileAction::DrawerProfiler
+            | MobileAction::DrawerController => {
                 if let Some(d) = MobileDrawer::from_action(action) {
                     android_bridge::haptic(HapticKind::Tick);
                     let prev = self.mobile_ui.open_drawer;
                     let next = if prev == Some(d) { None } else { Some(d) };
                     self.mobile_ui.open_drawer = next;
+                    if next == Some(MobileDrawer::Controller) {
+                        self.device_sim.controller = true;
+                    } else if prev == Some(MobileDrawer::Controller) {
+                        self.device_sim.controller = false;
+                    }
                     if next != Some(MobileDrawer::Scripts) {
                         self.mobile_ui.scripts_fullscreen = false;
                     }
@@ -2640,6 +3276,10 @@ impl Editor {
                     }
                 }
             }
+            MobileAction::DeviceSimulator => {
+                android_bridge::haptic(HapticKind::Tick);
+                self.run_action("device_simulator");
+            }
             MobileAction::ManagePlugins => {
                 android_bridge::haptic(HapticKind::Tick);
                 self.ui_action(ctx, "manage_plugins");
@@ -2647,6 +3287,7 @@ impl Editor {
             MobileAction::ToggleGrid => {
                 android_bridge::haptic(HapticKind::Tick);
                 self.show_grid = !self.show_grid;
+                self.ui.layout_dirty = true;
             }
             MobileAction::CustomizeUi => {
                 android_bridge::haptic(HapticKind::Heavy);
@@ -2707,6 +3348,10 @@ impl Editor {
             MobileAction::Anchor => self.action_state("anchor").1 == Some(true),
             MobileAction::Lock => self.action_state("lock").1 == Some(true),
             MobileAction::ToggleGrid => self.show_grid,
+            MobileAction::DeviceSimulator => self.device_sim.shown,
+            MobileAction::DrawerController => {
+                self.mobile_ui.open_drawer == Some(MobileDrawer::Controller) || self.device_sim.controller
+            }
             MobileAction::CustomizeUi => self.mobile_ui.customize_mode,
             MobileAction::ManagePlugins => self.plugin_store.ui.open,
             other => MobileDrawer::from_action(other).is_some_and(|d| self.mobile_ui.open_drawer == Some(d)),
@@ -2722,6 +3367,7 @@ impl Editor {
             MobileAction::Ungroup => self.action_state("ungroup").0,
             MobileAction::Undo => self.action_state("undo").0,
             MobileAction::Redo => self.action_state("redo").0,
+            MobileAction::DeviceSimulator => !self.game.is_playing(),
             _ => true,
         }
     }
@@ -5006,8 +5652,10 @@ impl Editor {
         }
 
         let ime_open = ime_h > 40.0;
+        let blurred = android_bridge::take_input_blurred();
         let dismissed_keyboard =
-            (self.mobile_ui.was_ime_open && !ime_open) || android_bridge::take_input_blurred();
+            ((self.mobile_ui.was_ime_open && !ime_open) || blurred)
+                && !self.props.editing_just_opened(self.game.frame_no);
         if dismissed_keyboard {
             ctx.memory_mut(|m| {
                 if let Some(focused_id) = m.focused() {
@@ -5169,6 +5817,9 @@ impl Editor {
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if icon_pill(ui, "x", 26.0, false, theme::text(), "Close").clicked() {
+                                    if drawer == MobileDrawer::Controller {
+                                        self.device_sim.controller = false;
+                                    }
                                     self.mobile_ui.open_drawer = None;
                                     self.mobile_ui.wide_drawer_fullscreen = false;
                                     self.mobile_ui.anim_split_view = false;
@@ -5334,7 +5985,7 @@ impl Editor {
                                         self.output_view.touch_select = !self.output_view.touch_select;
                                     }
                                 }
-                                #[cfg(target_os = "android")]
+                                #[cfg(any(target_os = "android", target_os = "ios"))]
                                 if matches!(
                                     drawer,
                                     MobileDrawer::Output
@@ -5435,6 +6086,7 @@ impl Editor {
                                     }
                                     ui.allocate_rect(rect, egui::Sense::hover());
                                 }
+                                MobileDrawer::Controller => self.controller_emulator_ui(ui),
                             }
                         });
                 });
@@ -6984,6 +7636,19 @@ impl Editor {
                                         });
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = gap;
+                                            let dev_label = if self.device_sim.shown { "Device Sim (On)" } else { "Device Simulator" };
+                                            if menu_tile(ui, col_w, th, "device-mobile", dev_label) {
+                                                action = Some("device_simulator");
+                                                close = true;
+                                            }
+                                            let pad_label = if self.device_sim.controller { "Controller (On)" } else { "Controller" };
+                                            if menu_tile(ui, col_w, th, "rs-virtual-controller", pad_label) {
+                                                action = Some("device_controller");
+                                                close = true;
+                                            }
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = gap;
                                             let mcp_label = if self.mcp.wanted() { "MCP Server (On)" } else { "MCP Server" };
                                             if menu_tile(ui, col_w, th, "terminal", mcp_label) {
                                                 self.mcp.panel_open = true;
@@ -7033,6 +7698,7 @@ impl Editor {
                                                 if ui.add_sized([42.0, 22.0], pill).clicked() {
                                                     self.game.snap_move = !self.game.snap_move;
                                                     self.game.snap_rotate = self.game.snap_move;
+                                                    self.ui.layout_dirty = true;
                                                     android_bridge::haptic(HapticKind::Tick);
                                                 }
                                             });
@@ -7060,6 +7726,7 @@ impl Editor {
                                                     if ui.add_sized([step_w, 34.0], btn).clicked() {
                                                     self.game.move_inc = s;
                                                     self.game.snap_move = true;
+                                                    self.ui.layout_dirty = true;
                                                     android_bridge::haptic(HapticKind::Tick);
                                                 }
                                             }
@@ -7081,6 +7748,7 @@ impl Editor {
                                                 .corner_radius(CornerRadius::same(10));
                                                 if ui.add_sized([42.0, 22.0], pill).clicked() {
                                                     self.game.snap_rotate = !self.game.snap_rotate;
+                                                    self.ui.layout_dirty = true;
                                                     android_bridge::haptic(HapticKind::Tick);
                                                 }
                                             });
@@ -7104,6 +7772,7 @@ impl Editor {
                                                 if ui.add_sized([rot_w, 32.0], btn).clicked() {
                                                     self.game.rotate_inc = deg;
                                                     self.game.snap_rotate = true;
+                                                    self.ui.layout_dirty = true;
                                                     android_bridge::haptic(HapticKind::Tick);
                                                 }
                                             }
@@ -7113,14 +7782,17 @@ impl Editor {
                                         section_hdr(ui, "GIZMOS & DRAGGING");
                                         let loc_t = if self.game.local_space { 1.0 } else { 0.0 };
                                         if menu_toggle(ui, inner_w, "Local Space", &mut self.game.local_space, loc_t) {
+                                            self.ui.layout_dirty = true;
                                             android_bridge::haptic(HapticKind::Tick);
                                         }
                                         let col_t = if self.collisions { 1.0 } else { 0.0 };
                                         if menu_toggle(ui, inner_w, "Collisions", &mut self.collisions, col_t) {
+                                            self.ui.layout_dirty = true;
                                             android_bridge::haptic(HapticKind::Tick);
                                         }
                                         let join_t = if self.join_surfaces { 1.0 } else { 0.0 };
                                         if menu_toggle(ui, inner_w, "Join Surfaces", &mut self.join_surfaces, join_t) {
+                                            self.ui.layout_dirty = true;
                                             android_bridge::haptic(HapticKind::Tick);
                                         }
                                         let mut bbox_handles = crate::studio_settings::flag(
@@ -7135,6 +7807,7 @@ impl Editor {
                                                 "Use Bounding Box Move Handles",
                                                 crate::studio_settings::Val::Bool(bbox_handles),
                                             );
+                                            crate::studio_settings::flush();
                                             android_bridge::haptic(HapticKind::Tick);
                                         }
                                     }
@@ -7184,6 +7857,7 @@ impl Editor {
                                                 if ui.add_sized([ori_w, 30.0], btn).clicked() {
                                                     android_bridge::haptic(HapticKind::Tick);
                                                     android_bridge::set_orientation(mode);
+                                                    self.ui.layout_dirty = true;
                                                 }
                                             }
                                         });
@@ -7213,7 +7887,7 @@ impl Editor {
                                                 .corner_radius(CornerRadius::same(8));
                                                 if ui.add_sized([res_w, 30.0], btn).clicked() {
                                                     android_bridge::haptic(HapticKind::Tick);
-                                                    let res_def = if cfg!(target_os = "android") { "50" } else { "100" };
+                                                    let res_def = if cfg!(any(target_os = "android", target_os = "ios")) { "50" } else { "100" };
                                                     rustudio_core::rustudio_settings::set_choice("resolution", id, res_def);
                                                     rustudio_core::rustudio_settings::flush();
                                                 }
@@ -7304,6 +7978,7 @@ impl Editor {
                                             if ui.add_sized([44.0, 30.0], step_btn("−")).clicked() {
                                                 android_bridge::haptic(HapticKind::Tick);
                                                 self.ui.zoom = (self.ui.zoom - 0.08).clamp(0.60, 1.50);
+                                                self.ui.layout_dirty = true;
                                             }
                                             let show_reset = (self.ui.zoom - 1.0).abs() > 0.02;
                                             let mid_w = (inner_w - 44.0 * 2.0 - 12.0 - if show_reset { 62.0 } else { 0.0 }).max(60.0);
@@ -7319,6 +7994,7 @@ impl Editor {
                                             if ui.add_sized([44.0, 30.0], step_btn("+")).clicked() {
                                                 android_bridge::haptic(HapticKind::Tick);
                                                 self.ui.zoom = (self.ui.zoom + 0.08).clamp(0.60, 1.50);
+                                                self.ui.layout_dirty = true;
                                             }
                                             if show_reset {
                                                 let rbtn = egui::Button::new(RichText::new("Reset").size(12.5).color(theme::text()))
@@ -7327,6 +8003,7 @@ impl Editor {
                                                 if ui.add_sized([56.0, 30.0], rbtn).clicked() {
                                                     android_bridge::haptic(HapticKind::Tick);
                                                     self.ui.zoom = 1.0;
+                                                    self.ui.layout_dirty = true;
                                                 }
                                             }
                                         });
@@ -7343,18 +8020,22 @@ impl Editor {
                                         let gui_t = if gui_on { 1.0 } else { 0.0 };
                                         if menu_toggle(ui, inner_w, "Show UI (StarterGui)", &mut gui_on, gui_t) {
                                             self.set_starter_gui_shown(gui_on);
+                                            self.ui.layout_dirty = true;
                                             android_bridge::haptic(HapticKind::Tick);
                                         }
                                         let cd_t = if self.show_constraint_details { 1.0 } else { 0.0 };
                                         if menu_toggle(ui, inner_w, "Constraint & Attachment Details", &mut self.show_constraint_details, cd_t) {
+                                            self.ui.layout_dirty = true;
                                             android_bridge::haptic(HapticKind::Tick);
                                         }
                                         let w_t = if self.show_welds { 1.0 } else { 0.0 };
                                         if menu_toggle(ui, inner_w, "Show Welds", &mut self.show_welds, w_t) {
+                                            self.ui.layout_dirty = true;
                                             android_bridge::haptic(HapticKind::Tick);
                                         }
                                         let ot_t = if self.draw_constraints_on_top { 1.0 } else { 0.0 };
                                         if menu_toggle(ui, inner_w, "Draw Constraints On Top", &mut self.draw_constraints_on_top, ot_t) {
+                                            self.ui.layout_dirty = true;
                                             android_bridge::haptic(HapticKind::Tick);
                                         }
                                         let mut lg_on = crate::studio_settings::flag("Studio", "Show Light Guides", true);
@@ -7365,10 +8046,12 @@ impl Editor {
                                                 "Show Light Guides",
                                                 crate::studio_settings::Val::Bool(lg_on),
                                             );
+                                            crate::studio_settings::flush();
                                             android_bridge::haptic(HapticKind::Tick);
                                         }
                                         let grid_t = if self.show_grid { 1.0 } else { 0.0 };
                                         if menu_toggle(ui, inner_w, "Show Grid", &mut self.show_grid, grid_t) {
+                                            self.ui.layout_dirty = true;
                                             android_bridge::haptic(HapticKind::Tick);
                                         }
                                         let mut bb_on = crate::studio_settings::flag("RenderSettings", "ShowBoundingBoxes", false);
@@ -7379,6 +8062,7 @@ impl Editor {
                                                 "ShowBoundingBoxes",
                                                 crate::studio_settings::Val::Bool(bb_on),
                                             );
+                                            crate::studio_settings::flush();
                                             android_bridge::haptic(HapticKind::Tick);
                                         }
                                         let mut anc_on = crate::studio_settings::flag("PhysicsSettings", "AreAnchorsShown", false);
@@ -7389,10 +8073,12 @@ impl Editor {
                                                 "AreAnchorsShown",
                                                 crate::studio_settings::Val::Bool(anc_on),
                                             );
+                                            crate::studio_settings::flush();
                                             android_bridge::haptic(HapticKind::Tick);
                                         }
                                         let vs_t = if self.ui.show_view_selector { 1.0 } else { 0.0 };
                                         if menu_toggle(ui, inner_w, "Show View Selector", &mut self.ui.show_view_selector, vs_t) {
+                                            self.ui.layout_dirty = true;
                                             android_bridge::haptic(HapticKind::Tick);
                                         }
 

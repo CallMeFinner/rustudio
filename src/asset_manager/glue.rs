@@ -6,6 +6,9 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use rustudio_core::time::{Duration, Instant};
 
+#[cfg(target_os = "ios")]
+use rustudio_core::ios_dialog as rfd;
+
 use crate::app::Editor;
 use crate::file_dialog::Purpose;
 use crate::toolbox::insert::Target;

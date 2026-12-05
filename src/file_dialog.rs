@@ -10,6 +10,9 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 
+#[cfg(target_os = "ios")]
+use rustudio_core::ios_dialog as rfd;
+
 use rbx_dom_weak::types::Ref;
 
 /// What the chosen path is for.

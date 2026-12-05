@@ -110,6 +110,8 @@ pub struct UiState {
     /// layout. A toggle in the session drops it.
     pub show_core_gui_saved: Option<bool>,
     pub show_view_selector: bool,
+    /// Set by UI toggles persisted in `layout_store` to flush immediately (important on mobile).
+    pub layout_dirty: bool,
     pub grid_size: f32,
     pub about: bool,
     /// Help > Send Debug Report… modal & Desktop crash notice (src/debug_report.rs).
@@ -151,6 +153,7 @@ impl Default for UiState {
             show_core_gui: true,
             show_core_gui_saved: None,
             show_view_selector: true,
+            layout_dirty: false,
             grid_size: rustudio_core::mech::GRID_SPACING,
             about: false,
             debug_report: Default::default(),
@@ -411,6 +414,7 @@ pub const WINDOW: &[M] = &[
         I("Scene Analysis", "", "scene_analysis"),
     ]),
     Sub("Script", &[
+        I("Bytecode", "", "panel_bytecode"),
         I("Command Bar", "", "command_bar"),
         I("Drafts", "", "drafts"),
         I("Find in Place", "", "find_in_place"),

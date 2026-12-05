@@ -6,6 +6,9 @@
 use egui::{Rect, RichText, Sense, Vec2};
 use rbx_dom_weak::types::{Ref, Variant};
 
+#[cfg(target_os = "ios")]
+use rustudio_core::ios_dialog as rfd;
+
 use crate::app::{Editor, PendingAction, Tab, Tool};
 use rustudio_render::render::MeshKind;
 use crate::studio_ui::{menu_rect_key, RunType, MENUS, M};
@@ -339,6 +342,8 @@ impl Editor {
             "panel_properties" => (true, open("Properties")),
             "panel_explorer" => (true, open("Explorer")),
             "panel_output" => (true, open("Output")),
+            "panel_bytecode" => (true, open("Bytecode")),
+            a if a.starts_with("open_script:") || a.starts_with("bytecode_mode:") => (true, None),
             "panel_assistant" => (true, open("AI Assistant")),
             "insert_object" => (true, None),
             "reset_layout" => (true, None),
@@ -665,6 +670,7 @@ impl Editor {
                     self.trigger_promoted_plugin_button("ViewSelector");
                 } else {
                     self.ui.show_view_selector = !self.ui.show_view_selector;
+                    self.ui.layout_dirty = true;
                 }
             }
             "wind_direction" => {
@@ -803,32 +809,65 @@ impl Editor {
                     self.insert_class(tb, parent);
                 }
             }
-            "show_grid" => self.show_grid = !self.show_grid,
+            "show_grid" => {
+                self.show_grid = !self.show_grid;
+                self.ui.layout_dirty = true;
+            }
             "mobile_ui" => {
                 let on = !rustudio_core::rustudio_settings::mobile_ui();
                 rustudio_core::rustudio_settings::set_mobile_ui(on);
             }
-            "show_welds" => self.show_welds = !self.show_welds,
-            "constraint_details" => self.show_constraint_details = !self.show_constraint_details,
-            "draw_constraints_on_top" => self.draw_constraints_on_top = !self.draw_constraints_on_top,
+            "show_welds" => {
+                self.show_welds = !self.show_welds;
+                self.ui.layout_dirty = true;
+            }
+            "constraint_details" => {
+                self.show_constraint_details = !self.show_constraint_details;
+                self.ui.layout_dirty = true;
+            }
+            "draw_constraints_on_top" => {
+                self.draw_constraints_on_top = !self.draw_constraints_on_top;
+                self.ui.layout_dirty = true;
+            }
             "show_light_guides" => {
                 let next = !crate::studio_settings::flag("Studio", "Show Light Guides", true);
                 crate::studio_settings::set("Studio", "Show Light Guides", crate::studio_settings::Val::Bool(next));
+                crate::studio_settings::flush();
             }
-            "align_dragged" => self.align_dragged = !self.align_dragged,
+            "align_dragged" => {
+                self.align_dragged = !self.align_dragged;
+                self.ui.layout_dirty = true;
+            }
             "dragger_menu" => egui::Popup::open_id(ctx, egui::Id::new(crate::studio_ribbon::DRAGGER_MENU_ID)),
-            "dragger_physical" => self.physical_drag = true,
-            "dragger_geometric" => self.physical_drag = false,
-            "grid_2" => self.ui.grid_size = 2.0,
-            "grid_4" => self.ui.grid_size = 4.0,
-            "grid_16" => self.ui.grid_size = 16.0,
+            "dragger_physical" => {
+                self.physical_drag = true;
+                self.ui.layout_dirty = true;
+            }
+            "dragger_geometric" => {
+                self.physical_drag = false;
+                self.ui.layout_dirty = true;
+            }
+            "grid_2" => {
+                self.ui.grid_size = 2.0;
+                self.ui.layout_dirty = true;
+            }
+            "grid_4" => {
+                self.ui.grid_size = 4.0;
+                self.ui.layout_dirty = true;
+            }
+            "grid_16" => {
+                self.ui.grid_size = 16.0;
+                self.ui.layout_dirty = true;
+            }
             "show_ui" => {
                 let next = !self.starter_gui_shown();
                 self.set_starter_gui_shown(next);
+                self.ui.layout_dirty = true;
             }
             "show_core_ui" => {
                 self.ui.show_core_gui = !self.ui.show_core_gui;
                 self.ui.show_core_gui_saved = None;
+                self.ui.layout_dirty = true;
             }
             "screenshot" => {
                 let dir = rustudio_core::paths::pictures();
@@ -866,6 +905,29 @@ impl Editor {
             "panel_properties" => self.ui.panel_requests.push((Tab::Properties, None)),
             "panel_explorer" => self.ui.panel_requests.push((Tab::Explorer, None)),
             "panel_output" => self.ui.panel_requests.push((Tab::Output, None)),
+            "panel_bytecode" => self.ui.panel_requests.push((Tab::Bytecode, None)),
+            a if a.starts_with("open_script:") => {
+                let rest = &a["open_script:".len()..];
+                let (path, line) = match rest.rsplit_once(':') {
+                    Some((p, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
+                        (p, n.parse::<u32>().ok())
+                    }
+                    _ => (rest, None),
+                };
+                self.open_script_named(path, line);
+            }
+            a if a.starts_with("bytecode_mode:") => {
+                use crate::bytecode_panel::BytecodeViewMode;
+                let mode = match &a["bytecode_mode:".len()..] {
+                    "remarks" => BytecodeViewMode::Remarks,
+                    "ir" => BytecodeViewMode::Ir,
+                    "asm" => BytecodeViewMode::Asm,
+                    "hex" => BytecodeViewMode::Hex,
+                    _ => BytecodeViewMode::Bytecode,
+                };
+                self.bytecode_panel.view_mode = mode;
+                self.bytecode_panel.selected_fn = None;
+            }
             "panel_assistant" => self.ui.panel_requests.push((Tab::Assistant, None)),
             "insert_object" => {
                 let parent = self.insert_parent();

@@ -178,7 +178,7 @@ fn ribbon_icon_color(icon: &str) -> Color32 {
             if dark { [229, 126, 174] } else { [176, 56, 118] }
         }
         "file-code" | "indent-increase" | "search" | "list-numbers" | "terminal-2" |
-        "terminal" | "point" | "stack-2" | "chart-bar" | "activity" => {
+        "terminal" | "point" | "stack-2" | "chart-bar" | "activity" | "binary" => {
             if dark { [190, 218, 86] } else { [92, 134, 18] }
         }
         _ => {
@@ -952,6 +952,8 @@ impl Editor {
                     divider(ui);
                     self.rb(ui, "chart-bar", "Analysis", "script_analysis", false, a);
                     self.rb(ui, "activity", "Script Activity", "script_activity", false, a);
+                    let bc = self.ui.panels_open.contains("Bytecode");
+                    self.rb(ui, "binary", "Bytecode", "panel_bytecode", bc, a);
                 }
                 // Only plugin toolbars, as Studio's (Manage Plugins and
                 // Plugins Folder are in the Plugins menu): src/plugin_host/ui_ribbon.rs.

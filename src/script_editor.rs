@@ -3055,7 +3055,7 @@ impl Editor {
         }
     }
 
-    fn full_name(&self, r: Ref) -> String {
+    pub(crate) fn full_name(&self, r: Ref) -> String {
         let root = self.game.doc.dom.root_ref();
         let mut parts = Vec::new();
         let mut cur = r;

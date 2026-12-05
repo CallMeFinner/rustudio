@@ -65,6 +65,7 @@ pub mod fidelity;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod engine_tables;
 pub mod icons;
+pub mod bytecode_panel;
 pub mod drafts_panel;
 pub mod live_drafts;
 pub mod live_sync;
@@ -1286,8 +1287,8 @@ pub fn run() -> eframe::Result<()> {
         .with_app_id("rustudio")
         .with_inner_size(size)
         .with_icon(icon);
-    // (--no-ui: any size, the view is the whole window)
-    if !harness.run.no_ui {
+    // (--no-ui: any size, the view is the whole window; mobile screens are smaller)
+    if !harness.run.no_ui && !cfg!(any(target_os = "android", target_os = "ios")) {
         viewport = viewport.with_min_inner_size([900.0, 560.0]);
     }
     // A test run gets the size it asked for even on a smaller desktop

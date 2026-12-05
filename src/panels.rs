@@ -55,6 +55,8 @@ pub enum Near {
     Below(&'static str, f32),
     /// A new group above this panel's group, taking `f` of it.
     Above(&'static str, f32),
+    /// A new group to the right of this panel's group, keeping `f` for it.
+    RightOf(&'static str, f32),
 }
 
 /// One panel's row: where it opens.
@@ -81,7 +83,7 @@ const fn float(key: &'static str, title: &'static str) -> Placement {
     Placement { key, title, spot: Spot::Bottom, near: &[], size: 0.3, floats: true }
 }
 
-use Near::{Above, Below, TabWith};
+use Near::{Above, Below, RightOf, TabWith};
 use Spot::{Bottom, BottomFull, Center, Left, Right};
 
 /// Studio's default dock spots, from app/STUDIO-PANELS.md. A panel with no
@@ -98,6 +100,7 @@ pub const PLACEMENTS: &[Placement] = &[
     row("explorer", "Explorer", Right, &[Above("properties", 0.54)], 0.24),
     row("properties", "Properties", Right, &[Below("explorer", 0.46)], 0.24),
     row("file_sync", "File Sync", Right, &[TabWith("properties")], 0.24),
+    row("bytecode", "Bytecode", Right, &[RightOf("viewport", 0.56), TabWith("properties")], 0.30),
     row("assistant", "AI Assistant", Right, &[], 0.28),
     row("tag_editor", "Tag Editor", Right, &[], 0.2),
     row("collision_groups", "Collision Groups", Right, &[], 0.24),
@@ -203,6 +206,7 @@ impl Tab {
             Tab::Properties => "properties",
             Tab::Output => "output",
             Tab::Drafts => "drafts",
+            Tab::Bytecode => "bytecode",
             Tab::AvatarSettings => "avatar_settings",
             Tab::TerrainEditor => "terrain_editor",
             Tab::Toolbox => "toolbox",
@@ -348,6 +352,12 @@ pub fn place(dock: &mut DockState<Tab>, tab: Tab, homes: &HashMap<String, Home>)
             Near::Above(k, f) => {
                 if let Some(n) = node_of(tree, k) {
                     tree.split_above(n, fraction_ok(f), vec![tab]);
+                    return;
+                }
+            }
+            Near::RightOf(k, f) => {
+                if let Some(n) = node_of(tree, k) {
+                    tree.split_right(n, fraction_ok(f), vec![tab]);
                     return;
                 }
             }

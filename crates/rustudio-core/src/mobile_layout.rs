@@ -99,7 +99,9 @@ pub enum MobileAction {
     DrawerAssistant,
     DrawerRigs,
     DrawerProfiler,
+    DrawerController,
     // View / workflow / file
+    DeviceSimulator,
     ManagePlugins,
     ToggleGrid,
     CustomizeUi,
@@ -149,6 +151,8 @@ impl MobileAction {
         Self::DrawerAssistant,
         Self::DrawerRigs,
         Self::DrawerProfiler,
+        Self::DrawerController,
+        Self::DeviceSimulator,
         Self::ManagePlugins,
         Self::ToggleGrid,
         Self::CustomizeUi,
@@ -198,6 +202,8 @@ impl MobileAction {
             Self::DrawerAssistant => "AI Assistant",
             Self::DrawerRigs => "Rig Builder",
             Self::DrawerProfiler => "MicroProfiler",
+            Self::DrawerController => "Controller Emulator",
+            Self::DeviceSimulator => "Device Simulator",
             Self::ManagePlugins => "Manage Plugins",
             Self::ToggleGrid => "Floor Grid",
             Self::CustomizeUi => "Customize UI",
@@ -231,6 +237,8 @@ impl MobileAction {
             Self::DrawerAssistant => "AI",
             Self::DrawerRigs => "Rigs",
             Self::DrawerProfiler => "Perf",
+            Self::DrawerController => "Gamepad",
+            Self::DeviceSimulator => "Device",
             Self::ManagePlugins => "Manage",
             Self::ToggleGrid => "Grid",
             Self::CustomizeUi => "Layout",
@@ -281,6 +289,8 @@ impl MobileAction {
             Self::DrawerAssistant => "sparkles",
             Self::DrawerRigs => "user-plus",
             Self::DrawerProfiler => "activity",
+            Self::DrawerController => "rs-virtual-controller",
+            Self::DeviceSimulator => "device-mobile",
             Self::ManagePlugins => "plug",
             Self::ToggleGrid => "grid-dots",
             Self::CustomizeUi => "adjustments",
@@ -326,10 +336,12 @@ impl MobileAction {
             | Self::DrawerAssets
             | Self::DrawerAssistant
             | Self::DrawerRigs
-            | Self::DrawerProfiler => "Panels",
+            | Self::DrawerProfiler
+            | Self::DrawerController => "Panels",
             Self::Focus | Self::ToggleFlyPad | Self::ToggleGrid => "Camera",
             Self::Menu
             | Self::Account
+            | Self::DeviceSimulator
             | Self::ManagePlugins
             | Self::CustomizeUi
             | Self::Save
