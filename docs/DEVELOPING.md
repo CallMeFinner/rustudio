@@ -90,6 +90,12 @@ FindPartOnRayWithIgnoreList", "index Position") with their call counts.
 `RUSTUDIO_HITCH=1` prints every Lua resume over 10 ms (with the engine
 calls inside one over 300 ms) and every engine call over 5 ms, to find
 hitches.
+The cost of script execution per operation (pure Luau, property reads and
+writes, methods, datatypes, event handlers, task.spawn / defer / wait) is
+measured offline by an ignored engine test, in ns and user-space
+instructions per op (crates/rustudio-engine/src/luau_bench.rs; `_FILTER`,
+`_OUT=file.json` and `_MS` settings there):
+`cargo test --profile agent -p rustudio-engine --lib luau_bench -- --ignored --nocapture`.
 `RUSTUDIO_SAVE_PLACE=FILE.rbxl` writes the Workspace and Lighting as
 drawn at the first `--shots` / `--screenshot` shot (a played map, for
 offline repros; PackageLinks left out). `RUSTUDIO_CULL_OFF=LIST` switches

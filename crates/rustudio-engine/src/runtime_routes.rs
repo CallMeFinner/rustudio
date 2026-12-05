@@ -20,6 +20,7 @@
 use super::*;
 use rustc_hash::FxHashMap;
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 // ------------------------------------------------------------- atoms
@@ -114,6 +115,9 @@ pub(super) enum Special {
 pub(super) struct PropInfo {
     pub canon: rbx_dom_weak::Ustr,
     pub enum_name: Option<&'static str>,
+    /// `prop_hidden_from_scripts` for the instance's own class (a reflection
+    /// lookup by name, once per route instead of on every read).
+    pub hidden: bool,
 }
 
 /// Who answers a method call (`call_method`): the core runtime, the
@@ -187,6 +191,7 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
     // has IsA, FindFirstChild, … [Roblox docs: Instance].
     let known = rustudio_core::doc::db().classes.contains_key(class.as_str())
         || rustudio_core::api::get().is_some_and(|a| a.classes.contains_key(class.as_str()));
+    let hidden = prop_hidden_from_scripts(class.as_str(), key);
     let class = if known { class } else { ustr("Instance") };
     let c = class.as_str();
     let special = match key {
@@ -215,6 +220,7 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
             DataType::Enum(e) => Some(ustr(e).as_str()),
             _ => None,
         },
+        hidden,
     });
     let set = prop_desc(c, key).map(|(canon, dt, read_only)| SetInfo {
         canon: ustr(canon),
@@ -301,10 +307,13 @@ pub(super) fn method_route(class: rbx_dom_weak::Ustr, name: &str) -> MethodRoute
 
 const ROUTE_SLOTS: usize = 64;
 
+// (Routes are shared, one per class and member: a Route is a few hundred
+// bytes, and copying it out of each cache level was a measurable part of
+// every property read.)
 thread_local! {
-    static RECENT: [Cell<Option<(usize, i32, Route)>>; ROUTE_SLOTS] = const { [const { Cell::new(None) }; ROUTE_SLOTS] };
-    static BY_ATOM: RefCell<FxHashMap<(usize, i32), Route>> = RefCell::new(FxHashMap::default());
-    static BY_NAME: RefCell<FxHashMap<usize, FxHashMap<Box<str>, Route>>> = RefCell::new(FxHashMap::default());
+    static RECENT: [Cell<Option<(usize, i32, Rc<Route>)>>; ROUTE_SLOTS] = const { [const { Cell::new(None) }; ROUTE_SLOTS] };
+    static BY_ATOM: RefCell<FxHashMap<(usize, i32), Rc<Route>>> = RefCell::new(FxHashMap::default());
+    static BY_NAME: RefCell<FxHashMap<usize, FxHashMap<Box<str>, Rc<Route>>>> = RefCell::new(FxHashMap::default());
     static ISA: RefCell<FxHashMap<(usize, i32), bool>> = RefCell::new(FxHashMap::default());
     static LAST_ISA: Cell<Option<(rbx_dom_weak::Ustr, i32, bool)>> = const { Cell::new(None) };
     static TRAVERSAL_ROUTES: RefCell<FxHashMap<rbx_dom_weak::Ustr, TraversalRoutes>> =
@@ -369,7 +378,7 @@ fn traversal_routes(class: rbx_dom_weak::Ustr) -> TraversalRoutes {
 
 /// The route for `class.key`; `atom` is the key's Luau atom (or negative:
 /// none, looked up by its text).
-pub(super) fn route(class: rbx_dom_weak::Ustr, key: &str, atom: i32) -> Route {
+pub(super) fn route(class: rbx_dom_weak::Ustr, key: &str, atom: i32) -> Rc<Route> {
     let cid = class.as_str().as_ptr() as usize;
     if atom >= 0 {
         // A direct-mapped cache in front of the map: a script's loop reads
@@ -377,28 +386,33 @@ pub(super) fn route(class: rbx_dom_weak::Ustr, key: &str, atom: i32) -> Route {
         // Transform of Bone and Motor6D), each lookup otherwise a RefCell
         // borrow and a hash probe.
         let slot = ((cid >> 4) ^ (atom as usize).wrapping_mul(0x9E37)) & (ROUTE_SLOTS - 1);
-        if let Some(r) = RECENT.with(|c| match c[slot].get() {
-            Some((k, a, r)) if k == cid && a == atom => Some(r),
-            _ => None,
+        if let Some(r) = RECENT.with(|c| {
+            let e = c[slot].take();
+            let hit = match &e {
+                Some((k, a, r)) if *k == cid && *a == atom => Some(r.clone()),
+                _ => None,
+            };
+            c[slot].set(e);
+            hit
         }) {
             return r;
         }
-        let r = match BY_ATOM.with(|m| m.borrow().get(&(cid, atom)).copied()) {
+        let r = match BY_ATOM.with(|m| m.borrow().get(&(cid, atom)).cloned()) {
             Some(r) => r,
             None => {
-                let r = compute(class, key);
-                BY_ATOM.with(|m| m.borrow_mut().insert((cid, atom), r));
+                let r = Rc::new(compute(class, key));
+                BY_ATOM.with(|m| m.borrow_mut().insert((cid, atom), r.clone()));
                 r
             }
         };
-        RECENT.with(|c| c[slot].set(Some((cid, atom, r))));
+        RECENT.with(|c| c[slot].set(Some((cid, atom, r.clone()))));
         return r;
     }
-    if let Some(r) = BY_NAME.with(|m| m.borrow().get(&cid).and_then(|t| t.get(key).copied())) {
+    if let Some(r) = BY_NAME.with(|m| m.borrow().get(&cid).and_then(|t| t.get(key).cloned())) {
         return r;
     }
-    let r = compute(class, key);
-    BY_NAME.with(|m| m.borrow_mut().entry(cid).or_default().insert(key.into(), r));
+    let r = Rc::new(compute(class, key));
+    BY_NAME.with(|m| m.borrow_mut().entry(cid).or_default().insert(key.into(), r.clone()));
     r
 }
 

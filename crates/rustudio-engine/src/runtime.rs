@@ -1454,14 +1454,13 @@ pub fn variant_to_lua(lua: &Lua, v: &Variant, enum_name: Option<&str>) -> mlua::
                 offset: x.y.offset,
             },
         })?)?,
-        Variant::Enum(e) => match enum_name.and_then(|n| LEnumItem::from_value(n, e.to_u32())) {
-            Some(item) => crate::ltypes::enum_value(lua, item)?,
+        Variant::Enum(e) => match enum_name {
+            Some(n) => crate::ltypes::enum_value_of(lua, n, e.to_u32())?.unwrap_or(Value::Number(e.to_u32() as f64)),
             None => Value::Number(e.to_u32() as f64),
         },
-        Variant::EnumItem(e) => match LEnumItem::from_value(&e.ty, e.value) {
-            Some(item) => crate::ltypes::enum_value(lua, item)?,
-            None => Value::Number(e.value as f64),
-        },
+        Variant::EnumItem(e) => {
+            crate::ltypes::enum_value_of(lua, &e.ty, e.value)?.unwrap_or(Value::Number(e.value as f64))
+        }
         Variant::Ref(r) => inst_value(lua, *r)?,
         Variant::Font(f) => Value::UserData(lua.create_userdata(LFont(f.clone()))?),
         other => crate::ltypes::variant_to_datatype(lua, other)?.unwrap_or(Value::Nil),
@@ -2040,7 +2039,7 @@ fn index_entry(lua: &Lua, r: Ref, key: &str, atom: i32) -> mlua::Result<Value> {
             return Ok(v);
         }
     }
-    index_routed(lua, r, key, class_u, parent, rt)
+    index_routed(lua, r, key, class_u, parent, &rt)
 }
 
 /// `index_entry` for the C `__index` (runtime_routes.rs `fast_index`):
@@ -2073,7 +2072,7 @@ fn index_entry_fast(lua: &Lua, r: Ref, key: &str, atom: i32) -> (mlua::Result<Fv
         Default(Variant, Option<&'static str>, rbx_dom_weak::Ustr),
         Full(Ref),
     }
-    let got = (|| -> mlua::Result<(rbx_dom_weak::Ustr, routes::Route, Got)> {
+    let got = (|| -> mlua::Result<(rbx_dom_weak::Ustr, std::rc::Rc<routes::Route>, Got)> {
         let w = world(lua)?;
         let i = w
             .d()
@@ -2157,7 +2156,7 @@ fn index_entry_fast(lua: &Lua, r: Ref, key: &str, atom: i32) -> (mlua::Result<Fv
                     Err(e) => return (Err(e), false),
                 }
             }
-            return (index_routed(lua, r, key, class_u, parent, rt).map(Fv::V), quiet);
+            return (index_routed(lua, r, key, class_u, parent, &rt).map(Fv::V), quiet);
         }
         Got::Name(name) => {
             rustudio_core::telemetry::touch(class_u.as_str(), key);
@@ -2186,6 +2185,11 @@ fn index_entry_fast(lua: &Lua, r: Ref, key: &str, atom: i32) -> (mlua::Result<Fv
         Got::Stored(v, en) => {
             rustudio_core::telemetry::touch(class_u.as_str(), key);
             variant_to_lua(lua, &v, en)
+        }
+        Got::Default(Variant::CFrame(cf), _, canon) => {
+            rustudio_core::telemetry::touch(class_u.as_str(), key);
+            crate::lua_bridge::default_read(lua, class_u.as_str(), canon.as_str());
+            return (Ok(Fv::CFrame(Xform::from_cframe(&cf))), quiet);
         }
         Got::Default(v, en, canon) => {
             rustudio_core::telemetry::touch(class_u.as_str(), key);
@@ -2679,12 +2683,12 @@ fn newindex_entry(lua: &Lua, r: Ref, key: &str, value: Value, atom: i32) -> mlua
             return Ok(());
         }
     }
-    newindex_routed(lua, r, key, value, class_u, rt)
+    newindex_routed(lua, r, key, value, class_u, &rt)
 }
 
 fn index(lua: &Lua, r: Ref, key: &str) -> mlua::Result<Value> {
     let (class_u, parent) = inst_class(lua, r)?;
-    index_routed(lua, r, key, class_u, parent, routes::route(class_u, key, -1))
+    index_routed(lua, r, key, class_u, parent, &routes::route(class_u, key, -1))
 }
 
 fn index_routed(
@@ -2693,7 +2697,7 @@ fn index_routed(
     key: &str,
     class_u: rbx_dom_weak::Ustr,
     parent: Ref,
-    rt: routes::Route,
+    rt: &routes::Route,
 ) -> mlua::Result<Value> {
     let class: &str = class_u.as_str();
     rustudio_core::telemetry::touch(class, key);
@@ -3002,7 +3006,7 @@ fn prop_get_plain(
     // Instance.Attributes): a child of that name answers, as in Studio.
     // A game's `require(Packages.Attributes)` got nil here and its
     // whole player setup failed (2026-11-21).
-    if prop.is_some() && prop_hidden_from_scripts(class, key) && find_named_child(lua, r, key)?.is_some() {
+    if prop.is_some_and(|p| p.hidden) && find_named_child(lua, r, key)?.is_some() {
         return Ok(None);
     }
     let (enum_name, value, defaulted) = match prop {
@@ -4286,7 +4290,7 @@ pub(crate) fn set_callback(lua: &Lua, r: Ref, key: &str, value: Value) -> mlua::
 
 fn newindex(lua: &Lua, r: Ref, key: &str, value: Value) -> mlua::Result<()> {
     let (class_u, _) = inst_class(lua, r)?;
-    newindex_routed(lua, r, key, value, class_u, routes::route(class_u, key, -1))
+    newindex_routed(lua, r, key, value, class_u, &routes::route(class_u, key, -1))
 }
 
 /// `inst.key = value` with the member's route (runtime_routes.rs): only
@@ -4297,7 +4301,7 @@ fn newindex_routed(
     key: &str,
     value: Value,
     class_u: rbx_dom_weak::Ustr,
-    rt: routes::Route,
+    rt: &routes::Route,
 ) -> mlua::Result<()> {
     let class: &str = class_u.as_str();
     rustudio_core::telemetry::touch(class, key);
@@ -8617,14 +8621,14 @@ pub fn resume(lua: &Lua, th: &Thread, args: Vec<Value>) {
     if th.status() != ThreadStatus::Resumable {
         return;
     }
-    let outermost = lua
-        .app_data_ref::<Budget>()
-        .is_some_and(|b| b.start.is_none());
-    if outermost {
-        if let Some(mut b) = lua.app_data_mut::<Budget>() {
+    // (One borrow: the outermost resume starts the timeout budget.)
+    let outermost = lua.app_data_mut::<Budget>().is_some_and(|mut b| {
+        let first = b.start.is_none();
+        if first {
             b.start = Some(Instant::now());
         }
-    }
+        first
+    });
     let hitch = rustudio_core::bench::hitch_on().then(Instant::now);
     let label = hitch.map(|_| thread_label(lua, th));
     if hitch.is_some() && outermost {
@@ -9811,6 +9815,54 @@ mod tests {
         "#);
         assert!(out.iter().any(|(_, s)| s.starts_with("V2 2, 3")), "{out:?}");
         assert!(out.iter().any(|(_, s)| s.starts_with("V3 2, 3, 4")), "{out:?}");
+    }
+
+    /// Vector3 methods called as `v:M(...)` (dtmeta's namecall fast path)
+    /// answer what the same methods read off the value and called answer
+    /// (the Rust implementation), errors included.
+    #[test]
+    fn vector3_namecall_fast_path_matches_the_methods() {
+        let out = run(r#"
+            local a, b = Vector3.new(1, -2, 0.5), Vector3.new(-3, 4, 0)
+            local function same(x, y) return x == y or (x ~= x and y ~= y) end
+            local checks = {
+                {a:Dot(b), a.Dot(a, b)}, {a:Cross(b), a.Cross(a, b)}, {a:Lerp(b, 0.25), a.Lerp(a, b, 0.25)},
+                {a:lerp(b, 0.75), a.lerp(a, b, 0.75)}, {a:Abs(), a.Abs(a)}, {a:Floor(), a.Floor(a)}, {a:Ceil(), a.Ceil(a)},
+                {a:Sign(), a.Sign(a)}, {Vector3.zero:Sign(), Vector3.zero.Sign(Vector3.zero)}, {a:Min(b), a.Min(a, b)},
+                {a:Max(b), a.Max(a, b)}, {a:Angle(b), a.Angle(a, b)}, {a:FuzzyEq(a + Vector3.new(1e-6, 0, 0)), true},
+                {a:FuzzyEq(b, 10), a.FuzzyEq(a, b, 10)}, {a:FuzzyEq(b), false},
+            }
+            for i, c in checks do assert(same(c[1], c[2]), "check " .. i .. ": " .. tostring(c[1]) .. " vs " .. tostring(c[2])) end
+            local ok, e1 = pcall(function() return a:Dot(5) end)
+            local ok2, e2 = pcall(function() return a.Dot(a, 5) end)
+            assert(not ok and not ok2, "Dot(5) fails")
+            print("V3FAST ok")
+        "#);
+        assert!(out.iter().any(|(_, s)| s.starts_with("V3FAST ok")), "{out:?}");
+    }
+
+    /// Enum property reads hand out the one EnumItem per item (the same
+    /// value as Enum.Material.X, rawequal, one table key), stored or
+    /// default; a default CFrame and a stored one read as CFrames.
+    #[test]
+    fn enum_and_cframe_reads_keep_identity_and_values() {
+        let out = run(r#"
+            local p = Instance.new("Part")
+            assert(rawequal(p.Material, Enum.Material.Plastic), "default Material")
+            p.Material = Enum.Material.Neon
+            assert(rawequal(p.Material, Enum.Material.Neon) and rawequal(p.Material, p.Material), "stored Material")
+            local t = {[Enum.Material.Neon] = 1}
+            assert(t[p.Material] == 1, "one table key")
+            assert(typeof(p.CFrame) == "CFrame" and p.CFrame == CFrame.new(), "default CFrame")
+            p.CFrame = CFrame.new(1, 2, 3) * CFrame.Angles(0, 1, 0)
+            local got, want = p.CFrame, CFrame.new(1, 2, 3) * CFrame.Angles(0, 1, 0)
+            assert(typeof(got) == "CFrame" and got.Position == want.Position and (got.LookVector - want.LookVector).Magnitude < 1e-5, "stored CFrame")
+            assert(typeof(p.Size) == "Vector3" and typeof(p.Anchored) == "boolean", "Size / Anchored defaults")
+            p.Size, p.Anchored = Vector3.new(3, 1, 5), true
+            assert(p.Size == Vector3.new(3, 1, 5) and p.Anchored == true, "Size / Anchored stored")
+            print("ENUMCF ok")
+        "#);
+        assert!(out.iter().any(|(_, s)| s.starts_with("ENUMCF ok")), "{out:?}");
     }
 
     /// A class neither the reflection database nor the API dump lists (a

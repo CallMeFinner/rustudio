@@ -68,10 +68,10 @@ pub fn script_thread(lua:&Lua,thread:&mlua::Thread,r:Ref)->mlua::Result<()>{
 /// looked it up in the string table on every signal delivery).
 struct ScriptKey(mlua::String);
 pub fn create_thread(lua:&Lua,f:mlua::Function)->mlua::Result<mlua::Thread>{
-    if lua.app_data_ref::<ScriptKey>().is_none(){let k=lua.create_string("script")?;lua.set_app_data(ScriptKey(k));}
-    let script={
-        let key=lua.app_data_ref::<ScriptKey>().expect("script key");
-        f.environment().and_then(|e|e.raw_get::<Value>(&key.0).ok())
+    let found=lua.app_data_ref::<ScriptKey>().map(|key|f.environment().and_then(|e|e.raw_get::<Value>(&key.0).ok()));
+    let script=match found{
+        Some(v)=>v,
+        None=>{let k=lua.create_string("script")?;let v=f.environment().and_then(|e|e.raw_get::<Value>(&k).ok());lua.set_app_data(ScriptKey(k));v}
     }.as_ref().and_then(opt_inst);
     let thread=lua.create_thread(f)?;
     if let Some(r)=script{script_thread(lua,&thread,r)?;}
