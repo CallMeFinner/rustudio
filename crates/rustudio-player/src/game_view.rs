@@ -923,6 +923,7 @@ impl Game {
                 draw_cache.deferred.push(r);
                 draw_cache.deferred.extend(todo);
                 rustudio_core::bench::add("count: sd_deferred", draw_cache.deferred.len() as f64, 1);
+                draw_cache.follow_deferred(scene, renderer);
                 break;
             }
             let Some(sp) = scene.get(r) else { continue };
@@ -4338,6 +4339,20 @@ fn repose(
 }
 
 impl DrawCache {
+    /// What waits for the next frame's budget keeps its last draws until
+    /// then, but where its part is now: a part re-read as it moved (an
+    /// animated limb) was otherwise drawn where it last was, apart from the
+    /// parts moved beside it, for as long as the budget kept it waiting.
+    fn follow_deferred(&mut self, scene: &rustudio_render::scene::Scene, renderer: &mut rustudio_render::render::Renderer) {
+        for &r in &self.deferred {
+            let (Some(sp), Some(old)) = (scene.get(r), self.xf.get(&r).copied()) else { continue };
+            if (sp.xf.pos.abs_diff_eq(old.pos, 1e-5) && sp.xf.rot.abs_diff_eq(old.rot, 1e-6)) || !renderer.move_item(r, old, sp.xf) {
+                continue;
+            }
+            self.xf.insert(r, sp.xf);
+        }
+    }
+
     fn set(&mut self, r: Ref, xf: Xform, flags: [u32; 4], waiting: bool) {
         if let Some(old) = self.flags.insert(r, flags) {
             for i in 0..4 {
@@ -4875,6 +4890,72 @@ mod sky_turn_tests {
             "terrain water must survive a full scene rebuild on the same document"
         );
         assert_water_height(&game);
+    }
+
+    /// A part whose redraw the frame's draw budget put off
+    /// (`DrawCache::deferred`) is drawn where its part is now: a walking
+    /// character's limbs, re-read as they moved, were drawn where they had
+    /// been while the rest of the body went on.
+    #[test]
+    fn a_part_waiting_for_its_redraw_is_drawn_where_it_is() {
+        let instance = egui_wgpu::wgpu::Instance::default();
+        let Some(adapter) = rustudio_render::gpu_caps::block_on(
+            instance.request_adapter(&egui_wgpu::wgpu::RequestAdapterOptions::default()),
+        )
+        .ok() else {
+            return;
+        };
+        let limits = rustudio_render::gpu_caps::required_limits(&adapter.limits());
+        let desc = egui_wgpu::wgpu::DeviceDescriptor {
+            required_limits: limits,
+            required_features: adapter.features()
+                & egui_wgpu::wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+            ..Default::default()
+        };
+        let (device, queue) =
+            rustudio_render::gpu_caps::block_on(adapter.request_device(&desc)).expect("gpu device");
+        let caps = rustudio_render::gpu_caps::GpuCaps::of_adapter(&adapter, &device);
+        let renderer = rustudio_render::render::Renderer::with_caps(&device, &queue, &caps);
+        let rs = egui_wgpu::RenderState {
+            adapter,
+            available_adapters: Vec::new(),
+            instance,
+            device: device.clone(),
+            queue,
+            target_format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            renderer: std::sync::Arc::new(egui::mutex::RwLock::new(egui_wgpu::Renderer::new(
+                &device,
+                egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+                Default::default(),
+            ))),
+            surface_config: egui_wgpu::SurfaceConfig::LOW_LATENCY,
+        };
+        let at = |x: f32| {
+            Variant::CFrame(Xform { pos: glam::Vec3::new(x, 5.0, 0.0), rot: glam::Mat3::IDENTITY }.to_cframe())
+        };
+        let mut doc = rustudio_core::doc::Document::new_place();
+        let ws = doc.workspace().expect("Workspace");
+        let limb = doc.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("Part").with_name("LeftLowerLeg").with_property("CFrame", at(0.0)));
+        let mut game = Game::new(Some(rs));
+        game.doc = doc;
+        game.renderer = Some(renderer);
+        let ctx = egui::Context::default();
+        game.scene.sync(&mut game.doc);
+        game.sync_view_draws(&ctx);
+        let drawn_x = |game: &Game| {
+            game.renderer.as_ref().unwrap().item_draws(limb).and_then(|d| d.first()).map(|d| d.xf.pos.x).expect("drawn")
+        };
+        assert!(drawn_x(&game).abs() < 1e-4);
+
+        // A frame re-reads the limb (a property besides its CFrame changed)
+        // as it moves 4 studs, and the budget puts its redraw off.
+        game.doc.set_prop_live(limb, rbx_dom_weak::ustr("Size"), Variant::Vector3(rbx_dom_weak::types::Vector3::new(1.0, 2.0, 1.0)));
+        game.doc.set_prop_live(limb, rbx_dom_weak::ustr("CFrame"), at(4.0));
+        game.scene.sync(&mut game.doc);
+        assert!(game.scene.take_changes().changed.contains(&limb));
+        game.draw_cache.deferred.push(limb);
+        game.draw_cache.follow_deferred(&game.scene, game.renderer.as_mut().unwrap());
+        assert!((drawn_x(&game) - 4.0).abs() < 1e-4, "drawn at x {}", drawn_x(&game));
     }
 
     /// Solid terrain and water chunks must stream only the chunks nearest to the
