@@ -6985,13 +6985,33 @@ impl Runtime {
                 Ok(th)
             })?,
         )?;
+        // task.cancel closes the thread: it never resumes, whatever it waits
+        // on (a timer, a signal's :Wait(), WaitForChild…), and
+        // coroutine.status reads "dead" [verified: Roblox's task library
+        // reference, "Cancels a thread and closes it, preventing it from
+        // resuming"; a game's FOV tween loop (`while … do … FieldOfView =
+        // lerp …; RenderStepped:Wait() end`) relies on it, its next tween
+        // cancelling the last]. Dropping only queued timers left a thread in
+        // a signal's waiters to run on beside its replacement.
+        let close: Function = g.get::<Table>("coroutine")?.get("close")?;
         task.set(
             "cancel",
-            lua.create_function(|lua, th: Thread| {
-                let mut s = sched(lua)?;
-                s.timers.retain(|t| t.thread != th);
-                s.ready.retain(|t| t.thread != th);
-                s.deferred.retain(|(t, _)| *t != th);
+            lua.create_function(move |lua, th: Thread| {
+                {
+                    let mut s = sched(lua)?;
+                    s.timers.retain(|t| t.thread != th);
+                    s.ready.retain(|t| t.thread != th);
+                    s.deferred.retain(|(t, _)| *t != th);
+                }
+                {
+                    let mut s = signals(lua)?;
+                    s.waiters.retain(|_, v| {
+                        v.retain(|(_, t)| *t != th);
+                        !v.is_empty()
+                    });
+                }
+                // (A thread that died of an error closes to false, its error.)
+                close.call::<MultiValue>(&th)?;
                 Ok(())
             })?,
         )?;
@@ -10171,6 +10191,42 @@ mod tests {
         check(r#"counts.Open[1] == 1 and counts.Open[2] == 1"#);
         check(r#"counts.Fire[1] == 2 and counts.Fire[2] == 2"#);
         check(r#"counts.Off[1] == 0 and counts.Shut[1] == 0 and counts.Jump[1] == 0"#);
+        let out = rt.leave().output;
+        assert!(out.iter().all(|(level, _)| *level != Level::Error), "{out:?}");
+    }
+
+    #[test]
+    fn cancelled_thread_waiting_on_a_signal_never_resumes() {
+        // A tween loop (`… RenderStepped:Wait()`) cancelled by the next
+        // tween: only the new one may write.
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local rs = game:GetService("RunService")
+            local current
+            local function tween(to)
+                if current then task.cancel(current) end
+                current = task.spawn(function()
+                    for _ = 1, 3 do
+                        value = to
+                        rs.RenderStepped:Wait()
+                    end
+                    value = to
+                end)
+            end
+            tween(104)
+            first = current
+            tween(49)
+        "#).exec().unwrap();
+        let rs = { let w = world(&rt.lua).unwrap(); w.d().find_child(w.d().dom.root_ref(), "RunService").unwrap() };
+        for _ in 0..5 {
+            rt.fire(rs, "RenderStepped", vec![Value::Number(1.0 / 60.0)]);
+            let v: f64 = rt.lua.load("return value").eval().unwrap();
+            assert_eq!(v, 49.0, "the cancelled tween wrote");
+        }
+        let status: String = rt.lua.load("return coroutine.status(first)").eval().unwrap();
+        assert_eq!(status, "dead");
         let out = rt.leave().output;
         assert!(out.iter().all(|(level, _)| *level != Level::Error), "{out:?}");
     }
