@@ -1452,6 +1452,8 @@ pub struct Physics {
     /// RUSTUDIO_SOLVER=studio: the connector descriptions of the last frame and what
     /// each was read from (physics_joints.rs `studio_constraints`).
     pub(super) sj_cache: Option<joints::SjCache>,
+    /// Constraints' own properties as the per-frame scans read them (physics_joints.rs).
+    joint_reads: joints::JointReads,
     /// How far a fixed collider may lag its part's CFrame (studs, rotation):
     /// exact on the server, FOLLOWER_EPS_* in the client world.
     pub(super) follower_eps: (f32, f32),
@@ -1751,6 +1753,7 @@ impl Physics {
             owned: HashSet::default(),
             dyn_version: 0,
             sj_cache: None,
+            joint_reads: Default::default(),
             follower_eps: (1e-5, 1e-9),
             fresh: None,
             anchored_marks: None,
@@ -1934,6 +1937,7 @@ impl Physics {
             external: HashSet::default(),
             dyn_version: 0,
             sj_cache: None,
+            joint_reads: Default::default(),
             follower_eps: (1e-5, 1e-9),
             fresh: None,
             anchored_marks: None,
@@ -2085,6 +2089,7 @@ impl Physics {
             **solver = fresh;
         }
         self.sj_cache = None;
+        self.joint_reads.clear();
         self.link.new_world();
         self.client_owned.clear();
         self.touch_pending.clear();
@@ -4949,6 +4954,11 @@ impl Physics {
         self.accum = wanted.min(h * (max_steps as f32 + mech::PHYSICS_CARRY_MAX_STEPS));
         let owed = ((wanted - self.accum) * 60.0) as u32;
         let jsc = rustudio_core::bench::scope("ph_joints");
+        // (Taken before apply_joints: what they name drops its kept reads.)
+        let joint_marks = self.studio.is_some().then(|| self.journal.take_joints(doc));
+        if let Some(marks) = &joint_marks {
+            self.joint_reads.forget(marks);
+        }
         {
             let _a = rustudio_core::bench::scope("pj_apply_joints");
             self.apply_joints(doc);
@@ -4959,8 +4969,7 @@ impl Physics {
         }
         {
             let _c = rustudio_core::bench::scope("pj_studio_constraints");
-            if self.studio.is_some() {
-                let marks = self.journal.take_joints(doc);
+            if let Some(marks) = joint_marks {
                 self.studio_constraints(doc, marks);
             }
         }
