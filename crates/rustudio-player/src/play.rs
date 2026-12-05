@@ -7597,6 +7597,47 @@ mod respawn_gui_tests {
         assert!(seated(&mut game).is_some(), "a jump that can happen gets the character up");
     }
 
+    /// A client's Humanoid:ChangeState(Dead) kills its character (a game's
+    /// reset button): Roblox queues Dead like any
+    /// other state. It used to be ignored, so the character stood on and
+    /// its server never heard of a death.
+    #[test]
+    fn change_state_dead_kills_the_character() {
+        let mut game = Game::new(None);
+        let ws = game.doc.workspace().unwrap();
+        game.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Floor")
+                .with_property("Size", Variant::Vector3(rbx_types::Vector3::new(200.0, 2.0, 200.0)))
+                .with_property("Anchored", Variant::Bool(true)),
+        );
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 30);
+        assert_eq!(
+            game.run_luau(
+                Side::Client,
+                "game.Players.LocalPlayer.Character.Humanoid:ChangeState(Enum.HumanoidStateType.Dead)"
+            ),
+            None
+        );
+        tick(&mut game, 5);
+        assert!(game.play.as_ref().and_then(|s| s.character.as_ref()).is_some_and(|c| c.dead), "the character died");
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local hum = game:GetService("Players"):GetPlayers()[1].Character.Humanoid
+                assert(hum.Health == 0, "server Health " .. hum.Health)
+            "#),
+            None
+        );
+    }
+
     /// Custom StarterPlayer.StarterCharacter models keep their authored Motor6D
     /// joints rather than being upgraded to read-only-C0 AnimationConstraints.
     #[test]

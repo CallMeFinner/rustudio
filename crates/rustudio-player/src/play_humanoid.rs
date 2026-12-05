@@ -823,9 +823,13 @@ impl Game {
         out.active_input = !anchored && health > 0.0 && (mag > 0.0 || jump_req);
         let controller = rustudio_core::bench::scope("hum_controller");
         // A forced state (ChangeState) replaces this frame's transition.
+        // Dead too: Roblox queues any state for the state machine, whose
+        // next step enters it, and entering Dead is where the owner resets
+        // the character [verified: matches Roblox]. A game's reset button
+        // calls ChangeState(Dead).
         let forced = forced_req.filter(|n| !states_off.contains(n)).and_then(|n| State::from_name(&n));
         let change = match forced {
-            Some(State::Dead) => None,
+            Some(State::Dead) => Some((hd.hum.state, State::Dead)),
             Some(st) => {
                 // ChangeState swaps the state when it is called; the frame's
                 // step then runs on the new state (its update, Studio).
