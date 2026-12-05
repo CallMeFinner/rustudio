@@ -5517,6 +5517,38 @@ mod client_start_order_tests {
         );
     }
 
+    /// A place whose client script holds damaged bytecode as its Source (a
+    /// game's compiled LocalScript stored as text through a lossy UTF-8
+    /// conversion) plays on: that script fails to load with an error in
+    /// the Output, the others run and the character spawns. The loader
+    /// used to read past the damaged chunk and Play died with SIGSEGV just
+    /// after PlayerScriptsLoader started [verified: gdb, an offline Play
+    /// of a 10.5k instance place, 2026-12-05].
+    #[test]
+    fn a_script_with_damaged_bytecode_fails_alone() {
+        let mut game = Game::new(None);
+        let root = game.doc.dom.root_ref();
+        let sp = game.doc.find_child(root, "StarterPlayer")
+            .unwrap_or_else(|| game.doc.dom.insert(root, InstanceBuilder::new("StarterPlayer").with_name("StarterPlayer")));
+        let sps = game.doc.find_child(sp, "StarterPlayerScripts")
+            .unwrap_or_else(|| game.doc.dom.insert(sp, InstanceBuilder::new("StarterPlayerScripts").with_name("StarterPlayerScripts")));
+        let compiled = rustudio_engine::bytecode_cache::compiler()
+            .compile(r#"local t = {a = 0.1, b = "héllo"} _G.damaged = t.a print(t.b)"#)
+            .unwrap();
+        let damaged = String::from_utf8_lossy(&compiled).into_owned();
+        assert_ne!(damaged.as_bytes(), &compiled[..], "the chunk has non-UTF-8 bytes");
+        game.doc.dom.insert(sps, InstanceBuilder::new("LocalScript").with_name("Damaged").with_property("Source", damaged));
+        game.doc.dom.insert(sps, InstanceBuilder::new("LocalScript").with_name("Fine").with_property("Source", "_G.fine = true".to_string()));
+        game.start_play_joined();
+        tick(&mut game, 60);
+        let out = client_string(&mut game, r#"
+            local char = game:GetService("Players").LocalPlayer.Character
+            _G.out = tostring(_G.fine) .. " " .. tostring(_G.damaged) .. " " .. tostring(char and char:FindFirstChild("Humanoid") ~= nil)
+        "#);
+        assert_eq!(out, "true nil true");
+        assert!(game.log.iter().any(|l| l.text.contains("Damaged: malformed bytecode")), "{:?}", game.log.iter().map(|l| &l.text).collect::<Vec<_>>());
+    }
+
     #[test]
     fn touch_device_never_grabs_the_cursor() {
         // a game in shift lock / first person (LockCenter) on a phone: the

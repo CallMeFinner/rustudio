@@ -10219,6 +10219,45 @@ mod tests {
         assert_eq!(lua.load(&good[..]).set_mode(mlua::chunk::ChunkMode::Binary).eval::<i32>().unwrap(), 3);
     }
 
+    /// Damaged bytecode fails to load instead of crashing the process. A
+    /// place file stored a game's compiled LocalScript as text through a
+    /// lossy UTF-8 conversion (each invalid byte became EF BF BD); the
+    /// loader read string and proto ids out of range and Play died with
+    /// SIGSEGV in loadsafe [verified: gdb, an offline Play of a 10.5k
+    /// instance place, 2026-12-05]. Every truncation of a good chunk fails
+    /// too, and no single damaged byte crashes the loader.
+    #[test]
+    fn damaged_bytecode_fails_the_load() {
+        let source = r##"
+            local t = {a = 0.1, b = "héllo \u{2713}", c = {1, 2, 3}, [4] = vector.create(1, 2, 3)}
+            local function f(x, ...) return x * 1.7 + select("#", ...), t.a, math.floor(x) end
+            local g = function() return f(2.5, t.b, t.c) end
+            return g(), workspace and workspace.Name, string.format("%d", 1e6)
+        "##;
+        let good = crate::bytecode_cache::compiler().compile(source).unwrap();
+        let lua = Lua::new();
+        lua.enable_jit(false);
+        let load = |b: &[u8]| lua.load(b).set_mode(mlua::chunk::ChunkMode::Binary).set_name("=T").into_function();
+        let lossy = String::from_utf8_lossy(&good).into_owned().into_bytes();
+        assert_ne!(lossy, good, "the chunk has non-UTF-8 bytes");
+        let err = load(&lossy).unwrap_err().to_string();
+        assert!(err.contains("T: malformed bytecode"), "{err}");
+        for n in 1..good.len() {
+            assert!(load(&good[..n]).is_err(), "a chunk cut at {n} loads");
+        }
+        for i in 0..good.len() {
+            for v in [0x00, 0x7f, 0x80, 0xff] {
+                let mut b = good.clone();
+                b[i] = v;
+                let _ = load(&b);
+            }
+        }
+        // The stack is as it was: the good chunk loads and runs after.
+        let (_, ws, n): (f64, mlua::Value, String) = load(&good).unwrap().call(()).unwrap();
+        assert!(ws.is_nil());
+        assert_eq!(n, "1000000");
+    }
+
     #[test]
     fn camera_zoom_limits_clamp_the_property_being_set() {
         let mut doc = Document::new_place();
