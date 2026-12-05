@@ -361,6 +361,9 @@ pub struct Hums {
     /// (`set_owned_movers`): under RUSTUDIO_SOLVER=studio they push through
     /// `apply_movers` (the solver's force item is built from the server's copy).
     pub(super) owned_movers: HashSet<Ref>,
+    /// The assemblies `set_owned_movers` found this player's client simulates
+    /// (`owned_joint_edits` reposes their parts from the client's joints).
+    pub(super) owned_asms: Vec<u32>,
     /// RUSTUDIO_SOLVER=studio: those movers' connector descriptions read from the client
     /// document (the owner's DataModel drives the connector, T13 / movement-nova), and
     /// the client part → server part map `studio_desc` resolves their attachments with.
@@ -1919,6 +1922,7 @@ impl Physics {
         self.hums.foreign.clear();
         self.hums.foreign_descs.clear();
         self.hums.foreign_att.clear();
+        self.hums.owned_asms.clear();
         if owned.is_empty() {
             return;
         }
@@ -2035,6 +2039,7 @@ impl Physics {
             }
             self.hums.desc_remap.clear();
         }
+        self.hums.owned_asms = asms.iter().copied().collect();
         // Movers created on the client (only in `cd`, not replicated from the
         // server) on any part of an assembly this player owns (e.g. a LocalScript
         // putting BodyThrust / BodyVelocity / BodyAngularVelocity on a car).
@@ -2094,6 +2099,45 @@ impl Physics {
                     }
                     self.hums.foreign.insert(cr, m);
                 }
+            }
+        }
+    }
+
+    /// Rigid joints (Weld, Motor6D, …) inside the assemblies this player's client
+    /// simulates hold their parts where the client's C0 / C1 / Transform put them:
+    /// the owner steps its mechanism from its own DataModel, so a LocalScript
+    /// turning its car's front wheels by a weld's C1 (a steering knuckle) turns
+    /// the wheels' constraint frames for everyone, though the server's weld never
+    /// changes [inferred: the owner simulates from its own values, as with the
+    /// movers and joint constraints above]. Called after `set_owned_movers`.
+    pub fn owned_joint_edits(&mut self, server: &Document, cd: &Document, s2c: &rustudio_core::RefMap, c2s: &rustudio_core::RefMap) {
+        let asms = self.hums.owned_asms.clone();
+        for asm in asms {
+            let Some(parts) = self.asms.get(&asm).map(|a| a.parts.clone()) else { continue };
+            let mut edges: HashMap<Ref, rp::Pose> = HashMap::default();
+            for p in &parts {
+                let Some(js) = self.adj.get(p) else { continue };
+                for &j in js {
+                    let Some(&(p0, p1)) = self.joints.get(&j) else { continue };
+                    if p0 != *p {
+                        continue;
+                    }
+                    let local = |r: Ref| self.parts.get(&r).filter(|x| x.asm == Some(asm)).map(|x| x.local);
+                    let (Some(l0), Some(l1)) = (local(p0), local(p1)) else { continue };
+                    let Some(&cj) = s2c.get(&j) else { continue };
+                    let Some((cp0, cp1, c0, c1)) = joint_frames(cd, cj) else { continue };
+                    if c2s.get(&cp0) != Some(&p0) || c2s.get(&cp1) != Some(&p1) {
+                        continue;
+                    }
+                    let edge = pose(&c0) * joint_transform_pose(cd, cj) * pose(&c1).inverse();
+                    let now = l0.inverse() * l1;
+                    if (edge.translation - now.translation).length_squared() > 1e-8 || edge.rotation.dot(now.rotation).abs() < 1.0 - 1e-7 {
+                        edges.insert(j, edge);
+                    }
+                }
+            }
+            if !edges.is_empty() {
+                self.repose_assembly_with(server, asm, &HashSet::default(), &edges);
             }
         }
     }

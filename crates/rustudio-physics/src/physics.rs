@@ -3158,6 +3158,12 @@ impl Physics {
     /// one or more of its rigid joints changed `C0`, `C1`, `Transform`, or `CurrentAngle`,
     /// preserving the rigid body and its velocity without rebuilding or teleporting it.
     fn repose_assembly(&mut self, doc: &Document, asm_id: u32, edited: &HashSet<Ref>) {
+        self.repose_assembly_with(doc, asm_id, edited, &HashMap::default());
+    }
+
+    /// `repose_assembly` with some joints' Part0 → Part1 edges given (`edges`,
+    /// the client's values for an assembly it simulates: `owned_joint_edits`).
+    fn repose_assembly_with(&mut self, doc: &Document, asm_id: u32, edited: &HashSet<Ref>, edges: &HashMap<Ref, rp::Pose>) {
         let Some((body, root, parts)) = self
             .asms
             .get(&asm_id)
@@ -3193,7 +3199,9 @@ impl Physics {
                 else {
                     continue;
                 };
-                let rel = if edited.contains(&j) {
+                let rel = if let Some(edge) = edges.get(&j) {
+                    if forward { *edge } else { edge.inverse() }
+                } else if edited.contains(&j) {
                     if let Some((jp0, jp1, c0, c1)) = joint_frames(doc, j) {
                         if jp0 == p0 && jp1 == p1 {
                             let tf = joint_transform_pose(doc, j);

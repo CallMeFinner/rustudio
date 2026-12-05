@@ -7740,6 +7740,181 @@ mod respawn_gui_tests {
         );
     }
 
+    /// A car driven by legacy BodyMovers its driver's LocalScript sets each
+    /// frame (a BodyForce pushing the chassis, a BodyAngularVelocity turning
+    /// it), its wheels on free CylindricalConstraints with springs: the
+    /// seated driver's client drives it with its own values.
+    #[test]
+    fn a_drivers_client_body_movers_drive_its_car() {
+        let mut game = Game::new(None);
+        let ws = game.doc.workspace().unwrap();
+        let cf = |x: f32, y: f32, z: f32| Variant::CFrame(rbx_types::CFrame::new(rbx_types::Vector3::new(x, y, z), rbx_types::Matrix3::identity()));
+        let v3 = |x: f32, y: f32, z: f32| Variant::Vector3(rbx_types::Vector3::new(x, y, z));
+        game.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Floor")
+                .with_property("Size", v3(400.0, 2.0, 400.0))
+                .with_property("CFrame", cf(0.0, 0.0, 0.0))
+                .with_property("Anchored", Variant::Bool(true)),
+        );
+        let car = game.doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Car"));
+        let chassis = game.doc.dom.insert(
+            car,
+            InstanceBuilder::new("Part")
+                .with_name("Chassis")
+                .with_property("Size", v3(6.0, 1.0, 10.0))
+                .with_property("CFrame", cf(30.0, 4.0, 0.0))
+                .with_property("CanCollide", Variant::Bool(false)),
+        );
+        game.doc.dom.insert(chassis, InstanceBuilder::new("BodyForce"));
+        game.doc.dom.insert(
+            chassis,
+            InstanceBuilder::new("BodyAngularVelocity")
+                .with_property("MaxTorque", v3(0.0, 400000.0, 0.0))
+                .with_property("AngularVelocity", v3(0.0, 0.0, 0.0)),
+        );
+        let seat = game.doc.dom.insert(
+            car,
+            InstanceBuilder::new("VehicleSeat")
+                .with_name("DriveSeat")
+                .with_property("Size", v3(2.0, 1.0, 2.0))
+                .with_property("CFrame", cf(30.0, 5.0, 1.0))
+                .with_property("CanCollide", Variant::Bool(false)),
+        );
+        game.doc.dom.insert(
+            seat,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0", Variant::Ref(chassis))
+                .with_property("Part1", Variant::Ref(seat)),
+        );
+        let knuckle = game.doc.dom.insert(
+            car,
+            InstanceBuilder::new("Part")
+                .with_name("Knuckle")
+                .with_property("Size", v3(1.0, 1.0, 1.0))
+                .with_property("CFrame", cf(30.0, 5.0, -4.0))
+                .with_property("CanCollide", Variant::Bool(false)),
+        );
+        game.doc.dom.insert(
+            chassis,
+            InstanceBuilder::new("Weld")
+                .with_name("KnuckleWeld")
+                .with_property("Part0", Variant::Ref(chassis))
+                .with_property("Part1", Variant::Ref(knuckle))
+                .with_property("C0", cf(0.0, 1.0, -4.0)),
+        );
+        // The slider runs down Attachment0's X; InclinationAngle 90 turns
+        // the wheel about Attachment0's Y, the axle.
+        let down = rbx_types::Matrix3::new(
+            rbx_types::Vector3::new(0.0, 1.0, 0.0),
+            rbx_types::Vector3::new(-1.0, 0.0, 0.0),
+            rbx_types::Vector3::new(0.0, 0.0, 1.0),
+        );
+        for (x, z) in [(-3.5, -3.5), (3.5, -3.5), (-3.5, 3.5), (3.5, 3.5)] {
+            let a0 = game.doc.dom.insert(
+                chassis,
+                InstanceBuilder::new("Attachment")
+                    .with_property("CFrame", Variant::CFrame(rbx_types::CFrame::new(rbx_types::Vector3::new(x, -0.5, z), down))),
+            );
+            let wheel = game.doc.dom.insert(
+                car,
+                InstanceBuilder::new("Part")
+                    .with_name("Wheel")
+                    .with_property("Shape", Variant::Enum(rbx_types::Enum::from_u32(0)))
+                    .with_property("Size", v3(3.0, 3.0, 3.0))
+                    .with_property("CFrame", cf(30.0 + x, 1.5, z)),
+            );
+            let a1 = game.doc.dom.insert(wheel, InstanceBuilder::new("Attachment").with_property("CFrame", cf(0.0, 0.0, 0.0)));
+            game.doc.dom.insert(
+                chassis,
+                InstanceBuilder::new("CylindricalConstraint")
+                    .with_property("Attachment0", Variant::Ref(a0))
+                    .with_property("Attachment1", Variant::Ref(a1))
+                    .with_property("InclinationAngle", Variant::Float32(90.0))
+                    .with_property("LimitsEnabled", Variant::Bool(true))
+                    .with_property("LowerLimit", Variant::Float32(1.0))
+                    .with_property("UpperLimit", Variant::Float32(3.0)),
+            );
+            game.doc.dom.insert(
+                chassis,
+                InstanceBuilder::new("SpringConstraint")
+                    .with_property("Attachment0", Variant::Ref(a0))
+                    .with_property("Attachment1", Variant::Ref(a1))
+                    .with_property("Stiffness", Variant::Float32(20000.0))
+                    .with_property("Damping", Variant::Float32(500.0))
+                    .with_property("FreeLength", Variant::Float32(3.5)),
+            );
+        }
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 30);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local hum = game:GetService("Players"):GetPlayers()[1].Character:WaitForChild("Humanoid")
+                workspace.Car.DriveSeat:Sit(hum)
+            "#),
+            None
+        );
+        // Long enough to settle asleep on its springs.
+        tick(&mut game, 240);
+        let at = |game: &mut Game| {
+            game.run_luau(Side::Server, "error(tostring(workspace.Car.Chassis.Position))").unwrap_or_default()
+        };
+        eprintln!("seated at {}", at(&mut game));
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local c = workspace.Car.Chassis
+                _G.push = -2000
+                game:GetService("RunService").Heartbeat:Connect(function()
+                    c.BodyForce.Force = Vector3.new(0, 0, _G.push)
+                end)
+            "#),
+            None
+        );
+        for _ in 0..4 {
+            tick(&mut game, 15);
+            eprintln!("driving at {}", at(&mut game));
+        }
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local car = workspace.Car
+                assert(car.DriveSeat.Occupant ~= nil, "seated")
+                assert(car.Chassis.Position.Z < -4, "the car drove forward: " .. tostring(car.Chassis.Position))
+            "#),
+            None
+        );
+        // The client turns it with its BodyAngularVelocity, and swings its
+        // knuckle by the weld's C1: both act for the server too.
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                _G.push = 0
+                local c = workspace.Car.Chassis
+                c.BodyAngularVelocity.AngularVelocity = Vector3.new(0, 1, 0)
+                c.KnuckleWeld.C1 = CFrame.Angles(0, math.rad(30), 0)
+            "#),
+            None
+        );
+        tick(&mut game, 60);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local car = workspace.Car
+                local look = car.Chassis.CFrame.LookVector
+                assert(look.X < -0.3, "the car turned left: " .. tostring(look))
+                local rel = car.Chassis.CFrame:ToObjectSpace(car.Knuckle.CFrame)
+                local _, y = rel:ToOrientation()
+                assert(math.abs(math.deg(y) + 30) < 1, "the knuckle turned by the client's C1: " .. math.deg(y))
+                assert(car.Chassis.KnuckleWeld.C1 == CFrame.new(), "the server's C1 stays")
+            "#),
+            None
+        );
+    }
+
     /// Seat:Sit seats a humanoid in a Disabled seat, and it stays seated
     /// (as in Roblox, which never reads Disabled there).
     #[test]
