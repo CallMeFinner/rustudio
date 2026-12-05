@@ -838,8 +838,17 @@ impl JointList {
             && inst.in_world
             && Self::actuation(&desc.class).is_some()
             && inst.props.as_ref().map(Self::actuation) != Some(Self::actuation(&desc.class));
+        // A mover given new values wakes the assembly it pushes, as a server
+        // write to one does (physics.rs `wake_part` on its marks); this is the
+        // way in for a client-owned car's movers, read from the client's
+        // DataModel every frame with no mark on the server's (a seated
+        // driver's BodyForce set by its LocalScript started nothing).
+        let mover_edit = desc.in_world
+            && (11..=24).contains(&desc.class.id())
+            && inst.props.as_ref().is_some_and(|p| *p != desc.class);
         let wake = toggled
             || actuated
+            || mover_edit
             || (rocket_started && desc.in_world)
             || (wake_for_edit && desc.in_world
                 && (!inst.in_world || frame_changed(inst.a, desc.a) || frame_changed(inst.b, desc.b)));
