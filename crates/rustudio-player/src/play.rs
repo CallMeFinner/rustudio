@@ -3873,6 +3873,23 @@ impl Game {
             self.npc_pose();
             self.server_pose_rigs();
         }
+        // The Animator stepped after PreAnimation (p2b) and wrote the next
+        // frame's Transforms; the frame is published before the world steps
+        // (which solves the joints again, p6a). The client's joints place the
+        // limbs from them now, so a published limb is where its joint puts
+        // it: other players' limbs were drawn where the last solve (p6d) put
+        // them under the Animator's newer Transforms, a mean 0.04 studs and
+        // up to 1.6 for running characters [measured: limb vs joint in the
+        // published frame, 60 s with ~30 other players' characters].
+        {
+            let _cj = rustudio_core::bench::scope("p2c_client_joints");
+            if let Some(s) = self.play.as_mut() {
+                if let Some(cd) = s.other_doc.as_mut() {
+                    s.client_joints.solve(cd, &s.map.c2s);
+                }
+            }
+            self.pose_client_rejoined();
+        }
 
         drop(sc);
         // Keep the rendered document on the UI thread while the solver works
@@ -6881,6 +6898,102 @@ mod character_weld_and_fall_tests {
             .with_property("Size", rbx_dom_weak::types::Vector3::new(200.0, 2.0, 200.0))
             .with_property("CFrame", rbx_dom_weak::types::CFrame::new(rbx_dom_weak::types::Vector3::new(0.0, -1.0, 0.0), rbx_dom_weak::types::Matrix3::identity())));
         game
+    }
+
+    /// Another character, moved by the server, that the client's Animator
+    /// animates: in the published frame (the client's DataModel when the
+    /// step ends) every limb is where its joint puts it. With the world's
+    /// step a job beside the gameplay thread (a networked client's, physics.rs
+    /// `start_frame`), a step finishes the last frame (its client half,
+    /// whose joints solve ends after RenderStepped) and then begins the next
+    /// one up to the world's step: PreAnimation, the Animator, Stepped. The
+    /// Animator's new Transforms were published with the limbs the last
+    /// solve placed (up to 1.6 studs off for a running character).
+    #[test]
+    fn animated_limbs_are_published_where_their_joints_put_them() {
+        use rbx_dom_weak::types::Variant;
+        use rustudio_core::math::Xform;
+        let mut game = with_floor();
+        game.start_play_joined();
+        // A networked client's world: the server's parts fixed colliders it
+        // moves, its step a job the next step takes (taken here before each
+        // step).
+        game.server_front();
+        let s = game.play.as_mut().unwrap();
+        s.physics.make_all_external(&mut game.doc);
+        game.shown_front();
+        let step = |game: &mut Game| {
+            game.wait_for_play_physics();
+            tick(game, 1);
+            assert!(
+                game.play.as_ref().unwrap().pending_frame.as_ref().is_some_and(|p| p.job.is_some()),
+                "the world's step is not a job"
+            );
+        };
+        for _ in 0..10 {
+            step(&mut game);
+        }
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local m = Instance.new("Model")
+            m.Name = "Other"
+            Instance.new("Animator", Instance.new("Humanoid", m))
+            local root = Instance.new("Part")
+            root.Name = "HumanoidRootPart"; root.Anchored = true; root.Size = Vector3.new(2, 2, 1)
+            root.CFrame = CFrame.new(10, 5, 0); root.Parent = m
+            local head = Instance.new("Part")
+            head.Name = "Head"; head.Size = Vector3.new(2, 1, 1); head.CanCollide = false
+            head.CFrame = root.CFrame * CFrame.new(0, 1.5, 0); head.Parent = m
+            local neck = Instance.new("Motor6D")
+            neck.Name = "Neck"; neck.Part0 = root; neck.Part1 = head; neck.C0 = CFrame.new(0, 1.5, 0)
+            neck.Parent = root
+            m.PrimaryPart = root
+            m.Parent = workspace
+        "#), None);
+        for _ in 0..10 {
+            step(&mut game);
+        }
+        assert_eq!(game.run_luau(Side::Client, r#"
+            local seq = Instance.new("KeyframeSequence")
+            seq.Loop = true
+            for _, t in {0, 1} do
+                local k = Instance.new("Keyframe", seq); k.Time = t
+                local p = Instance.new("Pose", k); p.Name = "HumanoidRootPart"
+                local head = Instance.new("Pose", p); head.Name = "Head"
+                head.CFrame = CFrame.new(3 * t, 0, 0) * CFrame.Angles(0, t, 0)
+            end
+            local a = Instance.new("Animation")
+            a.AnimationId = game:GetService("KeyframeSequenceProvider"):RegisterKeyframeSequence(seq)
+            workspace.Other.Humanoid.Animator:LoadAnimation(a):Play(0)
+        "#), None);
+        // (An unset C1 / Transform is the identity.)
+        let frame = |doc: &rustudio_core::doc::Document, r, k: &str| match doc.prop(r, k) {
+            Some(Variant::CFrame(c)) => Xform::from_cframe(&c),
+            None => Xform { pos: glam::Vec3::ZERO, rot: glam::Mat3::IDENTITY },
+            other => panic!("{k}: {other:?}"),
+        };
+        let then = |a: Xform, b: Xform| Xform { pos: a.apply(b.pos), rot: a.rot * b.rot };
+        let mut animated = false;
+        for n in 0..30 {
+            assert_eq!(
+                game.run_luau(Side::Server, "workspace.Other.HumanoidRootPart.CFrame += Vector3.new(0.25, 0, 0)"),
+                None
+            );
+            step(&mut game);
+            game.server_front();
+            let cd = game.play.as_ref().and_then(|s| s.other_doc.as_ref()).expect("client DataModel");
+            let ws = cd.workspace().expect("workspace");
+            let model = cd.find_named(ws, "Other").expect("the character reached the client");
+            let root = cd.find_named(model, "HumanoidRootPart").unwrap();
+            let head = cd.find_named(model, "Head").unwrap();
+            let neck = cd.find_named(root, "Neck").unwrap();
+            let transform = frame(cd, neck, "Transform");
+            animated |= transform.pos.x > 0.1;
+            let want = then(then(frame(cd, root, "CFrame"), frame(cd, neck, "C0")), then(transform, frame(cd, neck, "C1").inverse()));
+            let off = (want.pos - frame(cd, head, "CFrame").pos).length();
+            game.shown_front();
+            assert!(off < 1e-3, "step {n}: the Head is {off} studs off its Neck (Transform {:?})", transform.pos);
+        }
+        assert!(animated, "the Animator never moved the Neck");
     }
 
     /// A part a server script welds onto the character after it spawned
