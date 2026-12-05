@@ -110,6 +110,15 @@ pub struct ClientJoints {
     /// then had a Humanoid / AnimationController in it.
     controllers: Vec<Ref>,
     controllers_dirty: bool,
+    /// A tree change had a HumanoidRootPart in it, or a PrimaryPart was
+    /// written: the rigs' roots (`rig_roots`) are looked up again at the
+    /// next pose instead of within 60 frames. A character whose root
+    /// arrived after its Humanoid (or came back after streaming out) was
+    /// left unposed until then: its limbs where the server last put them,
+    /// up to 140 studs from its root for as long as a second after a
+    /// respawn [measured: limb vs joint after the client's solve, three
+    /// 90 s runs in a networked game].
+    roots_dirty: bool,
     /// Per rig: whether its reads are tracked (`posed`), and how often it was
     /// dirty again by its next pose. A rig animating every frame (a test place's
     /// NPCs) gains nothing from tracking and pays for it; after a few dirty
@@ -320,12 +329,20 @@ impl ClientJoints {
         match marks {
             doc::Marks::Some(list) => {
                 for m in list {
-                    if let doc::Mark::Tree(t) = *m {
-                        // (A removed subtree is read from limbo.)
-                        if cd.subtree(t).into_iter().any(|r| cd.class_any(r).is_some_and(|c| is_rig_controller(c.as_str()))) {
-                            self.controllers_dirty = true;
-                            return;
+                    match *m {
+                        doc::Mark::Tree(t) => {
+                            // (A removed subtree is read from limbo.)
+                            for r in cd.subtree(t) {
+                                let Some(i) = cd.instance_any(r) else { continue };
+                                if is_rig_controller(i.class.as_str()) {
+                                    self.controllers_dirty = true;
+                                    return;
+                                }
+                                // A rig's root arriving or going (`rig_roots`).
+                                self.roots_dirty |= i.name == "HumanoidRootPart";
+                            }
                         }
+                        doc::Mark::Prop(_, key) => self.roots_dirty |= key == ukey!("PrimaryPart"),
                     }
                 }
             }
@@ -906,11 +923,12 @@ impl ClientJoints {
     /// moves. Studio animates NPCs on every peer; without this a server
     /// NPC's limbs stayed in the rest pose on the client.
     fn pose_rigs_with(&mut self, cd: &mut Document, include_rig: impl Fn(Ref, Ref) -> bool) {
-        if self.controllers_dirty || self.frame % 60 == 0 || cd.id != self.doc_id {
+        if self.controllers_dirty || self.roots_dirty || self.frame % 60 == 0 || cd.id != self.doc_id {
             // The controllers in document order move only by a tree change
             // that has one in it (`note_rig_trees`); otherwise only the roots
             // are looked up again (a full walk of a large test place's client Workspace
-            // every 60 frames was ~2% of the Play step).
+            // every 60 frames was ~2% of the Play step), at once when a
+            // root came or went.
             if self.controllers_dirty || cd.id != self.doc_id {
                 self.controllers = rig_controllers(cd);
                 self.controllers_dirty = false;
@@ -922,9 +940,13 @@ impl ClientJoints {
                 }
             }
             self.rigs = rig_roots(cd, &self.controllers);
+            self.roots_dirty = false;
             if self.tracks.len() > self.rigs.len() * 2 + 64 {
                 self.tracks.clear();
             }
+        } else if check_kept() && self.rigs != rig_roots(cd, &self.controllers) {
+            rustudio_core::bench::add("cj_check_roots", 0.0, 1);
+            eprintln!("CJ_CHECK rig roots differ from a lookup at frame {}", self.frame);
         }
         self.frame += 1;
         let ident = Xform::from_cframe(&rbx_dom_weak::types::CFrame::identity());
@@ -1464,6 +1486,59 @@ mod tests {
         assert!((pos(torso) - Vec3::new(10.0, 4.0, 9000.0)).length() < 1e-4);
         assert!((pos(arm) - Vec3::new(11.5, 3.5, 9000.0)).length() < 1e-4);
         assert!((pos(hrp) - Vec3::new(10.0, 3.0, 9000.0)).length() < 1e-4);
+    }
+
+    /// A character whose root arrives after its Humanoid (a networked
+    /// game's replication, a respawn, the root streaming back in) is posed
+    /// from that root at once. It was left unposed until the rigs' roots
+    /// were looked up again, within 60 frames: its limbs stayed where they
+    /// had been made, up to 140 studs from its root.
+    #[test]
+    fn a_root_arriving_after_its_humanoid_poses_the_rig_at_once() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        let humanoid = d.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        d.mark_all();
+        let mut cj = ClientJoints::default();
+        let mut replicated: rustudio_core::RefMap = [(humanoid, humanoid)].into_iter().collect();
+        cj.solve(&mut d, &replicated);
+        cj.solve(&mut d, &replicated);
+        let root = d.dom.insert(
+            model,
+            InstanceBuilder::new("Part").with_name("HumanoidRootPart").with_property("CFrame", at(0.0, 5.0, 100.0)),
+        );
+        let torso = d.dom.insert(model, InstanceBuilder::new("Part").with_property("CFrame", at(0.0, 0.0, 0.0)));
+        let joint = d.dom.insert(
+            torso,
+            InstanceBuilder::new("Motor6D")
+                .with_property("Part0", root)
+                .with_property("Part1", torso)
+                .with_property("C0", at(0.0, -1.0, 0.0))
+                .with_property("Transform", at(0.5, 0.0, 0.0)),
+        );
+        for r in [root, torso, joint] {
+            replicated.insert(r, r);
+        }
+        d.mark_tree(root);
+        d.mark_tree(torso);
+        cj.solve(&mut d, &replicated);
+        let pos = |d: &Document, p| cframe(d, p, ukey!("CFrame")).unwrap().pos;
+        assert!((pos(&d, torso) - Vec3::new(0.5, 4.0, 100.0)).length() < 1e-4, "torso at {:?}", pos(&d, torso));
+
+        // A new root in place of the old one (the old one's rig is gone).
+        d.dom.destroy(root);
+        d.mark_tree(root);
+        let root = d.dom.insert(
+            model,
+            InstanceBuilder::new("Part").with_name("HumanoidRootPart").with_property("CFrame", at(0.0, 5.0, -50.0)),
+        );
+        d.dom.get_by_ref_mut(joint).unwrap().properties.insert(ustr("Part0"), Variant::Ref(root));
+        replicated.insert(root, root);
+        d.mark_tree(root);
+        d.mark_prop(joint, ustr("Part0"));
+        cj.solve(&mut d, &replicated);
+        assert!((pos(&d, torso) - Vec3::new(0.5, 4.0, -50.0)).length() < 1e-4, "torso at {:?}", pos(&d, torso));
     }
 
     /// A rig's kept joints (`RigStatic`) stay what a full read finds: a
