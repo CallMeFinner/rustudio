@@ -414,6 +414,13 @@ pub fn constructor_default(class: &str, name: &str) -> Option<Variant> {
         ("WeldConstraint", "State") => Some(Variant::Int32(3)),
         ("Script" | "LocalScript" | "BaseScript", "Enabled") => Some(Variant::Bool(true)),
         ("Player", "CanLoadCharacterAppearance") => Some(Variant::Bool(true)),
+        // A new Player's TeamColor is 1 (White) and its Neutral
+        // true [verified: matches Roblox]. A networked
+        // server leaves them out of a new Player at those values: players on
+        // a White team arrived with no TeamColor [verified: a networked
+        // session].
+        ("Player", "TeamColor") => Some(Variant::BrickColor(rbx_dom_weak::types::BrickColor::White)),
+        ("Player", "Neutral") => Some(Variant::Bool(true)),
         ("BubbleChatMessageProperties", "TailVisible") => Some(Variant::Bool(true)),
         _ => None,
     }
@@ -3833,6 +3840,17 @@ mod studio_defaults_tests {
         assert!(d.exists(btn));
         assert_eq!(d.dom.get_by_ref(btn).unwrap().parent(), sg1);
         assert_eq!(d.prop(btn, "Position"), Some(Variant::UDim2(pos1)));
+    }
+
+    /// A Player nobody set TeamColor or Neutral on reads Roblox's defaults:
+    /// White, Neutral.
+    #[test]
+    fn player_team_defaults_are_white_and_neutral() {
+        let mut d = Document::new_place();
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        let p = d.dom.insert(players, InstanceBuilder::new("Player"));
+        assert_eq!(d.prop(p, "TeamColor"), Some(Variant::BrickColor(rbx_dom_weak::types::BrickColor::White)));
+        assert_eq!(d.prop(p, "Neutral"), Some(Variant::Bool(true)));
     }
 
     #[test]
