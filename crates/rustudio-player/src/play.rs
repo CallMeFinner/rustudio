@@ -1767,9 +1767,13 @@ impl Game {
                     "#,
                     rustudio_engine::runtime::security::CORE,
                 );
+                // (how long the entry script's first run took, all the
+                // CoreScripts it adds started up to their first yield)
+                let t0 = rustudio_core::time::Instant::now();
                 let started = self.with_side(Side::Client, |rt, _, _| rt.start_core_scripts(installed));
                 match started {
                     Some(Ok(())) => {
+                        self.info(format!("CoreScripts: StarterScript started in {} ms", t0.elapsed().as_millis()));
                         if let Some(s) = self.play.as_mut() {
                             s.game.core_scripts_active = true;
                         }

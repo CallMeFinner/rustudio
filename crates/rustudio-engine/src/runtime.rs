@@ -8677,6 +8677,12 @@ fn unstarted_label(th: &Thread) -> Option<String> {
     }
 }
 
+thread_local! {
+    /// A CoreScript thread is being resumed (its time counts once in
+    /// `lua_core`).
+    static CORE_RESUMING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// `resume`, timed per thread while a bench runs. A new thread is labelled
 /// before it runs: once resumed it may have finished, and a finished
 /// thread's stack names nothing ("(resume) ?").
@@ -8714,8 +8720,15 @@ pub fn resume(lua: &Lua, th: &Thread, args: Vec<Value>) {
         }
     }
     let prof = crate::script_profiler::begin_resume(lua, th);
+    // (a bench's `lua_core`: time on CoreScript threads, outermost only)
+    let core = (rustudio_core::bench::lua_prof_on() && security::of(th) == security::CORE && !CORE_RESUMING.replace(true))
+        .then(|| rustudio_core::bench::scope("lua_core"));
     // Engine-scheduled coroutines have no caller waiting for their results.
     let r = th.resume::<()>(MultiValue::from_vec(args));
+    if core.is_some() {
+        CORE_RESUMING.set(false);
+    }
+    drop(core);
     if let Some(p) = prof {
         crate::script_profiler::end_resume(p, th.status() != ThreadStatus::Resumable);
     }

@@ -133,6 +133,9 @@ struct Root {
     target: Target,
     canvas: [f32; 2],
     abs_offset: [f32; 2],
+    /// One of CoreGui's (the CoreScripts' UI): timed apart in a bench
+    /// (`gui_core_root`).
+    core: bool,
 }
 
 impl Gui {
@@ -1073,6 +1076,7 @@ impl Gui {
                             target,
                             canvas,
                             abs_offset,
+                            core: false,
                         });
                         // BillboardGuis / SurfaceGuis kept in a ScreenGui (the
                         // proximity prompts' ProximityPrompts gui) draw at
@@ -1103,6 +1107,7 @@ impl Gui {
         // CoreGui during Play: Roblox's built-in in-experience UIs (ExperienceChat,
         // bubbleChat BillboardGuis, top-bar chat toggle) live in CoreGui, respecting
         // ScreenInsets / DisplayOrder just like PlayerGui.
+        let core_layered = layered.len();
         if inp.playing && inp.roots == Roots::View && !self.hide_core_gui {
             if let Some(core) = d.find_child(root, "CoreGui") {
                 // (where its GUIs are only changes with the tree: listed
@@ -1141,6 +1146,7 @@ impl Gui {
                                 target,
                                 canvas,
                                 abs_offset,
+                                core: true,
                             });
                         }
                         CoreNode::Layered(c) => {
@@ -1155,6 +1161,7 @@ impl Gui {
                 }
             }
         }
+        let core_layered = core_layered..layered.len();
         match inp.roots {
             Roots::View => {}
             // A plugin's dock widget: its panel's content is the canvas, in
@@ -1171,6 +1178,7 @@ impl Gui {
                         target: Target::Screen(rect.min),
                         canvas: [rect.width(), rect.height()],
                         abs_offset: [0.0, 0.0],
+                        core: false,
                     });
                 }
             }
@@ -1195,6 +1203,7 @@ impl Gui {
                                     target: Target::Screen(rect.min),
                                     canvas: [rect.width(), rect.height()],
                                     abs_offset: [0.0, 0.0],
+                                    core: false,
                                 });
                             }
                         } else if !doc::is_a(&class, "LayerCollector") && !doc::is_a(&class, "GuiObject") {
@@ -1277,6 +1286,7 @@ impl Gui {
                     target,
                     canvas,
                     abs_offset: [0.0, 0.0],
+                    core: core_layered.contains(&i),
                 });
             }
         }
@@ -1346,6 +1356,7 @@ impl Gui {
         // (RUSTUDIO_GUI_CACHE_WHY: say why each GUI was walked)
         let why_on = debug_env(DebugEnv::Why);
         for root in roots {
+            let _core_scope = root.core.then(|| rustudio_core::bench::scope("gui_core_root"));
             let g = root.gui;
             let read_props = || {
                 let class = d.class_of(g).unwrap_or_default();
@@ -1591,6 +1602,9 @@ impl Gui {
                         if r != g {
                             self.layout.remove(&r);
                         }
+                    }
+                    if root.core {
+                        rustudio_core::bench::add("count: gui_core_walks", 1.0, 1);
                     }
                     let walk_scope = rustudio_core::bench::scope("gui_walk");
                     let fullscreen_ext_rects = if screen_gui && fullscreen_ext && screen != safe_rect {

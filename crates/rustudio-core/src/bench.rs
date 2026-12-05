@@ -304,7 +304,9 @@ pub fn record_site(key: String) {
     SITES.with(|m| *m.borrow_mut().entry(key).or_insert(0) += 1);
 }
 
-fn write_sites(frames: usize) {
+/// Writes this thread's RUSTUDIO_API_SITES counts (the Play worker's at the
+/// bench's end, as the display thread's are).
+pub fn write_sites(frames: usize) {
     let Some(base) = std::env::var_os("RUSTUDIO_API_SITES") else { return };
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let mut v: Vec<(String, u64)> = SITES.with(|m| std::mem::take(&mut *m.borrow_mut())).into_iter().collect();
@@ -318,7 +320,8 @@ fn write_sites(frames: usize) {
     let _ = std::fs::write(format!("{}.{n}", base.to_string_lossy()), text);
 }
 
-fn take_api() -> Vec<(String, f64, u64)> {
+/// This thread's engine calls timed from Lua (slowest first), taken.
+pub fn take_api() -> Vec<(String, f64, u64)> {
     let mut v: Vec<(String, f64, u64)> = API.with(|m| std::mem::take(&mut *m.borrow_mut())).into_values().collect();
     v.sort_by(|a, b| b.1.total_cmp(&a.1));
     v
