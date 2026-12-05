@@ -4347,15 +4347,7 @@ impl SurfaceSpec {
         let host = self.host;
         let xf = xform_of(d, host)?;
         let h = vec3_of(d.prop(host, "Size")).unwrap_or(Vec3::ONE) * 0.5;
-        // Face (NormalId): Right 0, Top 1, Back 2, Left 3, Bottom 4, Front 5 → (normal, canvas right, canvas up).
-        let (n, right, up) = match self.face {
-            0 => (Vec3::X, -Vec3::Z, Vec3::Y),
-            1 => (Vec3::Y, Vec3::X, -Vec3::Z),
-            2 => (Vec3::Z, Vec3::X, Vec3::Y),
-            3 => (-Vec3::X, Vec3::Z, Vec3::Y),
-            4 => (-Vec3::Y, Vec3::X, Vec3::Z),
-            _ => (-Vec3::Z, -Vec3::X, Vec3::Y),
-        };
+        let (n, right, up) = surface_face_axes(self.face);
         let (wr, hu) = ((right * h).length(), (up * h).length());
         let centre = n * (n * h).length() + n * mech::GUI_SURFACE_LIFT;
         let mid = xf.apply(centre);
@@ -4552,14 +4544,7 @@ impl SurfaceGeo {
         let host = spec.host;
         let xf = xform_of(d, host)?;
         let h = vec3_of(d.prop(host, "Size")).unwrap_or(Vec3::ONE) * 0.5;
-        let (n, right, up) = match spec.face {
-            0 => (Vec3::X, -Vec3::Z, Vec3::Y),
-            1 => (Vec3::Y, Vec3::X, -Vec3::Z),
-            2 => (Vec3::Z, Vec3::X, Vec3::Y),
-            3 => (-Vec3::X, Vec3::Z, Vec3::Y),
-            4 => (-Vec3::Y, Vec3::X, Vec3::Z),
-            _ => (-Vec3::Z, -Vec3::X, Vec3::Y),
-        };
+        let (n, right, up) = surface_face_axes(spec.face);
         let (wr, hu) = ((right * h).length(), (up * h).length());
         let centre = n * (n * h).length() + n * mech::GUI_SURFACE_LIFT;
         let mid = xf.apply(centre);
@@ -4576,6 +4561,22 @@ impl SurfaceGeo {
             bl: xf.apply(centre - right * wr - up * hu),
             canvas,
         })
+    }
+}
+
+/// A SurfaceGui's face (Enum.NormalId: Right 0, Top 1, Back 2, Left 3,
+/// Bottom 4, Front 5) in the part's own axes: (outward normal, canvas
+/// right, canvas up) [verified: matches Roblox]. Top and Bottom both run
+/// the canvas's right along −Z, with its top toward −X on Top and +X on
+/// Bottom.
+pub(crate) fn surface_face_axes(face: u32) -> (Vec3, Vec3, Vec3) {
+    match face {
+        0 => (Vec3::X, -Vec3::Z, Vec3::Y),
+        1 => (Vec3::Y, -Vec3::Z, -Vec3::X),
+        2 => (Vec3::Z, Vec3::X, Vec3::Y),
+        3 => (-Vec3::X, Vec3::Z, Vec3::Y),
+        4 => (-Vec3::Y, -Vec3::Z, Vec3::X),
+        _ => (-Vec3::Z, -Vec3::X, Vec3::Y),
     }
 }
 
@@ -4720,6 +4721,38 @@ mod surface_spec_tests {
         d.dom.destroy(part);
         assert!(!spec.current(&d));
         assert_eq!(SurfaceSpec::read(&d, sg).map(|s| s.host), Some(other));
+    }
+
+    /// Top and Bottom canvases lie as Roblox puts
+    /// them: right along −Z on both, the canvas's top toward −X on Top and
+    /// +X on Bottom; the sides keep their upright canvases.
+    #[test]
+    fn top_and_bottom_canvases_turn_like_studio() {
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        let ws = d.insert(root, InstanceBuilder::new("Workspace"));
+        let part = d.insert(ws, InstanceBuilder::new("Part")
+            .with_property("Size", Vector3::new(4.0, 2.0, 6.0))
+            .with_property("CFrame", CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::identity())));
+        let l = mech::GUI_SURFACE_LIFT;
+        let mut corners = |face: u32, eye: Vec3| {
+            let sg = d.insert(part, InstanceBuilder::new("SurfaceGui")
+                .with_property("Face", rbx_dom_weak::types::Enum::from_u32(face)));
+            let spec = SurfaceSpec::read(&d, sg).unwrap();
+            let mut cam = Camera::default();
+            cam.pos = eye;
+            let Some((Target::Surface { tl, tr, bl }, _, _)) = spec.place(&d, &cam) else { panic!("face {face}") };
+            [tl, tr, bl]
+        };
+        let near = |a: [Vec3; 3], b: [Vec3; 3]| a.iter().zip(b).all(|(a, b)| (*a - b).length() < 1e-4);
+        let top = corners(1, Vec3::new(0.0, 10.0, 0.0));
+        assert!(near(top, [Vec3::new(-2.0, 1.0 + l, 3.0), Vec3::new(-2.0, 1.0 + l, -3.0), Vec3::new(2.0, 1.0 + l, 3.0)]), "{top:?}");
+        let bottom = corners(4, Vec3::new(0.0, -10.0, 0.0));
+        assert!(near(bottom, [Vec3::new(2.0, -1.0 - l, 3.0), Vec3::new(2.0, -1.0 - l, -3.0), Vec3::new(-2.0, -1.0 - l, 3.0)]), "{bottom:?}");
+        let right = corners(0, Vec3::new(10.0, 0.0, 0.0));
+        assert!(near(right, [Vec3::new(2.0 + l, 1.0, 3.0), Vec3::new(2.0 + l, 1.0, -3.0), Vec3::new(2.0 + l, -1.0, 3.0)]), "{right:?}");
+        let back = corners(2, Vec3::new(0.0, 0.0, 10.0));
+        assert!(near(back, [Vec3::new(-2.0, 1.0, 3.0 + l), Vec3::new(2.0, 1.0, 3.0 + l), Vec3::new(-2.0, -1.0, 3.0 + l)]), "{back:?}");
     }
 }
 
