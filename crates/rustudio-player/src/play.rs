@@ -5157,6 +5157,27 @@ fn kept_on_spawn(d: &Document, r: Ref) -> bool {
         && matches!(d.prop(r, "ResetOnSpawn"), Some(Variant::Bool(false)))
 }
 
+/// Starts, on threads of their own, what Play's client waits on as its
+/// CoreScripts start (the decoded patch and their first web answers), so a
+/// Play started later finds them ready: while a window makes its GPU device
+/// or a place opens. Nothing when Play would run no CoreScripts; a path
+/// already started is not started again.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn prefetch_for_play() {
+    static STARTED: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+    if !rustudio_core::rustudio_settings::core_scripts() {
+        return;
+    }
+    let Some(path) = rustudio_core::core_scripts::patch_path() else { return };
+    let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+    if started.as_ref() == Some(&path) {
+        return;
+    }
+    *started = Some(path.clone());
+    rustudio_core::core_scripts::prefetch(path);
+    rustudio_engine::runtime::domains::services::prefetch_for_core_scripts();
+}
+
 /// What `load_core_scripts` made for the client, carried to the join.
 type CoreScriptsLoad = Option<Result<(rustudio_core::core_scripts::Installed, String), String>>;
 
