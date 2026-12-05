@@ -4997,6 +4997,9 @@ impl Game {
                 }
             }
         }
+        // StyleSheets once more after every script of this frame ran
+        // (RenderStepped's last), before it is drawn: gui_input::restyle.
+        self.with_side(Side::Client, |rt, _, _| rustudio_engine::runtime::domains::gui_input::restyle(&rt.lua));
         self.shown_front();
     }
 
@@ -5686,6 +5689,150 @@ mod client_start_order_tests {
         "#);
         tick(&mut game, 3);
         client(&mut game, "local s = _G.st assert(s.fa.BackgroundTransparency == 0.5 and s.fb.BackgroundTransparency == 0.5)");
+    }
+
+    /// What a script builds in a frame's timers is styled in that frame,
+    /// before it is drawn: React mounts rows from the scheduler's task.delay,
+    /// and a restyle only at the next frame's start drew them for one frame
+    /// in their class defaults (a light grey flash on a dark list).
+    #[test]
+    fn stylesheet_styles_what_scripts_make_in_the_same_frame() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        tick(&mut game, 10);
+        let client = |game: &mut Game, src: &str| {
+            let err = game.run_luau(Side::Client, src);
+            assert_eq!(err, None, "{src}");
+        };
+        client(&mut game, r##"
+            local pg = game:GetService("Players").LocalPlayer:FindFirstChildOfClass("PlayerGui")
+            local sheet = Instance.new("StyleSheet")
+            sheet.Parent = game:GetService("ReplicatedStorage")
+            local big = Instance.new("StyleRule") big.Selector = ".big" big.Parent = sheet
+            big:SetProperty("BackgroundTransparency", 0.5)
+            local g = Instance.new("ScreenGui") g.Parent = pg
+            local link = Instance.new("StyleLink") link.StyleSheet = sheet link.Parent = g
+            _G.st = { g = g }
+        "##);
+        tick(&mut game, 3);
+        client(&mut game, r#"
+            local function row(key)
+                local f = Instance.new("Frame") f:AddTag("big") f.Parent = _G.st.g
+                _G.st[key] = f
+            end
+            task.spawn(function() task.wait() row("timer") end)
+            game:GetService("RunService").RenderStepped:Once(function() row("render") end)
+        "#);
+        tick(&mut game, 1);
+        client(&mut game, r#"
+            for _, key in { "timer", "render" } do
+                local f = _G.st[key]
+                assert(f, key .. " ran")
+                assert(f.BackgroundTransparency == 0.5, key .. ": styled in its first frame: " .. f.BackgroundTransparency)
+            end
+        "#);
+    }
+
+    /// Restyles keep each StyleLink's matches and re-match only the subtrees
+    /// that changed; the values are a full restyle's: rule Priority, nested
+    /// rules, descendant selectors through a retagged ancestor, ::UICorner
+    /// pseudo children, a script's override kept until it resets the
+    /// property to its class default, a rule's property changed, and an
+    /// instance moved between styled parents or destroyed.
+    #[test]
+    fn stylesheet_restyles_incrementally_like_a_full_restyle() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        tick(&mut game, 10);
+        let client = |game: &mut Game, src: &str| {
+            let err = game.run_luau(Side::Client, src);
+            assert_eq!(err, None, "{src}");
+        };
+        client(&mut game, r##"
+            local pg = game:GetService("Players").LocalPlayer:FindFirstChildOfClass("PlayerGui")
+            local sheet = Instance.new("StyleSheet")
+            sheet.Parent = game:GetService("ReplicatedStorage")
+            local function rule(sel, prio, parent, props)
+                local r = Instance.new("StyleRule") r.Selector = sel r.Priority = prio r.Parent = parent
+                r:SetProperties(props)
+                return r
+            end
+            local card = rule(".card", 0, sheet, { BackgroundTransparency = 0.5 })
+            local card2 = rule(".card", 1, sheet, { BackgroundTransparency = 0.25 })
+            rule("> TextLabel", 0, card, { TextTransparency = 0.5 })
+            rule(".dark TextLabel", 2, sheet, { TextTransparency = 0.75 })
+            rule(".round::UICorner", 0, sheet, { CornerRadius = UDim.new(0, 8) })
+            local g = Instance.new("ScreenGui") g.Parent = pg
+            local link = Instance.new("StyleLink") link.StyleSheet = sheet link.Parent = g
+            local c = Instance.new("Frame") c:AddTag("card") c.Parent = g
+            local lab = Instance.new("TextLabel") lab.Parent = c
+            local plain = Instance.new("Frame") plain.Parent = g
+            local lab2 = Instance.new("TextLabel") lab2.Parent = plain
+            _G.st = { card2 = card2, c = c, lab = lab, plain = plain, lab2 = lab2 }
+        "##);
+        tick(&mut game, 2);
+        client(&mut game, r#"
+            local s = _G.st
+            assert(s.c.BackgroundTransparency == 0.25, "priority: " .. s.c.BackgroundTransparency)
+            assert(s.lab.TextTransparency == 0.5, "nested: " .. s.lab.TextTransparency)
+            assert(s.lab2.TextTransparency == 0 and s.plain.BackgroundTransparency == 0)
+            s.plain:AddTag("dark")
+            s.c:AddTag("dark")
+            s.c:AddTag("round")
+        "#);
+        tick(&mut game, 2);
+        client(&mut game, r#"
+            local s = _G.st
+            assert(s.lab2.TextTransparency == 0.75, "descendant of a retagged frame: " .. s.lab2.TextTransparency)
+            assert(s.lab.TextTransparency == 0.75, "priority over nested: " .. s.lab.TextTransparency)
+            local corner = s.c:FindFirstChildOfClass("UICorner")
+            assert(corner and corner.CornerRadius == UDim.new(0, 8), "pseudo child")
+            s.c:RemoveTag("round")
+            s.c.BackgroundTransparency = 0.9
+        "#);
+        tick(&mut game, 2);
+        client(&mut game, r#"
+            local s = _G.st
+            assert(s.c:FindFirstChildOfClass("UICorner") == nil, "pseudo child removed")
+            assert(s.c.BackgroundTransparency == 0.9, "script override: " .. s.c.BackgroundTransparency)
+            s.plain:AddTag("card")
+        "#);
+        tick(&mut game, 2);
+        client(&mut game, r#"
+            local s = _G.st
+            assert(s.c.BackgroundTransparency == 0.9, "override kept: " .. s.c.BackgroundTransparency)
+            assert(s.plain.BackgroundTransparency == 0.25, "newly matched: " .. s.plain.BackgroundTransparency)
+            s.c.BackgroundTransparency = 0
+        "#);
+        tick(&mut game, 2);
+        client(&mut game, r#"
+            local s = _G.st
+            assert(s.c.BackgroundTransparency == 0.25, "default hands back: " .. s.c.BackgroundTransparency)
+            s.card2:SetProperty("BackgroundTransparency", 0.125)
+        "#);
+        tick(&mut game, 2);
+        client(&mut game, r#"
+            local s = _G.st
+            assert(s.c.BackgroundTransparency == 0.125 and s.plain.BackgroundTransparency == 0.125, "rule property changed")
+            s.lab2.Parent = s.c
+            s.c:RemoveTag("dark")
+        "#);
+        tick(&mut game, 2);
+        client(&mut game, r#"
+            local s = _G.st
+            assert(s.lab2.TextTransparency == 0.5, "moved under a card: " .. s.lab2.TextTransparency)
+            assert(s.lab.TextTransparency == 0.5, "ancestor untagged: " .. s.lab.TextTransparency)
+            s.c:RemoveTag("card")
+        "#);
+        tick(&mut game, 2);
+        client(&mut game, r#"
+            local s = _G.st
+            assert(s.c.BackgroundTransparency == 0, "unmatched restores: " .. s.c.BackgroundTransparency)
+            assert(s.lab.TextTransparency == 0 and s.lab2.TextTransparency == 0, "nested unmatched")
+            s.c:Destroy()
+        "#);
+        tick(&mut game, 2);
+        client(&mut game, "local s = _G.st assert(s.plain.BackgroundTransparency == 0.125)");
     }
 
     /// A Play on a phone (or Current device) with a client logger of
