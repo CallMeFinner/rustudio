@@ -2384,6 +2384,15 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             emit(lua, lv, t)
         })?,
     )?;
+    // A diagnostic for whoever runs rustudio (stderr), not the game's Output:
+    // what an engine error's own text leaves out (QueryDescendants' selector).
+    rs.set(
+        "diag",
+        lua.create_function(|_, text: String| {
+            eprintln!("rustudio: {text}");
+            Ok(())
+        })?,
+    )?;
     rs.set(
         "create_logger",
         lua.create_function(|lua, (name, path): (String, String)| {

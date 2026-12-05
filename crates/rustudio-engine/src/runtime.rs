@@ -11829,6 +11829,10 @@ mod bridge_tests;
 #[path = "selftest/text_font.rs"]
 mod text_font_tests;
 
+#[cfg(test)]
+#[path = "selftest/query_descendants.rs"]
+mod query_descendants_tests;
+
 /// `Runtime::notify_prop` from inside Lua (ChangeHistoryService's undo,
 /// src/plugin_host/api_history.rs): Changed for a property changed outside
 /// the script's own write.
