@@ -7747,14 +7747,15 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             one(Value::Table(list(lua, kids)?))
         }
         "GetPlayers" => {
-            // Team:GetPlayers(): players whose Team is this one.
+            // Team:GetPlayers(): the players on its TeamColor, not Neutral
+            // [verified: matches Roblox].
             let found: Vec<Ref> = {
                 let w = world(lua)?;
                 let d = w.d();
                 let players = d.find_child(d.dom.root_ref(), "Players");
                 players
                     .and_then(|p| d.dom.get_by_ref(p))
-                    .map(|i| i.children().iter().copied().filter(|p| matches!(d.prop(*p, "Team"), Some(Variant::Ref(t)) if t == this)).collect())
+                    .map(|i| i.children().iter().copied().filter(|p| domains::players_chat::on_team(d, *p, this)).collect())
                     .unwrap_or_default()
             };
             one(Value::Table(list(lua, found)?))

@@ -3880,7 +3880,8 @@ pub fn fire_parent_signals_opts(
     for d in ancestry {
         w.fire(d, "AncestryChanged", vec![me.clone(), parent.clone()]);
     }
-    Ok(())
+    drop(w);
+    domains::players_chat::team_link_after_parent(lua, r, old, new_parent)
 }
 
 /// UICorner's per-corner radii (API dump): top left, top right, bottom
@@ -4072,11 +4073,18 @@ fn store_prop_in_world(
         // A part's Size changes its mass: Studio fires Changed for Size,
         // then AssemblyMass, then Mass (checks/plugins/services/captures/
         // misc2.txt `part.size.changed`).
-        let class = if name == "Size" || name == "Value" { w.d().class_of(r) } else { None };
+        let class = if matches!(name, "Size" | "Value" | "TeamColor" | "Neutral") { w.d().class_of(r) } else { None };
         let mass_changed = name == "Size" && class.is_some_and(|c| doc::is_a(&c, "BasePart"));
+        // A Player's TeamColor / Neutral or a Team's TeamColor moves players
+        // between teams once Changed for it is queued (as in Roblox).
+        let team_link = matches!(name, "TeamColor" | "Neutral") && class.is_some_and(|c| c == "Player" || c == "Team");
         // Nobody listening to this instance or to game.ItemChanged
         // (services' on_fire), telemetry off: both fires below would do nothing.
         if !w.listening.contains(&r) && !w.item_changed && !rustudio_core::telemetry::on() {
+            drop(w);
+            if let (true, Some(c)) = (team_link, class) {
+                domains::players_chat::team_link_after_store(lua, r, c.as_str(), name)?;
+            }
             return Ok(());
         }
         // Changed's argument: the property name, or a ValueBase's new value.
@@ -4095,6 +4103,10 @@ fn store_prop_in_world(
                 w.fire(r, "Changed", vec![Value::String(lua.create_string(k)?)]);
                 w.fire(r, &format!("Changed:{k}"), vec![]);
             }
+        }
+        drop(w);
+        if let (true, Some(c)) = (team_link, class) {
+            domains::players_chat::team_link_after_store(lua, r, c.as_str(), name)?;
         }
     }
     Ok(())

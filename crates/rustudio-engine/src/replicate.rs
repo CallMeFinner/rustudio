@@ -31,9 +31,12 @@ pub const SERVER_ONLY: &[&str] = &["ServerStorage", "ServerScriptService"];
 pub const NEVER_REPLICATED: &[&str] = &["Camera"];
 
 /// Properties that never replicate: the client keeps its own value (a
-/// server Camera would be unknown there anyway). [verified: API dump tags
-/// Workspace.CurrentCamera and ViewportFrame.CurrentCamera NotReplicated]
-const NOT_REPLICATED_PROPS: &[(&str, &str)] = &[("Workspace", "CurrentCamera"), ("ViewportFrame", "CurrentCamera")];
+/// server Camera would be unknown there anyway; a client works its
+/// Player.Team out from TeamColor and Neutral). [verified: API dump tags
+/// Workspace.CurrentCamera, ViewportFrame.CurrentCamera and Player.Team
+/// NotReplicated]
+const NOT_REPLICATED_PROPS: &[(&str, &str)] =
+    &[("Workspace", "CurrentCamera"), ("ViewportFrame", "CurrentCamera"), ("Player", "Team")];
 
 fn never_replicated(dom: &WeakDom, r: Ref) -> bool {
     dom.get_by_ref(r).is_some_and(|i| NEVER_REPLICATED.contains(&i.class.as_str()))
