@@ -1158,7 +1158,7 @@ fn unzstd(d: &[u8], size: usize) -> R<Vec<u8>> {
 /// When streaming is disabled, the zstd block follows the reference directly.
 fn terrain_packet(body: &[u8], streaming: bool) -> R<RepOp> {
     let mut c = Cur::new(body);
-    let id = c.reference()?.ok_or(DecodeError::Bad("nil Terrain reference".into()))?;
+    let id = c.reference()?.ok_or_else(|| DecodeError::Bad("nil Terrain reference".into()))?;
     let mode = if streaming {
         let m = c.u8()?;
         if m >= 6 {
@@ -1204,7 +1204,7 @@ fn terrain_packet(body: &[u8], streaming: bool) -> R<RepOp> {
                 0x20 => c.u32()? as i32,
                 _ => return bad("invalid terrain coordinate width"),
             };
-            *prev = prev.checked_add(delta).ok_or(DecodeError::Bad("terrain coordinate overflow".into()))?;
+            *prev = prev.checked_add(delta).ok_or_else(|| DecodeError::Bad("terrain coordinate overflow".into()))?;
             let max_coord = 1i32 << (29 - shift);
             if !(-max_coord + 1..max_coord).contains(prev) {
                 return bad("terrain coordinate out of range");
@@ -1230,7 +1230,7 @@ fn terrain_packet(body: &[u8], streaming: bool) -> R<RepOp> {
                         }
                     }
                     remaining = remaining.checked_sub(usize::from(length))
-                        .ok_or(DecodeError::Bad("terrain run exceeds chunk".into()))?;
+                        .ok_or_else(|| DecodeError::Bad("terrain run exceeds chunk".into()))?;
                     runs.push(TerrainRun { length, material, occupancy, water });
                 }
             }
@@ -1497,7 +1497,7 @@ impl Decoder {
     fn schema(&self) -> R<&Schema> {
         self.schema
             .as_ref()
-            .ok_or(DecodeError::Bad("no schema yet".into()))
+            .ok_or_else(|| DecodeError::Bad("no schema yet".into()))
     }
 
     fn item(&mut self, c: &mut Cur, ops: &mut Vec<RepOp>) -> R<()> {
@@ -1561,7 +1561,7 @@ impl Decoder {
                 let &(ci, pi) = s
                     .global_props
                     .get(gi)
-                    .ok_or(DecodeError::Bad(format!("global prop {gi}")))?;
+                    .ok_or_else(|| DecodeError::Bad(format!("global prop {gi}")))?;
                 let cls = &s.classes[usize::from(ci)];
                 let p = &cls.props[usize::from(pi)];
                 let value = s.value(p.ty, c)?;
@@ -1621,7 +1621,7 @@ impl Decoder {
                 let &(ci, ei) = s
                     .global_events
                     .get(gi)
-                    .ok_or(DecodeError::Bad(format!("global event {gi}")))?;
+                    .ok_or_else(|| DecodeError::Bad(format!("global event {gi}")))?;
                 let cls = &s.classes[usize::from(ci)];
                 let e = &cls.events[usize::from(ei)];
                 let name = format!("{}.{}", cls.name, e.name);
@@ -2015,7 +2015,7 @@ impl Decoder {
         let cls = s
             .classes
             .get(usize::from(ci))
-            .ok_or(DecodeError::Bad(format!("class {ci}")))?;
+            .ok_or_else(|| DecodeError::Bad(format!("class {ci}")))?;
         let mut props = Vec::new();
         loop {
             let pi = c.u8()?;
@@ -2025,7 +2025,7 @@ impl Decoder {
             let p = cls
                 .props
                 .get(usize::from(pi))
-                .ok_or(DecodeError::Bad(format!("{}: prop {pi}", cls.name)))?;
+                .ok_or_else(|| DecodeError::Bad(format!("{}: prop {pi}", cls.name)))?;
             let v = s.value_with(p.ty, c, prefixed && p.ty == 0x21)?;
             props.push((p.name.clone(), v));
         }
