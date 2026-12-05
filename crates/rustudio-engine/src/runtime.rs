@@ -6711,6 +6711,12 @@ local function require_impl(m, script)
     if loading[m] then
         -- Another script is still loading it (the module yielded): wait for
         -- that, like Roblox. The same thread asking again is a real cycle.
+        -- Roblox checks only that: its cycle check walks the requires running
+        -- on the caller's own stack, and a caller of a module still loading
+        -- elsewhere joins its waiters and yields, with no check of what that
+        -- load waits on: two threads each waiting on the other's module wait
+        -- for ever there too [verified: matches Roblox; inferred: the entry
+        -- is popped when the module's run returns, finished or yielded].
         if loading[m] == running() then error("Requested module was required recursively", 0) end
         while loading[m] do task.wait() end
         v = loaded[m]

@@ -734,6 +734,22 @@ mod tests {
         );
     }
 
+    /// A module still loading on another thread (it yielded) is waited for
+    /// and run once, not reported as a cycle: Roblox's cycle check covers only
+    /// the requires on the caller's own stack (runtime.rs `require_impl`).
+    #[test]
+    fn a_require_waits_for_another_threads_load() {
+        let src = r#"
+            local got = {}
+            task.spawn(function() got[1] = require(script.Slow) end)
+            task.spawn(function() got[2] = require(script.Slow) end)
+            task.wait(0.5)
+            print("both", got[1], got[2], _G.slow_loads)
+        "#;
+        let out = run(Side::Server, &[("T", src)], &[("Slow", "_G.slow_loads = (_G.slow_loads or 0) + 1 task.wait(0.1) return 'slow'")]);
+        expect(&out, &["both slow slow 1"]);
+    }
+
     #[test]
     fn require_and_scheduler_messages() {
         let src = r##"
