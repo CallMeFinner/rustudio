@@ -593,6 +593,32 @@ pub fn xform_of(doc: &Document, r: Ref) -> Option<Xform> {
     Some(xf.orthonormalized())
 }
 
+/// `ustr(name)` for the property names engine code reads by their text
+/// (`d.prop(r, "CFrame")`, many per frame), without the global string
+/// table's hash and lock on each: a per-thread direct-mapped table slotted
+/// by the name's length and leading bytes and checked against the name.
+pub fn key(name: &str) -> Ustr {
+    const SLOTS: usize = 256;
+    thread_local! {
+        static KEYS: [std::cell::Cell<Option<Ustr>>; SLOTS] = const { [const { std::cell::Cell::new(None) }; SLOTS] };
+    }
+    let b = name.as_bytes();
+    let mut w = [0u8; 8];
+    let n = b.len().min(8);
+    w[..n].copy_from_slice(&b[..n]);
+    let h = (u64::from_le_bytes(w) ^ ((b.len() as u64) << 56) ^ b.last().map_or(0, |&c| (c as u64) << 48))
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let slot = (h >> 56) as usize & (SLOTS - 1);
+    KEYS.with(|k| match k[slot].get() {
+        Some(u) if u.as_str() == name => u,
+        _ => {
+            let u = ustr(name);
+            k[slot].set(Some(u));
+            u
+        }
+    })
+}
+
 /// `Instance:IsA` against the reflection database.
 pub fn is_a(class: &str, base: &str) -> bool {
     if class == base {
@@ -703,27 +729,72 @@ pub fn is_a(class: &str, base: &str) -> bool {
         }
         _ => {}
     }
-    // Memoized: engine code asks this per part per frame in places, and
-    // every script property read or method call asks it many times (each
-    // engine domain checks the class). Keyed by the strings themselves,
-    // base first: interning both names for the key (two locked, hashed
-    // lookups in the global string table) was the single largest cost of
-    // a property read from Luau (Ustr::from: 10-14 % of a Play frame).
+    // A small direct-mapped table in front of the memo below (an engine
+    // domain's class test runs on every property read from Luau). A name of
+    // up to 16 bytes is fully described by its length and two overlapping
+    // 8-byte windows (two 4-byte ones under 8 bytes), so a hit is a few
+    // integer compares instead of hashing both names and probing twice;
+    // longer names go to the memo.
+    const FRONT_SLOTS: usize = 512;
+    type Fp = (usize, u64, u64);
     thread_local! {
+        static FRONT: [std::cell::Cell<Option<(Fp, Fp, bool)>>; FRONT_SLOTS] =
+            const { [const { std::cell::Cell::new(None) }; FRONT_SLOTS] };
+        // Memoized: engine code asks this per part per frame in places, and
+        // every script property read or method call asks it many times (each
+        // engine domain checks the class). Keyed by the strings themselves,
+        // base first: interning both names for the key (two locked, hashed
+        // lookups in the global string table) was the single largest cost of
+        // a property read from Luau (Ustr::from: 10-14 % of a Play frame).
         static CACHE: std::cell::RefCell<rustc_hash::FxHashMap<Box<str>, rustc_hash::FxHashMap<Box<str>, bool>>> =
             Default::default();
     }
-    if let Some(v) = CACHE.with(|c| c.borrow().get(base).and_then(|m| m.get(class).copied())) {
-        return v;
+    /// The exact fingerprint of a name of at most 16 bytes.
+    #[inline]
+    fn fp(s: &str) -> Option<Fp> {
+        let b = s.as_bytes();
+        let n = b.len();
+        let p = b.as_ptr();
+        // SAFETY: every read lies inside `b` (n >= 8 / n >= 4 checked).
+        unsafe {
+            Some(match n {
+                17.. => return None,
+                8.. => (n, (p as *const u64).read_unaligned(), (p.add(n - 8) as *const u64).read_unaligned()),
+                4.. => (n, (p as *const u32).read_unaligned() as u64, (p.add(n - 4) as *const u32).read_unaligned() as u64),
+                _ => (n, b.iter().enumerate().fold(0u64, |x, (i, &c)| x | (c as u64) << (8 * i)), 0),
+            })
+        }
     }
-    let db = db();
-    let v = match db.classes.get(class) {
-        Some(c) => db.superclasses_iter(c).any(|d| d.name == base),
-        // Classes newer than the reflection database (UIBlur,
-        // ParticleEmitter2D…): the API dump's hierarchy.
-        None => crate::api::get().is_some_and(|a| a.is_a(class, base)),
+    let front = fp(class).zip(fp(base));
+    let slot = front.map(|((cn, c0, c1), (bn, b0, b1))| {
+        let h = (c0 ^ c1.rotate_left(29) ^ cn as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (b0 ^ b1.rotate_left(29) ^ bn as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        (h >> 55) as usize & (FRONT_SLOTS - 1)
+    });
+    if let (Some((c, b)), Some(slot)) = (front, slot) {
+        if let Some((sc, sb, v)) = FRONT.with(|f| f[slot].get()) {
+            if sc == c && sb == b {
+                return v;
+            }
+        }
+    }
+    let v = match CACHE.with(|c| c.borrow().get(base).and_then(|m| m.get(class).copied())) {
+        Some(v) => v,
+        None => {
+            let db = db();
+            let v = match db.classes.get(class) {
+                Some(c) => db.superclasses_iter(c).any(|d| d.name == base),
+                // Classes newer than the reflection database (UIBlur,
+                // ParticleEmitter2D…): the API dump's hierarchy.
+                None => crate::api::get().is_some_and(|a| a.is_a(class, base)),
+            };
+            CACHE.with(|c| c.borrow_mut().entry(base.into()).or_default().insert(class.into(), v));
+            v
+        }
     };
-    CACHE.with(|c| c.borrow_mut().entry(base.into()).or_default().insert(class.into(), v));
+    if let (Some((c, b)), Some(slot)) = (front, slot) {
+        FRONT.with(|f| f[slot].set(Some((c, b, v))));
+    }
     v
 }
 
@@ -1539,22 +1610,47 @@ impl Document {
     /// DataModel (a Team Create server never sends one: the 2026-11-20 FTF
     /// [DEV] join has no Camera record). Made in place, not as an edit.
     pub fn ensure_current_camera(&mut self) -> Option<Ref> {
+        self.replenish_camera();
+        let ws = self.workspace()?;
+        match self.prop(ws, "CurrentCamera") {
+            Some(Variant::Ref(c)) if self.exists(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Studio's rule for a Workspace.CurrentCamera that is nil, destroyed or
+    /// moved out of Workspace: the first Camera child of Workspace becomes
+    /// it, else a new Camera parented to Workspace does. Returns the camera
+    /// it set and whether it made it; None when the current one stands.
+    /// [verified: Studio 0.747 `Workspace::replenishCamera` walks the current
+    /// camera's ancestors for the Workspace, else takes
+    /// `findConstFirstChildOfType<Camera>`, else clones the Workspace's own
+    /// unparented Camera (made by `Workspace::Workspace`), `setParent`s it
+    /// to the Workspace, then `WorkspaceProp::setCurrentCamera`]
+    pub fn replenish_camera(&mut self) -> Option<(Ref, bool)> {
         let ws = self.workspace()?;
         if let Some(Variant::Ref(c)) = self.prop(ws, "CurrentCamera") {
-            if self.exists(c) {
-                return Some(c);
+            if self.exists(c) && self.is_ancestor(ws, c) {
+                return None;
             }
         }
-        let cam = self.find_child(ws, "Camera").unwrap_or_else(|| {
-            self.dom.insert(
-                ws,
-                InstanceBuilder::new("Camera").with_name("Camera").with_property("FieldOfView", mech::FOV_DEG),
-            )
+        let first = self.dom.get_by_ref(ws).and_then(|w| {
+            w.children().iter().copied().find(|c| self.dom.get_by_ref(*c).is_some_and(|i| i.class == "Camera"))
         });
+        let (cam, made) = match first {
+            Some(c) => (c, false),
+            None => (
+                self.dom.insert(
+                    ws,
+                    InstanceBuilder::new("Camera").with_name("Camera").with_property("FieldOfView", mech::FOV_DEG),
+                ),
+                true,
+            ),
+        };
         if let Some(i) = self.dom.get_by_ref_mut(ws) {
             i.properties.insert(rbx_dom_weak::ustr("CurrentCamera"), Variant::Ref(cam));
         }
-        Some(cam)
+        Some((cam, made))
     }
 
     pub fn encode(&self, refs: &[Ref], xml: bool) -> Result<Vec<u8>, String> {
@@ -1792,7 +1888,7 @@ impl Document {
     /// Reads a property, falling back to the class default.
     #[inline]
     pub fn prop(&self, r: Ref, name: &str) -> Option<Variant> {
-        self.prop_key(r, ustr(name))
+        self.prop_key(r, key(name))
     }
 
     /// `prop` by an already interned name (the runtime's member routes).
@@ -2650,6 +2746,46 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `is_a`'s front table answers as the reflection walk does for names
+    /// of every length class (under 4, 4–7, 8–16, over 16 bytes), asked
+    /// twice (the second from the table), and with names that share a
+    /// length and their first and last bytes.
+    #[test]
+    fn is_a_front_table_agrees_with_the_hierarchy() {
+        let cases = [
+            ("Part", "BasePart", true),
+            ("Sky", "Instance", true),
+            ("Model", "PVInstance", true),
+            ("Attachment", "Instance", true),
+            ("Attachment", "BasePart", false),
+            ("ParticleEmitter", "Instance", true),
+            ("HumanoidDescription", "Instance", true),
+            ("UIAspectRatioConstraint", "UIConstraint", true),
+            ("UIAspectRatioConstraint", "Constraint", false),
+            ("SpotLight", "Light", true),
+            ("SpotLight", "Lighting", false),
+            ("Folder", "Model", false),
+            ("HingeConstraint", "Constraint", true),
+            ("RopeConstraint", "Constraint", true),
+        ];
+        for _ in 0..2 {
+            for (class, base, want) in cases {
+                // (owned copies: the table must not depend on where the text lives)
+                assert_eq!(is_a(&class.to_string(), &base.to_string()), want, "{class} is_a {base}");
+                assert_eq!(is_a(class, base), want, "{class} is_a {base}");
+            }
+        }
+    }
+
+    /// `key` interns as `ustr` does, whatever the text and wherever it lives.
+    #[test]
+    fn key_is_ustr() {
+        for name in ["CFrame", "Size", "Position", "A", "", "WorldPivotData", "a much longer property name than most"] {
+            assert_eq!(key(name), ustr(name));
+            assert_eq!(key(&name.to_string()), ustr(name));
+        }
+    }
 
     #[test]
     fn idle_queries_keep_spatial_marks_through_unrelated_journal_churn() {

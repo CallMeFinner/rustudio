@@ -2084,7 +2084,9 @@ impl Walk<'_, '_> {
             let lens = self.lens();
             self.rec.push(Rec { start: lens, segs: Vec::new(), no_cache: self.gui.no_cache.take(), vfs: self.gui.walk_vfs.len() });
             let cur = std::mem::replace(&mut self.cur, k);
+            let waiting = std::mem::replace(&mut self.gui.walk_cur, Some(k));
             self.object(k, parent, laid, dn);
+            self.gui.walk_cur = waiting;
             self.cur = cur;
             self.close_own();
             let rec = self.rec.pop().unwrap();

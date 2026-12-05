@@ -35,20 +35,37 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const LSHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// One face's uniforms for the light shadow pass, at a dynamic offset.
 const LSHADOW_FACE_STRIDE: u64 = 256;
+/// Floats per ShadowSlot (shader.wgsl): 6 view-projections, pos, fade.
+const LSHADOW_SLOT_FLOATS: usize = 6 * 16 + 4 + 4;
 
-/// The local light shadow atlas for Realistic lighting.
+/// The local light shadow atlas for Realistic lighting: the faces as
+/// sampled (`moments`), and each face's static casters alone (`statics`),
+/// copied into `moments` before its moving casters are drawn on top
+/// (lshadow.rs).
 pub struct LightShadows {
+    moments_tex: wgpu::Texture,
     moments_view: wgpu::TextureView,
+    statics_tex: wgpu::Texture,
+    statics_view: wgpu::TextureView,
+    /// One face of far moments (cleared once by a render pass: `far_ready`),
+    /// copied over a face to clear it.
+    far_tex: wgpu::Texture,
+    far_ready: bool,
     depth_view: wgpu::TextureView,
     sampler: wgpu::Sampler,
-    /// ShadowSlot per light (6 view-projections, plus position and signed inverse far distance).
+    /// ShadowSlot per light (6 view-projections, position and signed inverse far distance, fade).
     slots_buf: wgpu::Buffer,
+    /// What slots_buf holds.
+    slot_data: Vec<f32>,
     /// LFace per face, read at a dynamic offset.
     face_buf: wgpu::Buffer,
     face_layout: wgpu::BindGroupLayout,
     face_bg: wgpu::BindGroup,
-    /// What the atlas holds: static scene generation + the lights; redrawn when it changes.
-    key: Option<u64>,
+    /// Which faces to redraw (lshadow.rs).
+    planner: crate::lshadow::Planner,
+    /// Where each light's faces sit, and each slot's Studio chart size.
+    atlas: crate::lshadow::Atlas,
+    sizes: Vec<crate::lshadow::ChartSize>,
     /// True when the atlas is a 1x1 dummy (WebGL2 / mobile budget); never render into it.
     disabled: bool,
 }
@@ -56,28 +73,28 @@ pub struct LightShadows {
 impl LightShadows {
     fn new(device: &wgpu::Device, reduced: bool, storage_buffers: bool) -> Self {
         // Reduced-binding / mobile devices never bind or render the local light
-        // shadow atlas; avoid allocating 50 MB of unused 2048x2048 VRAM.
+        // shadow atlas; avoid allocating 80 MB of unused 2048x2048 VRAM.
         let side = if reduced { 1 } else { rustudio_core::mech::LSHADOW_ATLAS };
-        let tex = |label: &str, format, usage| {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default())
+        let tex = |label: &str, side: u32, format, usage| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
         };
-        let moments_view = tex(
-            "light shadow moments",
-            LSHADOW_FORMAT,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        );
-        let depth_view = tex("light shadow depth", DEPTH_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT);
+        use wgpu::TextureUsages as U;
+        let moments_tex = tex("light shadow moments", side, LSHADOW_FORMAT, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_DST);
+        let moments_view = moments_tex.create_view(&Default::default());
+        let statics_tex = tex("light shadow statics", side, LSHADOW_FORMAT, U::RENDER_ATTACHMENT | U::COPY_SRC | U::COPY_DST);
+        let statics_view = statics_tex.create_view(&Default::default());
+        let unit = rustudio_core::mech::LSHADOW_FACE;
+        let far_tex = tex("light shadow far", if reduced { 1 } else { unit * 2 }, LSHADOW_FORMAT, U::RENDER_ATTACHMENT | U::COPY_SRC);
+        let depth_view = tex("light shadow depth", side, DEPTH_FORMAT, U::RENDER_ATTACHMENT).create_view(&Default::default());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("light shadow"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -87,7 +104,7 @@ impl LightShadows {
         let n = rustudio_core::mech::LSHADOW_MAX_LIGHTS.max(1);
         let slots_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("light shadow slots"),
-            size: if storage_buffers { (n * (6 * 64 + 16)) as u64 } else { 16 },
+            size: if storage_buffers { (n * LSHADOW_SLOT_FLOATS * 4) as u64 } else { 16 },
             usage: if storage_buffers {
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
             } else {
@@ -126,7 +143,25 @@ impl LightShadows {
                 }),
             }],
         });
-        Self { moments_view, depth_view, sampler, slots_buf, face_buf, face_layout, face_bg, key: None, disabled: reduced }
+        Self {
+            moments_tex,
+            moments_view,
+            statics_tex,
+            statics_view,
+            far_tex,
+            far_ready: false,
+            depth_view,
+            sampler,
+            slots_buf,
+            slot_data: vec![0.0; n * LSHADOW_SLOT_FLOATS],
+            face_buf,
+            face_layout,
+            face_bg,
+            planner: Default::default(),
+            atlas: crate::lshadow::Atlas::new((side / (unit * 3)) as usize, (side / (unit * 2)) as usize),
+            sizes: Vec::new(),
+            disabled: reduced,
+        }
     }
 
     /// The six face view-projections of a light: 93° frusta (Studio's
@@ -162,6 +197,12 @@ impl LightShadows {
             * Mat4::look_to_rh(origin, axis, up);
         Some((vp, axis, origin, far.recip()))
     }
+}
+
+/// Seconds since the first light shadow was planned (lshadow.rs fades).
+fn lshadow_clock() -> f64 {
+    static T0: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+    T0.elapsed().as_secs_f64()
 }
 const SAMPLES: u32 = 4;
 const SHADOW_SIZE: u32 = rustudio_core::mech::SHADOW_MAP_TEXELS;
@@ -2585,6 +2626,8 @@ struct ViewportPipelines {
     /// non-glass/water/ForceField parts in a frame without a debug view:
     /// [cull back, two-sided].
     opaque_plain: Option<[wgpu::RenderPipeline; 2]>,
+    /// Depth-only opaque parts (fs_depth_prepass), [cull back, two-sided].
+    depth_prepass: [wgpu::RenderPipeline; 2],
     /// opaque_plain further specialised to a frame's globals (shader.wgsl
     /// SPEC_GLOBALS, render.rs spec_mask), made on a worker the first time a
     /// mask is seen (None while it compiles: opaque_plain draws meanwhile).
@@ -2732,7 +2775,7 @@ impl ViewportPipelines {
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         blend,
-                        write_mask: if fs == "fs_decal_depth" { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL },
+                        write_mask: if fs == "fs_decal_depth" || fs == "fs_depth_prepass" { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL },
                     })],
                 }),
                 multiview_mask: None,
@@ -2834,6 +2877,15 @@ impl ViewportPipelines {
             None,
             Default::default(),
         );
+        // Depth prepass: a few depth ulps farther than the surface (reversed
+        // Z), so the opaque draws' own Greater test still passes for the
+        // nearest surface and picks it exactly as without the prepass.
+        let depth_prepass = [Some(wgpu::Face::Back), None].map(|cull| make_c(
+            "depth prepass", "vs_part", "fs_depth_prepass",
+            &[Some(vertex_layout.clone()), Some(instance_layout.clone())],
+            T::TriangleList, cull, true, C::Greater, None, &[],
+            wgpu::DepthBiasState { constant: rustudio_core::mech::SCENE_PREPASS_DEPTH_BIAS, slope_scale: 0.0, clamp: 0.0 },
+        ));
         let make_cutout = |label: &str, cull: Option<wgpu::Face>| {
             let fs = if samples > 1 { "fs_part_cutout" } else { "fs_part_cutout_test" };
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -3215,6 +3267,7 @@ impl ViewportPipelines {
             opaque_two_sided,
             opaque_low,
             opaque_plain,
+            depth_prepass,
             plain_spec: Default::default(),
             plain_src: (spec_base.clone(), part_layout.clone(), ms),
             transparent_culled,
@@ -3421,11 +3474,12 @@ pub struct Renderer {
     /// Sample count used by the env probe faces and ViewportFrame targets
     /// (`startup_samples(&caps)`: 4 with sampled MSAA, 1 on OpenGL).
     probe_samples: u32,
-    /// The one-sample pipelines being made on a worker since startup, for
-    /// a session that will draw with them (Automatic on a weak GPU, Low):
-    /// the first frame takes them instead of compiling them itself (seconds
-    /// on Mesa ANV the first time a build's shaders are seen).
-    lower_pending: Option<std::sync::mpsc::Receiver<ViewportPipelines>>,
+    /// Pipeline sets being made on a worker since startup, by sample slot
+    /// (the startup count's, and the one-sample set for a session that will
+    /// draw with it: Automatic on a weak GPU, Low): the frame that first
+    /// needs one takes it instead of compiling it itself (seconds on Mesa
+    /// ANV the first time a build's shaders are seen).
+    pipelines_pending: [Option<std::sync::mpsc::Receiver<ViewportPipelines>>; 3],
     terrain_layout: wgpu::BindGroupLayout,
     /// Skinned parts deformed on the GPU (skin_gpu.rs).
     skin: crate::skin_gpu::SkinGpu,
@@ -4147,7 +4201,15 @@ impl Renderer {
         };
         use wgpu::CompareFunction as C;
         use wgpu::PrimitiveTopology as T;
-        // Local light shadow faces: EVSM moments + depth, both sides.
+        // Local light shadow faces: EVSM moments + depth, both sides. The
+        // moments blend by minimum (x, y, z rise with depth) and maximum (w
+        // falls with it): the nearest caster's moments whatever the order,
+        // so moving casters draw over a face's copied static moments with
+        // no depth of their own (lshadow.rs).
+        let lshadow_blend = Some(wgpu::BlendState {
+            color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Min },
+            alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Max },
+        });
         let lshadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("light shadow"),
             bind_group_layouts: &[Some(&shadow_bgl), Some(&lshadow.face_layout)],
@@ -4181,7 +4243,7 @@ impl Renderer {
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: LSHADOW_FORMAT,
-                    blend: None,
+                    blend: lshadow_blend,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
@@ -4221,7 +4283,7 @@ impl Renderer {
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: LSHADOW_FORMAT,
-                    blend: None,
+                    blend: lshadow_blend,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
@@ -4406,7 +4468,7 @@ impl Renderer {
         let mut r = Renderer {
             pipelines: [None, None, None],
             probe_samples,
-            lower_pending: None,
+            pipelines_pending: [None, None, None],
             terrain_layout: terrain_bgl,
             skin: crate::skin_gpu::SkinGpu::new(device, caps.compute()),
             gui_fog: ([0.0, 1e9, 0.0, 0.0], [0.0; 3]),
@@ -4554,30 +4616,35 @@ impl Renderer {
         // set is the viewport's own: compiling it on a second thread holds the
         // shared GL context, and wgpu-hal's context lock gives up after 1 s
         // ("Could not lock adapter context").
-        if !cfg!(target_arch = "wasm32")
-            && startup_samples(&r.caps) != 1
-            && one_sample_likely
-            && std::env::var_os("RUSTUDIO_NO_PIPELINE_PREBUILD").is_none()
-        {
-            let (device, queue) = (device.clone(), queue.clone());
-            let (g, t, gl, tr, reduced, clamp, storage_lights, full_mat) = (
-                r.globals_layout.clone(),
-                r.tex_layout.clone(),
-                r.glass_layout.clone(),
-                r.terrain_layout.clone(),
-                r.reduced,
-                r.caps.depth_bias_clamp(),
-                r.caps.storage_buffers(),
-                full_mat_params(&r.caps),
-            );
-            let (tx, rx) = std::sync::mpsc::channel();
-            let spawned = std::thread::Builder::new().name("rustudio-pipelines".into()).spawn(move || {
-                let Some(_gpu) = crate::render_thread::gpu_work() else { return };
-                let (device, queue, g, t, gl, tr, tx) = (device, queue, g, t, gl, tr, tx);
-                let _ = tx.send(ViewportPipelines::new(&device, &queue, &g, &t, &gl, &tr, 1, reduced, clamp, storage_lights, full_mat));
-            });
-            if spawned.is_ok() {
-                r.lower_pending = Some(rx);
+        let start = startup_samples(&r.caps);
+        if !cfg!(target_arch = "wasm32") && start != 1 && std::env::var_os("RUSTUDIO_NO_PIPELINE_PREBUILD").is_none() {
+            // The set the first frame draws with, made while the window,
+            // the place and the first frame's draw lists are (0.7 s with
+            // a primed pipeline cache, seconds without, that frame waited
+            // for: measured); and the one-sample set for a session that
+            // will draw with it (Automatic on a weak GPU, Low).
+            let sets: &[u32] = if one_sample_likely { &[start, 1] } else { &[start] };
+            for &samples in sets {
+                let (device, queue) = (device.clone(), queue.clone());
+                let (g, t, gl, tr, reduced, clamp, storage_lights, full_mat) = (
+                    r.globals_layout.clone(),
+                    r.tex_layout.clone(),
+                    r.glass_layout.clone(),
+                    r.terrain_layout.clone(),
+                    r.reduced,
+                    r.caps.depth_bias_clamp(),
+                    r.caps.storage_buffers(),
+                    full_mat_params(&r.caps),
+                );
+                let (tx, rx) = std::sync::mpsc::channel();
+                let spawned = std::thread::Builder::new().name("rustudio-pipelines".into()).spawn(move || {
+                    let Some(_gpu) = crate::render_thread::gpu_work() else { return };
+                    let (device, queue, g, t, gl, tr, tx) = (device, queue, g, t, gl, tr, tx);
+                    let _ = tx.send(ViewportPipelines::new(&device, &queue, &g, &t, &gl, &tr, samples, reduced, clamp, storage_lights, full_mat));
+                });
+                if spawned.is_ok() {
+                    r.pipelines_pending[sample_slot(samples)] = Some(rx);
+                }
             }
         }
         r
@@ -5029,8 +5096,15 @@ impl Renderer {
 
         self.pending_upload_bytes += uploaded;
         if self.pending_upload_bytes >= 32 * 1024 * 1024 {
+            // The staging copies go to the GPU now; they are freed once it
+            // has run them. Only a GPU short of memory (low VRAM, or after an
+            // OOM) also waits for that here: the wait held the frame for
+            // as long as the GPU's queued frames took, 8-50 ms on a lobby
+            // whose textures stream in (measured at 2560x1440).
             queue.submit(std::iter::empty());
-            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            if self.caps.is_low_vram() || crate::gpu_health::oom_seen() {
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            }
             self.pending_upload_bytes = 0;
         }
         // An EditableImage texture re-uploaded: into its old slot (the old
@@ -6078,13 +6152,11 @@ impl Renderer {
     fn ensure_pipelines(&mut self, rs: &egui_wgpu::RenderState, samples: u32) -> &ViewportPipelines {
         let slot = sample_slot(samples);
         if self.pipelines[slot].is_none() {
-            if samples == 1 {
-                // (the worker's, when it was started: the same pipelines)
-                if let Some(rx) = self.lower_pending.take() {
-                    let _p = rustudio_core::bench::scope("r_pipelines_wait");
-                    if let Ok(p) = rx.recv() {
-                        self.pipelines[slot] = Some(p);
-                    }
+            // (the worker's, when it was started: the same pipelines)
+            if let Some(rx) = self.pipelines_pending[slot].take() {
+                let _p = rustudio_core::bench::scope("r_pipelines_wait");
+                if let Ok(p) = rx.recv() {
+                    self.pipelines[slot] = Some(p);
                 }
             }
             if self.pipelines[slot].is_none() {
@@ -7081,6 +7153,7 @@ impl Renderer {
         }
         // The lights per world cell around the camera (light_cells.rs).
         {
+            let _cells_scope = rustudio_core::bench::scope("r_light_cells");
             let mut cells = std::mem::take(&mut self.light_cells);
             let before = cells.clone();
             let cam = frame.globals.cam_pos;
@@ -7456,98 +7529,258 @@ impl Renderer {
         drop(r_scope);
         let r_scope = rustudio_core::bench::scope("r_scene_encode");
         // Local light shadow maps (Studio's Future path): the lights the
-        // light list gave a slot (LightRaw.extra.w), each storing EVSM
-        // moments; redrawn only when those lights, the static scene or the
-        // moving casters they reach change.
-        {
-            let slots: Vec<_> = frame.lights[..n_lights]
+        // light list gave a slot (LightRaw.extra.w), each face storing EVSM
+        // moments. lshadow.rs picks the faces to bring up to date this
+        // frame: a face's static casters live in `statics`, redrawn when the
+        // light or the static scene it sees changes; its moving casters are
+        // drawn over a copy of that when they change; at most a budget of
+        // lights a frame, the nearest and longest waiting first.
+        // (the reduced binding set and mobile memory budget have no light shadow atlas to read)
+        if !self.reduced && !self.lshadow.disabled {
+            let _ls = rustudio_core::bench::scope("r_lshadow");
+            let unit = rustudio_core::mech::LSHADOW_FACE;
+            struct Lit<'a> {
+                slot: usize,
+                light: &'a LightRaw,
+                faces: [(Mat4, Vec3); 6],
+                planes: [[glam::Vec4; 5]; 6],
+                origin: Vec3,
+                inv: f32,
+                count: usize,
+                pos: Vec3,
+                /// Its range around the whole emitting rectangle.
+                reach: f32,
+            }
+            let lits: Vec<Lit> = frame.lights[..n_lights]
                 .iter()
-                .filter(|l| l.extra[3] >= 0.0)
-                .map(|light| (light.extra[3] as usize, light))
-                .filter(|(slot, _)| *slot < rustudio_core::mech::LSHADOW_MAX_LIGHTS)
+                .filter(|l| l.extra[3] >= 0.0 && (l.extra[3] as usize) < rustudio_core::mech::LSHADOW_MAX_LIGHTS)
+                .map(|light| {
+                    let pos = Vec3::from_slice(&light.pos_range[..3]);
+                    let range = light.pos_range[3];
+                    let (faces, origin, inv, count) = match LightShadows::surface_face(light, pos, range) {
+                        Some((vp, axis, origin, inv)) => ([(vp, axis); 6], origin, inv, 1),
+                        None => (LightShadows::faces(pos, range), pos, range.max(1e-3).recip(), 6),
+                    };
+                    let reach = range + light.extra[0].hypot(light.extra[1]);
+                    Lit { slot: light.extra[3] as usize, light, planes: faces.map(|f| frustum(f.0)), faces, origin, inv, count, pos, reach }
+                })
+                .collect();
+            // Each light's face size (Studio's chart for its size on screen,
+            // halved; big faces while the atlas has room) and its place in
+            // the atlas: a new place is reserved now and taken when the
+            // light is redrawn there.
+            if self.lshadow.sizes.len() < rustudio_core::mech::LSHADOW_MAX_LIGHTS {
+                self.lshadow.sizes.resize(rustudio_core::mech::LSHADOW_MAX_LIGHTS, Default::default());
+            }
+            let wants: Vec<(f32, f32)> = lits
+                .iter()
+                .map(|l| {
+                    let depth = (frame.cull_view_proj * l.pos.extend(1.0)).w;
+                    let proj = if depth > 0.0 { l.reach / (depth * tan_half_fov.max(1e-3)) } else { 1.0 };
+                    (self.lshadow.sizes[l.slot].update(proj), (l.pos - cam).length())
+                })
+                .collect();
+            let big = crate::lshadow::big_faces(&wants, self.lshadow.atlas.blocks());
+            let present: std::collections::HashSet<usize> = lits.iter().map(|l| l.slot).collect();
+            for slot in self.lshadow.atlas.retain(|s| present.contains(&s)) {
+                self.lshadow.planner.forget(slot);
+            }
+            let places: Vec<Option<crate::lshadow::Place>> = lits
+                .iter()
+                .zip(&big)
+                .map(|(l, &big)| {
+                    let atlas = &mut self.lshadow.atlas;
+                    let now = atlas.place(l.slot);
+                    if now.is_some_and(|p| p.big == big) {
+                        return now;
+                    }
+                    match atlas.reserve(l.slot, big).or_else(|| if big { atlas.reserve(l.slot, false) } else { None }) {
+                        Some(p) if now.is_some_and(|n| n.big == p.big) => {
+                            atlas.release(p);
+                            now
+                        }
+                        Some(p) => Some(p),
+                        None => now,
+                    }
+                })
                 .collect();
             // This frame's moving casters (drawn or shadow-only) a shadowed
-            // light reaches: (instance, key, cutout, sphere centre, radius).
-            // Studio culls a light's casters by the light's own frustums
-            // [verified: ShadowFrustumDispatchView::cullJob]; that it redraws
-            // the map when one of them moves is an estimate.
-            let lit_movers: Vec<(u32, (usize, usize), bool, Vec3, f32)> = if slots.is_empty() || self.reduced {
-                Vec::new()
-            } else {
-                let lists: [(&[((usize, usize), InstanceRaw, f32)], u32, bool); 4] = [
-                    (&dyn_opaque, 0, false),
-                    (&dyn_cutout, dyn_opaque.len() as u32, true),
-                    (&shadow_opaque, shadow_only_base, false),
-                    (&shadow_cutout, shadow_only_base + shadow_opaque.len() as u32, true),
-                ];
-                let mut out = Vec::new();
+            // light reaches: (instance, key, cutout, sphere centre, radius,
+            // skinned). Studio culls a light's casters by the light's own
+            // frustums [verified: ShadowFrustumDispatchView::cullJob].
+            let lists: [(&[((usize, usize), InstanceRaw, f32)], u32, bool); 4] = [
+                (&dyn_opaque, 0, false),
+                (&dyn_cutout, dyn_opaque.len() as u32, true),
+                (&shadow_opaque, shadow_only_base, false),
+                (&shadow_cutout, shadow_only_base + shadow_opaque.len() as u32, true),
+            ];
+            let mut movers: Vec<(u32, (usize, usize), bool, Vec3, f32, bool)> = Vec::new();
+            if !lits.is_empty() {
                 for (list, base, cutout) in lists {
                     for (i, (key, raw, rad)) in list.iter().enumerate() {
                         let (c, r) = raw_sphere(raw, *rad);
-                        if raw.extra[1] as u32 & NO_SHADOW_BIT == 0 && lit_reach.iter().any(|(p, reach)| (c - *p).length() <= reach + r) {
-                            out.push((base + i as u32, *key, cutout, c, r));
+                        if raw.extra[1] as u32 & NO_SHADOW_BIT == 0 && lits.iter().any(|l| (c - l.pos).length() <= l.reach + r) {
+                            let skinned = self.meshes.get(key.0).is_some_and(|m| m.storage);
+                            movers.push((base + i as u32, *key, cutout, c, r, skinned));
                         }
                     }
                 }
-                out
-            };
-            let key = {
+            }
+            // Per light and face: the movers drawn into it (not those
+            // covering under the pixel cut in that face) and their hash.
+            // A skinned mesh's pose isn't in its transform: it counts as
+            // changed every frame.
+            let salt = self.lshadow.planner.frame();
+            let mut face_movers: Vec<[Vec<u32>; 6]> = Vec::with_capacity(lits.len());
+            let mut inputs: Vec<crate::lshadow::LightIn> = Vec::with_capacity(lits.len());
+            for (i, l) in lits.iter().enumerate() {
                 use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                self.caster_gen.hash(&mut h);
-                for (slot, light) in &slots {
-                    slot.hash(&mut h);
-                    light.pos_range.map(f32::to_bits).hash(&mut h);
-                    light.color[3].to_bits().hash(&mut h);
-                    light.dir.map(f32::to_bits).hash(&mut h);
-                    light.surface_u[3].to_bits().hash(&mut h);
-                    light.surface_v.map(f32::to_bits).hash(&mut h);
-                }
-                for (at, key, _, _, _) in &lit_movers {
-                    let raw = &raw[*at as usize];
-                    key.hash(&mut h);
-                    [raw.r0, raw.r1, raw.r2, raw.size].map(|a| a.map(f32::to_bits)).hash(&mut h);
-                }
-                h.finish()
-            };
-            // (the reduced binding set and mobile memory budget have no light shadow atlas to read)
-            if !self.reduced && !self.lshadow.disabled && !slots.is_empty() && self.lshadow.key != Some(key) {
-                self.lshadow.key = Some(key);
-                let n = rustudio_core::mech::LSHADOW_MAX_LIGHTS;
-                let mut slot_data = vec![0f32; n * 100];
-                let mut face_data = vec![0u8; n * 6 * LSHADOW_FACE_STRIDE as usize];
-                let mut slot_faces = Vec::with_capacity(slots.len());
-                for (slot, light) in &slots {
-                    let pos = Vec3::from_slice(&light.pos_range[..3]);
-                    let range = light.pos_range[3];
-                    let (faces, origin, inv, count) =
-                        if let Some((vp, axis, origin, inv)) = LightShadows::surface_face(light, pos, range) {
-                            ([(vp, axis); 6], origin, inv, 1)
-                        } else {
-                            (LightShadows::faces(pos, range), pos, range.max(1e-3).recip(), 6)
-                        };
-                    for (f, (vp, axis)) in faces[..count].iter().enumerate() {
-                        slot_data[slot * 100 + f * 16..slot * 100 + f * 16 + 16].copy_from_slice(&vp.to_cols_array());
-                        let mut u = [0f32; 24];
-                        u[..16].copy_from_slice(&vp.to_cols_array());
-                        u[16..20].copy_from_slice(&[origin.x, origin.y, origin.z, inv]);
-                        u[20..24].copy_from_slice(&[axis.x, axis.y, axis.z, 0.0]);
-                        let o = (slot * 6 + f) * LSHADOW_FACE_STRIDE as usize;
-                        face_data[o..o + 96].copy_from_slice(bytemuck::cast_slice(&u));
+                let mut fm: [Vec<u32>; 6] = Default::default();
+                // (the atlas is full: no shadow for it)
+                let Some(place) = places[i] else {
+                    face_movers.push(fm);
+                    continue;
+                };
+                let face_px = place.face_px(unit) as f32;
+                for (mi, m) in movers.iter().enumerate() {
+                    let d = (m.3 - l.pos).length();
+                    if d > l.reach + m.4 || crate::lshadow::too_small(m.4, d, face_px, shadow_cull) {
+                        continue;
                     }
-                    let signed_inv = if count == 1 { -inv } else { inv };
-                    slot_data[slot * 100 + 96..slot * 100 + 100]
-                        .copy_from_slice(&[origin.x, origin.y, origin.z, signed_inv]);
-                    slot_faces.push((faces, count));
+                    for (f, list) in fm.iter_mut().enumerate().take(l.count) {
+                        if sphere_visible(&l.planes[f], m.3, m.4) {
+                            list.push(mi as u32);
+                        }
+                    }
                 }
-                queue.write_buffer(&self.lshadow.slots_buf, 0, bytemuck::cast_slice(&slot_data));
-                queue.write_buffer(&self.lshadow.face_buf, 0, &face_data);
+                let mut hashes = [0u64; 6];
+                for (f, list) in fm.iter().enumerate() {
+                    if list.is_empty() {
+                        continue;
+                    }
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    for &mi in list {
+                        let m = &movers[mi as usize];
+                        let r = &raw[m.0 as usize];
+                        m.1.hash(&mut h);
+                        [r.r0, r.r1, r.r2, r.size].map(|a| a.map(f32::to_bits)).hash(&mut h);
+                        if m.5 {
+                            salt.hash(&mut h);
+                        }
+                    }
+                    hashes[f] = h.finish() | 1;
+                }
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                let lr = l.light;
+                for a in [lr.pos_range, lr.dir, lr.surface_v, [lr.color[3], lr.surface_u[3], lr.extra[0], lr.extra[1]]] {
+                    a.map(f32::to_bits).hash(&mut h);
+                }
+                inputs.push(crate::lshadow::LightIn {
+                    slot: l.slot,
+                    params: h.finish(),
+                    pos: l.pos,
+                    range: lr.pos_range[3],
+                    kind: lr.color[3],
+                    dist: (l.pos - cam).length(),
+                    faces: l.count,
+                    movers: hashes,
+                    place,
+                });
+                face_movers.push(fm);
+                // Static casters written in place in a face (their old and
+                // new spheres) redraw that face's static cache.
+                let mut mask = 0u8;
+                for f in 0..l.count {
+                    if dirty.iter().any(|&(c, r)| (c - l.pos).length() <= l.reach + r && sphere_visible(&l.planes[f], c, r)) {
+                        mask |= 1 << f;
+                    }
+                }
+                if mask != 0 {
+                    self.lshadow.planner.mark_static_dirty(l.slot, mask);
+                }
+            }
+            let statics_gen = self.caster_gen.wrapping_sub(self.caster_flushes);
+            let budget = crate::lshadow::updates_per_frame(frame.quality.map_or(21, |p| p.level()));
+            let now = lshadow_clock();
+            let updates = self.lshadow.planner.plan(&inputs, statics_gen, budget, now);
+            // The lights redrawn in a new place take it; the others give
+            // back the place reserved for them.
+            for (l, place) in lits.iter().zip(&places) {
+                let Some(place) = *place else { continue };
+                if self.lshadow.atlas.place(l.slot) == Some(place) {
+                    continue;
+                }
+                if updates.iter().any(|u| u.slot == l.slot) {
+                    self.lshadow.atlas.commit(l.slot, place);
+                } else {
+                    self.lshadow.atlas.release(place);
+                }
+            }
+            let place_of: HashMap<usize, crate::lshadow::Place> =
+                updates.iter().filter_map(|u| self.lshadow.atlas.place(u.slot).map(|p| (u.slot, p))).collect();
+            let atlas_px = rustudio_core::mech::LSHADOW_ATLAS as f32;
+            rustudio_core::bench::add("count: lshadow lights", lits.len() as f64, 1);
+            rustudio_core::bench::add("count: lshadow lit movers", movers.len() as f64, 1);
+            rustudio_core::bench::add("count: lshadow lights updated", updates.len() as f64, 1);
+            rustudio_core::bench::add("count: lshadow lights waiting", self.lshadow.planner.waiting as f64, 1);
+            rustudio_core::bench::add("count: lshadow static faces", updates.iter().map(|u| u.statics.count_ones()).sum::<u32>() as f64, 1);
+            rustudio_core::bench::add("count: lshadow live faces", updates.iter().map(|u| u.live.count_ones()).sum::<u32>() as f64, 1);
+            let by_slot: HashMap<usize, usize> = lits.iter().enumerate().map(|(i, l)| (l.slot, i)).collect();
+            // The updated lights' face projections, then every light's fade.
+            let mut slots_changed = false;
+            for u in &updates {
+                let l = &lits[by_slot[&u.slot]];
+                let o = l.slot * LSHADOW_SLOT_FLOATS;
+                let mut face_data = vec![0u8; 6 * LSHADOW_FACE_STRIDE as usize];
+                for (f, (vp, axis)) in l.faces[..l.count].iter().enumerate() {
+                    self.lshadow.slot_data[o + f * 16..o + f * 16 + 16].copy_from_slice(&vp.to_cols_array());
+                    let mut uf = [0f32; 24];
+                    uf[..16].copy_from_slice(&vp.to_cols_array());
+                    uf[16..20].copy_from_slice(&[l.origin.x, l.origin.y, l.origin.z, l.inv]);
+                    uf[20..24].copy_from_slice(&[axis.x, axis.y, axis.z, 0.0]);
+                    let fo = f * LSHADOW_FACE_STRIDE as usize;
+                    face_data[fo..fo + 96].copy_from_slice(bytemuck::cast_slice(&uf));
+                }
+                let signed_inv = if l.count == 1 { -l.inv } else { l.inv };
+                self.lshadow.slot_data[o + 96..o + 100].copy_from_slice(&[l.origin.x, l.origin.y, l.origin.z, signed_inv]);
+                // (fade, then the block's corner and a face's side in the atlas's uv)
+                let p = place_of[&l.slot];
+                let (x0, y0) = p.face_origin(0, unit);
+                self.lshadow.slot_data[o + 101..o + 104].copy_from_slice(&[x0 as f32 / atlas_px, y0 as f32 / atlas_px, p.face_px(unit) as f32 / atlas_px]);
+                queue.write_buffer(&self.lshadow.face_buf, l.slot as u64 * 6 * LSHADOW_FACE_STRIDE, &face_data);
+                slots_changed = true;
+            }
+            for (l, place) in lits.iter().zip(&places) {
+                let fade = if place.is_some() { self.lshadow.planner.fade(l.slot, now) } else { 0.0 };
+                let at = l.slot * LSHADOW_SLOT_FLOATS + 100;
+                if self.lshadow.slot_data[at] != fade {
+                    self.lshadow.slot_data[at] = fade;
+                    slots_changed = true;
+                }
+            }
+            if slots_changed {
+                queue.write_buffer(&self.lshadow.slots_buf, 0, bytemuck::cast_slice(&self.lshadow.slot_data));
+            }
+            let face_rect = |slot: usize, f: usize| {
+                let p = place_of[&slot];
+                let (x, y) = p.face_origin(f, unit);
+                (wgpu::Origin3d { x, y, z: 0 }, p.face_px(unit))
+            };
+            let copy = |encoder: &mut wgpu::CommandEncoder, src: &wgpu::Texture, from: wgpu::Origin3d, dst: &wgpu::Texture, to: wgpu::Origin3d, side: u32| {
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo { texture: src, mip_level: 0, origin: from, aspect: wgpu::TextureAspect::All },
+                    wgpu::TexelCopyTextureInfo { texture: dst, mip_level: 0, origin: to, aspect: wgpu::TextureAspect::All },
+                    wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+                );
+            };
+            if !self.lshadow.far_ready && updates.iter().any(|u| u.statics != 0) {
                 let far_p = rustudio_core::mech::EVSM_POS_EXP.exp() as f64;
                 let far_n = -(-rustudio_core::mech::EVSM_NEG_EXP).exp() as f64;
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("light shadows"),
+                let far_view = self.lshadow.far_tex.create_view(&Default::default());
+                drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("light shadow far"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &self.lshadow.moments_view,
+                        view: &far_view,
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
@@ -7555,108 +7788,176 @@ impl Renderer {
                             store: wgpu::StoreOp::Store,
                         },
                     })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                }));
+                self.lshadow.far_ready = true;
+            }
+            let shadow_globals_bg = &self.shadow_globals_bg;
+            fn face_pass<'e>(encoder: &'e mut wgpu::CommandEncoder, view: &wgpu::TextureView, depth: &wgpu::TextureView, globals: &wgpu::BindGroup, label: &str) -> wgpu::RenderPass<'e> {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some(label),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &self.lshadow.depth_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
-                            store: wgpu::StoreOp::Discard,
-                        }),
+                        view: depth,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
                         stencil_ops: None,
                     }),
                     timestamp_writes: None,
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                pass.set_pipeline(&self.lshadow_pipe);
-                pass.set_bind_group(0, &self.shadow_globals_bg, &[]);
-                pass.set_vertex_buffer(1, self.static_buf.slice(..));
-                // (one pass, only part meshes bind slot 0 in it)
+                pass.set_bind_group(0, globals, &[]);
+                pass
+            }
+            // 1. The static caches of the faces whose static casters changed:
+            // cleared to far, then the static cells in reach drawn in.
+            let mut incomplete: Vec<(usize, u8)> = Vec::new();
+            if updates.iter().any(|u| u.statics != 0) {
+                for u in updates.iter().filter(|u| u.statics != 0) {
+                    for f in 0..6 {
+                        if u.statics & (1 << f) != 0 {
+                            let (to, side) = face_rect(u.slot, f);
+                            copy(&mut encoder, &self.lshadow.far_tex, wgpu::Origin3d::ZERO, &self.lshadow.statics_tex, to, side);
+                        }
+                    }
+                }
+                let mut pass = face_pass(&mut encoder, &self.lshadow.statics_view, &self.lshadow.depth_view, shadow_globals_bg, "light shadow statics");
                 let lbound: Bound = std::cell::Cell::new(UNBOUND);
-                let cols = rustudio_core::mech::LSHADOW_ATLAS / rustudio_core::mech::LSHADOW_FACE;
-                let face_px = rustudio_core::mech::LSHADOW_FACE;
-                for ((slot, light), (faces, count)) in slots.iter().zip(slot_faces.iter()) {
-                    // Include the range around the whole emitting rectangle.
-                    let pos = Vec3::from_slice(&light.pos_range[..3]);
-                    let range = light.pos_range[3] + light.extra[0].hypot(light.extra[1]);
-                    // The static cells the light reaches.
-                    let near: Vec<&Batch> = self
-                        .st
-                        .batches
-                        .iter()
-                        .filter(|b| b.pass == Pass::Opaque)
-                        .filter(|b| (pos.clamp(b.lo, b.hi) - pos).length_squared() <= range * range)
-                        .collect();
-                    let near_cutout: Vec<&Batch> = self
-                        .st
-                        .batches
-                        .iter()
-                        .filter(|b| b.pass == Pass::Cutout)
-                        .filter(|b| (pos.clamp(b.lo, b.hi) - pos).length_squared() <= range * range)
-                        .collect();
-                    for f in 0..*count as u32 {
-                        let face_planes = frustum(faces[f as usize].0);
-                        let k = *slot as u32 * 6 + f;
-                        let (x, y) = ((k % cols) * face_px, (k / cols) * face_px);
-                        pass.set_viewport(x as f32, y as f32, face_px as f32, face_px as f32, 0.0, 1.0);
-                        pass.set_scissor_rect(x, y, face_px, face_px);
+                for u in updates.iter().filter(|u| u.statics != 0) {
+                    let l = &lits[by_slot[&u.slot]];
+                    let (pos, reach) = (l.pos, l.reach);
+                    let face_px = place_of[&u.slot].face_px(unit);
+                    // The static cells the light reaches that cover enough of a face.
+                    let near = |pass_kind: Pass| -> Vec<&Batch> {
+                        self.st
+                            .batches
+                            .iter()
+                            .filter(|b| b.pass == pass_kind)
+                            .filter(|b| (pos.clamp(b.lo, b.hi) - pos).length_squared() <= reach * reach)
+                            .filter(|b| {
+                                let c = (b.lo + b.hi) * 0.5;
+                                !crate::lshadow::too_small((b.hi - b.lo).length() * 0.5, (c - pos).length(), face_px as f32, shadow_cull)
+                            })
+                            .collect()
+                    };
+                    let (near_opaque, near_cutout) = (near(Pass::Opaque), near(Pass::Cutout));
+                    let mut missing = 0u8;
+                    for f in 0..l.count {
+                        if u.statics & (1 << f) == 0 {
+                            continue;
+                        }
+                        let face_planes = &l.planes[f];
+                        let k = l.slot as u32 * 6 + f as u32;
+                        let (o, _) = face_rect(l.slot, f);
+                        pass.set_viewport(o.x as f32, o.y as f32, face_px as f32, face_px as f32, 0.0, 1.0);
+                        pass.set_scissor_rect(o.x, o.y, face_px, face_px);
                         pass.set_vertex_buffer(1, self.static_buf.slice(..));
                         pass.set_pipeline(&self.lshadow_pipe);
                         pass.set_bind_group(1, &self.lshadow.face_bg, &[k * LSHADOW_FACE_STRIDE as u32]);
-                        for b in &near {
-                            if !box_visible(&face_planes, b.lo, b.hi) {
+                        for b in &near_opaque {
+                            if !box_visible(face_planes, b.lo, b.hi) {
                                 continue;
                             }
-                            if let Some(mesh) = self.meshes.get(b.key.0) {
-                                rustudio_core::bench::perf::draw(rustudio_core::bench::perf::SHADOW, 1, (mesh.count / 3) as u64 * b.count as u64);
-                                mesh.draw_bound(&mut pass, b.start..b.start + b.count, &lbound);
-                            }
-                        }
-                        if !near_cutout.is_empty() {
-                            pass.set_pipeline(&self.lshadow_cutout_pipe);
-                            pass.set_bind_group(1, &self.lshadow.face_bg, &[k * LSHADOW_FACE_STRIDE as u32]);
-                            let mut bound_t = usize::MAX;
-                            for b in &near_cutout {
-                                if !box_visible(&face_planes, b.lo, b.hi) {
-                                    continue;
-                                }
-                                if bound_t != b.key.1 {
-                                    if let Some(bg) = self.textures.get(b.key.1) {
-                                        pass.set_bind_group(2, bg, &[]);
-                                        bound_t = b.key.1;
-                                    } else {
-                                        continue;
-                                    }
-                                }
-                                if let Some(mesh) = self.meshes.get(b.key.0) {
+                            match self.meshes.get(b.key.0) {
+                                Some(mesh) => {
                                     rustudio_core::bench::perf::draw(rustudio_core::bench::perf::SHADOW, 1, (mesh.count / 3) as u64 * b.count as u64);
                                     mesh.draw_bound(&mut pass, b.start..b.start + b.count, &lbound);
                                 }
+                                None => missing |= 1 << f,
                             }
                         }
-                        // The moving casters this light reaches, per instance.
-                        if !lit_movers.is_empty() {
-                            pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-                            for cutout in [false, true] {
-                                let mut started = false;
-                                let mut bound_t = usize::MAX;
-                                for (at, key, _, c, r) in lit_movers.iter().filter(|m| m.2 == cutout) {
-                                    if (*c - pos).length() > range + r || !sphere_visible(&face_planes, *c, *r) {
-                                        continue;
-                                    }
-                                    if !started {
-                                        pass.set_pipeline(if cutout { &self.lshadow_cutout_pipe } else { &self.lshadow_pipe });
-                                        pass.set_bind_group(1, &self.lshadow.face_bg, &[k * LSHADOW_FACE_STRIDE as u32]);
-                                        started = true;
-                                    }
-                                    if cutout && bound_t != key.1 {
-                                        let Some(bg) = self.textures.get(key.1) else { continue };
-                                        pass.set_bind_group(2, bg, &[]);
-                                        bound_t = key.1;
-                                    }
-                                    if let Some(mesh) = self.meshes.get(key.0) {
-                                        rustudio_core::bench::perf::draw(rustudio_core::bench::perf::SHADOW, 1, (mesh.count / 3) as u64);
-                                        mesh.draw_bound(&mut pass, *at..*at + 1, &lbound);
-                                    }
+                        if near_cutout.is_empty() {
+                            continue;
+                        }
+                        pass.set_pipeline(&self.lshadow_cutout_pipe);
+                        pass.set_bind_group(1, &self.lshadow.face_bg, &[k * LSHADOW_FACE_STRIDE as u32]);
+                        let mut bound_t = usize::MAX;
+                        for b in &near_cutout {
+                            if !box_visible(face_planes, b.lo, b.hi) {
+                                continue;
+                            }
+                            if bound_t != b.key.1 {
+                                let Some(bg) = self.textures.get(b.key.1) else {
+                                    missing |= 1 << f;
+                                    continue;
+                                };
+                                pass.set_bind_group(2, bg, &[]);
+                                bound_t = b.key.1;
+                            }
+                            match self.meshes.get(b.key.0) {
+                                Some(mesh) => {
+                                    rustudio_core::bench::perf::draw(rustudio_core::bench::perf::SHADOW, 1, (mesh.count / 3) as u64 * b.count as u64);
+                                    mesh.draw_bound(&mut pass, b.start..b.start + b.count, &lbound);
+                                }
+                                None => missing |= 1 << f,
+                            }
+                        }
+                    }
+                    if missing != 0 {
+                        incomplete.push((u.slot, missing));
+                    }
+                }
+            }
+            // (a face drawn before all its meshes or textures arrived is drawn again)
+            for (slot, faces) in incomplete {
+                self.lshadow.planner.mark_static_dirty(slot, faces);
+            }
+            // 2. Each updated face: its static cache, then its moving casters on top.
+            for u in &updates {
+                for f in 0..6 {
+                    if u.live & (1 << f) != 0 {
+                        let (at, side) = face_rect(u.slot, f);
+                        copy(&mut encoder, &self.lshadow.statics_tex, at, &self.lshadow.moments_tex, at, side);
+                    }
+                }
+            }
+            let with_movers = |u: &&crate::lshadow::Update| {
+                let fm = &face_movers[by_slot[&u.slot]];
+                (0..6).any(|f| u.live & (1 << f) != 0 && !fm[f].is_empty())
+            };
+            if updates.iter().any(|u| with_movers(&u)) {
+                let mut pass = face_pass(&mut encoder, &self.lshadow.moments_view, &self.lshadow.depth_view, shadow_globals_bg, "light shadow movers");
+                let lbound: Bound = std::cell::Cell::new(UNBOUND);
+                pass.set_vertex_buffer(1, self.instance_buf.slice(..));
+                for u in updates.iter().filter(with_movers) {
+                    let i = by_slot[&u.slot];
+                    for (f, list) in face_movers[i].iter().enumerate() {
+                        if u.live & (1 << f) == 0 || list.is_empty() {
+                            continue;
+                        }
+                        let k = u.slot as u32 * 6 + f as u32;
+                        let (o, face_px) = face_rect(u.slot, f);
+                        pass.set_viewport(o.x as f32, o.y as f32, face_px as f32, face_px as f32, 0.0, 1.0);
+                        pass.set_scissor_rect(o.x, o.y, face_px, face_px);
+                        for cutout in [false, true] {
+                            let mut started = false;
+                            let mut bound_t = usize::MAX;
+                            for &mi in list {
+                                let (at, key, cut, ..) = movers[mi as usize];
+                                if cut != cutout {
+                                    continue;
+                                }
+                                if !started {
+                                    pass.set_pipeline(if cutout { &self.lshadow_cutout_pipe } else { &self.lshadow_pipe });
+                                    pass.set_bind_group(1, &self.lshadow.face_bg, &[k * LSHADOW_FACE_STRIDE as u32]);
+                                    started = true;
+                                }
+                                if cutout && bound_t != key.1 {
+                                    let Some(bg) = self.textures.get(key.1) else { continue };
+                                    pass.set_bind_group(2, bg, &[]);
+                                    bound_t = key.1;
+                                }
+                                if let Some(mesh) = self.meshes.get(key.0) {
+                                    rustudio_core::bench::perf::draw(rustudio_core::bench::perf::SHADOW, 1, (mesh.count / 3) as u64);
+                                    mesh.draw_bound(&mut pass, at..at + 1, &lbound);
                                 }
                             }
                         }
@@ -7997,6 +8298,29 @@ impl Renderer {
                 }
             };
 
+            // Depth prepass (Studio's DepthPrePass scope and DefaultDepthFS
+            // shader): every opaque part's depth first (see
+            // ViewportPipelines::depth_prepass), so the shading below runs
+            // about once per covered sample instead of once per layer drawn.
+            // (Low profiles' parts use vs_part_opaque_low; water may discard.)
+            if low_opaque.is_none() {
+                let water = |inst: &[InstanceRaw]| inst.iter().any(|p| (p.extra[0] as u32 & 7) == 5);
+                unbind();
+                pass.set_vertex_buffer(1, self.static_buf.slice(..));
+                for r in static_ranges.iter().filter(|r| r.0 == Pass::Opaque) {
+                    if !water(&self.st.raw[r.2 as usize..r.3 as usize]) {
+                        pass.set_pipeline(&viewport.depth_prepass[usize::from(!self.culls_back(r.1 .0))]);
+                        draw_uncounted(&mut pass, r.1, r.2..r.3, r.4);
+                    }
+                }
+                pass.set_vertex_buffer(1, self.instance_buf.slice(..));
+                for r in &opaque_runs {
+                    if !water(&raw[r.1 as usize..r.2 as usize]) {
+                        pass.set_pipeline(&viewport.depth_prepass[usize::from(!self.culls_back(r.0 .0))]);
+                        draw_dynamic_uncounted(&mut pass, r.0, r.1..r.2);
+                    }
+                }
+            }
             unbind();
             pass.set_vertex_buffer(1, self.static_buf.slice(..));
             for r in static_ranges.iter().filter(|r| r.0 == Pass::Opaque) {
@@ -9819,7 +10143,7 @@ fn shader_source_all() -> String {
     use rustudio_core::mech as m;
     let [a, b, c, d, e] = m::TONE_CURVE;
     format!(
-        "const SUN_DIST: f32 = {:?};\nconst HYBRID_LERP_SLOPE: f32 = {:?};\nconst TONE_A: f32 = {a:?};\nconst TONE_B: f32 = {b:?};\nconst TONE_C: f32 = {c:?};\nconst TONE_D: f32 = {d:?};\nconst TONE_E: f32 = {e:?};\nconst BLOOM_SIGMA_NARROW: f32 = {:?};\nconst BLOOM_SIGMA_WIDE: f32 = {:?};\nconst BLOOM_WIDE_SHARE: f32 = {:?};\nconst BLOOM_GAIN: f32 = {:?};\nconst BLOOM_MAX_RADIUS: i32 = {};\nconst ATMOS_BAND_DEG: f32 = {:?};\nconst ATMOS_BAND_POW: f32 = {:?};\nconst ATMOS_BAND_FLOOR: f32 = {:?};\nconst ENV_SPEC_LOD_SPAN: f32 = {:?};\nconst LIGHTGRID_BORDER: f32 = {:?};\nconst LIGHTOCC_DENSITY: f32 = {:?};\nconst LIGHTOCC_START_VOXELS: f32 = {:?};\nconst LIGHTOCC_LIGHT_SKIP_VOXELS: f32 = {:?};\nconst LIGHTOCC_MAX_STEPS: f32 = {:?};\nconst ATMOS_T_EPS: f32 = {:?};\nconst ATMOS_FOG_MIP: f32 = {:?};\nconst ATMOS_ENV_CUBE_LEVELS: f32 = {:?};\nconst ENV_SPEC_FADE: f32 = {:?};\nconst ENV_ROUGH_BASE: f32 = {:?};\nconst ENV_ROUGH_SCALE: f32 = {:?};\nconst ENV_SPEC_MIP_PER_ROUGHNESS: f32 = {:?};\nconst ENV_REFLECT_UP_GAIN: f32 = {:?};\nconst SSAO_DEPTH_SCALE: f32 = {:?};\nconst SSAO_DEPTH_MAX: f32 = {:?};\nconst SSAO_RADIUS_K: f32 = {:?};\nconst SSAO_RADIUS_MIN_TEXELS: f32 = {:?};\nconst SSAO_RADIUS_MAX_TEXELS: f32 = {:?};\nconst SSAO_SAMPLES: u32 = {}u;\nconst SSAO_DEPTH_GAIN: f32 = {:?};\nconst SSAO_BLUR_K: f32 = {:?};\nconst SSAO_BLUR_DEPTH: f32 = {:?};\nconst SSAO_BLUR_DEPTH_MIN: f32 = {:?};\nconst SSAO_BLUR_DEPTH_MAX: f32 = {:?};\nconst SSAO_UPSAMPLE_DEPTH: f32 = {:?};\nconst EVSM_POS_EXP: f32 = {:?};\nconst EVSM_NEG_EXP: f32 = {:?};\nconst EVSM_SHADOW_BIAS: f32 = {:?};\nconst EVSM_BLEED_CUT: f32 = {:?};\nconst LSHADOW_COLS: u32 = {}u;\nconst LSHADOW_CELL: f32 = {:?};\n{}",
+        "const SUN_DIST: f32 = {:?};\nconst HYBRID_LERP_SLOPE: f32 = {:?};\nconst TONE_A: f32 = {a:?};\nconst TONE_B: f32 = {b:?};\nconst TONE_C: f32 = {c:?};\nconst TONE_D: f32 = {d:?};\nconst TONE_E: f32 = {e:?};\nconst BLOOM_SIGMA_NARROW: f32 = {:?};\nconst BLOOM_SIGMA_WIDE: f32 = {:?};\nconst BLOOM_WIDE_SHARE: f32 = {:?};\nconst BLOOM_GAIN: f32 = {:?};\nconst BLOOM_MAX_RADIUS: i32 = {};\nconst ATMOS_BAND_DEG: f32 = {:?};\nconst ATMOS_BAND_POW: f32 = {:?};\nconst ATMOS_BAND_FLOOR: f32 = {:?};\nconst ENV_SPEC_LOD_SPAN: f32 = {:?};\nconst LIGHTGRID_BORDER: f32 = {:?};\nconst LIGHTOCC_DENSITY: f32 = {:?};\nconst LIGHTOCC_START_VOXELS: f32 = {:?};\nconst LIGHTOCC_LIGHT_SKIP_VOXELS: f32 = {:?};\nconst LIGHTOCC_MAX_STEPS: f32 = {:?};\nconst ATMOS_T_EPS: f32 = {:?};\nconst ATMOS_FOG_MIP: f32 = {:?};\nconst ATMOS_ENV_CUBE_LEVELS: f32 = {:?};\nconst ENV_SPEC_FADE: f32 = {:?};\nconst ENV_ROUGH_BASE: f32 = {:?};\nconst ENV_ROUGH_SCALE: f32 = {:?};\nconst ENV_SPEC_MIP_PER_ROUGHNESS: f32 = {:?};\nconst ENV_REFLECT_UP_GAIN: f32 = {:?};\nconst SSAO_DEPTH_SCALE: f32 = {:?};\nconst SSAO_DEPTH_MAX: f32 = {:?};\nconst SSAO_RADIUS_K: f32 = {:?};\nconst SSAO_RADIUS_MIN_TEXELS: f32 = {:?};\nconst SSAO_RADIUS_MAX_TEXELS: f32 = {:?};\nconst SSAO_SAMPLES: u32 = {}u;\nconst SSAO_DEPTH_GAIN: f32 = {:?};\nconst SSAO_BLUR_K: f32 = {:?};\nconst SSAO_BLUR_DEPTH: f32 = {:?};\nconst SSAO_BLUR_DEPTH_MIN: f32 = {:?};\nconst SSAO_BLUR_DEPTH_MAX: f32 = {:?};\nconst SSAO_UPSAMPLE_DEPTH: f32 = {:?};\nconst EVSM_POS_EXP: f32 = {:?};\nconst EVSM_NEG_EXP: f32 = {:?};\nconst EVSM_SHADOW_BIAS: f32 = {:?};\nconst EVSM_BLEED_CUT: f32 = {:?};\n{}",
         m::SUN_DIST,
         m::HYBRID_LERP_SLOPE,
         m::BLOOM_SIGMAS_PX[0],
@@ -9860,8 +10184,6 @@ fn shader_source_all() -> String {
         m::EVSM_NEG_EXP,
         m::EVSM_SHADOW_BIAS,
         m::EVSM_BLEED_CUT,
-        m::LSHADOW_ATLAS / m::LSHADOW_FACE,
-        m::LSHADOW_FACE as f32 / m::LSHADOW_ATLAS as f32,
         format!("const TERRAIN_CAPTURE_ID: bool = {};\nconst TERRAIN_CAPTURE_NO_AO: bool = {};\nconst DETILE_LEVELS: f32 = {:?};\nconst WANG_CELLS: f32 = {:?};\nconst MATERIAL_DIFFUSE_FADE_DEPTH: f32 = {:?};\nconst MATERIAL_LQ_DIFFUSE_CUTOFF: f32 = {:?};\n{}", std::env::var_os("RUSTUDIO_TERRAIN_CAPTURE_ID").is_some(), std::env::var_os("RUSTUDIO_TERRAIN_CAPTURE_NO_AO").is_some(), m::DETILE_LEVELS, m::WANG_CELLS, m::MATERIAL_DIFFUSE_FADE_DEPTH, m::MATERIAL_LQ_DIFFUSE_CUTOFF, format!("{grass}{}", include_str!("shader.wgsl")))
     )
 }

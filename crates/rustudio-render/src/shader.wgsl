@@ -75,11 +75,12 @@ struct Light {
 
 /// The lights a surface walks: its cell's listing (`listed`), or every
 /// light (the reduced bindings, no grid, or outside the box).
-struct LightSpan { start: u32, end: u32, listed: bool };
+struct LightSpan { start: u32, end: u32, listed: bool, cull: u32 };
 fn light_span(world: vec3<f32>) -> LightSpan {
     var s: LightSpan;
     s.start = 0u;
     s.listed = false;
+    s.cull = 0u;
 //#if STORAGE_LIGHTS
     s.end = u32(g.params.x);
 //#else
@@ -96,6 +97,8 @@ fn light_span(world: vec3<f32>) -> LightSpan {
             s.start = light_cells[at];
             s.end = light_cells[at + 1u];
             s.listed = true;
+            let first = 9u + u32(dims.x * dims.y * dims.z);
+            s.cull = light_cells[7] + 8u * (s.start - first);
         }
     }
 //#endif
@@ -107,6 +110,30 @@ fn light_index(s: LightSpan, j: u32) -> u32 {
 //#endif
     return j;
 }
+/// Whether listing `j` of a listed span gives `world` (facing `n`) no light
+/// at all, from its cull record alone (light_cells.rs), without reading the
+/// light: past its reach, or (point and spot lights: local_light's N·L and
+/// cone) behind the surface or outside the cone, each with a margin so only
+/// exact zeros are skipped; false when not listed.
+fn light_culled(s: LightSpan, j: u32, world: vec3<f32>, n: vec3<f32>) -> bool {
+//#if FULL_BINDINGS
+    if (s.listed) {
+        let o = s.cull + 8u * (j - s.start);
+        let dv = vec3<f32>(bitcast<f32>(light_cells[o]), bitcast<f32>(light_cells[o + 1u]), bitcast<f32>(light_cells[o + 2u])) - world;
+        let r = bitcast<f32>(light_cells[o + 3u]);
+        let d2 = dot(dv, dv);
+        if (d2 >= r * r) { return true; }
+        // (a SurfaceLight, negative reach: lit from its face, wrapped N·L)
+        if (r < 0.0) { return false; }
+        let d = sqrt(d2);
+        if (dot(n, dv) < -1e-4 * d) { return true; }
+        let axis = vec3<f32>(bitcast<f32>(light_cells[o + 4u]), bitcast<f32>(light_cells[o + 5u]), bitcast<f32>(light_cells[o + 6u]));
+        let cosine = bitcast<f32>(light_cells[o + 7u]);
+        return dot(-dv, axis) < (cosine - 1e-4) * d;
+    }
+//#endif
+    return false;
+}
 @group(0) @binding(2) var sky_tex: texture_cube<f32>;
 @group(0) @binding(3) var sky_sampler: sampler;
 // The sun's shadow cascades (sun_shadow.rs): EVSM moments, four tiles.
@@ -117,6 +144,7 @@ fn light_index(s: LightSpan, j: u32) -> u32 {
 struct ShadowSlot {
     vp: array<mat4x4<f32>, 6>, // per face (+X, −X, +Y, −Y, +Z, −Z): view-projection
     pos: vec4<f32>,            // light position, w 1 / Range
+    tile: vec4<f32>,           // x fade-in, yz the light's face block in the atlas (uv), w a face's side (lshadow.rs)
 };
 // (Bindings 14, 15, 17 and 21 are left out of the reduced binding set for
 // OpenGL's 16 texture units / WebGL2 & OpenGL 4.0 without storage buffers: render.rs REDUCED_BINDINGS.)
@@ -596,7 +624,9 @@ fn unpack3u8_f(p: f32) -> vec3<f32> {
 // passed as plain floats rather than 24-bit bit-packed `flat` varyings (which
 // Qualcomm Adreno 6xx GLES drivers can truncate to 16 bits, zeroing blue).
 struct PartOut {
-    @builtin(position) clip: vec4<f32>,
+    // (invariant: the depth prepass computes the same position from vs_part
+    // in another pipeline)
+    @builtin(position) @invariant clip: vec4<f32>,
     @location(0) p0: vec4<f32>, // xyz = world, w = uv.x
     @location(1) p1: vec4<f32>, // xyz = normal, w = uv.y
     @location(2) p2: vec4<f32>, // xyz = local + half, w = vcol_a
@@ -1116,6 +1146,9 @@ fn local_lights(world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     var sum = vec3<f32>(0.0);
     let span = light_span(world);
     for (var j = span.start; j < span.end; j++) {
+        if (light_culled(span, j, world, n)) {
+            continue;
+        }
         let i = light_index(span, j);
         let l = lights[i];
         var c = local_light(l, world, n);
@@ -1159,7 +1192,9 @@ fn local_pbr(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, rough: f32,
     }
     let span = light_span(world);
     for (var j = span.start; j < span.end; j++) {
-        let light = lights[light_index(span, j)];
+        if (light_culled(span, j, world, n)) { continue; }
+        let li = light_index(span, j);
+        let light = lights[li];
         var radiance = local_light(light, world, n);
         if (!any(radiance > vec3<f32>(0.0))) { continue; }
         if (light.extra.w >= 0.0) { radiance *= light_shadow(i32(light.extra.w), world); }
@@ -1203,11 +1238,13 @@ fn light_shadow(slot: i32, world: vec3<f32>) -> f32 {
     let clip = lshadow_slots[slot].vp[f] * vec4<f32>(world, 1.0);
     let w = max(clip.w, 1e-4);
     let ndc = clamp(clip.xy / w, vec2<f32>(-1.0), vec2<f32>(1.0));
-    let k = u32(slot) * 6u + f;
-    let cell = vec2<f32>(f32(k % LSHADOW_COLS), f32(k / LSHADOW_COLS));
-    let uv = (cell + ndc * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5)) * LSHADOW_CELL;
+    // (tile: x the shadow's fade-in, 0 while nothing of this light is drawn;
+    // yz its block of 3 × 2 faces in the atlas, w a face's side: lshadow.rs)
+    let t = lshadow_slots[slot].tile;
+    let cell = vec2<f32>(f32(f % 3u), f32(f / 3u));
+    let uv = t.yz + (cell + ndc * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5)) * t.w;
     let m = textureSampleLevel(lshadow_tex, lshadow_sampler, uv, 0.0);
-    return evsm_visibility(m, 2.0 * (w * abs(pos.w)) - 1.0);
+    return mix(1.0, evsm_visibility(m, 2.0 * (w * abs(pos.w)) - 1.0), t.x);
 //#else
     // Reduced bindings: no light shadow atlas (render.rs skips its pass).
     return 1.0;
@@ -1356,6 +1393,12 @@ fn face_studs(objn: vec3<f32>, c: vec3<f32>, size_y: f32, oblique: u32, oblique_
         return c.xz;
     }
     return vec2<f32>(c.x, size_y - c.y);
+}
+
+// The opaque depth prepass (render.rs): depth only, no colour written.
+@fragment
+fn fs_depth_prepass() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0);
 }
 
 // Scene depth coverage for decals on any host (opaque texels), and for

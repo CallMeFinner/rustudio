@@ -283,7 +283,7 @@ pub(crate) fn deliver_filtered(lua: &Lua, r: Ref, name: &str, args: &[Value], co
         (funcs, waiters, removed)
     };
     if removed {
-        super::prune_layout_listener(lua, key.0);
+        super::prune_listener(lua, key.0);
     }
     for (f, ident) in funcs {
         let th = domains::assets_cloud::scene::create_thread(lua, f.clone())
@@ -327,7 +327,7 @@ fn deliver(lua: &Lua, key: &(Ref, String), args: &[Value], seq: u64) {
         (funcs, now.into_iter().map(|(_, t)| t).collect::<Vec<Thread>>(), removed)
     };
     if removed {
-        super::prune_layout_listener(lua, key.0);
+        super::prune_listener(lua, key.0);
     }
     // Work count for the bench: handlers and waiters resumed.
     rustudio_core::bench::add("dis_resumes", 0.0, (funcs.len() + waiters.len()) as u64);
@@ -339,20 +339,28 @@ fn deliver(lua: &Lua, key: &(Ref, String), args: &[Value], seq: u64) {
         funcs.reverse();
     }
     for (f, ident) in funcs {
-        // A handler runs at its connector's identity, not the firer's.
-        let th = domains::assets_cloud::scene::create_thread(lua, f.clone())
-            .inspect(|th| super::security::set(th, ident));
+        // A handler runs at its connector's identity, not the firer's, on a
+        // spare thread when there is one (scene::handler_thread).
+        let th = domains::assets_cloud::scene::handler_thread(lua, f.clone(), ident);
         match th {
-            Ok(th) if rustudio_core::bench::lua_prof_on() => rustudio_core::bench::lua_timed(
-                f.to_pointer() as usize ^ name_key(&key.1),
-                || format!("{} {}", function_label(&f), key.1),
-                || resume(lua, &th, args.to_vec()),
-            ),
-            Ok(th) => crate::script_profiler::with_entry(
-                crate::script_profiler::EntryKind::Event,
-                || (Some(function_label(&f)), Some(key.1.to_string())),
-                || resume(lua, &th, args.to_vec()),
-            ),
+            Ok((th, reusable)) => {
+                if rustudio_core::bench::lua_prof_on() {
+                    rustudio_core::bench::lua_timed(
+                        f.to_pointer() as usize ^ name_key(&key.1),
+                        || format!("{} {}", function_label(&f), key.1),
+                        || resume(lua, &th, args.to_vec()),
+                    )
+                } else {
+                    crate::script_profiler::with_entry(
+                        crate::script_profiler::EntryKind::Event,
+                        || (Some(function_label(&f)), Some(key.1.to_string())),
+                        || resume(lua, &th, args.to_vec()),
+                    )
+                }
+                if reusable {
+                    domains::assets_cloud::scene::recycle(lua, th);
+                }
+            }
             Err(e) => report(lua, &e),
         }
     }

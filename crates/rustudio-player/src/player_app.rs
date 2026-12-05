@@ -462,6 +462,12 @@ pub fn run() -> eframe::Result<()> {
     if profile_capture.is_none() {
         rustudio_core::profiler::load_saved_config();
     }
+    // A place played from the start: its client's CoreScripts decode while
+    // the window makes its GPU device.
+    #[cfg(not(target_arch = "wasm32"))]
+    if open.is_some() {
+        crate::play::prefetch_for_play();
+    }
     if let Some(dt) = fixed_dt {
         rustudio_core::sim_clock::enable(dt);
     }

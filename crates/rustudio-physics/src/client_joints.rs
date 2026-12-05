@@ -41,16 +41,10 @@ struct RigEdge {
 
 #[derive(Default)]
 struct RigPoseScratch {
-    joints: Vec<Ref>,
     edges: Vec<RigEdge>,
-    heads: rustc_hash::FxHashMap<Ref, usize>,
     placed: rustc_hash::FxHashSet<Ref>,
     queue: VecDeque<(Ref, Xform)>,
-    /// `reads` already listed for the rig being posed.
-    seen: rustc_hash::FxHashSet<Ref>,
-    /// What the rig being posed reads (tracked rigs), and the rigs a
-    /// frame's marks reached (`rig_marks`).
-    reads: Vec<Ref>,
+    /// The rigs a frame's marks reached (`rig_marks`).
     hit: Vec<Ref>,
     writes: Vec<(Ref, Xform)>,
     /// Per write: from a rig kept as posed (RUSTUDIO_CJ_CHECK only).
@@ -130,18 +124,77 @@ pub struct ClientJoints {
     /// of these (and no tree mark arrives), `solve_rest` is an O(1) no-op.
     rest_reads: HashSet<Ref>,
     rest_solved: bool,
-    /// The joined pieces `solve_rest` placed (parts joined to each other,
-    /// with their joints), by number: each joint and part read → its piece,
-    /// and each piece's joints. A mark on one piece places that piece
-    /// again, not every client-only joint (a game's display cars: ~430
-    /// joints redone twice a frame because one car's wheels turned).
-    rest_piece: HashMap<Ref, u32>,
-    rest_piece_joints: Vec<Vec<Ref>>,
+    /// `solve_rest`'s joints as everything but their Transforms left them,
+    /// in the order a rebuild would list them, and the pieces they join
+    /// (parts joined to each other): kept until a tree change or a write to
+    /// a joint that changes which parts it joins. A part's CFrame or a
+    /// joint's Transform places that piece again; a joint's C0 or C1 reads
+    /// that joint's frames again and places its piece. (A game's display
+    /// cars: ~430 client joints, placed twice a frame because one car's
+    /// wheels turned.)
+    rest_static: Option<RestStatic>,
+    /// Each rig's joints the same way (model → them), and what each rig's
+    /// were read from → (model, how a mark on it matters). Animated rigs
+    /// change only their Transforms: posing one read every joint's parts,
+    /// C0 and C1 again (~600 joints a frame in a busy lobby).
+    rig_static: rustc_hash::FxHashMap<Ref, RigStatic>,
+    static_by: rustc_hash::FxHashMap<Ref, Vec<(Ref, StaticRead)>>,
 }
 
-/// Joint changes that can join or split `solve_rest`'s pieces.
-fn joins_pieces(name: &str) -> bool {
-    matches!(name, "Part0" | "Part1" | "Enabled" | "Attachment0" | "Attachment1")
+/// A joint's members a pose reads afresh (`joint_transform`), or doesn't
+/// read: a write to any other one can change its parts or frames.
+fn posed_member(key: Ustr) -> bool {
+    key == ukey!("Transform") || key == ukey!("CurrentAngle") || key == ukey!("DesiredAngle") || key == ukey!("MaxVelocity")
+}
+
+/// How a mark on something a `RigStatic` read matters: any write (an
+/// attachment or a Bone between it and its part), any write but a pose
+/// (`posed_member`) to a joint, or only a tree change (a part: its CFrame
+/// isn't read, only its being there).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum StaticRead {
+    Any,
+    Joint,
+    Part,
+}
+
+struct StaticEdge {
+    joint: Ref,
+    parts: [Ref; 2],
+    c0: Xform,
+    c1: Xform,
+    next: [usize; 2],
+}
+
+/// A rig's joints without their Transforms (`pose_rigs_with`): its edges
+/// (C0 and C1 of each joint with parts, linked from each endpoint) and the
+/// reads a tracked pose registers, built from `root` in joint order exactly
+/// as a pose reading everything would.
+struct RigStatic {
+    root: Ref,
+    joints: usize,
+    edges: Vec<StaticEdge>,
+    heads: rustc_hash::FxHashMap<Ref, usize>,
+    /// Root first, then each joint's reads, once each.
+    reads: Vec<Ref>,
+    /// What it was read from (`static_by`).
+    keys: Vec<(Ref, StaticRead)>,
+}
+
+/// `solve_rest`'s joints without their Transforms: per joint with parts,
+/// (joint, Part0, Part1, C0, C1, held through attachments), in the order
+/// a full re-read lists them, and each part's joints; and the pieces they
+/// make: each joint's edge, each part's and edge's piece, and each piece's
+/// parts in `by_part`'s order (a piece placed alone is placed as when
+/// every piece is: nothing joins it to another).
+struct RestStatic {
+    edges: Vec<(Ref, Ref, Ref, Xform, Xform, bool)>,
+    by_part: HashMap<Ref, Vec<usize>>,
+    joints: usize,
+    edge_of: HashMap<Ref, usize>,
+    part_piece: HashMap<Ref, u32>,
+    edge_piece: Vec<u32>,
+    piece_parts: Vec<Vec<Ref>>,
 }
 
 #[derive(Clone, Copy)]
@@ -310,13 +363,19 @@ impl ClientJoints {
         };
         let wanted = |cd: &Document, r: Ref| !c2s.contains_key(&r) && is_joint(cd, r) && in_world(cd, r);
         let mut rest_dirty = !self.rest_solved;
-        let mut dirty_pieces: HashSet<u32> = HashSet::default();
+        // (whether the joints' structure may have changed: `rest_static`;
+        // the kept structure's pieces to place again, and the joints whose
+        // frames to read again)
+        let mut structure = false;
+        let mut pieces: Vec<u32> = Vec::new();
+        let mut reframe: Vec<Ref> = Vec::new();
         match marks {
             doc::Marks::Some(marks) if cd.id == self.doc_id => {
                 for m in marks {
                     match m {
                         doc::Mark::Tree(t) => {
                             rest_dirty = true;
+                            structure = true;
                             for r in cd.subtree(t) {
                                 if wanted(cd, r) {
                                     self.joints.insert(r);
@@ -325,13 +384,32 @@ impl ClientJoints {
                                 }
                             }
                         }
-                        doc::Mark::Prop(r, name) => {
-                            if !rest_dirty && self.rest_reads.contains(&r) {
-                                match self.rest_piece.get(&r) {
-                                    Some(&piece) if !joins_pieces(name.as_str()) => {
-                                        dirty_pieces.insert(piece);
+                        doc::Mark::Prop(r, key) => {
+                            if structure || !self.rest_reads.contains(&r) {
+                                continue;
+                            }
+                            // (no kept structure: `rest_reads` is empty)
+                            let Some(st) = self.rest_static.as_ref() else { continue };
+                            if self.joints.contains(&r) {
+                                match st.edge_of.get(&r) {
+                                    Some(&i) => {
+                                        if !posed_member(key) {
+                                            reframe.push(r);
+                                        }
+                                        pieces.push(st.edge_piece[i]);
                                     }
-                                    _ => rest_dirty = true,
+                                    // (a joint joining no two parts: only
+                                    // a write that can join them matters)
+                                    None if !posed_member(key) => {
+                                        rest_dirty = true;
+                                        structure = true;
+                                    }
+                                    None => {}
+                                }
+                            } else {
+                                match st.part_piece.get(&r) {
+                                    Some(&p) => pieces.push(p),
+                                    None => rest_dirty = true,
                                 }
                             }
                         }
@@ -340,6 +418,7 @@ impl ClientJoints {
             }
             _ => {
                 rest_dirty = true;
+                structure = true;
                 self.doc_id = cd.id;
                 self.joints = cd
                     .dom
@@ -350,90 +429,75 @@ impl ClientJoints {
                     .collect();
             }
         }
+        if structure {
+            self.rest_static = None;
+        }
         if self.welds.len() > self.joints.len() * 2 + 64 {
             self.welds.retain(|j, _| cd.dom.get_by_ref(*j).is_some());
         }
         if self.joints.is_empty() {
             self.rest_reads.clear();
-            self.rest_piece.clear();
-            self.rest_piece_joints.clear();
+            self.rest_static = None;
             self.rest_solved = true;
             return;
         }
-        if !rest_dirty && dirty_pieces.is_empty() {
+        if !rest_dirty && pieces.is_empty() {
             return;
         }
-        // Everything again, or only the pieces something they read changed in.
-        let joints: Vec<Ref> = if rest_dirty {
-            self.rest_reads.clear();
-            self.rest_piece.clear();
-            self.rest_piece_joints.clear();
-            self.joints.iter().copied().collect()
-        } else {
-            let mut pieces: Vec<u32> = dirty_pieces.into_iter().collect();
-            pieces.sort_unstable();
-            pieces.iter().flat_map(|p| self.rest_piece_joints[*p as usize].iter().copied()).collect()
+        let ident = Xform::from_cframe(&rbx_dom_weak::types::CFrame::identity());
+        pieces.sort_unstable();
+        pieces.dedup();
+        // The kept structure, while the joints written other than their
+        // pose and the attachment-held joints of the pieces placed (whose
+        // frames are read through attachments: not in `rest_reads`) still
+        // join the same parts; else listed again, and everything placed.
+        let mut st = match self.rest_static.take() {
+            Some(mut st) => {
+                let only = (!rest_dirty).then_some(pieces.as_slice());
+                if self.reframe_rest(cd, &mut st, &reframe) && self.refresh_rest_attachments(cd, &mut st, only) {
+                    st
+                } else {
+                    rest_dirty = true;
+                    self.rest_structure(cd)
+                }
+            }
+            None => {
+                rest_dirty = true;
+                self.rest_structure(cd)
+            }
         };
-        // (part0, part1, C0 · Transform, C1), and each edge's joint
-        let mut edges: Vec<(Ref, Ref, Xform, Xform)> = Vec::new();
-        let mut edge_joints: Vec<Ref> = Vec::new();
-        let mut by_part: HashMap<Ref, Vec<usize>> = HashMap::default();
-        rustudio_core::bench::add("cj_joints", 0.0, joints.len() as u64);
-        for j in joints {
-            self.rest_reads.insert(j);
-            let Some(joint) = cd.dom.get_by_ref(j) else { continue };
-            let Some((p0, p1, c0, c1)) = self.frames(cd, joint) else {
-                continue;
-            };
-            self.rest_reads.insert(p0);
-            self.rest_reads.insert(p1);
-            let is_part = |r: Ref| {
-                cd.dom
-                    .get_by_ref(r)
-                    .is_some_and(|i| doc::is_a(&i.class, "BasePart"))
-            };
-            if p0 == p1 || !is_part(p0) || !is_part(p1) {
-                continue;
-            }
-            let ident = Xform::from_cframe(&rbx_dom_weak::types::CFrame::identity());
-            let t = joint_transform(joint, ident);
-            let i = edges.len();
-            edges.push((p0, p1, compose(&c0, &t), c1));
-            edge_joints.push(j);
-            by_part.entry(p0).or_default().push(i);
-            by_part.entry(p1).or_default().push(i);
-        }
-        self.rest_solved = true;
-        if rest_dirty {
-            // The pieces: parts joined to each other (whatever the seeds).
-            let mut stack: Vec<Ref> = Vec::new();
-            let parts: Vec<Ref> = by_part.keys().copied().collect();
-            for start in parts {
-                if self.rest_piece.contains_key(&start) {
-                    continue;
-                }
-                let piece = self.rest_piece_joints.len() as u32;
-                let mut piece_joints = Vec::new();
-                self.rest_piece.insert(start, piece);
-                stack.push(start);
-                while let Some(p) = stack.pop() {
-                    for &i in &by_part[&p] {
-                        let (p0, p1, ..) = edges[i];
-                        let j = edge_joints[i];
-                        if self.rest_piece.insert(j, piece).is_none() {
-                            piece_joints.push(j);
-                        }
-                        for other in [p0, p1] {
-                            if !self.rest_piece.contains_key(&other) {
-                                self.rest_piece.insert(other, piece);
-                                stack.push(other);
-                            }
-                        }
+        // (whether edge `i` is in a piece placed)
+        let placing = |all: bool, st: &RestStatic, i: usize| all || pieces.binary_search(&st.edge_piece[i]).is_ok();
+        // (part0, part1, C0 · Transform, C1) of the pieces placed (the
+        // others' are not read); a kept joint gone without a tree change
+        // reaching here lists them again (a listing has only joints that
+        // are there).
+        let edges: Vec<(Ref, Ref, Xform, Xform)> = loop {
+            let all = rest_dirty;
+            let posed: Option<Vec<_>> = st
+                .edges
+                .iter()
+                .enumerate()
+                .map(|(i, &(j, p0, p1, c0, c1, _))| {
+                    if !placing(all, &st, i) {
+                        return Some((p0, p1, c0, c1));
                     }
+                    let joint = cd.dom.get_by_ref(j)?;
+                    Some((p0, p1, compose(&c0, &joint_transform(joint, ident)), c1))
+                })
+                .collect();
+            match posed {
+                Some(e) => break e,
+                None => {
+                    rest_dirty = true;
+                    st = self.rest_structure(cd);
                 }
-                self.rest_piece_joints.push(piece_joints);
             }
-        }
+        };
+        let posed_joints = if rest_dirty { st.joints } else { (0..st.edges.len()).filter(|&i| placing(false, &st, i)).count() };
+        rustudio_core::bench::add("cj_joints", 0.0, posed_joints as u64);
+        let by_part = &st.by_part;
+        self.rest_solved = true;
         // Outward from each anchored part, and from each part the server
         // has (its place comes from the server's simulation and
         // replication; a client-only part welded to it rides along, as a
@@ -441,9 +505,17 @@ impl ClientJoints {
         // game's aura clones and FakeHead accessories welded to the
         // character's limbs from a client script). Parts with neither in
         // their assembly would fall in Studio and are left where they are.
+        // (`by_part` is the map a rebuild would make, in the same order;
+        // a piece placed alone visits its parts in the order it would
+        // among all of them.)
         let mut placed: HashMap<Ref, Xform> = HashMap::default();
         let mut queue: VecDeque<Ref> = VecDeque::new();
-        for &p in by_part.keys() {
+        let seeds: Box<dyn Iterator<Item = &Ref>> = if rest_dirty {
+            Box::new(by_part.keys())
+        } else {
+            Box::new(pieces.iter().flat_map(|&p| st.piece_parts[p as usize].iter()))
+        };
+        for &p in seeds {
             if anchored(cd, p) || c2s.contains_key(&p) {
                 if let Some(xf) = cframe(cd, p, ukey!("CFrame")) {
                     placed.insert(p, xf);
@@ -469,6 +541,7 @@ impl ClientJoints {
                 moved.insert(other);
             }
         }
+        self.rest_static = Some(st);
         for p in moved {
             let xf = placed[&p];
             let old = cframe(cd, p, ukey!("CFrame"));
@@ -484,6 +557,108 @@ impl ClientJoints {
             }
             cd.mark_prop(p, ukey!("CFrame"));
         }
+    }
+
+    /// Lists `solve_rest`'s joints with parts as a full re-read would: in
+    /// `joints` order, with `rest_reads` (each joint, and the parts of each
+    /// joint that has frames).
+    fn rest_structure(&mut self, cd: &Document) -> RestStatic {
+        self.rest_reads.clear();
+        let mut st = RestStatic {
+            edges: Vec::new(),
+            by_part: HashMap::default(),
+            joints: self.joints.len(),
+            edge_of: HashMap::default(),
+            part_piece: HashMap::default(),
+            edge_piece: Vec::new(),
+            piece_parts: Vec::new(),
+        };
+        let joints: Vec<Ref> = self.joints.iter().copied().collect();
+        for j in joints {
+            self.rest_reads.insert(j);
+            let Some(joint) = cd.dom.get_by_ref(j) else { continue };
+            let Some((p0, p1, c0, c1)) = self.frames(cd, joint) else {
+                continue;
+            };
+            self.rest_reads.insert(p0);
+            self.rest_reads.insert(p1);
+            let is_part = |r: Ref| {
+                cd.dom
+                    .get_by_ref(r)
+                    .is_some_and(|i| doc::is_a(&i.class, "BasePart"))
+            };
+            if p0 == p1 || !is_part(p0) || !is_part(p1) {
+                continue;
+            }
+            let i = st.edges.len();
+            let through_attachments = matches!(joint.class.as_str(), "AnimationConstraint" | "RigidConstraint");
+            st.edges.push((j, p0, p1, c0, c1, through_attachments));
+            st.edge_of.insert(j, i);
+            st.by_part.entry(p0).or_default().push(i);
+            st.by_part.entry(p1).or_default().push(i);
+        }
+        // The pieces: parts joined to each other.
+        let mut stack: Vec<Ref> = Vec::new();
+        for &start in st.by_part.keys() {
+            if st.part_piece.contains_key(&start) {
+                continue;
+            }
+            let piece = st.piece_parts.len() as u32;
+            st.piece_parts.push(Vec::new());
+            st.part_piece.insert(start, piece);
+            stack.push(start);
+            while let Some(p) = stack.pop() {
+                for &i in &st.by_part[&p] {
+                    let (_, p0, p1, ..) = st.edges[i];
+                    for other in [p0, p1] {
+                        if !st.part_piece.contains_key(&other) {
+                            st.part_piece.insert(other, piece);
+                            stack.push(other);
+                        }
+                    }
+                }
+            }
+        }
+        for &p in st.by_part.keys() {
+            st.piece_parts[st.part_piece[&p] as usize].push(p);
+        }
+        st.edge_piece = st.edges.iter().map(|e| st.part_piece[&e.1]).collect();
+        st
+    }
+
+    /// A kept listing's joints written other than their pose read their
+    /// frames again (C0, C1); false when one no longer joins the same two
+    /// parts (its Part0 or Part1, Enabled).
+    fn reframe_rest(&mut self, cd: &Document, st: &mut RestStatic, joints: &[Ref]) -> bool {
+        for j in joints {
+            let Some(&i) = st.edge_of.get(j) else { return false };
+            let Some(joint) = cd.dom.get_by_ref(*j) else { return false };
+            let e = &mut st.edges[i];
+            match self.frames(cd, joint) {
+                Some((p0, p1, c0, c1)) if (p0, p1) == (e.1, e.2) => (e.3, e.4) = (c0, c1),
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// A kept listing's joints held through attachments, in the pieces
+    /// `only` lists (sorted) or all, read their frames again (an
+    /// attachment's CFrame, a Bone's Transform between it and its part);
+    /// false when one no longer joins the same two parts.
+    fn refresh_rest_attachments(&mut self, cd: &Document, st: &mut RestStatic, only: Option<&[u32]>) -> bool {
+        let RestStatic { edges, edge_piece, .. } = st;
+        for (e, piece) in edges.iter_mut().zip(edge_piece.iter()).filter(|(e, _)| e.5) {
+            if only.is_some_and(|o| o.binary_search(piece).is_err()) {
+                continue;
+            }
+            let Some(joint) = cd.dom.get_by_ref(e.0) else { return false };
+            match self.frames(cd, joint) {
+                Some((p0, p1, c0, c1)) if (p0, p1) == (e.1, e.2) => (e.3, e.4) = (c0, c1),
+                _ => return false,
+            }
+        }
+        true
     }
 }
 
@@ -532,7 +707,8 @@ impl ClientJoints {
 
     /// Drops the joint lists of rigs a tree change reached: something added
     /// or moved under the model (its ancestors), or a listed joint (or an
-    /// ancestor of one) taken out or moved.
+    /// ancestor of one) taken out or moved; and the `RigStatic`s a mark
+    /// reached.
     fn rig_marks(&mut self, cd: &Document, marks: &doc::Marks) {
         let list = match marks {
             doc::Marks::Some(m) if cd.id == self.doc_id => m,
@@ -543,6 +719,8 @@ impl ClientJoints {
                 self.posed_once.clear();
                 self.read_by.clear();
                 self.last_reads.clear();
+                self.rig_static.clear();
+                self.static_by.clear();
                 (self.read_entries, self.read_live) = (0, 0);
                 return;
             }
@@ -566,27 +744,48 @@ impl ClientJoints {
         }
         let drop_rig = |me: &mut Self, model: Ref| {
             me.unpose(model);
+            me.drop_static(model);
             if let Some(js) = me.rig_joints.remove(&model) {
                 for j in js {
                     me.joint_rig.remove(&j);
                 }
             }
         };
+        let mut stale = std::mem::take(&mut self.pose_scratch.hit);
         for m in list {
-            let doc::Mark::Tree(t) = *m else { continue };
-            let mut cur = t;
-            while let Some(i) = cd.dom.get_by_ref(cur) {
-                if self.rig_joints.contains_key(&cur) {
-                    drop_rig(self, cur);
+            match *m {
+                doc::Mark::Prop(r, key) => {
+                    if let Some(entries) = self.static_by.get(&r) {
+                        stale.extend(entries.iter().filter(|e| match e.1 {
+                            StaticRead::Any => true,
+                            StaticRead::Joint => !posed_member(key),
+                            StaticRead::Part => false,
+                        }).map(|e| e.0));
+                    }
                 }
-                cur = i.parent();
-            }
-            for r in cd.subtree(t) {
-                if let Some(model) = self.joint_rig.get(&r).copied() {
-                    drop_rig(self, model);
+                doc::Mark::Tree(t) => {
+                    let mut cur = t;
+                    while let Some(i) = cd.dom.get_by_ref(cur) {
+                        if self.rig_joints.contains_key(&cur) {
+                            drop_rig(self, cur);
+                        }
+                        cur = i.parent();
+                    }
+                    for r in cd.subtree(t) {
+                        if let Some(model) = self.joint_rig.get(&r).copied() {
+                            drop_rig(self, model);
+                        }
+                        if let Some(entries) = self.static_by.get(&r) {
+                            stale.extend(entries.iter().map(|e| e.0));
+                        }
+                    }
                 }
             }
         }
+        for model in stale.drain(..) {
+            self.drop_static(model);
+        }
+        self.pose_scratch.hit = stale;
         if self.rig_joints.len() > self.rigs.len() * 2 + 64 {
             let live: HashSet<Ref> = self.rigs.iter().filter_map(|r| cd.dom.get_by_ref(*r).map(|i| i.parent())).collect();
             let gone: Vec<Ref> = self.rig_joints.keys().copied().filter(|m| !live.contains(m)).collect();
@@ -596,6 +795,111 @@ impl ClientJoints {
         }
     }
 
+    /// Forgets a rig's `RigStatic` and what it was read from.
+    fn drop_static(&mut self, model: Ref) {
+        let Some(st) = self.rig_static.remove(&model) else { return };
+        for (r, _) in st.keys {
+            if let Some(entries) = self.static_by.get_mut(&r) {
+                entries.retain(|e| e.0 != model);
+                if entries.is_empty() {
+                    self.static_by.remove(&r);
+                }
+            }
+        }
+    }
+
+    /// A rig's `RigStatic`, read from `root` and its joints as a pose that
+    /// reads everything would (the same edges, links and reads, in order).
+    fn rig_structure(&mut self, cd: &Document, root: Ref, joints: &[Ref]) -> RigStatic {
+        let mut st = RigStatic {
+            root,
+            joints: joints.len(),
+            edges: Vec::new(),
+            heads: rustc_hash::FxHashMap::default(),
+            reads: vec![root],
+            keys: Vec::new(),
+        };
+        for &j in joints {
+            st.reads.push(j);
+            st.keys.push((j, StaticRead::Joint));
+            let Some(joint) = cd.dom.get_by_ref(j) else { continue };
+            for k in [ukey!("Part0"), ukey!("Part1"), ukey!("Attachment0"), ukey!("Attachment1")] {
+                if let Some(Variant::Ref(r)) = joint.properties.get(&k) {
+                    if r.is_some() {
+                        let through = k == ukey!("Attachment0") || k == ukey!("Attachment1");
+                        st.reads.push(*r);
+                        st.keys.push((*r, if through { StaticRead::Any } else { StaticRead::Part }));
+                        // Track ancestor Attachments / Bones up to the owning BasePart.
+                        if through {
+                            let mut cur = cd.dom.get_by_ref(*r).map(|i| i.parent());
+                            while let Some(anc) = cur.filter(|x| x.is_some()) {
+                                let Some(ai) = cd.dom.get_by_ref(anc) else { break };
+                                if doc::is_a(&ai.class, "BasePart") {
+                                    break;
+                                }
+                                st.reads.push(anc);
+                                st.keys.push((anc, StaticRead::Any));
+                                cur = Some(ai.parent());
+                            }
+                        }
+                    }
+                }
+            }
+            let Some((p0, p1, c0, c1)) = self.frames(cd, joint) else {
+                continue;
+            };
+            st.reads.extend([p0, p1]);
+            st.keys.extend([(p0, StaticRead::Part), (p1, StaticRead::Part)]);
+            st.edges.push(StaticEdge { joint: j, parts: [p0, p1], c0, c1, next: [usize::MAX; 2] });
+        }
+        for (edge_index, edge) in st.edges.iter_mut().enumerate().rev() {
+            // Encoding the side in the link also handles joints authored
+            // in reverse order. Keep one link for a self-joint.
+            for side in 0..=usize::from(edge.parts[0] != edge.parts[1]) {
+                edge.next[side] = st.heads.insert(edge.parts[side], edge_index * 2 + side).unwrap_or(usize::MAX);
+            }
+        }
+        // Once each: a part is read by every joint at it (a torso by
+        // several). In joint order, so the same rig reading the same
+        // parts lists them alike (`last_reads`).
+        let mut seen = HashSet::default();
+        st.reads.retain(|r| seen.insert(*r));
+        st
+    }
+
+    /// `rig_structure` for a rig, with what it read registered (`static_by`).
+    fn new_rig_structure(&mut self, cd: &Document, model: Ref, root: Ref) -> RigStatic {
+        let joints = self.rig_joints.get(&model).cloned().unwrap_or_default();
+        let st = self.rig_structure(cd, root, &joints);
+        for &(r, kind) in &st.keys {
+            let entries = self.static_by.entry(r).or_default();
+            if !entries.contains(&(model, kind)) {
+                entries.push((model, kind));
+            }
+        }
+        st
+    }
+}
+
+/// Whether two `RigStatic`s are the same structure (RUSTUDIO_CJ_CHECK).
+fn same_structure(a: &RigStatic, b: &RigStatic) -> bool {
+    a.root == b.root
+        && a.joints == b.joints
+        && a.reads == b.reads
+        && a.heads == b.heads
+        && a.edges.len() == b.edges.len()
+        && a.edges.iter().zip(&b.edges).all(|(x, y)| {
+            x.joint == y.joint
+                && x.parts == y.parts
+                && x.next == y.next
+                && x.c0.pos == y.c0.pos
+                && x.c0.rot == y.c0.rot
+                && x.c1.pos == y.c1.pos
+                && x.c1.rot == y.c1.rot
+        })
+}
+
+impl ClientJoints {
     /// Server-owned rigs as the client sees them: each frame its own
     /// simulation poses them from their Motor6D.Transform (what the
     /// Animator wrote, replicated), outward from the root part the server
@@ -693,10 +997,7 @@ impl ClientJoints {
                     }
                 }
             };
-            scratch.joints.clear();
-            if let Some(list) = self.rig_joints.get(&model) {
-                scratch.joints.extend_from_slice(list);
-            } else {
+            if !self.rig_joints.contains_key(&model) {
                 let list: Vec<Ref> = cd
                     .dom
                     .descendants_of(model)
@@ -706,71 +1007,54 @@ impl ClientJoints {
                 for &j in &list {
                     self.joint_rig.insert(j, model);
                 }
-                scratch.joints.extend_from_slice(&list);
                 self.rig_joints.insert(model, list);
             }
-            scratch.edges.clear();
-            joint_count += scratch.joints.len() as u64;
-            let reads = &mut scratch.reads;
-            reads.clear();
-            if track {
-                reads.push(root);
-            }
-            for &j in &scratch.joints {
-                if track {
-                    reads.push(j);
-                }
-                let Some(joint) = cd.dom.get_by_ref(j) else { continue };
-                if track {
-                    for k in [ukey!("Part0"), ukey!("Part1"), ukey!("Attachment0"), ukey!("Attachment1")] {
-                        if let Some(Variant::Ref(r)) = joint.properties.get(&k) {
-                            if r.is_some() {
-                                reads.push(*r);
-                                // Track ancestor Attachments / Bones up to the owning BasePart.
-                                if k == ukey!("Attachment0") || k == ukey!("Attachment1") {
-                                    let mut cur = cd.dom.get_by_ref(*r).map(|i| i.parent());
-                                    while let Some(anc) = cur.filter(|x| x.is_some()) {
-                                        let Some(ai) = cd.dom.get_by_ref(anc) else { break };
-                                        if doc::is_a(&ai.class, "BasePart") {
-                                            break;
-                                        }
-                                        reads.push(anc);
-                                        cur = Some(ai.parent());
-                                    }
-                                }
-                            }
+            // Its joints without their Transforms, as kept (`RigStatic`)
+            // or read now; then the Transforms. A kept joint gone without a
+            // tree change reaching here reads them all again.
+            let mut st = match self.rig_static.remove(&model) {
+                Some(st) if st.root == root => {
+                    if check {
+                        let joints = self.rig_joints[&model].clone();
+                        let fresh = self.rig_structure(cd, root, &joints);
+                        if !same_structure(&st, &fresh) {
+                            rustudio_core::bench::add("cj_check_static", 0.0, 1);
+                            let name = cd.dom.get_by_ref(model).map(|i| i.name.clone()).unwrap_or_default();
+                            eprintln!("CJ_CHECK kept joints of rig {name} {model:?} differ from a fresh read at frame {}", self.frame);
                         }
                     }
+                    st
                 }
-                let Some((p0, p1, c0, c1)) = self.frames(cd, joint) else {
-                    continue;
+                old => {
+                    if let Some(old) = old {
+                        self.rig_static.insert(model, old);
+                        self.drop_static(model);
+                    }
+                    self.new_rig_structure(cd, model, root)
+                }
+            };
+            scratch.edges.clear();
+            for e in &st.edges {
+                let Some(joint) = cd.dom.get_by_ref(e.joint) else {
+                    scratch.edges.clear();
+                    break;
                 };
-                if track {
-                    reads.extend([p0, p1]);
-                }
                 let t = joint_transform(joint, ident);
-                scratch.edges.push(RigEdge {
-                    parts: [p0, p1],
-                    frames: [compose(&c0, &t), c1],
-                    next: [usize::MAX; 2],
-                });
+                scratch.edges.push(RigEdge { parts: e.parts, frames: [compose(&e.c0, &t), e.c1], next: e.next });
             }
-            scratch.heads.clear();
-            for (edge_index, edge) in scratch.edges.iter_mut().enumerate().rev() {
-                // Encoding the side in the link also handles joints authored
-                // in reverse order. Keep one link for a self-joint.
-                for side in 0..=usize::from(edge.parts[0] != edge.parts[1]) {
-                    edge.next[side] = scratch.heads
-                        .insert(edge.parts[side], edge_index * 2 + side)
-                        .unwrap_or(usize::MAX);
-                }
+            if scratch.edges.len() != st.edges.len() {
+                self.rig_static.insert(model, st);
+                self.drop_static(model);
+                st = self.new_rig_structure(cd, model, root);
+                scratch.edges.clear();
+                scratch.edges.extend(st.edges.iter().map(|e| {
+                    let t = cd.dom.get_by_ref(e.joint).map_or(ident, |joint| joint_transform(joint, ident));
+                    RigEdge { parts: e.parts, frames: [compose(&e.c0, &t), e.c1], next: e.next }
+                }));
             }
+            joint_count += st.joints as u64;
             if track {
-                // Once each: a part is read by every joint at it (a torso by
-                // several). In joint order, so the same rig reading the same
-                // parts lists them alike (`last_reads`).
-                scratch.seen.clear();
-                reads.retain(|r| scratch.seen.insert(*r));
+                let reads = &st.reads;
                 let revived = match self.last_reads.get(&model) {
                     Some((pose, last)) if last == reads => Some(*pose),
                     _ => None,
@@ -817,7 +1101,7 @@ impl ClientJoints {
             scratch.placed.insert(root);
             scratch.queue.push_back((root, at));
             while let Some((p, at)) = scratch.queue.pop_front() {
-                let mut link = *scratch.heads.get(&p).unwrap_or(&usize::MAX);
+                let mut link = *st.heads.get(&p).unwrap_or(&usize::MAX);
                 while link != usize::MAX {
                     let edge = &scratch.edges[link / 2];
                     let side = link % 2;
@@ -837,6 +1121,7 @@ impl ClientJoints {
                     }
                 }
             }
+            self.rig_static.insert(model, st);
         }
         rustudio_core::bench::add("cj_rigs_kept", 0.0, kept_count);
         rustudio_core::bench::add("cj_rig_joints", 0.0, joint_count);
@@ -1179,5 +1464,116 @@ mod tests {
         assert!((pos(torso) - Vec3::new(10.0, 4.0, 9000.0)).length() < 1e-4);
         assert!((pos(arm) - Vec3::new(11.5, 3.5, 9000.0)).length() < 1e-4);
         assert!((pos(hrp) - Vec3::new(10.0, 3.0, 9000.0)).length() < 1e-4);
+    }
+
+    /// A rig's kept joints (`RigStatic`) stay what a full read finds: a
+    /// Transform poses it again from them, a C1 or an attachment written
+    /// reads them again.
+    #[test]
+    fn kept_rig_joints_follow_joint_and_attachment_writes() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        d.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let root = d.dom.insert(
+            model,
+            InstanceBuilder::new("Part").with_name("HumanoidRootPart").with_property("CFrame", at(0.0, 5.0, 0.0)),
+        );
+        let limb = d.dom.insert(model, InstanceBuilder::new("Part").with_property("CFrame", at(0.0, 0.0, 0.0)));
+        let hand = d.dom.insert(model, InstanceBuilder::new("Part").with_property("CFrame", at(0.0, 0.0, 0.0)));
+        let joint = d.dom.insert(
+            limb,
+            InstanceBuilder::new("Motor6D")
+                .with_property("Part0", limb)
+                .with_property("Part1", root)
+                .with_property("Transform", at(-1.0, 0.0, 0.0)),
+        );
+        let a0 = d.dom.insert(root, InstanceBuilder::new("Attachment").with_property("CFrame", at(0.0, 1.0, 0.0)));
+        let a1 = d.dom.insert(hand, InstanceBuilder::new("Attachment").with_property("CFrame", at(0.0, 0.0, 0.0)));
+        let held = d.dom.insert(
+            hand,
+            InstanceBuilder::new("AnimationConstraint").with_property("Attachment0", a0).with_property("Attachment1", a1),
+        );
+        let replicated = [root, limb, joint, held].into_iter().map(|r| (r, r)).collect();
+        d.mark_all();
+        let mut cj = ClientJoints::default();
+        let pos = |d: &Document, p| cframe(d, p, ukey!("CFrame")).unwrap().pos;
+        let set = |d: &mut Document, r: Ref, k: &str, v: CFrame| {
+            d.dom.get_by_ref_mut(r).unwrap().properties.insert(ustr(k), Variant::CFrame(v));
+            d.mark_prop(r, ustr(k));
+        };
+        cj.solve(&mut d, &replicated);
+        assert_eq!(pos(&d, limb), Vec3::new(1.0, 5.0, 0.0));
+        assert_eq!(pos(&d, hand), Vec3::new(0.0, 6.0, 0.0));
+        set(&mut d, joint, "Transform", at(-2.0, 0.0, 0.0));
+        cj.solve(&mut d, &replicated);
+        assert_eq!(pos(&d, limb), Vec3::new(2.0, 5.0, 0.0));
+        // Part0 = Part1 · C1 · (C0 · Transform)⁻¹ from the root.
+        set(&mut d, joint, "C1", at(0.0, 0.0, 1.0));
+        cj.solve(&mut d, &replicated);
+        assert_eq!(pos(&d, limb), Vec3::new(2.0, 5.0, 1.0));
+        set(&mut d, a0, "CFrame", at(0.0, 2.0, 0.0));
+        cj.solve(&mut d, &replicated);
+        assert_eq!(pos(&d, hand), Vec3::new(0.0, 7.0, 0.0));
+        let joints = cj.rig_joints[&model].clone();
+        let fresh = cj.rig_structure(&d, root, &joints);
+        assert!(same_structure(cj.rig_static.get(&model).expect("kept"), &fresh));
+    }
+
+    /// The client's own joints keep their listing (`RestStatic`) while only
+    /// poses and parts move, and list again for a joint's C0; an
+    /// attachment's frame is read when something places them again, as
+    /// when every joint was read again each time.
+    #[test]
+    fn kept_rest_joints_follow_c0_and_attachment_writes() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        let root = d.dom.insert(
+            model,
+            InstanceBuilder::new("Part").with_property("Anchored", true).with_property("CFrame", at(0.0, 10.0, 0.0)),
+        );
+        let body = d.dom.insert(model, InstanceBuilder::new("Part").with_property("CFrame", at(0.0, 0.0, 0.0)));
+        let sight = d.dom.insert(model, InstanceBuilder::new("Part").with_property("CFrame", at(0.0, 0.0, 0.0)));
+        let joint = d.dom.insert(
+            body,
+            InstanceBuilder::new("Motor6D")
+                .with_property("Part0", root)
+                .with_property("Part1", body)
+                .with_property("C0", at(0.0, 0.0, -1.0)),
+        );
+        let a0 = d.dom.insert(body, InstanceBuilder::new("Attachment").with_property("CFrame", at(0.0, 2.0, 0.0)));
+        let a1 = d.dom.insert(sight, InstanceBuilder::new("Attachment").with_property("CFrame", at(0.0, 0.0, 0.0)));
+        d.dom.insert(
+            sight,
+            InstanceBuilder::new("RigidConstraint").with_property("Attachment0", a0).with_property("Attachment1", a1),
+        );
+        d.mark_all();
+        let mut cj = ClientJoints::default();
+        let pos = |d: &Document, p| cframe(d, p, ukey!("CFrame")).unwrap().pos;
+        let set = |d: &mut Document, r: Ref, k: &str, v: CFrame| {
+            d.dom.get_by_ref_mut(r).unwrap().properties.insert(ustr(k), Variant::CFrame(v));
+            d.mark_prop(r, ustr(k));
+        };
+        let none = Default::default();
+        cj.solve(&mut d, &none);
+        assert_eq!(pos(&d, body), Vec3::new(0.0, 10.0, -1.0));
+        assert_eq!(pos(&d, sight), Vec3::new(0.0, 12.0, -1.0));
+        set(&mut d, joint, "Transform", at(1.0, 0.0, 0.0));
+        cj.solve(&mut d, &none);
+        assert_eq!(pos(&d, body), Vec3::new(1.0, 10.0, -1.0));
+        assert_eq!(pos(&d, sight), Vec3::new(1.0, 12.0, -1.0));
+        set(&mut d, joint, "C0", at(0.0, 0.0, -3.0));
+        cj.solve(&mut d, &none);
+        assert_eq!(pos(&d, body), Vec3::new(1.0, 10.0, -3.0));
+        assert_eq!(pos(&d, sight), Vec3::new(1.0, 12.0, -3.0));
+        // (an attachment isn't one of the reads that place them again)
+        set(&mut d, a0, "CFrame", at(0.0, 4.0, 0.0));
+        cj.solve(&mut d, &none);
+        assert_eq!(pos(&d, sight), Vec3::new(1.0, 12.0, -3.0));
+        set(&mut d, root, "CFrame", at(0.0, 20.0, 0.0));
+        cj.solve(&mut d, &none);
+        assert_eq!(pos(&d, body), Vec3::new(1.0, 20.0, -3.0));
+        assert_eq!(pos(&d, sight), Vec3::new(1.0, 24.0, -3.0));
     }
 }

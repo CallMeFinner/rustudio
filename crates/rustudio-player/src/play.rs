@@ -1660,22 +1660,11 @@ impl Game {
                 }
                 cdoc.mark_prop(players, ustr("LocalPlayer"));
             }
-            // Every client has a Workspace.CurrentCamera (Roblox makes one if the place has none).
+            // The client's Workspace.CurrentCamera, made with its DataModel
+            // (`replicate::initial_client`); made here only if its scripts
+            // left none since (Studio's next Heartbeat would).
             if let Some(ws) = cdoc.workspace() {
-                let has = matches!(cdoc.prop(ws, "CurrentCamera"), Some(Variant::Ref(c)) if cdoc.exists(c));
-                if !has {
-                    let cam = cdoc.find_child(ws, "Camera").unwrap_or_else(|| {
-                        cdoc.dom.insert(
-                            ws,
-                            InstanceBuilder::new("Camera")
-                                .with_name("Camera")
-                                .with_property("FieldOfView", mech::FOV_DEG),
-                        )
-                    });
-                    if let Some(i) = cdoc.dom.get_by_ref_mut(ws) {
-                        i.properties
-                            .insert(ustr("CurrentCamera"), Variant::Ref(cam));
-                    }
+                if let Some((cam, true)) = cdoc.replenish_camera() {
                     cdoc.mark_tree(cam);
                 }
                 // A joining client's camera is Custom (the PlayerModule's
@@ -1778,9 +1767,13 @@ impl Game {
                     "#,
                     rustudio_engine::runtime::security::CORE,
                 );
+                // (how long the entry script's first run took, all the
+                // CoreScripts it adds started up to their first yield)
+                let t0 = rustudio_core::time::Instant::now();
                 let started = self.with_side(Side::Client, |rt, _, _| rt.start_core_scripts(installed));
                 match started {
                     Some(Ok(())) => {
+                        self.info(format!("CoreScripts: StarterScript started in {} ms", t0.elapsed().as_millis()));
                         if let Some(s) = self.play.as_mut() {
                             s.game.core_scripts_active = true;
                         }
@@ -5004,6 +4997,9 @@ impl Game {
                 }
             }
         }
+        // StyleSheets once more after every script of this frame ran
+        // (RenderStepped's last), before it is drawn: gui_input::restyle.
+        self.with_side(Side::Client, |rt, _, _| rustudio_engine::runtime::domains::gui_input::restyle(&rt.lua));
         self.shown_front();
     }
 
@@ -5162,6 +5158,27 @@ fn script_enabled(d: &Document, r: Ref) -> bool {
 fn kept_on_spawn(d: &Document, r: Ref) -> bool {
     d.class_of(r).is_some_and(|c| doc::is_a(&c, "LayerCollector"))
         && matches!(d.prop(r, "ResetOnSpawn"), Some(Variant::Bool(false)))
+}
+
+/// Starts, on threads of their own, what Play's client waits on as its
+/// CoreScripts start (the decoded patch and their first web answers), so a
+/// Play started later finds them ready: while a window makes its GPU device
+/// or a place opens. Nothing when Play would run no CoreScripts; a path
+/// already started is not started again.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn prefetch_for_play() {
+    static STARTED: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+    if !rustudio_core::rustudio_settings::core_scripts() {
+        return;
+    }
+    let Some(path) = rustudio_core::core_scripts::patch_path() else { return };
+    let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+    if started.as_ref() == Some(&path) {
+        return;
+    }
+    *started = Some(path.clone());
+    rustudio_core::core_scripts::prefetch(path);
+    rustudio_engine::runtime::domains::services::prefetch_for_core_scripts();
 }
 
 /// What `load_core_scripts` made for the client, carried to the join.
@@ -5417,6 +5434,46 @@ mod client_start_order_tests {
         assert_eq!(game.run_luau(Side::Client, r#"assert(_G.readyAtStart == true, tostring(_G.readyAtStart))"#), None);
     }
 
+    /// The client's Workspace.CurrentCamera exists from the moment its
+    /// DataModel does, before the player joins (plugins and the first
+    /// client scripts index it then [user report: Moon Animator 2, Blender
+    /// Animations]), and the join keeps that one camera.
+    #[test]
+    fn the_client_camera_is_there_before_the_join() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Play, &mut (), false, None);
+        assert!(game.play.as_ref().unwrap().player.is_none(), "no player yet");
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local cam = workspace.CurrentCamera
+                assert(cam ~= nil and cam:IsA("Camera") and cam.Parent == workspace, tostring(cam))
+                _G.firstCamera = cam
+            "#),
+            None
+        );
+        let ctx = egui::Context::default();
+        let mut frames = 0;
+        while game.play.as_ref().unwrap().player.is_none() {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            frames += 1;
+            assert!(frames < 60, "the player never joined");
+        }
+        for _ in 0..3 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local n = 0
+                for _, d in workspace:GetDescendants() do
+                    if d:IsA("Camera") then n += 1 end
+                end
+                assert(n == 1, "cameras: " .. n)
+                assert(workspace.CurrentCamera == _G.firstCamera, "the join made another camera")
+            "#),
+            None
+        );
+    }
+
     /// Studio Play: a ReplicatedFirst LocalScript runs before the
     /// StarterPlayerScripts and StarterGui ones. A Future test place's
     /// boot cover (made in ReplicatedFirst, found and removed by a
@@ -5461,6 +5518,38 @@ mod client_start_order_tests {
             "#),
             None
         );
+    }
+
+    /// A place whose client script holds damaged bytecode as its Source (a
+    /// game's compiled LocalScript stored as text through a lossy UTF-8
+    /// conversion) plays on: that script fails to load with an error in
+    /// the Output, the others run and the character spawns. The loader
+    /// used to read past the damaged chunk and Play died with SIGSEGV just
+    /// after PlayerScriptsLoader started [verified: gdb, an offline Play
+    /// of a 10.5k instance place, 2026-12-05].
+    #[test]
+    fn a_script_with_damaged_bytecode_fails_alone() {
+        let mut game = Game::new(None);
+        let root = game.doc.dom.root_ref();
+        let sp = game.doc.find_child(root, "StarterPlayer")
+            .unwrap_or_else(|| game.doc.dom.insert(root, InstanceBuilder::new("StarterPlayer").with_name("StarterPlayer")));
+        let sps = game.doc.find_child(sp, "StarterPlayerScripts")
+            .unwrap_or_else(|| game.doc.dom.insert(sp, InstanceBuilder::new("StarterPlayerScripts").with_name("StarterPlayerScripts")));
+        let compiled = rustudio_engine::bytecode_cache::compiler()
+            .compile(r#"local t = {a = 0.1, b = "héllo"} _G.damaged = t.a print(t.b)"#)
+            .unwrap();
+        let damaged = String::from_utf8_lossy(&compiled).into_owned();
+        assert_ne!(damaged.as_bytes(), &compiled[..], "the chunk has non-UTF-8 bytes");
+        game.doc.dom.insert(sps, InstanceBuilder::new("LocalScript").with_name("Damaged").with_property("Source", damaged));
+        game.doc.dom.insert(sps, InstanceBuilder::new("LocalScript").with_name("Fine").with_property("Source", "_G.fine = true".to_string()));
+        game.start_play_joined();
+        tick(&mut game, 60);
+        let out = client_string(&mut game, r#"
+            local char = game:GetService("Players").LocalPlayer.Character
+            _G.out = tostring(_G.fine) .. " " .. tostring(_G.damaged) .. " " .. tostring(char and char:FindFirstChild("Humanoid") ~= nil)
+        "#);
+        assert_eq!(out, "true nil true");
+        assert!(game.log.iter().any(|l| l.text.contains("Damaged: malformed bytecode")), "{:?}", game.log.iter().map(|l| &l.text).collect::<Vec<_>>());
     }
 
     #[test]
@@ -5600,6 +5689,155 @@ mod client_start_order_tests {
         "#);
         tick(&mut game, 3);
         client(&mut game, "local s = _G.st assert(s.fa.BackgroundTransparency == 0.5 and s.fb.BackgroundTransparency == 0.5)");
+    }
+
+    /// What a script builds during a frame (React mounts rows from the
+    /// scheduler's task.delay(0), or a RenderStepped handler) is styled when
+    /// that frame is drawn. The drawn state is read at the next frame's
+    /// PreAnimation, its first event, before any of its own work; styled only
+    /// at the next frame's domain step, the rows drew one frame in their
+    /// class defaults (a light grey flash on a dark list).
+    #[test]
+    fn stylesheet_styles_what_scripts_make_in_the_same_frame() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        tick(&mut game, 10);
+        let client = |game: &mut Game, src: &str| {
+            let err = game.run_luau(Side::Client, src);
+            assert_eq!(err, None, "{src}");
+        };
+        client(&mut game, r##"
+            local pg = game:GetService("Players").LocalPlayer:FindFirstChildOfClass("PlayerGui")
+            local sheet = Instance.new("StyleSheet")
+            sheet.Parent = game:GetService("ReplicatedStorage")
+            local big = Instance.new("StyleRule") big.Selector = ".big" big.Parent = sheet
+            big:SetProperty("BackgroundTransparency", 0.5)
+            local g = Instance.new("ScreenGui") g.Parent = pg
+            local link = Instance.new("StyleLink") link.StyleSheet = sheet link.Parent = g
+            _G.st = { g = g }
+        "##);
+        tick(&mut game, 3);
+        client(&mut game, r#"
+            local rs = game:GetService("RunService")
+            _G.seen = {}
+            local function row(key)
+                local f = Instance.new("Frame") f:AddTag("big") f.Parent = _G.st.g
+                rs.PreAnimation:Once(function() _G.seen[key] = f.BackgroundTransparency end)
+            end
+            task.delay(0, function() row("timer") end)
+            rs.RenderStepped:Once(function() row("render") end)
+        "#);
+        tick(&mut game, 3);
+        client(&mut game, r#"
+            for _, key in { "timer", "render" } do
+                local seen = _G.seen[key]
+                assert(seen == 0.5, key .. ": drawn styled in its first frame: " .. tostring(seen))
+            end
+        "#);
+    }
+
+    /// Restyles keep each StyleLink's matches and re-match only the subtrees
+    /// that changed; the values are a full restyle's: rule Priority, nested
+    /// rules, descendant selectors through a retagged ancestor, ::UICorner
+    /// pseudo children, a script's override kept until it resets the
+    /// property to its class default, a rule's property changed, and an
+    /// instance moved between styled parents or destroyed.
+    #[test]
+    fn stylesheet_restyles_incrementally_like_a_full_restyle() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        tick(&mut game, 10);
+        let client = |game: &mut Game, src: &str| {
+            let err = game.run_luau(Side::Client, src);
+            assert_eq!(err, None, "{src}");
+        };
+        client(&mut game, r##"
+            local pg = game:GetService("Players").LocalPlayer:FindFirstChildOfClass("PlayerGui")
+            local sheet = Instance.new("StyleSheet")
+            sheet.Parent = game:GetService("ReplicatedStorage")
+            local function rule(sel, prio, parent, props)
+                local r = Instance.new("StyleRule") r.Selector = sel r.Priority = prio r.Parent = parent
+                r:SetProperties(props)
+                return r
+            end
+            local card = rule(".card", 0, sheet, { BackgroundTransparency = 0.5 })
+            local card2 = rule(".card", 1, sheet, { BackgroundTransparency = 0.25 })
+            rule("> TextLabel", 0, card, { TextTransparency = 0.5 })
+            rule(".dark TextLabel", 2, sheet, { TextTransparency = 0.75 })
+            rule(".round::UICorner", 0, sheet, { CornerRadius = UDim.new(0, 8) })
+            local g = Instance.new("ScreenGui") g.Parent = pg
+            local link = Instance.new("StyleLink") link.StyleSheet = sheet link.Parent = g
+            local c = Instance.new("Frame") c:AddTag("card") c.Parent = g
+            local lab = Instance.new("TextLabel") lab.Parent = c
+            local plain = Instance.new("Frame") plain.Parent = g
+            local lab2 = Instance.new("TextLabel") lab2.Parent = plain
+            _G.st = { card2 = card2, c = c, lab = lab, plain = plain, lab2 = lab2 }
+        "##);
+        tick(&mut game, 2);
+        client(&mut game, r#"
+            local s = _G.st
+            assert(s.c.BackgroundTransparency == 0.25, "priority: " .. s.c.BackgroundTransparency)
+            assert(s.lab.TextTransparency == 0.5, "nested: " .. s.lab.TextTransparency)
+            assert(s.lab2.TextTransparency == 0 and s.plain.BackgroundTransparency == 0)
+            s.plain:AddTag("dark")
+            s.c:AddTag("dark")
+            s.c:AddTag("round")
+        "#);
+        tick(&mut game, 2);
+        client(&mut game, r#"
+            local s = _G.st
+            assert(s.lab2.TextTransparency == 0.75, "descendant of a retagged frame: " .. s.lab2.TextTransparency)
+            assert(s.lab.TextTransparency == 0.75, "priority over nested: " .. s.lab.TextTransparency)
+            local corner = s.c:FindFirstChildOfClass("UICorner")
+            assert(corner and corner.CornerRadius == UDim.new(0, 8), "pseudo child")
+            s.c:RemoveTag("round")
+            s.c.BackgroundTransparency = 0.875
+        "#);
+        tick(&mut game, 2);
+        client(&mut game, r#"
+            local s = _G.st
+            local corner = s.c:FindFirstChildOfClass("UICorner")
+            local state = "UICorner=" .. tostring(corner and corner.Name) .. " BackgroundTransparency=" .. s.c.BackgroundTransparency
+            assert(corner == nil, "pseudo child removed: " .. state)
+            assert(s.c.BackgroundTransparency == 0.875, "script override: " .. state)
+            s.plain:AddTag("card")
+        "#);
+        tick(&mut game, 2);
+        client(&mut game, r#"
+            local s = _G.st
+            assert(s.c.BackgroundTransparency == 0.875, "override kept: " .. s.c.BackgroundTransparency)
+            assert(s.plain.BackgroundTransparency == 0.25, "newly matched: " .. s.plain.BackgroundTransparency)
+            s.c.BackgroundTransparency = 0
+        "#);
+        tick(&mut game, 2);
+        client(&mut game, r#"
+            local s = _G.st
+            assert(s.c.BackgroundTransparency == 0.25, "default hands back: " .. s.c.BackgroundTransparency)
+            s.card2:SetProperty("BackgroundTransparency", 0.125)
+        "#);
+        tick(&mut game, 2);
+        client(&mut game, r#"
+            local s = _G.st
+            assert(s.c.BackgroundTransparency == 0.125 and s.plain.BackgroundTransparency == 0.125, "rule property changed")
+            s.lab2.Parent = s.c
+            s.c:RemoveTag("dark")
+        "#);
+        tick(&mut game, 2);
+        client(&mut game, r#"
+            local s = _G.st
+            assert(s.lab2.TextTransparency == 0.5, "moved under a card: " .. s.lab2.TextTransparency)
+            assert(s.lab.TextTransparency == 0.5, "ancestor untagged: " .. s.lab.TextTransparency)
+            s.c:RemoveTag("card")
+        "#);
+        tick(&mut game, 2);
+        client(&mut game, r#"
+            local s = _G.st
+            assert(s.c.BackgroundTransparency == 0, "unmatched restores: " .. s.c.BackgroundTransparency)
+            assert(s.lab.TextTransparency == 0 and s.lab2.TextTransparency == 0, "nested unmatched")
+            s.c:Destroy()
+        "#);
+        tick(&mut game, 2);
+        client(&mut game, "local s = _G.st assert(s.plain.BackgroundTransparency == 0.125)");
     }
 
     /// A Play on a phone (or Current device) with a client logger of
@@ -7542,6 +7780,98 @@ mod respawn_gui_tests {
                 local sg = pg and pg:FindFirstChild("ProximityPrompts")
                 local bb = sg and sg:FindFirstChildOfClass("BillboardGui")
                 assert(bb == nil, "fallback BillboardGui should be removed when out of range")
+                "#,
+            ),
+            None
+        );
+    }
+
+    /// A prompt is offered from its part's Position, its attachment's
+    /// WorldPosition or its model's pivot; not while disabled, out of
+    /// reach, or outside the Workspace (gui_input.rs prompts_in_reach).
+    #[test]
+    fn proximity_prompts_shown_by_their_holders() {
+        let mut game = Game::new(None);
+        let ws = game.doc.workspace().unwrap();
+        game.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Floor")
+                .with_property("Size", Variant::Vector3(rbx_types::Vector3::new(200.0, 2.0, 200.0)))
+                .with_property("Anchored", Variant::Bool(true)),
+        );
+        game.start_play(RunMode::Play, &mut (), false, None);
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 15);
+        assert_eq!(
+            game.run_luau(
+                Side::Client,
+                r#"
+                local root = game:GetService("Players").LocalPlayer.Character:WaitForChild("HumanoidRootPart")
+                local target = root.Position + Vector3.new(0, 1, -6)
+                local cam = workspace.CurrentCamera
+                cam.CameraType = Enum.CameraType.Scriptable
+                cam.CFrame = CFrame.lookAt(root.Position + Vector3.new(0, 2, 4), target)
+                local shown = Instance.new("Folder")
+                shown.Name = "Shown"
+                shown.Parent = workspace
+                game:GetService("ProximityPromptService").PromptShown:Connect(function(p)
+                    local v = Instance.new("BoolValue")
+                    v.Name = p.Name
+                    v.Parent = shown
+                end)
+                local function prompt(name, parent, props)
+                    local p = Instance.new("ProximityPrompt")
+                    p.Name = name
+                    p.RequiresLineOfSight = false
+                    p.Exclusivity = Enum.ProximityPromptExclusivity.AlwaysShow
+                    for k, v in props or {} do p[k] = v end
+                    p.Parent = parent
+                end
+                local function part(at)
+                    local x = Instance.new("Part")
+                    x.Anchored = true
+                    x.CFrame = CFrame.new(at)
+                    return x
+                end
+                local host = part(target)
+                host.Parent = workspace
+                prompt("OnPart", host)
+                prompt("Disabled", host, { Enabled = false })
+                prompt("TooFar", host, { MaxActivationDistance = 1 })
+                local att = Instance.new("Attachment")
+                att.Position = Vector3.new(1, 0, 0)
+                att.Parent = host
+                prompt("OnAttachment", att)
+                local model = Instance.new("Model")
+                local mp = part(target + Vector3.new(-1, 0, 0))
+                mp.Parent = model
+                model.PrimaryPart = mp
+                model.Parent = workspace
+                prompt("OnModel", model)
+                prompt("Outside", Instance.new("Folder"))
+                prompt("FarPart", part(target + Vector3.new(0, 0, -100)))
+                "#,
+            ),
+            None
+        );
+        tick(&mut game, 5);
+        assert_eq!(
+            game.run_luau(
+                Side::Client,
+                r#"
+                local shown = workspace.Shown
+                for _, name in { "OnPart", "OnAttachment", "OnModel" } do
+                    assert(shown:FindFirstChild(name), name .. " not shown")
+                end
+                for _, name in { "Disabled", "TooFar", "Outside", "FarPart" } do
+                    assert(not shown:FindFirstChild(name), name .. " shown")
+                end
                 "#,
             ),
             None

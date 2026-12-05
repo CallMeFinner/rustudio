@@ -210,10 +210,34 @@ fn ext_claim_tables() -> (&'static [&'static str], &'static [(&'static str, &'st
     (member_claims::CLAIMS[PROP_GETS.len()].1, member_claims::CLAIMS_PAIRS[PROP_GETS.len()].1)
 }
 
+/// Every key any claim table names, bare or in a pair (the built-in
+/// domains', runtime_ext's and the registered domain's): a key outside it is
+/// claimed by none. Built on first use, inside a runtime: after the plugin
+/// domain is registered.
+static CLAIM_KEYS: LazyLock<rustc_hash::FxHashSet<&'static str>> = LazyLock::new(|| {
+    let mut keys = rustc_hash::FxHashSet::default();
+    for table in [member_claims::CLAIMS, member_claims::NEWINDEX_CLAIMS, member_claims::CALL_CLAIMS] {
+        keys.extend(table.iter().flat_map(|(_, words)| words.iter().copied()));
+    }
+    for table in [member_claims::CLAIMS_PAIRS, member_claims::NEWINDEX_CLAIMS_PAIRS, member_claims::CALL_CLAIMS_PAIRS] {
+        keys.extend(table.iter().flat_map(|(_, pairs)| pairs.iter().map(|(k, _)| *k)));
+    }
+    if let Some(d) = plugin_api::registered() {
+        keys.extend(d.claims.iter().chain(d.newindex_claims).chain(d.call_claims).copied());
+        keys.extend(d.claim_pairs.iter().chain(d.newindex_claim_pairs).chain(d.call_claim_pairs).map(|(k, _)| *k));
+    }
+    keys
+});
+
 /// Whether a claimer's code names `key` for `class`: anywhere as a bare
 /// literal, or in a literal pair ("Class", "key") whose first word is a
 /// class `class` is (a first word that names no class constrains nothing).
 fn claimed_in(words: &[&str], pairs: &[(&str, &str)], class: &str, key: &str) -> bool {
+    // (most keys a route is worked out for are child names no claimer
+    // spells: one lookup instead of a search of every table)
+    if !CLAIM_KEYS.contains(key) {
+        return false;
+    }
     if words.binary_search(&key).is_ok() {
         return true;
     }
@@ -452,6 +476,23 @@ pub fn call_claims(class: &str, name: &str, core: bool, core_base: Option<&str>)
     call_claims_shadow(class, name, core, core_base).0
 }
 
+/// The built-in domains' METHODS and LUA_METHODS by method name: the bases
+/// declaring it, in table order. A route is worked out once per (class,
+/// member), but a client's first frames work out thousands, and scanning
+/// every table for each was ~0.1 s of a CoreScripts start (measured).
+static CALL_BASES: LazyLock<Vec<rustc_hash::FxHashMap<&'static str, Vec<&'static str>>>> = LazyLock::new(|| {
+    CALLS
+        .iter()
+        .map(|(_, _, methods, lua_methods)| {
+            let mut by_name = rustc_hash::FxHashMap::<&'static str, Vec<&'static str>>::default();
+            for (m, b) in methods.iter().chain(lua_methods.iter()) {
+                by_name.entry(*m).or_default().push(*b);
+            }
+            by_name
+        })
+        .collect()
+});
+
 /// `call_claims`, and the domains left out only because a more derived
 /// core declaration shadows theirs (the check mode doesn't report those).
 pub fn call_claims_shadow(class: &str, name: &str, _core: bool, core_base: Option<&str>) -> (u16, u16) {
@@ -461,13 +502,22 @@ pub fn call_claims_shadow(class: &str, name: &str, _core: bool, core_base: Optio
     while let Some((d, _, methods, lua_methods)) = call_at(i) {
         let (slot, claim_words, claim_pairs) = call_claim_tables(i);
         debug_assert_eq!(slot, d);
+        let registered: Vec<&str>;
+        // The bases declaring `name` (METHODS, then LUA_METHODS, in order).
+        let bases: &[&str] = match CALL_BASES.get(i) {
+            Some(by_name) => by_name.get(name).map_or(&[], Vec::as_slice),
+            None => {
+                registered = methods.iter().chain(lua_methods.iter()).filter(|(m, _)| *m == name).map(|(_, b)| *b).collect();
+                &registered
+            }
+        };
         let mut hidden = false;
-        let listed = methods.iter().chain(lua_methods.iter()).any(|(m, b)| {
-            if *m != name || !rustudio_core::doc::is_a(class, b) {
+        let listed = bases.iter().any(|b| {
+            if !rustudio_core::doc::is_a(class, b) {
                 return false;
             }
             let shown = core_base.is_none_or(|cb| {
-                *b == cb || !rustudio_core::doc::is_a(cb, b) || !DEFERS_TO_CORE.iter().any(|(dd, mm)| *dd == d && mm == m)
+                *b == cb || !rustudio_core::doc::is_a(cb, b) || !DEFERS_TO_CORE.iter().any(|(dd, mm)| *dd == d && *mm == name)
             });
             hidden |= !shown;
             shown

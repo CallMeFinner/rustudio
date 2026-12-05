@@ -667,6 +667,13 @@ impl RustudioApp {
         };
         #[cfg(target_arch = "wasm32")]
         let wayland = None;
+        // A place opened at start is most often played: Play's CoreScripts
+        // decode (and their first web answers arrive) while the place opens
+        // and the first frames draw.
+        #[cfg(not(target_arch = "wasm32"))]
+        if open.is_some() {
+            rustudio_player::play::prefetch_for_play();
+        }
         let mut app = Self::new_in(&cc.egui_ctx, cc.wgpu_render_state.clone(), wayland, open, harness, demo);
         app.ed.plugins.set_repaint_context(cc.egui_ctx.clone());
         app.ed.plugin_store.set_repaint_context(cc.egui_ctx.clone());

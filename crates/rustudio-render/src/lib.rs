@@ -34,6 +34,7 @@ pub mod hsr;
 pub mod lightgrid;
 pub mod lightgrid_gpu;
 pub mod lightocc;
+pub mod lshadow;
 pub mod light_cells;
 pub mod matpack;
 pub mod grass_temporal;

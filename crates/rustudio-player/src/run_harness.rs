@@ -547,6 +547,9 @@ impl RunHarness {
                     if let Some(profile) = game.worker_lua_profile(frames) {
                         report["gameplay_lua"] = profile;
                     }
+                    if let Some(api) = game.worker_api_profile(frames) {
+                        report["gameplay_api"] = api;
+                    }
                     if let Some(scripts) = rustudio_engine::script_profiler::bench_report() {
                         report["scripts"] = scripts;
                     }

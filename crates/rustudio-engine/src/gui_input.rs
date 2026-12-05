@@ -133,6 +133,9 @@ struct Root {
     target: Target,
     canvas: [f32; 2],
     abs_offset: [f32; 2],
+    /// One of CoreGui's (the CoreScripts' UI): timed apart in a bench
+    /// (`gui_core_root`).
+    core: bool,
 }
 
 impl Gui {
@@ -191,6 +194,16 @@ impl Gui {
             doc::Marks::Some(marks) if d.id == self.roots_doc => {
                 for m in marks {
                     let doc::Mark::Tree(t) = m else { continue };
+                    // (the CoreGui plan changes only if a container or layered
+                    // GUI it went through moved, or one came into one of them:
+                    // not for the Frames React makes and drops under CoreGui)
+                    if let Some(p) = self.core_plan.as_mut().filter(|p| !p.stale && p.key.0 == d.id) {
+                        p.stale = p.seen.contains(&t)
+                            || d.dom.get_by_ref(t).is_some_and(|i| {
+                                p.seen.contains(&i.parent())
+                                    && matches!(i.class.as_str(), "ScreenGui" | "Folder" | "BillboardGui" | "SurfaceGui")
+                            });
+                    }
                     for r in d.subtree(t) {
                         let adorn = d.dom.get_by_ref(r).is_some_and(|i| {
                             doc::is_a(&i.class, "HandleAdornment") || doc::is_a(&i.class, "HandlesBase")
@@ -232,9 +245,14 @@ impl Gui {
                         self.humanoid_roots_set.retain(|r| d.exists(*r));
                     }
                 }
+                // (every tree change up to now was looked at for it)
+                if let Some(p) = self.core_plan.as_mut().filter(|p| !p.stale && p.key.0 == d.id) {
+                    p.rev = d.tree_revision;
+                }
             }
             _ => {
                 self.roots_doc = d.id;
+                self.core_plan = None;
                 self.surface_specs.clear();
                 self.root_props.clear();
                 self.surface_geo.clear();
@@ -527,11 +545,25 @@ impl Gui {
     /// Keeps what ScreenGui `g`'s walk read (`walk_reads`, `walk_kids`) for
     /// `cache_marks`, in place of what its last walk read.
     fn cache_own(&mut self, g: Ref) {
+        let mut reads = std::mem::take(&mut self.walk_reads);
+        let mut kids = std::mem::take(&mut self.walk_kids);
+        reads.push((g, g));
+        // The same reads as its last walk, each still its own (a property
+        // changed, nothing moved: a pulsing badge walks a whole lobby GUI
+        // every frame): the maps already say all this would write.
+        if self.cache_owned.get(&g).is_some_and(|(old_reads, old_kids)| {
+            *old_reads == reads
+                && *old_kids == kids
+                && reads.iter().all(|(x, by)| self.cache_owner.get(x).is_some_and(|o| o.0 == g && o.1 == *by))
+                && kids.iter().all(|x| self.cache_kids.get(x) == Some(&g))
+        }) {
+            reads.clear();
+            kids.clear();
+            (self.walk_reads, self.walk_kids) = (reads, kids);
+            return;
+        }
         self.own_gen = self.own_gen.wrapping_add(1);
         let gen = self.own_gen;
-        let mut reads = std::mem::take(&mut self.walk_reads);
-        let kids = std::mem::take(&mut self.walk_kids);
-        reads.push((g, g));
         for (x, by) in &reads {
             self.cache_owner.insert(*x, (g, *by, gen));
         }
@@ -763,6 +795,35 @@ impl Gui {
         }
     }
 
+    /// The GUIs drawn without an image that has since landed (decoded, or
+    /// failed), or that can now start decoding (downloaded, and a decode
+    /// slot free): their objects and the GUI are walked again, as a walk
+    /// each frame while it loaded would have drawn them.
+    fn wake_image_waiters(&mut self, d: &Document, store: &mut AssetStore, doc_dir: Option<&std::path::Path>) {
+        if self.image_waiters.is_empty() {
+            return;
+        }
+        let room = self.images_decoding.len() + self.images_ready.len() < GUI_DECODES_IN_FLIGHT;
+        let landed: Vec<String> = self
+            .image_waiters
+            .keys()
+            .filter(|id| {
+                if self.images.contains_key(id.as_str()) {
+                    return true;
+                }
+                !self.images_decoding.contains(id.as_str()) && room && !matches!(store.content(id, doc_dir), Fetch::Pending)
+            })
+            .cloned()
+            .collect();
+        for id in landed {
+            for (g, r) in self.image_waiters.remove(&id).unwrap_or_default() {
+                self.invalidate_billboard_archive(r);
+                self.cache.remove(&g);
+                self.memo_up(d, r, g);
+            }
+        }
+    }
+
     /// The outside state cached GUIs were drawn with changed: drop those it
     /// touches (hover / press / focus / selection), or all (font atlas).
     fn cache_check(&mut self, ctx: &egui::Context, d: &Document, render_state: Option<&egui_wgpu::RenderState>) {
@@ -935,6 +996,7 @@ impl Gui {
         super::note_text_pass(ctx);
         self.poll_images(ctx);
         self.cache_check(ctx, inp.doc, inp.render_state);
+        self.wake_image_waiters(inp.doc, &mut *inp.store, inp.doc_dir);
         let verify = debug_env(DebugEnv::Verify);
         self.text_fit.begin_frame(ctx, !verify && !inp.fixed_step);
         if self.retry_missing_faces(inp.store) {
@@ -1029,6 +1091,7 @@ impl Gui {
                             target,
                             canvas,
                             abs_offset,
+                            core: false,
                         });
                         // BillboardGuis / SurfaceGuis kept in a ScreenGui (the
                         // proximity prompts' ProximityPrompts gui) draw at
@@ -1059,15 +1122,30 @@ impl Gui {
         // CoreGui during Play: Roblox's built-in in-experience UIs (ExperienceChat,
         // bubbleChat BillboardGuis, top-bar chat toggle) live in CoreGui, respecting
         // ScreenInsets / DisplayOrder just like PlayerGui.
+        let core_layered = layered.len();
         if inp.playing && inp.roots == Roots::View && !self.hide_core_gui {
             if let Some(core) = d.find_child(root, "CoreGui") {
-                let mut stack: Vec<Ref> = children(d, core);
-                stack.reverse();
-                while let Some(g) = stack.pop() {
-                    let Some(class) = d.class_of(g) else { continue };
-                    match class.as_str() {
-                        "ScreenGui" => {
+                // (where its GUIs are only changes with CoreGui's tree:
+                // listed again then, not walked every frame through
+                // RobloxGui's thousands of module Folders, nor on every
+                // tree change elsewhere: `sync_roots` marks it stale from
+                // the journal, and a tree change it didn't see rebuilds it)
+                let key = (d.id, core);
+                if self.core_plan.as_ref().is_none_or(|p| p.key != key || p.stale || p.rev != d.tree_revision) {
+                    let mut plan = CorePlan { key, nodes: Vec::new(), seen: Default::default(), rev: d.tree_revision, stale: false };
+                    plan.seen.insert(core);
+                    for c in children(d, core) {
+                        core_plan(d, c, &mut plan.nodes, &mut plan.seen);
+                    }
+                    self.core_plan = Some(plan);
+                }
+                let plan = &self.core_plan.as_ref().expect("planned").nodes;
+                let mut i = 0;
+                while i < plan.len() {
+                    match plan[i] {
+                        CoreNode::Screen { gui: g, end } => {
                             if !boolp(d, g, "Enabled", true) {
+                                i = end;
                                 continue;
                             }
                             let si = enum_u32(d.prop(g, "ScreenInsets"));
@@ -1086,42 +1164,22 @@ impl Gui {
                                 target,
                                 canvas,
                                 abs_offset,
+                                core: true,
                             });
-                            // Nested ScreenGuis (e.g. CoreGui.ExperienceChat.bubbleChat)
-                            // and BillboardGuis / SurfaceGuis inside CoreGui ScreenGuis.
-                            let mut sub: Vec<Ref> = children(d, g);
-                            sub.reverse();
-                            for c in sub {
-                                match d.class_of(c).as_deref() {
-                                    Some("BillboardGui" | "SurfaceGui") => {
-                                        if boolp(d, c, "Enabled", true)
-                                            && matches!(d.prop(c, "Adornee"), Some(Variant::Ref(a)) if d.exists(a))
-                                        {
-                                            layered.push(c);
-                                        }
-                                    }
-                                    Some("ScreenGui" | "Folder") => stack.push(c),
-                                    _ => {}
-                                }
-                            }
                         }
-                        "BillboardGui" | "SurfaceGui" => {
-                            if boolp(d, g, "Enabled", true)
-                                && matches!(d.prop(g, "Adornee"), Some(Variant::Ref(a)) if d.exists(a))
+                        CoreNode::Layered(c) => {
+                            if boolp(d, c, "Enabled", true)
+                                && matches!(d.prop(c, "Adornee"), Some(Variant::Ref(a)) if d.exists(a))
                             {
-                                layered.push(g);
+                                layered.push(c);
                             }
                         }
-                        "Folder" => {
-                            let mut k = children(d, g);
-                            k.reverse();
-                            stack.extend(k);
-                        }
-                        _ => {}
                     }
+                    i += 1;
                 }
             }
         }
+        let core_layered = core_layered..layered.len();
         match inp.roots {
             Roots::View => {}
             // A plugin's dock widget: its panel's content is the canvas, in
@@ -1138,6 +1196,7 @@ impl Gui {
                         target: Target::Screen(rect.min),
                         canvas: [rect.width(), rect.height()],
                         abs_offset: [0.0, 0.0],
+                        core: false,
                     });
                 }
             }
@@ -1162,6 +1221,7 @@ impl Gui {
                                     target: Target::Screen(rect.min),
                                     canvas: [rect.width(), rect.height()],
                                     abs_offset: [0.0, 0.0],
+                                    core: false,
                                 });
                             }
                         } else if !doc::is_a(&class, "LayerCollector") && !doc::is_a(&class, "GuiObject") {
@@ -1244,6 +1304,7 @@ impl Gui {
                     target,
                     canvas,
                     abs_offset: [0.0, 0.0],
+                    core: core_layered.contains(&i),
                 });
             }
         }
@@ -1313,6 +1374,7 @@ impl Gui {
         // (RUSTUDIO_GUI_CACHE_WHY: say why each GUI was walked)
         let why_on = debug_env(DebugEnv::Why);
         for root in roots {
+            let _core_scope = root.core.then(|| rustudio_core::bench::scope("gui_core_root"));
             let g = root.gui;
             let read_props = || {
                 let class = d.class_of(g).unwrap_or_default();
@@ -1548,6 +1610,8 @@ impl Gui {
                 None => {
                     self.cache.remove(&g);
                     self.no_cache = None;
+                    self.walk_waits.clear();
+                    self.walk_cur = Some(g);
                     self.walk_vfs.clear();
                     self.walk_reads.clear();
                     self.walk_kids.clear();
@@ -1556,6 +1620,9 @@ impl Gui {
                         if r != g {
                             self.layout.remove(&r);
                         }
+                    }
+                    if root.core {
+                        rustudio_core::bench::add("count: gui_core_walks", 1.0, 1);
                     }
                     let walk_scope = rustudio_core::bench::scope("gui_walk");
                     let fullscreen_ext_rects = if screen_gui && fullscreen_ext && screen != safe_rect {
@@ -1569,14 +1636,15 @@ impl Gui {
                     } else {
                         None
                     };
+                    let [n_items, n_hits, n_boxes] = self.walk_sizes.get(&g).copied().unwrap_or_default();
                     let mut w = Walk {
                         gui: self,
                         ctx,
                         input: &mut inp,
-                        items: Vec::new(),
-                        hits: Vec::new(),
+                        items: Vec::with_capacity(n_items),
+                        hits: Vec::with_capacity(n_hits),
                         seq: 0,
-                        boxes: Vec::new(),
+                        boxes: Vec::with_capacity(n_boxes),
                         global_z,
                         abs_offset: root.abs_offset,
                         screen: match root.target {
@@ -1611,6 +1679,10 @@ impl Gui {
                     let mut items = std::mem::take(&mut w.items);
                     let hits = std::mem::take(&mut w.hits);
                     let boxes = std::mem::take(&mut w.boxes);
+                    if self.walk_sizes.len() > 1024 {
+                        self.walk_sizes.clear();
+                    }
+                    self.walk_sizes.insert(g, [items.len(), hits.len(), boxes.len()]);
                     if verify {
                         // The same walk without memos must give the same.
                         let saved = (self.no_cache, self.walk_reads.len(), self.walk_kids.len(), self.walk_vfs.len());
@@ -1899,6 +1971,12 @@ impl Gui {
             }
             if let Some(k) = kept.take() {
                 self.cache_verify(d, g, &k, screen_root, &out[out_from..], &self.hits[hits_from..], &citems, &lhits);
+            }
+            for (id, r) in std::mem::take(&mut self.walk_waits) {
+                let at = self.image_waiters.entry(id).or_default();
+                if !at.contains(&(g, r)) {
+                    at.push((g, r));
+                }
             }
             if self.no_cache.is_none() {
                 let (shapes, hits) = if screen_root {
@@ -3957,6 +4035,74 @@ fn contains_pixel_center(lo: f32, hi: f32, ppp: f32) -> bool {
     hi - lo > 1.0 || hi.floor() >= lo.ceil()
 }
 
+/// A CoreGui GUI root, in the order Play draws them (`core_plan`): a
+/// ScreenGui and, up to `end`, what is found inside it (skipped while it is
+/// disabled), or a BillboardGui / SurfaceGui drawn when it is enabled and
+/// adorned.
+#[derive(Clone, Copy)]
+pub(super) enum CoreNode {
+    Screen { gui: Ref, end: usize },
+    Layered(Ref),
+}
+
+/// The CoreGui roots (`core_plan`) as listed for (document, CoreGui), with
+/// CoreGui and every ScreenGui, Folder and layered GUI the listing went
+/// through: a tree mark on one of those, or one of those classes coming
+/// into one of them, makes it `stale` (`sync_roots`), and it was up to date
+/// at tree revision `rev`.
+pub(super) struct CorePlan {
+    key: (u64, Ref),
+    nodes: Vec<CoreNode>,
+    seen: rustc_hash::FxHashSet<Ref>,
+    rev: u64,
+    stale: bool,
+}
+
+/// Lists the CoreGui roots under `g` (a CoreGui child) in the order the
+/// per-frame walk found them: a ScreenGui's BillboardGuis / SurfaceGuis
+/// in reverse child order, then its ScreenGuis and Folders in order, and a
+/// Folder's children in order. `seen` gets the containers and layered GUIs.
+fn core_plan(d: &Document, g: Ref, plan: &mut Vec<CoreNode>, seen: &mut rustc_hash::FxHashSet<Ref>) {
+    let Some(class) = d.class_of(g) else { return };
+    match class.as_str() {
+        "ScreenGui" => {
+            seen.insert(g);
+            let at = plan.len();
+            plan.push(CoreNode::Screen { gui: g, end: 0 });
+            // Nested ScreenGuis (e.g. CoreGui.ExperienceChat.bubbleChat)
+            // and BillboardGuis / SurfaceGuis inside CoreGui ScreenGuis.
+            let sub = children(d, g);
+            let mut nested = Vec::new();
+            for &c in sub.iter().rev() {
+                match d.class_of(c).as_deref() {
+                    Some("BillboardGui" | "SurfaceGui") => {
+                        seen.insert(c);
+                        plan.push(CoreNode::Layered(c));
+                    }
+                    Some("ScreenGui" | "Folder") => nested.push(c),
+                    _ => {}
+                }
+            }
+            for &c in nested.iter().rev() {
+                core_plan(d, c, plan, seen);
+            }
+            let end = plan.len();
+            plan[at] = CoreNode::Screen { gui: g, end };
+        }
+        "BillboardGui" | "SurfaceGui" => {
+            seen.insert(g);
+            plan.push(CoreNode::Layered(g));
+        }
+        "Folder" => {
+            seen.insert(g);
+            for c in children(d, g) {
+                core_plan(d, c, plan, seen);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// A Play ScreenGui's canvas: where it is drawn, its size and its
 /// AbsolutePosition. `rect` is the view (a simulated device's safe area),
 /// `screen` the whole screen: ScreenInsets None covers it, notch and all
@@ -5194,5 +5340,34 @@ mod device_screen_tests {
             up_events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseButton1Click", _) if *r == btn)),
             "Active=true child Frame must not block MouseButton1Click on parent ImageButton: {up_events:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod image_waiter_tests {
+    use super::*;
+    use rbx_dom_weak::InstanceBuilder;
+
+    /// A GUI drawn without an image is kept until that image lands, then
+    /// walked again; one still decoding keeps waiting.
+    #[test]
+    fn a_gui_waiting_on_an_image_is_walked_again_when_it_lands() {
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        let g = d.insert(root, InstanceBuilder::new("ScreenGui"));
+        let label = d.insert(g, InstanceBuilder::new("ImageLabel"));
+        let mut gui = Gui::default();
+        let mut store = AssetStore::default();
+        for id in ["rbxassetid://1", "rbxassetid://2"] {
+            gui.image_waiters.insert(id.into(), vec![(g, label)]);
+            gui.images_decoding.insert(id.into());
+        }
+        gui.wake_image_waiters(&d, &mut store, None);
+        assert_eq!(gui.image_waiters.len(), 2, "nothing landed yet");
+        gui.images_decoding.remove("rbxassetid://1");
+        gui.images.insert("rbxassetid://1".into(), Img::Failed);
+        gui.wake_image_waiters(&d, &mut store, None);
+        assert!(!gui.image_waiters.contains_key("rbxassetid://1"));
+        assert!(gui.image_waiters.contains_key("rbxassetid://2"));
     }
 }

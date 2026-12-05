@@ -4,7 +4,7 @@
 //! client; property changes, creations, reparents and destroys stream over;
 //! client changes stay on the client.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use rustudio_core::time::{Duration, Instant};
 
 use rbx_dom_weak::types::{Ref, Variant};
@@ -71,14 +71,14 @@ pub struct RepMap {
     held: VecDeque<(u64, RemoteMsg)>,
     /// Client Ref properties whose server target hasn't reached the client
     /// yet: server target -> (client instance, property).
-    pending_refs: HashMap<Ref, Vec<(Ref, String)>>,
+    pending_refs: rustc_hash::FxHashMap<Ref, Vec<(Ref, String)>>,
     /// Targets that arrived since the last flush of `pending_refs`.
     arrived: Vec<Ref>,
     /// Client Animator track slots that changed (crate::anim_replicate).
     anim_dirty: Vec<(Ref, usize)>,
     /// Server parts whose client copy the hand-over buffer moves (play.rs
     /// `handover_frame`, lane DEATH): their physics moves are not copied over.
-    pub buffered: HashSet<Ref>,
+    pub buffered: rustc_hash::FxHashSet<Ref>,
     /// Frame time average (µs) and this frame's replication time.
     frame_ema_us: f64,
     frame_used: Duration,
@@ -297,8 +297,9 @@ pub fn replicated(server: &Document, r: Ref) -> bool {
 
 fn builder_of(dom: &WeakDom, r: Ref) -> Option<InstanceBuilder> {
     let i = dom.get_by_ref(r)?;
-    // (the map itself: the copy keeps sharing its class's common values)
-    Some(InstanceBuilder::new(i.class).with_name(i.name.clone()).with_prop_map(i.properties.clone()))
+    // (the map itself: the copy keeps sharing its class's common values;
+    // `empty`, not `new`: no class-name string made only to be replaced)
+    Some(InstanceBuilder::empty().with_class(i.class).with_name(i.name.clone()).with_prop_map(i.properties.clone()))
 }
 
 /// Copies a server subtree into the client DOM (parent `parent`, may be
@@ -467,6 +468,13 @@ pub fn initial_client(server: &Document, title: String) -> (Document, RepMap) {
     let source = map.streaming().then_some(server);
     remap_refs(source, &mut dom, &created, &mut map);
     let mut doc = Document::from_play_dom(dom, title);
+    // The client's own Workspace.CurrentCamera, there before any of its
+    // scripts or plugins run: a server's never arrives (`NEVER_REPLICATED`).
+    // [user report: Studio's Play client has it as its plugins load, and
+    // installed plugins index it then; verified: Studio 0.747
+    // `Workspace::Workspace` makes the Camera that
+    // `Workspace::replenishCamera` parents and sets current]
+    doc.ensure_current_camera();
     doc.revision += 1;
     (doc, map)
 }
@@ -1943,7 +1951,11 @@ mod tests {
         };
         let (cd, mut map) = initial_client(&sd, "c".into());
         assert!(!map.s2c.contains_key(&server_cam));
-        assert!(!cd.dom.descendants_of(cd.dom.root_ref()).any(|i| i.class == "Camera"), "the join copy holds no Camera");
+        // Its one Camera is its own, made with it and current there.
+        let cams: Vec<Ref> = cd.dom.descendants_of(cd.dom.root_ref()).filter(|i| i.class == "Camera").map(|i| i.referent()).collect();
+        assert_eq!(cams.len(), 1, "the join copy holds only the client's own Camera");
+        assert!(!map.c2s.contains_key(&cams[0]));
+        assert_eq!(cd.prop(cd.workspace().unwrap(), "CurrentCamera"), Some(Variant::Ref(cams[0])));
         let s = Runtime::new().unwrap();
         let mut sw = World::new(sd, RunMode::Run);
         sw.has_peer = true;
@@ -1995,7 +2007,7 @@ mod tests {
             for _, d in game:GetDescendants() do if d:IsA("Camera") then n += 1 end end
             return n
         "#).eval().unwrap();
-        assert_eq!(cameras, 0);
+        assert_eq!(cameras, 1, "only the client's own");
     }
 
     /// A server Camera is unknown on the client, so what points at it reads

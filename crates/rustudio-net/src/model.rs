@@ -9,22 +9,23 @@
 use crate::replicator::{NetAssetId, PropValue, RefMap, RepOp};
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::{ustr, InstanceBuilder, Ustr, WeakDom};
+use rustc_hash::FxHashMap;
 use std::collections::HashMap;
 
 pub struct LiveModel {
     dom: WeakDom,
     refs: RefMap,
     /// Children whose parent referent hasn't arrived yet.
-    pending: HashMap<u64, Vec<PendingInstance>>,
+    pending: FxHashMap<u64, Vec<PendingInstance>>,
     /// Server referent of the DataModel root, once known.
     root_server_id: Option<u64>,
-    pending_refs: HashMap<u64, Vec<(Ref, Ustr)>>,
-    pending_ref_targets: HashMap<(Ref, Ustr), u64>,
+    pending_refs: FxHashMap<u64, Vec<(Ref, Ustr)>>,
+    pending_ref_targets: FxHashMap<(Ref, Ustr), u64>,
     /// Union geometry from the 0xa5 channel, by net asset id.
-    net_assets: HashMap<NetAssetId, rbx_types::NetAssetRef>,
+    net_assets: FxHashMap<NetAssetId, rbx_types::NetAssetRef>,
     /// Holder properties whose net asset hasn't arrived yet.
-    waiting_assets: HashMap<NetAssetId, Vec<(Ref, Ustr)>>,
-    waiting_asset_targets: HashMap<(Ref, Ustr), NetAssetId>,
+    waiting_assets: FxHashMap<NetAssetId, Vec<(Ref, Ustr)>>,
+    waiting_asset_targets: FxHashMap<(Ref, Ustr), NetAssetId>,
     /// Unions given their geometry since the last `take_resolved`.
     resolved: Vec<Ref>,
     /// (instance, property) whose reference named an instance that has
@@ -39,7 +40,7 @@ pub struct LiveModel {
 
 struct PendingInstance {
     id: u64,
-    class: String,
+    class: Ustr,
     props: Vec<PreparedProp>,
 }
 
@@ -83,7 +84,7 @@ pub enum AttributeChange {
 /// deserialized items in a DataModel job.
 #[derive(Debug)]
 pub enum PreparedOp {
-    NewInstance { id: u64, class: String, parent: Option<u64>, props: Vec<PreparedProp> },
+    NewInstance { id: u64, class: Ustr, parent: Option<u64>, props: Vec<PreparedProp> },
     ChangeProperty { id: u64, prop: PreparedProp },
     ChangeAttribute { id: u64, name: String, change: AttributeChange },
     DeleteInstance { id: u64 },
@@ -102,7 +103,7 @@ pub fn prepare(op: RepOp) -> PreparedOp {
     match op {
         RepOp::NewInstance { id, class, parent, props } => PreparedOp::NewInstance {
             id,
-            class,
+            class: ustr(&class),
             parent,
             props: props.into_iter().map(|(name, value)| prepare_prop(&name, value)).collect(),
         },
@@ -212,13 +213,13 @@ impl LiveModel {
         LiveModel {
             dom,
             refs: RefMap::new(),
-            pending: HashMap::new(),
+            pending: FxHashMap::default(),
             root_server_id: None,
-            pending_refs: HashMap::new(),
-            pending_ref_targets: HashMap::new(),
-            net_assets: HashMap::new(),
-            waiting_assets: HashMap::new(),
-            waiting_asset_targets: HashMap::new(),
+            pending_refs: FxHashMap::default(),
+            pending_ref_targets: FxHashMap::default(),
+            net_assets: FxHashMap::default(),
+            waiting_assets: FxHashMap::default(),
+            waiting_asset_targets: FxHashMap::default(),
             resolved: Vec::new(),
             resolved_refs: Vec::new(),
             services: HashMap::new(),
@@ -303,7 +304,7 @@ impl LiveModel {
                         Prepared::Name(s) => Some(s.clone()),
                         _ => None,
                     })
-                    .unwrap_or_else(|| c.class.clone());
+                    .unwrap_or_else(|| c.class.to_string());
                 out.push(format!("{} \"{name}\" (parent {parent:#x})", c.class));
             }
         }
@@ -403,7 +404,7 @@ impl LiveModel {
     fn new_instance(
         &mut self,
         id: u64,
-        class: String,
+        class: Ustr,
         parent: Option<u64>,
         props: Vec<PreparedProp>,
     ) {
@@ -416,10 +417,9 @@ impl LiveModel {
             // holds two instances under one referent (a peer handed out an id
             // a saved instance already had). Which one an edit by that
             // referent reaches is unknown, so neither keeps it.
-            let known = self.dom.get_by_ref(reference).map(|i| i.class.to_string());
-            if known.as_deref().is_some_and(|c| c != class) {
+            if self.dom.get_by_ref(reference).is_some_and(|i| i.class != class) {
                 let parent_ref = parent.and_then(|p| self.refs.get(p)).filter(|p| self.dom.get_by_ref(*p).is_some()).unwrap_or(self.dom.root_ref());
-                let second = self.insert_child(parent_ref, id, &class, props);
+                let second = self.insert_child(parent_ref, id, class, props);
                 self.refs.mark_lost(second);
                 self.refs.mark_lost(reference);
                 self.conflicts.push((id, reference, second));
@@ -484,7 +484,7 @@ impl LiveModel {
                 }
             },
         };
-        let r = self.insert_child(parent_ref, id, &class, props);
+        let r = self.insert_child(parent_ref, id, class, props);
         self.drain_pending_into(id, r);
     }
 
@@ -492,24 +492,27 @@ impl LiveModel {
         &mut self,
         parent: Ref,
         id: u64,
-        class: &str,
-        props: Vec<PreparedProp>,
+        class: Ustr,
+        mut props: Vec<PreparedProp>,
     ) -> Ref {
-        // Replication omits Name when it matches the native constructor default.
-        // Native defaults can differ from the class name used by InstanceBuilder.
-        let default_name = default_instance_name(class);
-        let mut builder = InstanceBuilder::new(class).with_name(default_name);
-        // An explicit wire Name always wins, including an empty name.
-        if let Some(name) = props.iter().find_map(|p| match &p.value {
-            Prepared::Name(name) => Some(name),
+        // An explicit wire Name always wins, including an empty name: each
+        // is applied in order, so the last one stays. Replication omits Name
+        // when it matches the native constructor default, which can differ
+        // from the class name.
+        let name = props.iter_mut().rev().find_map(|p| match &mut p.value {
+            Prepared::Name(name) => Some(std::mem::take(name)),
             _ => None,
-        }) {
-            builder = builder.with_name(name.clone());
-        }
-        let r = self.dom.insert(parent, builder);
+        });
+        let name = name.unwrap_or_else(|| default_instance_name(class.as_str()).to_owned());
+        let r = self.dom.insert(parent, InstanceBuilder::empty().with_class(class).with_name(name));
         self.refs.insert(id, r);
         self.resolve_pending_refs(id, r);
-        self.apply_props(r, props);
+        for prop in props {
+            // (the name is already the one the instance keeps)
+            if !matches!(prop.value, Prepared::Name(_)) {
+                self.apply_prop(r, prop);
+            }
+        }
         r
     }
 
@@ -607,7 +610,7 @@ impl LiveModel {
                 // The server has one; its record fills that one (a second
                 // copy held the properties while lookups by name found the
                 // first: Lighting without its TimeOfDay).
-                let existing = self.refs.get(c.id).filter(|r| self.dom.get_by_ref(*r).is_some_and(|i| i.class == c.class.as_str()));
+                let existing = self.refs.get(c.id).filter(|r| self.dom.get_by_ref(*r).is_some_and(|i| i.class == c.class));
                 let r = match existing {
                     Some(r) => {
                         self.apply_props(r, c.props);
@@ -616,7 +619,7 @@ impl LiveModel {
                         }
                         r
                     }
-                    None => self.insert_child(parent_ref, c.id, &c.class, c.props),
+                    None => self.insert_child(parent_ref, c.id, c.class, c.props),
                 };
                 self.drain_pending_into(c.id, r);
             }
@@ -628,10 +631,10 @@ impl LiveModel {
         if let Some(r) = self.refs.get(id).filter(|r| self.dom.get_by_ref(*r).is_some()) {
             return r;
         }
-        let class = self.services[&id].clone();
+        let class = ustr(&self.services[&id]);
         let root = self.dom.root_ref();
         let existing = self.dom.root().children().iter().copied().find(|&c| {
-            self.refs.server_id(c).is_none() && self.dom.get_by_ref(c).is_some_and(|i| i.class == class.as_str())
+            self.refs.server_id(c).is_none() && self.dom.get_by_ref(c).is_some_and(|i| i.class == class)
         });
         let r = match existing {
             Some(r) => {
@@ -639,8 +642,8 @@ impl LiveModel {
                 r
             }
             None => {
-                let name = PreparedProp { name: ustr("Name"), value: Prepared::Name(class.clone()) };
-                self.insert_child(root, id, &class, vec![name])
+                let name = PreparedProp { name: ustr("Name"), value: Prepared::Name(class.to_string()) };
+                self.insert_child(root, id, class, vec![name])
             }
         };
         self.drain_pending_into(id, r);
@@ -1145,11 +1148,15 @@ mod tests {
     fn omitted_names_use_constructor_defaults_and_explicit_names_win() {
         let mut m = LiveModel::new();
         for (class, expected) in [("BindableEvent", "Event"), ("BindableFunction", "Function"), ("WedgePart", "Wedge"), ("CornerWedgePart", "CornerWedge"), ("UnionOperation", "Union"), ("Part", "Part"), ("LocalScript", "LocalScript"), ("IntValue", "Value"), ("SpecialMesh", "Mesh"), ("BodyColors", "Body Colors"), ("TrussPart", "Truss"), ("TeleportOptions", "Instance")] {
-            let r = m.insert_child(m.dom.root_ref(), 1, class, Vec::new());
+            let r = m.insert_child(m.dom.root_ref(), 1, ustr(class), Vec::new());
             assert_eq!(m.dom.get_by_ref(r).unwrap().name, expected);
-            let r = m.insert_child(m.dom.root_ref(), 2, class, vec![prepare_prop("Name", PropValue::String("".into()))]);
+            let r = m.insert_child(m.dom.root_ref(), 2, ustr(class), vec![prepare_prop("Name", PropValue::String("".into()))]);
             assert_eq!(m.dom.get_by_ref(r).unwrap().name, "");
         }
+        // Names are applied in order: the last one sent stays.
+        let names = ["First", "Second"].map(|n| prepare_prop("Name", PropValue::String(n.into())));
+        let r = m.insert_child(m.dom.root_ref(), 3, ustr("Part"), names.into());
+        assert_eq!(m.dom.get_by_ref(r).unwrap().name, "Second");
     }
 
     /// MeshPart's TextureContent stays TextureContent (Document::prop reads

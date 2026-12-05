@@ -29,6 +29,10 @@ use rustudio_core::doc::{self, Document};
 use rustudio_core::mech;
 use rustudio_render::scene::{enum_u32, f32_of};
 
+/// GUI image decodes running or waiting to upload at once; a further image
+/// waits for a slot (estimate).
+const GUI_DECODES_IN_FLIGHT: usize = 16;
+
 #[path = "gui_input.rs"]
 mod input;
 pub use input::InlineEditResult;
@@ -647,6 +651,12 @@ pub struct Gui {
     /// The current walk's reads (see `cache_owner`): (instance, reader).
     walk_reads: Vec<(Ref, Ref)>,
     walk_kids: Vec<Ref>,
+    /// Each root's last walk's item, hit and box counts: its next walk's
+    /// lists start that large (a lobby GUI walked every frame grew its
+    /// replayed items by doubling, copying them about twice more).
+    walk_sizes: rustc_hash::FxHashMap<Ref, [usize; 3]>,
+    /// The CoreGui roots as listed, kept from the journal (input::CorePlan).
+    core_plan: Option<input::CorePlan>,
     /// Each drawn GuiObject's output from its last walk (gui_walk.rs
     /// `Memo`), replayed while its inputs are the same and no mark touched
     /// it or anything under it: Studio's per-node LayoutDirty /
@@ -664,6 +674,16 @@ pub struct Gui {
     /// document (an image still loading, a caret, particles, the 3D view
     /// behind a UIBlur…): that GUI is walked again next frame.
     no_cache: Option<&'static str>,
+    /// Images the current walk drew without (still downloading, decoding,
+    /// or waiting for a decode slot), with the object that asked for each.
+    walk_waits: Vec<(String, Ref)>,
+    /// The object `Walk::object_memo` is walking, for `walk_waits`.
+    walk_cur: Option<Ref>,
+    /// Image id → the GUIs and objects drawn without it. They are kept as
+    /// drawn and walked again when it lands (`wake_image_waiters`): a GUI
+    /// was walked again every frame while any of its images loaded (a
+    /// leaderboard of thumbnails, 14-17 ms a frame until all were in).
+    image_waiters: HashMap<String, Vec<(Ref, Ref)>>,
     /// RUSTUDIO_GUI_CACHE_WHY: the mark that dropped a kept GUI.
     cache_why: HashMap<Ref, String>,
     /// ViewportFrames the current walk drew.
@@ -2686,14 +2706,14 @@ impl Gui {
             };
         }
         if self.images_decoding.contains(id) {
-            self.no_cache = Some("image loading");
+            self.wait_image(id);
             return None;
         }
         let _load = rustudio_core::bench::scope("gui_image_load");
         let mut bytes = match store.content(id, doc_dir) {
             Fetch::Ready(b) => b,
             Fetch::Pending => {
-                self.no_cache = Some("image loading");
+                self.wait_image(id);
                 return None;
             }
             Fetch::Unavailable(_) => {
@@ -2712,10 +2732,10 @@ impl Gui {
                     }
                 })
             });
-            match inner.map(|i| store.content(&i, doc_dir)) {
-                Some(Fetch::Ready(b)) => bytes = b,
-                Some(Fetch::Pending) => {
-                    self.no_cache = Some("decal image loading");
+            match inner.as_deref().map(|i| (i, store.content(i, doc_dir))) {
+                Some((_, Fetch::Ready(b))) => bytes = b,
+                Some((inner, Fetch::Pending)) => {
+                    self.wait_image(inner);
                     return None;
                 }
                 _ => {
@@ -2734,8 +2754,8 @@ impl Gui {
             let decoded = decode_gui_image(&bytes, max_dim, max_mips);
             return self.finish_image(ctx, id, decoded);
         }
-        if self.images_decoding.len() + self.images_ready.len() >= 16 {
-            self.no_cache = Some("image decode queue full");
+        if self.images_decoding.len() + self.images_ready.len() >= GUI_DECODES_IN_FLIGHT {
+            self.wait_image(id);
             ctx.request_repaint();
             return None;
         }
@@ -2749,8 +2769,16 @@ impl Gui {
             repaint.request_repaint();
         }));
         self.images_decoding.insert(id.to_string());
-        self.no_cache = Some("image loading");
+        self.wait_image(id);
         None
+    }
+
+    /// The walk drew without image `id` (`image_waiters`).
+    fn wait_image(&mut self, id: &str) {
+        let at = (id.to_string(), self.walk_cur.unwrap_or_else(Ref::none));
+        if !self.walk_waits.contains(&at) {
+            self.walk_waits.push(at);
+        }
     }
 
     fn gui_image_limits(&self) -> (u32, usize) {

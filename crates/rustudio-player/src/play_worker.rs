@@ -1191,6 +1191,20 @@ impl Game {
                 "what": label, "ms_per_frame": ms / frames, "calls": calls,
             })).collect::<Vec<_>>()))
     }
+
+    /// The worker's engine calls from Lua (the bench's `api`, slowest first),
+    /// and its RUSTUDIO_API_SITES file.
+    pub(crate) fn worker_api_profile(&self, frames: f64) -> Option<serde_json::Value> {
+        let worker = &self.play_thread.as_ref()?.worker;
+        let rows = worker.submit(move |_, _| {
+            rustudio_core::bench::write_sites(frames as usize);
+            rustudio_core::bench::take_api()
+        }).and_then(|reply| reply.recv()).ok()?;
+        Some(serde_json::json!(rows.into_iter().take(30)
+            .map(|(label, ms, calls)| serde_json::json!({
+                "what": label, "ms_per_frame": ms / frames, "calls": calls,
+            })).collect::<Vec<_>>()))
+    }
 }
 
 impl Game {

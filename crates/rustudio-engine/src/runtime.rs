@@ -481,6 +481,33 @@ struct Timer {
     args: Option<Vec<Value>>,
     legacy: bool,
     scheduled_step: u64,
+    /// A WaitForChild's once-a-frame check (`child_wait_tick`) instead of a
+    /// resume: `thread` is the waiting thread.
+    child_wait: Option<Box<ChildWait>>,
+}
+
+/// What a pending `Instance:WaitForChild` (the prelude's) checks once a
+/// frame, natively: the child by name (one renamed to it, which its
+/// ChildAdded handler misses), the timeout and the "Infinite yield" warning.
+struct ChildWait {
+    id: u64,
+    parent: Ref,
+    key: String,
+    /// `time()` at the call.
+    start: f64,
+    timeout: ChildWaitTimeout,
+    /// Seconds until the "Infinite yield possible" warning.
+    warn_after: f64,
+    warned: bool,
+    /// The waiter's ChildAdded connection (disconnected if it dies waiting).
+    conn: Value,
+}
+
+enum ChildWaitTimeout {
+    None,
+    After(f64),
+    /// Not a number: the waiter fails on it when woken, so it's woken.
+    Invalid,
 }
 
 #[derive(Default)]
@@ -489,6 +516,9 @@ struct Sched {
     ready: VecDeque<Timer>,
     deferred: VecDeque<(Thread, Vec<Value>)>,
     step: u64,
+    /// WaitForChild calls still waiting (`ChildWait::id`).
+    child_waits: HashSet<u64>,
+    next_child_wait: u64,
 }
 
 // Public Windows Studio uses 0.1 / 60 seconds by default.
@@ -506,6 +536,7 @@ impl Sched {
             args,
             legacy,
             scheduled_step: self.step,
+            child_wait: None,
         });
     }
 }
@@ -614,11 +645,17 @@ impl Signals {
     }
 }
 
-fn prune_layout_listener(lua: &Lua, r: Ref) {
+/// After a connection or waiter on `r` went away: with none left, `r` is
+/// no longer listened to, so its writes take the quiet path and its fires
+/// queue nothing (`fire_at_seq`), as before anything connected. (It stayed
+/// listened to until Destroy: a GUI object React-lua once connected
+/// Changed on paid the full write path, ~4.6x a quiet one, for good.)
+fn prune_listener(lua: &Lua, r: Ref) {
     if let Ok(mut w) = world(lua) {
-        if (w.gui_listening.contains(&r) || w.layout_listening.contains(&r))
-            && signals(lua).is_ok_and(|s| !s.has_listener(r))
+        if w.listening.contains(&r)
+            && signals(lua).is_ok_and(|s| !s.has_listener(r) && !s.destroyed_ancestry.contains_key(&r))
         {
+            w.listening.remove(&r);
             w.forget_layout_listener(r);
         }
     }
@@ -1245,7 +1282,7 @@ impl UserData for LConn {
                                         s.remove_connections(&this.key, true, |c| c.id == this.id);
                                     }
                                 }
-                                prune_layout_listener(lua, this.key.0);
+                                prune_listener(lua, this.key.0);
                                 Ok(true)
                             })?;
                             Ok(Value::Function(crate::cmeta::method(
@@ -1454,14 +1491,13 @@ pub fn variant_to_lua(lua: &Lua, v: &Variant, enum_name: Option<&str>) -> mlua::
                 offset: x.y.offset,
             },
         })?)?,
-        Variant::Enum(e) => match enum_name.and_then(|n| LEnumItem::from_value(n, e.to_u32())) {
-            Some(item) => crate::ltypes::enum_value(lua, item)?,
+        Variant::Enum(e) => match enum_name {
+            Some(n) => crate::ltypes::enum_value_of(lua, n, e.to_u32())?.unwrap_or(Value::Number(e.to_u32() as f64)),
             None => Value::Number(e.to_u32() as f64),
         },
-        Variant::EnumItem(e) => match LEnumItem::from_value(&e.ty, e.value) {
-            Some(item) => crate::ltypes::enum_value(lua, item)?,
-            None => Value::Number(e.value as f64),
-        },
+        Variant::EnumItem(e) => {
+            crate::ltypes::enum_value_of(lua, &e.ty, e.value)?.unwrap_or(Value::Number(e.value as f64))
+        }
         Variant::Ref(r) => inst_value(lua, *r)?,
         Variant::Font(f) => Value::UserData(lua.create_userdata(LFont(f.clone()))?),
         other => crate::ltypes::variant_to_datatype(lua, other)?.unwrap_or(Value::Nil),
@@ -1685,6 +1721,34 @@ enum Disp {
     Other,
 }
 
+/// The method tables by name: each name's base classes in the order the
+/// route computes used to scan the chained tables for it. `lua`: the
+/// Lua-written methods (core, ext, the domains'); `rust`: the others (core,
+/// marked true, then ext, editable, the domains'). A route is worked out
+/// once per (class, key), but a client's first frames work out tens of
+/// thousands (every child name a script indexes is one), and scanning every
+/// table for each was ~0.3 s of a CoreScripts start (measured). Built on
+/// first use, inside a runtime: after the plugin domain is registered.
+struct MethodNames {
+    lua: rustc_hash::FxHashMap<&'static str, Vec<&'static str>>,
+    rust: rustc_hash::FxHashMap<&'static str, Vec<(&'static str, bool)>>,
+}
+
+static METHOD_NAMES: std::sync::LazyLock<MethodNames> = std::sync::LazyLock::new(|| {
+    let mut lua = rustc_hash::FxHashMap::<&'static str, Vec<&'static str>>::default();
+    for (m, base) in LUA_METHODS.iter().chain(ext::LUA_METHODS).chain(domains::lua_methods()) {
+        lua.entry(*m).or_default().push(*base);
+    }
+    let mut rust = rustc_hash::FxHashMap::<&'static str, Vec<(&'static str, bool)>>::default();
+    for (m, base) in METHODS.iter() {
+        rust.entry(*m).or_default().push((*base, true));
+    }
+    for (m, base) in ext::METHODS.iter().chain(editable::METHODS).chain(domains::methods()) {
+        rust.entry(*m).or_default().push((*base, false));
+    }
+    MethodNames { lua, rust }
+});
+
 fn disp(class: rbx_dom_weak::Ustr, key: &str) -> Disp {
     thread_local! {
         static CACHE: std::cell::RefCell<rustc_hash::FxHashMap<rbx_dom_weak::Ustr, rustc_hash::FxHashMap<Box<str>, Disp>>> =
@@ -1702,15 +1766,14 @@ fn disp(class: rbx_dom_weak::Ustr, key: &str) -> Disp {
         }
         // Old scripts use deprecated spellings (findFirstChild, clone, remove…).
         let method = ext::canonical(key).unwrap_or(key);
-        let domain_lua_methods = domains::lua_methods();
-        for (m, base) in LUA_METHODS.iter().chain(ext::LUA_METHODS).chain(domain_lua_methods) {
-            if *m == method && doc::is_a(&class, base) {
+        let names = &*METHOD_NAMES;
+        if let Some((m, bases)) = names.lua.get_key_value(method) {
+            if let Some(base) = bases.iter().find(|b| doc::is_a(&class, b)) {
                 return Disp::LuaMethod(m, base);
             }
         }
-        let domain_methods = domains::methods();
-        for (m, base) in METHODS.iter().chain(ext::METHODS).chain(editable::METHODS).chain(domain_methods) {
-            if *m == method && doc::is_a(&class, base) {
+        if let Some((m, bases)) = names.rust.get_key_value(method) {
+            if let Some((base, _)) = bases.iter().find(|(b, _)| doc::is_a(&class, b)) {
                 return Disp::Method(m, base);
             }
         }
@@ -1732,9 +1795,9 @@ fn method_owner(class: rbx_dom_weak::Ustr, name: &str) -> (bool, bool) {
     if let Some(v) = CACHE.with(|c| c.borrow().get(&class).and_then(|m| m.get(name).copied())) {
         return v;
     }
-    let core = METHODS.iter().any(|(m, b)| *m == name && doc::is_a(&class, b));
-    let domain_methods = domains::methods();
-    let extended = ext::METHODS.iter().chain(editable::METHODS).chain(domain_methods).any(|(m, b)| *m == name && doc::is_a(&class, b));
+    let bases = METHOD_NAMES.rust.get(name).map_or(&[][..], Vec::as_slice);
+    let core = bases.iter().any(|(b, core)| *core && doc::is_a(&class, b));
+    let extended = bases.iter().any(|(b, core)| !*core && doc::is_a(&class, b));
     CACHE.with(|c| c.borrow_mut().entry(class).or_default().insert(name.into(), (core, extended)));
     (core, extended)
 }
@@ -2032,7 +2095,7 @@ fn signal(lua: &Lua, r: Ref, name: &str) -> mlua::Result<Value> {
 
 /// `inst.key` from a script (the Instance `__index`): the capability
 /// gates first (security.rs), for members a rule names, then `index`.
-fn index_entry(lua: &Lua, r: Ref, key: &str, atom: i32) -> mlua::Result<Value> {
+pub(crate) fn index_entry(lua: &Lua, r: Ref, key: &str, atom: i32) -> mlua::Result<Value> {
     let (class_u, parent) = inst_class(lua, r)?;
     let rt = routes::route(class_u, key, atom);
     if rt.restricted {
@@ -2040,7 +2103,7 @@ fn index_entry(lua: &Lua, r: Ref, key: &str, atom: i32) -> mlua::Result<Value> {
             return Ok(v);
         }
     }
-    index_routed(lua, r, key, class_u, parent, rt)
+    index_routed(lua, r, key, class_u, parent, &rt)
 }
 
 /// `index_entry` for the C `__index` (runtime_routes.rs `fast_index`):
@@ -2073,7 +2136,7 @@ fn index_entry_fast(lua: &Lua, r: Ref, key: &str, atom: i32) -> (mlua::Result<Fv
         Default(Variant, Option<&'static str>, rbx_dom_weak::Ustr),
         Full(Ref),
     }
-    let got = (|| -> mlua::Result<(rbx_dom_weak::Ustr, routes::Route, Got)> {
+    let got = (|| -> mlua::Result<(rbx_dom_weak::Ustr, std::rc::Rc<routes::Route>, Got)> {
         let w = world(lua)?;
         let i = w
             .d()
@@ -2157,7 +2220,7 @@ fn index_entry_fast(lua: &Lua, r: Ref, key: &str, atom: i32) -> (mlua::Result<Fv
                     Err(e) => return (Err(e), false),
                 }
             }
-            return (index_routed(lua, r, key, class_u, parent, rt).map(Fv::V), quiet);
+            return (index_routed(lua, r, key, class_u, parent, &rt).map(Fv::V), quiet);
         }
         Got::Name(name) => {
             rustudio_core::telemetry::touch(class_u.as_str(), key);
@@ -2186,6 +2249,11 @@ fn index_entry_fast(lua: &Lua, r: Ref, key: &str, atom: i32) -> (mlua::Result<Fv
         Got::Stored(v, en) => {
             rustudio_core::telemetry::touch(class_u.as_str(), key);
             variant_to_lua(lua, &v, en)
+        }
+        Got::Default(Variant::CFrame(cf), _, canon) => {
+            rustudio_core::telemetry::touch(class_u.as_str(), key);
+            crate::lua_bridge::default_read(lua, class_u.as_str(), canon.as_str());
+            return (Ok(Fv::CFrame(Xform::from_cframe(&cf))), quiet);
         }
         Got::Default(v, en, canon) => {
             rustudio_core::telemetry::touch(class_u.as_str(), key);
@@ -2235,6 +2303,28 @@ pub(crate) fn native_call(lua: &Lua, r: Ref, name: &str, atom: i32, args: &[NArg
     let instance = w.d().dom.get_by_ref(r)?;
     let class_u = instance.class;
     let rt = routes::route(class_u, name, atom);
+    // WaitForChild on a child that is there: the Lua implementation
+    // (`__rs_lua_methods.WaitForChild`) answers FindFirstChild's child at
+    // once, without waiting; answered here without entering Lua. A missing
+    // child (or a FindFirstChild a domain or gate takes) goes to Lua.
+    if let Disp::LuaMethod("WaitForChild", _) = rt.disp {
+        let Some(NArg::Str(child, _)) = args.first() else { return None };
+        if rt.restricted || args.len() > 2 || !routes::find_first_child_core(class_u) {
+            return None;
+        }
+        drop(w);
+        let found = match find_named_child_plain(lua, r, child) {
+            Ok(Some(c)) => Some((c, true)),
+            // (an aliased service may be made: not quiet)
+            Ok(None) => match find_named_child(lua, r, child) {
+                Ok(c) => c.map(|c| (c, false)),
+                Err(e) => return Some(Err(e)),
+            },
+            Err(e) => return Some(Err(e)),
+        }?;
+        rustudio_core::telemetry::touch(class_u.as_str(), name);
+        return Some(Ok((Fv::Inst(found.0), found.1)));
+    }
     let Disp::Method(m, _) = rt.disp else { return None };
     if rt.restricted || rt.overridable || rt.method.domains != 0 {
         return None;
@@ -2484,7 +2574,7 @@ fn brightness_write(lua: &Lua, r: Ref, atom: i32, value: f32) -> Option<mlua::Re
 
 /// A written value read straight off the Lua stack (`typed_write`).
 #[derive(Clone, Copy)]
-pub(crate) enum FastVal {
+pub(crate) enum FastVal<'a> {
     Num(f64),
     Bool(bool),
     Vec3(Vec3),
@@ -2493,6 +2583,8 @@ pub(crate) enum FastVal {
     Color3([f32; 3]),
     UDim(LUDim),
     UDim2(LUDim2),
+    /// A Lua string's bytes (a string property: Text, a Value's Value…).
+    Str(&'a [u8]),
 }
 
 fn joint_pose_property(class: &str, name: &str) -> bool {
@@ -2521,7 +2613,7 @@ fn camera_zoom_opposite(class: &str, property: &str) -> Option<&'static str> {
 /// looking the World up again; an unchanged value is not stored again
 /// (it fires nothing either way). Some(quiet): done (quiet: nothing can
 /// have been fired); None: take the full path.
-pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal) -> Option<mlua::Result<bool>> {
+pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal<'_>) -> Option<mlua::Result<bool>> {
     if domains::route_check_on() {
         return None;
     }
@@ -2569,12 +2661,24 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal)
         return Some(store_prop_in_world(lua, w, r, *CFRAME, value, true).map(|_| no_dispatch));
     }
     let canon = info.canon.as_str();
-    if key == "FontSize" || canon == "Disabled" || (canon == "Health" && class == "Humanoid")
+    // (A plugin writing Source asks the store first: newindex_entry.)
+    if key == "FontSize" || canon == "Disabled" || canon == "Source" || (canon == "Health" && class == "Humanoid")
         || camera_zoom_opposite(class, canon).is_some()
     {
         return None;
     }
     let (ty, _) = info.ty?;
+    // The same text again: nothing to convert or store (React-lua writes
+    // every prop of an element it updates).
+    if let (VariantType::String, FastVal::Str(b)) = (ty, val) {
+        if matches!(instance.properties.get(&info.canon), Some(Variant::String(s)) if s.as_bytes() == b) {
+            rustudio_core::telemetry::touch(class, key);
+            if !info.acts {
+                crate::lua_bridge::plain_write(lua, class, canon);
+            }
+            return Some(Ok(w.now.is_empty()));
+        }
+    }
     let value = match (ty, val) {
         (VariantType::Float32, FastVal::Num(n)) => {
             let f = n as f32;
@@ -2606,6 +2710,11 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal)
         (VariantType::UDim2, FastVal::UDim2(x)) => {
             Variant::UDim2(UDim2::new(UDim::new(x.x.scale, x.x.offset), UDim::new(x.y.scale, x.y.offset)))
         }
+        // (As lua_text: invalid UTF-8 keeps its valid runs.)
+        (VariantType::String, FastVal::Str(b)) => Variant::String(match std::str::from_utf8(b) {
+            Ok(t) => t.to_owned(),
+            Err(_) => b.utf8_chunks().map(|c| c.valid()).collect(),
+        }),
         _ => return None,
     };
     rustudio_core::telemetry::touch(class, key);
@@ -2679,12 +2788,12 @@ fn newindex_entry(lua: &Lua, r: Ref, key: &str, value: Value, atom: i32) -> mlua
             return Ok(());
         }
     }
-    newindex_routed(lua, r, key, value, class_u, rt)
+    newindex_routed(lua, r, key, value, class_u, &rt)
 }
 
 fn index(lua: &Lua, r: Ref, key: &str) -> mlua::Result<Value> {
     let (class_u, parent) = inst_class(lua, r)?;
-    index_routed(lua, r, key, class_u, parent, routes::route(class_u, key, -1))
+    index_routed(lua, r, key, class_u, parent, &routes::route(class_u, key, -1))
 }
 
 fn index_routed(
@@ -2693,7 +2802,7 @@ fn index_routed(
     key: &str,
     class_u: rbx_dom_weak::Ustr,
     parent: Ref,
-    rt: routes::Route,
+    rt: &routes::Route,
 ) -> mlua::Result<Value> {
     let class: &str = class_u.as_str();
     rustudio_core::telemetry::touch(class, key);
@@ -2792,16 +2901,9 @@ fn index_routed(
 /// Whether rustudio itself implements `name` on `class` (a method, an event
 /// or a reflected property), as opposed to answering it with a stub.
 fn real_member(class: &str, name: &str) -> bool {
-    let domain_lua_methods = domains::lua_methods();
-    let domain_methods = domains::methods();
-    LUA_METHODS
-        .iter()
-        .chain(ext::LUA_METHODS)
-        .chain(domain_lua_methods)
-        .chain(METHODS.iter())
-        .chain(ext::METHODS)
-        .chain(editable::METHODS).chain(domain_methods)
-        .any(|(m, base)| *m == name && doc::is_a(class, base))
+    let names = &*METHOD_NAMES;
+    names.lua.get(name).is_some_and(|bases| bases.iter().any(|b| doc::is_a(class, b)))
+        || names.rust.get(name).is_some_and(|bases| bases.iter().any(|(b, _)| doc::is_a(class, b)))
         || event_exists(class, name)
         || ext::event_exists(class, name)
         || domains::event_exists(class, name)
@@ -3002,7 +3104,7 @@ fn prop_get_plain(
     // Instance.Attributes): a child of that name answers, as in Studio.
     // A game's `require(Packages.Attributes)` got nil here and its
     // whole player setup failed (2026-11-21).
-    if prop.is_some() && prop_hidden_from_scripts(class, key) && find_named_child(lua, r, key)?.is_some() {
+    if prop.is_some_and(|p| p.hidden) && find_named_child(lua, r, key)?.is_some() {
         return Ok(None);
     }
     let (enum_name, value, defaulted) = match prop {
@@ -4286,7 +4388,7 @@ pub(crate) fn set_callback(lua: &Lua, r: Ref, key: &str, value: Value) -> mlua::
 
 fn newindex(lua: &Lua, r: Ref, key: &str, value: Value) -> mlua::Result<()> {
     let (class_u, _) = inst_class(lua, r)?;
-    newindex_routed(lua, r, key, value, class_u, routes::route(class_u, key, -1))
+    newindex_routed(lua, r, key, value, class_u, &routes::route(class_u, key, -1))
 }
 
 /// `inst.key = value` with the member's route (runtime_routes.rs): only
@@ -4297,7 +4399,7 @@ fn newindex_routed(
     key: &str,
     value: Value,
     class_u: rbx_dom_weak::Ustr,
-    rt: routes::Route,
+    rt: &routes::Route,
 ) -> mlua::Result<()> {
     let class: &str = class_u.as_str();
     rustudio_core::telemetry::touch(class, key);
@@ -4341,6 +4443,8 @@ fn newindex_routed(
             .ok_or_else(|| rt_err(&format!("Invalid value \"{name}\" for enum FontSize")))?;
         return newindex(lua, r, "TextSize", Value::Number(px));
     }
+    // Any callback member of the API dump (GuiService.SendCoreUiNotification,
+    // which NotificationScript2 assigns): kept for whatever invokes it.
     if matches!(rt.disp, Disp::Callback) {
         return set_callback(lua, r, key, value);
     }
@@ -4830,7 +4934,7 @@ fn stop_script_callbacks(lua: &Lua, set: &HashSet<Ref>, include_retired: bool) {
         s.waiters = waiters;
     }
     for r in changed {
-        prune_layout_listener(lua, r);
+        prune_listener(lua, r);
     }
     retain_scheduled(lua, |th| !thread_runs_any(lua, th, set));
     retain_invokes(lua, |th| !thread_runs_any(lua, th, set));
@@ -5259,11 +5363,16 @@ fn part_pivot(d: &Document, r: Ref) -> Option<Xform> {
     })
 }
 
-fn model_pivot(w: &World, r: Ref) -> Xform {
+pub(crate) fn model_pivot(w: &World, r: Ref) -> Xform {
     // Roblox: the PrimaryPart's pivot (CFrame · PivotOffset), else the
     // model's own WorldPivotData, else the centre of its parts' bounds.
+    // (Keys interned once: interning them per read was a fifth of a
+    // ten-part model's GetPivot.)
+    static KEYS: std::sync::LazyLock<[rbx_dom_weak::Ustr; 4]> =
+        std::sync::LazyLock::new(|| [ustr("PrimaryPart"), ustr("WorldPivotData"), ustr("CFrame"), ustr("Size")]);
+    let [k_primary, k_pivot, k_cframe, k_size] = *KEYS;
     let d = w.d();
-    if let Some(Variant::Ref(pp)) = d.prop(r, "PrimaryPart") {
+    if let Some(Variant::Ref(pp)) = d.prop_key(r, k_primary) {
         if let Some(pivot) = part_pivot(d, pp) {
             return pivot;
         }
@@ -5271,7 +5380,7 @@ fn model_pivot(w: &World, r: Ref) -> Xform {
     if let Some(Variant::OptionalCFrame(Some(cf))) = d
         .dom
         .get_by_ref(r)
-        .and_then(|i| i.properties.get(&ustr("WorldPivotData")).cloned())
+        .and_then(|i| i.properties.get(&k_pivot).cloned())
     {
         return Xform::from_cframe(&cf);
     }
@@ -5282,9 +5391,9 @@ fn model_pivot(w: &World, r: Ref) -> Xform {
     let mut any = false;
     for i in d.dom.descendants_of(r) {
         if doc::is_a(&i.class, "BasePart") {
-            if let Some(Variant::CFrame(cf)) = d.prop(i.referent(), "CFrame") {
+            if let Some(Variant::CFrame(cf)) = d.prop_key(i.referent(), k_cframe) {
                 let xf = Xform::from_cframe(&cf);
-                let half = match d.prop(i.referent(), "Size") {
+                let half = match d.prop_key(i.referent(), k_size) {
                     Some(Variant::Vector3(s)) => Vec3::new(s.x, s.y, s.z) * 0.5,
                     _ => Vec3::ZERO,
                 };
@@ -6326,7 +6435,7 @@ fn call_method_routed(
 
 /// Lua side of the runtime: everything that yields, plus the signal type.
 const PRELUDE: &str = r##"
-local rs_wait, rs_wait_signal, rs_output, rs_connect, rs_load_module, rs_index, rs_newindex = ...
+local rs_wait, rs_wait_signal, rs_output, rs_connect, rs_load_module, rs_index, rs_newindex, rs_child_wait, rs_child_wait_done = ...
 local yield, running = coroutine.yield, coroutine.running
 -- A wait where the thread can't yield (called through an engine call: a
 -- GetCore handler run from Rust) fails as the yield would, before it is
@@ -6578,6 +6687,8 @@ function __rs_member_check(self, class, name)
     end
 end
 local member = __rs_member_check
+-- (WaitForChild's "Infinite yield possible" warning, seconds)
+local WAIT_WARN_AFTER = 5
 function __rs_lua_methods.WaitForChild(self, name, timeout)
     local c = self:FindFirstChild(name)
     if c then return c end
@@ -6597,8 +6708,12 @@ function __rs_lua_methods.WaitForChild(self, name, timeout)
     -- whose handler is built; one tool's handler waits on its ToolWeld,
     -- which arrives in the batch that also brings a second tool, and the
     -- second tool was equipped instead.) A tick each frame still checks the
-    -- name (a renamed child), the timeout and the warning.
-    local thread, armed, waiting = coroutine.running(), false, true
+    -- name (a renamed child), the timeout and the warning: natively
+    -- (rs_child_wait, the scheduler's `child_wait_tick`), waking this thread
+    -- only when one of them is due. A Lua ticker woke it every frame to look:
+    -- two thread resumes a frame for each call still waiting, and Roblox's
+    -- CoreScripts keep ~15 waits that never end.
+    local thread, armed = coroutine.running(), false
     local key = tostring(name)
     local function wake()
         if armed and coroutine.status(thread) == "suspended" then
@@ -6609,25 +6724,19 @@ function __rs_lua_methods.WaitForChild(self, name, timeout)
     local added = self.ChildAdded:Connect(function(child)
         if child.Name == key then wake() end
     end)
-    task.spawn(function()
-        while waiting and coroutine.status(thread) ~= "dead" do
-            task.wait()
-            wake()
-        end
-        added:Disconnect()
-    end)
+    local tick = rs_child_wait(self, key, thread, start, timeout, WAIT_WARN_AFTER, added)
     while true do
         armed = true
         coroutine.yield()
         c = self:FindFirstChild(name)
         if c then break end
         if timeout and time() - start >= timeout then break end
-        if not timeout and not warned and time() - start >= 5 then
+        if not timeout and not warned and time() - start >= WAIT_WARN_AFTER then
             warned = true
             rs_output("warn_stack", "Infinite yield possible on '" .. full .. ":WaitForChild(\"" .. tostring(name) .. "\")'", debug.traceback(nil, 2), line)
         end
     end
-    waiting = false
+    rs_child_wait_done(tick)
     added:Disconnect()
     return c
 end
@@ -6981,13 +7090,35 @@ impl Runtime {
                 Ok(th)
             })?,
         )?;
+        // task.cancel closes the thread: it never resumes, whatever it waits
+        // on (a timer, a signal's :Wait(), WaitForChild…), and
+        // coroutine.status reads "dead" [verified: Roblox's task library
+        // reference, "Cancels a thread and closes it, preventing it from
+        // resuming"; a game's FOV tween loop (`while … do … FieldOfView =
+        // lerp …; RenderStepped:Wait() end`) relies on it, its next tween
+        // cancelling the last]. Dropping only queued timers left a thread in
+        // a signal's waiters to run on beside its replacement.
+        let close: Function = g.get::<Table>("coroutine")?.get("close")?;
         task.set(
             "cancel",
-            lua.create_function(|lua, th: Thread| {
-                let mut s = sched(lua)?;
-                s.timers.retain(|t| t.thread != th);
-                s.ready.retain(|t| t.thread != th);
-                s.deferred.retain(|(t, _)| *t != th);
+            lua.create_function(move |lua, th: Thread| {
+                {
+                    let mut s = sched(lua)?;
+                    // (a WaitForChild's tick stays: it disconnects the
+                    // waiter's ChildAdded once it sees the thread dead)
+                    s.timers.retain(|t| t.thread != th || t.child_wait.is_some());
+                    s.ready.retain(|t| t.thread != th || t.child_wait.is_some());
+                    s.deferred.retain(|(t, _)| *t != th);
+                }
+                {
+                    let mut s = signals(lua)?;
+                    s.waiters.retain(|_, v| {
+                        v.retain(|(_, t)| *t != th);
+                        !v.is_empty()
+                    });
+                }
+                // (A thread that died of an error closes to false, its error.)
+                close.call::<MultiValue>(&th)?;
                 Ok(())
             })?,
         )?;
@@ -7038,6 +7169,33 @@ impl Runtime {
         let rs_wait = lua.create_function(|lua, (th, t, legacy): (Thread, f64, bool)| {
             let now = world(lua)?.time;
             sched(lua)?.schedule(now, t, th, None, legacy);
+            Ok(())
+        })?;
+        // A WaitForChild still waiting (the prelude's): its once-a-frame
+        // check, a timer the scheduler runs natively (`child_wait_tick`) the
+        // way the Lua ticker's `task.wait()` was run. Returns its id, for
+        // rs_child_wait_done when the wait ends.
+        let rs_child_wait = lua.create_function(
+            |lua, (inst, key, th, start, timeout, warn_after, conn): (LInst, String, Thread, f64, Value, f64, Value)| {
+                let timeout = match timeout {
+                    Value::Nil | Value::Boolean(false) => ChildWaitTimeout::None,
+                    Value::Number(n) => ChildWaitTimeout::After(n),
+                    Value::Integer(n) => ChildWaitTimeout::After(n as f64),
+                    _ => ChildWaitTimeout::Invalid,
+                };
+                let now = world(lua)?.time;
+                let mut s = sched(lua)?;
+                s.next_child_wait += 1;
+                let id = s.next_child_wait;
+                s.child_waits.insert(id);
+                s.schedule(now, 0.0, th, None, false);
+                let cw = ChildWait { id, parent: inst.0, key, start, timeout, warn_after, warned: false, conn };
+                s.timers.last_mut().expect("just scheduled").child_wait = Some(Box::new(cw));
+                Ok(id)
+            },
+        )?;
+        let rs_child_wait_done = lua.create_function(|lua, id: u64| {
+            sched(lua)?.child_waits.remove(&id);
             Ok(())
         })?;
         let rs_wait_signal =
@@ -7218,6 +7376,8 @@ impl Runtime {
                 rs_load_module,
                 rs_index,
                 rs_newindex,
+                rs_child_wait,
+                rs_child_wait_done,
             ))?;
         // Roblox's are C functions, and Adonis checks (crates/rustudio-engine/src/cmeta.rs); the
         // prelude's Lua shims stay for anything that calls them directly.
@@ -8038,6 +8198,10 @@ impl Runtime {
                 }
                 continue;
             }
+            if let Some(cw) = t.child_wait {
+                child_wait_tick(lua, t.thread, cw);
+                continue;
+            }
             let args = t
                 .args
                 .unwrap_or_else(|| {
@@ -8599,6 +8763,12 @@ fn unstarted_label(th: &Thread) -> Option<String> {
     }
 }
 
+thread_local! {
+    /// A CoreScript thread is being resumed (its time counts once in
+    /// `lua_core`).
+    static CORE_RESUMING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// `resume`, timed per thread while a bench runs. A new thread is labelled
 /// before it runs: once resumed it may have finished, and a finished
 /// thread's stack names nothing ("(resume) ?").
@@ -8612,19 +8782,75 @@ fn resume_thread_timed(lua: &Lua, th: &Thread, args: Vec<Value>) {
     }
 }
 
+/// One frame's tick of a WaitForChild still waiting (`ChildWait`), run where
+/// the prelude's Lua ticker ran (a timer due each frame): resumes the waiting
+/// thread only when what it checks on waking is due (the child there by name,
+/// the timeout passed, the warning's time come) instead of resuming a ticker
+/// and the waiter every frame, then ticks again next frame while it waits.
+/// A waiter that died waiting (task.cancel, an error) loses its ChildAdded
+/// connection, as the ticker disconnected it.
+fn child_wait_tick(lua: &Lua, th: Thread, mut cw: Box<ChildWait>) {
+    if !sched(lua).is_ok_and(|s| s.child_waits.contains(&cw.id)) {
+        return;
+    }
+    let dead = |th: &Thread| matches!(th.status(), ThreadStatus::Finished | ThreadStatus::Error);
+    if th.status() == ThreadStatus::Resumable {
+        let Ok((time, edit)) = world(lua).map(|w| (w.time, w.mode == RunMode::Edit)) else { return };
+        // (time() as the waiter reads it: 0 in the edit DataModel)
+        let elapsed = if edit { 0.0 } else { time } - cw.start;
+        let warn = matches!(cw.timeout, ChildWaitTimeout::None) && !cw.warned && elapsed >= cw.warn_after;
+        let due = warn
+            || match cw.timeout {
+                ChildWaitTimeout::After(t) => elapsed >= t,
+                ChildWaitTimeout::Invalid => true,
+                ChildWaitTimeout::None => false,
+            }
+            // (FindFirstChild as the waiter calls it: at its identity, which
+            // decides whether a hidden service answers on `game`; an error
+            // is the waiter's to raise)
+            || security::with_main_identity(lua, security::of(&th), || find_named_child(lua, cw.parent, &cw.key))
+                .map_or(true, |c| c.is_some());
+        if due {
+            cw.warned |= warn;
+            crate::script_profiler::with_entry(
+                crate::script_profiler::EntryKind::Timer,
+                || (None, None),
+                || resume_thread_timed(lua, &th, Vec::new()),
+            );
+        }
+    }
+    let Ok(mut s) = sched(lua) else { return };
+    if !s.child_waits.contains(&cw.id) {
+        return;
+    }
+    if dead(&th) {
+        s.child_waits.remove(&cw.id);
+        drop(s);
+        let _ = match &cw.conn {
+            Value::UserData(u) => mlua::ObjectLike::call_method::<()>(u, "Disconnect", ()),
+            Value::Table(t) => mlua::ObjectLike::call_method::<()>(t, "Disconnect", ()),
+            _ => Ok(()),
+        };
+        return;
+    }
+    let Ok(now) = world(lua).map(|w| w.time) else { return };
+    s.schedule(now, 0.0, th, None, false);
+    s.timers.last_mut().expect("just scheduled").child_wait = Some(cw);
+}
+
 /// Resumes a coroutine under the script timeout, routing errors to Output.
 pub fn resume(lua: &Lua, th: &Thread, args: Vec<Value>) {
     if th.status() != ThreadStatus::Resumable {
         return;
     }
-    let outermost = lua
-        .app_data_ref::<Budget>()
-        .is_some_and(|b| b.start.is_none());
-    if outermost {
-        if let Some(mut b) = lua.app_data_mut::<Budget>() {
+    // (One borrow: the outermost resume starts the timeout budget.)
+    let outermost = lua.app_data_mut::<Budget>().is_some_and(|mut b| {
+        let first = b.start.is_none();
+        if first {
             b.start = Some(Instant::now());
         }
-    }
+        first
+    });
     let hitch = rustudio_core::bench::hitch_on().then(Instant::now);
     let label = hitch.map(|_| thread_label(lua, th));
     if hitch.is_some() && outermost {
@@ -8636,8 +8862,15 @@ pub fn resume(lua: &Lua, th: &Thread, args: Vec<Value>) {
         }
     }
     let prof = crate::script_profiler::begin_resume(lua, th);
+    // (a bench's `lua_core`: time on CoreScript threads, outermost only)
+    let core = (rustudio_core::bench::lua_prof_on() && security::of(th) == security::CORE && !CORE_RESUMING.replace(true))
+        .then(|| rustudio_core::bench::scope("lua_core"));
     // Engine-scheduled coroutines have no caller waiting for their results.
     let r = th.resume::<()>(MultiValue::from_vec(args));
+    if core.is_some() {
+        CORE_RESUMING.set(false);
+    }
+    drop(core);
     if let Some(p) = prof {
         crate::script_profiler::end_resume(p, th.status() != ThreadStatus::Resumable);
     }
@@ -9813,6 +10046,54 @@ mod tests {
         assert!(out.iter().any(|(_, s)| s.starts_with("V3 2, 3, 4")), "{out:?}");
     }
 
+    /// Vector3 methods called as `v:M(...)` (dtmeta's namecall fast path)
+    /// answer what the same methods read off the value and called answer
+    /// (the Rust implementation), errors included.
+    #[test]
+    fn vector3_namecall_fast_path_matches_the_methods() {
+        let out = run(r#"
+            local a, b = Vector3.new(1, -2, 0.5), Vector3.new(-3, 4, 0)
+            local function same(x, y) return x == y or (x ~= x and y ~= y) end
+            local checks = {
+                {a:Dot(b), a.Dot(a, b)}, {a:Cross(b), a.Cross(a, b)}, {a:Lerp(b, 0.25), a.Lerp(a, b, 0.25)},
+                {a:lerp(b, 0.75), a.lerp(a, b, 0.75)}, {a:Abs(), a.Abs(a)}, {a:Floor(), a.Floor(a)}, {a:Ceil(), a.Ceil(a)},
+                {a:Sign(), a.Sign(a)}, {Vector3.zero:Sign(), Vector3.zero.Sign(Vector3.zero)}, {a:Min(b), a.Min(a, b)},
+                {a:Max(b), a.Max(a, b)}, {a:Angle(b), a.Angle(a, b)}, {a:FuzzyEq(a + Vector3.new(1e-6, 0, 0)), true},
+                {a:FuzzyEq(b, 10), a.FuzzyEq(a, b, 10)}, {a:FuzzyEq(b), false},
+            }
+            for i, c in checks do assert(same(c[1], c[2]), "check " .. i .. ": " .. tostring(c[1]) .. " vs " .. tostring(c[2])) end
+            local ok, e1 = pcall(function() return a:Dot(5) end)
+            local ok2, e2 = pcall(function() return a.Dot(a, 5) end)
+            assert(not ok and not ok2, "Dot(5) fails")
+            print("V3FAST ok")
+        "#);
+        assert!(out.iter().any(|(_, s)| s.starts_with("V3FAST ok")), "{out:?}");
+    }
+
+    /// Enum property reads hand out the one EnumItem per item (the same
+    /// value as Enum.Material.X, rawequal, one table key), stored or
+    /// default; a default CFrame and a stored one read as CFrames.
+    #[test]
+    fn enum_and_cframe_reads_keep_identity_and_values() {
+        let out = run(r#"
+            local p = Instance.new("Part")
+            assert(rawequal(p.Material, Enum.Material.Plastic), "default Material")
+            p.Material = Enum.Material.Neon
+            assert(rawequal(p.Material, Enum.Material.Neon) and rawequal(p.Material, p.Material), "stored Material")
+            local t = {[Enum.Material.Neon] = 1}
+            assert(t[p.Material] == 1, "one table key")
+            assert(typeof(p.CFrame) == "CFrame" and p.CFrame == CFrame.new(), "default CFrame")
+            p.CFrame = CFrame.new(1, 2, 3) * CFrame.Angles(0, 1, 0)
+            local got, want = p.CFrame, CFrame.new(1, 2, 3) * CFrame.Angles(0, 1, 0)
+            assert(typeof(got) == "CFrame" and got.Position == want.Position and (got.LookVector - want.LookVector).Magnitude < 1e-5, "stored CFrame")
+            assert(typeof(p.Size) == "Vector3" and typeof(p.Anchored) == "boolean", "Size / Anchored defaults")
+            p.Size, p.Anchored = Vector3.new(3, 1, 5), true
+            assert(p.Size == Vector3.new(3, 1, 5) and p.Anchored == true, "Size / Anchored stored")
+            print("ENUMCF ok")
+        "#);
+        assert!(out.iter().any(|(_, s)| s.starts_with("ENUMCF ok")), "{out:?}");
+    }
+
     /// A class neither the reflection database nor the API dump lists (a
     /// place saved by a newer Studio, an internal class) is still an
     /// Instance [Roblox docs: Instance]: it has Instance's members.
@@ -9936,6 +10217,45 @@ mod tests {
         // The stack is as it was: a good chunk loads and runs after.
         let good = crate::bytecode_cache::compiler().compile("--!native\nreturn 1 + 2").unwrap();
         assert_eq!(lua.load(&good[..]).set_mode(mlua::chunk::ChunkMode::Binary).eval::<i32>().unwrap(), 3);
+    }
+
+    /// Damaged bytecode fails to load instead of crashing the process. A
+    /// place file stored a game's compiled LocalScript as text through a
+    /// lossy UTF-8 conversion (each invalid byte became EF BF BD); the
+    /// loader read string and proto ids out of range and Play died with
+    /// SIGSEGV in loadsafe [verified: gdb, an offline Play of a 10.5k
+    /// instance place, 2026-12-05]. Every truncation of a good chunk fails
+    /// too, and no single damaged byte crashes the loader.
+    #[test]
+    fn damaged_bytecode_fails_the_load() {
+        let source = r##"
+            local t = {a = 0.1, b = "héllo \u{2713}", c = {1, 2, 3}, [4] = vector.create(1, 2, 3)}
+            local function f(x, ...) return x * 1.7 + select("#", ...), t.a, math.floor(x) end
+            local g = function() return f(2.5, t.b, t.c) end
+            return g(), workspace and workspace.Name, string.format("%d", 1e6)
+        "##;
+        let good = crate::bytecode_cache::compiler().compile(source).unwrap();
+        let lua = Lua::new();
+        lua.enable_jit(false);
+        let load = |b: &[u8]| lua.load(b).set_mode(mlua::chunk::ChunkMode::Binary).set_name("=T").into_function();
+        let lossy = String::from_utf8_lossy(&good).into_owned().into_bytes();
+        assert_ne!(lossy, good, "the chunk has non-UTF-8 bytes");
+        let err = load(&lossy).unwrap_err().to_string();
+        assert!(err.contains("T: malformed bytecode"), "{err}");
+        for n in 1..good.len() {
+            assert!(load(&good[..n]).is_err(), "a chunk cut at {n} loads");
+        }
+        for i in 0..good.len() {
+            for v in [0x00, 0x7f, 0x80, 0xff] {
+                let mut b = good.clone();
+                b[i] = v;
+                let _ = load(&b);
+            }
+        }
+        // The stack is as it was: the good chunk loads and runs after.
+        let (_, ws, n): (f64, mlua::Value, String) = load(&good).unwrap().call(()).unwrap();
+        assert!(ws.is_nil());
+        assert_eq!(n, "1000000");
     }
 
     #[test]
@@ -10119,6 +10439,42 @@ mod tests {
         check(r#"counts.Open[1] == 1 and counts.Open[2] == 1"#);
         check(r#"counts.Fire[1] == 2 and counts.Fire[2] == 2"#);
         check(r#"counts.Off[1] == 0 and counts.Shut[1] == 0 and counts.Jump[1] == 0"#);
+        let out = rt.leave().output;
+        assert!(out.iter().all(|(level, _)| *level != Level::Error), "{out:?}");
+    }
+
+    #[test]
+    fn cancelled_thread_waiting_on_a_signal_never_resumes() {
+        // A tween loop (`… RenderStepped:Wait()`) cancelled by the next
+        // tween: only the new one may write.
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local rs = game:GetService("RunService")
+            local current
+            local function tween(to)
+                if current then task.cancel(current) end
+                current = task.spawn(function()
+                    for _ = 1, 3 do
+                        value = to
+                        rs.RenderStepped:Wait()
+                    end
+                    value = to
+                end)
+            end
+            tween(104)
+            first = current
+            tween(49)
+        "#).exec().unwrap();
+        let rs = { let w = world(&rt.lua).unwrap(); w.d().find_child(w.d().dom.root_ref(), "RunService").unwrap() };
+        for _ in 0..5 {
+            rt.fire(rs, "RenderStepped", vec![Value::Number(1.0 / 60.0)]);
+            let v: f64 = rt.lua.load("return value").eval().unwrap();
+            assert_eq!(v, 49.0, "the cancelled tween wrote");
+        }
+        let status: String = rt.lua.load("return coroutine.status(first)").eval().unwrap();
+        assert_eq!(status, "dead");
         let out = rt.leave().output;
         assert!(out.iter().all(|(level, _)| *level != Level::Error), "{out:?}");
     }
@@ -10370,6 +10726,138 @@ mod tests {
         assert!(has("order Gun,Knife "), "{out:?}");
         assert!(has("timeout nil "), "{out:?}");
         assert!(has("renamed Renamed "), "{out:?}");
+    }
+
+    /// The last handler leaving an instance stops it being listened to
+    /// (writes take the quiet path again); a remaining one keeps it.
+    #[test]
+    fn disconnecting_the_last_handler_stops_listening() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        let env = crate::globals_parity::harness_env(&rt.lua).unwrap();
+        let p: Value = rt
+            .lua
+            .load(
+                r#"local l = Instance.new("TextLabel")
+                l.Parent = workspace
+                local n = 0
+                local a = l:GetPropertyChangedSignal("Text"):Connect(function() n += 1 end)
+                local b = l.Changed:Connect(function() end)
+                a:Disconnect()
+                l.Text = "x"
+                _G.keep = function() return n, b end
+                return l"#,
+            )
+            .set_environment(env.clone())
+            .eval()
+            .unwrap();
+        let r = opt_inst(&p).unwrap();
+        assert!(world(&rt.lua).unwrap().listening.contains(&r));
+        rt.lua.load(r#"local _, b = _G.keep() b:Disconnect()"#).set_environment(env).exec().unwrap();
+        assert!(!world(&rt.lua).unwrap().listening.contains(&r));
+        rt.leave();
+    }
+
+    /// String properties written from the stack (`typed_write`) store,
+    /// fire and read back as the full path does; WaitForChild on a child
+    /// that is there answers it at once.
+    #[test]
+    fn string_writes_and_present_wait_for_child_match_the_full_path() {
+        let out = run(r#"
+            local l = Instance.new("TextLabel")
+            l.Parent = workspace
+            local seen = {}
+            l:GetPropertyChangedSignal("Text"):Connect(function() table.insert(seen, l.Text) end)
+            l.Text = "a"
+            l.Text = "a"
+            l.Text = "b\255c"
+            local v = Instance.new("StringValue")
+            v.Value = "x"
+            l.Name = "Label"
+            print("seen " .. table.concat(seen, ",") .. " " .. #l.Text .. " " .. v.Value)
+            print("wfc " .. tostring(workspace:WaitForChild("Label") == l) .. " " .. tostring(workspace:WaitForChild("Label", 1) == l))
+            print("bad " .. tostring(pcall(function() return workspace:WaitForChild(nil) end)))
+        "#);
+        let has = |want: &str| out.iter().any(|(_, s)| s.starts_with(want));
+        assert!(has("seen a,bc 2 x"), "{out:?}");
+        assert!(has("wfc true true"), "{out:?}");
+        assert!(has("bad false"), "{out:?}");
+    }
+
+    /// Handler threads are reused only when nothing can tell: a thread a
+    /// handler stored (coroutine.running) stays its own and dead, an error
+    /// or a yield inside a handler leaves later handlers and the yielded
+    /// one unaffected.
+    #[test]
+    fn reused_handler_threads_are_invisible() {
+        let out = run(r#"
+            local be = Instance.new("BindableEvent")
+            local kept, order = {}, {}
+            be.Event:Connect(function(k)
+                if k == "keep" then table.insert(kept, coroutine.running()) end
+                if k == "err" then error("boom") end
+                if k == "yield" then task.wait() table.insert(order, "resumed") end
+                table.insert(order, k)
+            end)
+            for _, k in {"plain", "keep", "plain", "err", "plain", "keep", "yield", "plain", "plain"} do
+                be:Fire(k)
+            end
+            task.wait()
+            task.wait()
+            print("kept " .. #kept .. " " .. tostring(kept[1] ~= kept[2]) .. " "
+                .. coroutine.status(kept[1]) .. " " .. coroutine.status(kept[2]))
+            print("order " .. table.concat(order, ","))
+            print("main " .. tostring(coroutine.running() ~= nil))
+        "#);
+        let has = |want: &str| out.iter().any(|(_, s)| s.starts_with(want));
+        assert!(has("kept 2 true dead dead"), "{out:?}");
+        assert!(has("order plain,keep,plain,plain,keep,plain,plain,resumed,yield"), "{out:?}");
+        assert!(out.iter().any(|(_, s)| s.contains("boom")), "{out:?}");
+        assert!(has("main true"), "{out:?}");
+    }
+
+    /// A pending WaitForChild is checked natively once a frame: it warns
+    /// once at 5 s, a child that arrives wakes it, and one cancelled while
+    /// waiting leaves no tick behind once its tick sees it dead.
+    #[test]
+    fn wait_for_child_ticks_natively() {
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("T").with_property(
+                "Source",
+                r#"
+                    task.spawn(function() workspace:WaitForChild("Never") end)
+                    local gone = task.spawn(function() workspace:WaitForChild("Gone") end)
+                    task.cancel(gone)
+                    task.spawn(function() print("got " .. workspace:WaitForChild("Later").Name) end)
+                    task.wait(0.2)
+                    local f = Instance.new("Folder")
+                    f.Name = "Later"
+                    f.Parent = workspace
+                "#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        for _ in 0..390 {
+            rt.step(1.0 / 60.0);
+        }
+        let (waits, ticks) = {
+            let s = rt.lua.app_data_ref::<Sched>().unwrap();
+            (s.child_waits.len(), s.timers.iter().filter(|t| t.child_wait.is_some()).count())
+        };
+        let out = rt.leave().output;
+        let warned = out.iter().filter(|(_, s)| s.starts_with("Infinite yield possible on 'Workspace:WaitForChild(\"Never\")'")).count();
+        assert_eq!(warned, 1, "{out:?}");
+        assert!(!out.iter().any(|(_, s)| s.contains("\"Gone\"")), "{out:?}");
+        assert!(out.iter().any(|(_, s)| s.starts_with("got Later")), "{out:?}");
+        assert_eq!((waits, ticks), (1, 1), "only the endless wait still ticks");
     }
 
     #[test]
@@ -10763,6 +11251,24 @@ mod legacy_tests {
         );
         assert!(text.iter().any(|t| t == "tween Completed 1"), "{text:?}");
         assert!(text.iter().any(|t| t == "debris nil"), "{text:?}");
+    }
+
+    /// What version-7f4fdf0456f844a4's CoreScripts read: SocialLibraries'
+    /// TestStyle `Enum.Font.GothamSemibold` (a LegacyName of GothamMedium,
+    /// value 18 [verified: that version's API-Dump.json]) and GraphQL's
+    /// `require(script.Parent.language.source)`, a child module, since
+    /// "source" is no member of ModuleScript there.
+    #[test]
+    fn legacy_font_name_and_a_child_named_source() {
+        let out = run("print(Enum.Font.GothamSemibold == Enum.Font.GothamMedium, Enum.Font.GothamSemibold.Value)\n\
+            local m = Instance.new(\"ModuleScript\")\n\
+            local s = Instance.new(\"ModuleScript\")\n\
+            s.Name = \"source\"\n\
+            s.Parent = m\n\
+            print(m.source == s)\n");
+        let text: Vec<String> = out.iter().map(|(_, t)| t.split("  —").next().unwrap_or("").to_string()).collect();
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+        assert_eq!(text, ["true 18", "true"], "{out:?}");
     }
 
     /// Require by string (another admin script's `require("./String")`) and a
@@ -11981,6 +12487,59 @@ mod weld_offset_tests {
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert!(out.iter().any(|(_, s)| s.starts_with("GOT table 42 true ")), "{out:?}");
         assert!(out.iter().any(|(_, s)| s.starts_with("RESUMED 1 ")), "{out:?}");
+    }
+
+    /// A game script's SetCore reaches a CoreScript handler at the
+    /// CoreScript's identity: the chat CoreScript's CoreGuiChatConnections
+    /// handler calls GetEngineFeature (LocalUser), which failed "The current
+    /// thread cannot call 'GetEngineFeature'" on the caller's thread. A
+    /// handler's error reaches the caller in Roblox's words.
+    #[test]
+    fn set_core_runs_its_handler_at_the_registrants_identity() {
+        let mut d = Document::new_place();
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        let p = d.dom.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+        let pg = d.dom.insert(p, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let s = d.dom.insert(
+            pg,
+            InstanceBuilder::new("LocalScript").with_property(
+                "Source",
+                r#"
+                    local sg = game:GetService("StarterGui")
+                    print("SET", pcall(function() sg:SetCore("Probe", 7) end))
+                    print("ID", pcall(function() return game:GetEngineFeature("X") end))
+                    local ok, e = pcall(function() sg:SetCore("Broken", 1) end)
+                    print("BROKEN", ok, e)
+                "#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        let f = rt.lua.load(r#"
+            local sg = game:GetService("StarterGui")
+            sg:RegisterSetCore("Probe", function(v)
+                print("HANDLER", v, game:GetEngineFeature("X"))
+            end)
+            sg:RegisterSetCore("Broken", function() error("nope", 0) end)
+        "#).into_function().unwrap();
+        let th = rt.lua.create_thread(f).unwrap();
+        crate::runtime::security::set(&th, crate::runtime::security::CORE);
+        th.resume::<()>(()).unwrap();
+        rt.run_script(s);
+        rt.step(1.0 / 60.0);
+        let out = rt.leave().output;
+        assert!(out.iter().any(|(_, s)| s.starts_with("HANDLER 7 false")), "{out:?}");
+        assert!(out.iter().any(|(_, s)| s.starts_with("SET true")), "{out:?}");
+        // (the game script itself still lacks the capability)
+        assert!(out.iter().any(|(_, s)| s.starts_with("ID false") && s.contains("lacking capability")), "{out:?}");
+        assert!(
+            out.iter().any(|(_, s)| s.starts_with("BROKEN false SetCore: Unexpected error while invoking callback: nope")),
+            "{out:?}"
+        );
     }
 
     #[test]

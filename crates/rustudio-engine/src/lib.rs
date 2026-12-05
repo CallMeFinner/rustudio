@@ -44,6 +44,8 @@ pub mod globals_parity;
 pub mod sharedtable;
 pub mod theme;
 pub mod ti;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod luau_bench;
 
 #[cfg(target_arch = "wasm32")]
 mod wasm_stubs;
