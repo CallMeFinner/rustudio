@@ -552,6 +552,9 @@ pub(super) struct LocalHit {
     /// Drew something of its own (background, image, text, stroke…); an
     /// empty transparent container isn't picked by edit-mode clicks.
     pub painted: bool,
+    /// Its ZIndex under a Global ZIndexBehavior root (0 otherwise): a
+    /// Global root's hits are ordered by it as its drawing is.
+    pub z: i32,
 }
 
 /// A drawn GuiObject's output from its last walk, in order: runs of its own
@@ -2463,6 +2466,7 @@ impl Walk<'_, '_> {
         let active = boolp(d, r, "Active", false);
         if !self.input.playing || interactable || active {
             self.hits.push(LocalHit {
+                z: me.z,
                 r,
                 rect,
                 aff: me.aff,

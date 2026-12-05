@@ -1677,7 +1677,7 @@ impl Gui {
                     drop(walk_scope);
                     let _mesh_scope = rustudio_core::bench::scope("gui_mesh");
                     let mut items = std::mem::take(&mut w.items);
-                    let hits = std::mem::take(&mut w.hits);
+                    let mut hits = std::mem::take(&mut w.hits);
                     let boxes = std::mem::take(&mut w.boxes);
                     if self.walk_sizes.len() > 1024 {
                         self.walk_sizes.clear();
@@ -1769,6 +1769,15 @@ impl Gui {
                     self.cache_own(g);
                     if global_z {
                         items.sort_by_key(|i| (i.z, i.seq));
+                        // The pointer hits what's drawn on top: a Global
+                        // root's objects by ZIndex across the whole GUI, then
+                        // in drawing order, so a close button at ZIndex 1000
+                        // takes the click from its title bar's full-width
+                        // button at 500 wherever each sits in the tree
+                        // [estimate: Roblox documents ZIndexBehavior as the
+                        // order rendering and input both follow; such a
+                        // window's close button works in the Roblox player].
+                        hits.sort_by_key(|h| h.z);
                     }
                     // Walking this root may have rasterized new glyphs and grown
                     // the font atlas taller mid-frame: refresh `tess` and rescale
@@ -5200,6 +5209,82 @@ mod device_screen_tests {
             Some(pl_btn),
             "CoreGui ScreenGui (DisplayOrder 1) must sit above PlayerGui ScreenGui (DisplayOrder 999); admin_btn={admin_btn:?}"
         );
+    }
+
+    /// A Global ScreenGui's pointer hits follow its drawing order, ZIndex
+    /// across the whole GUI: a window's close button (ZIndex 1000, in a
+    /// Folder under a ZIndex 102 frame) takes the press from the title
+    /// bar's full-width button (ZIndex 500). Under Sibling the close frame
+    /// sits below that button, which takes it.
+    #[test]
+    fn global_zindex_orders_pointer_hits() {
+        let hit_at = |behavior: u32| {
+            let mut d = Document::new_place();
+            let root = d.dom.root_ref();
+            let players = d.find_child(root, "Players").unwrap_or_else(|| d.insert(root, InstanceBuilder::new("Players").with_name("Players")));
+            let lp = d.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+            d.set_prop_live(players, "LocalPlayer".into(), Variant::Ref(lp));
+            let pg = d.insert(lp, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+            let sg = d.insert(
+                pg,
+                InstanceBuilder::new("ScreenGui")
+                    .with_name("Window")
+                    .with_property("ZIndexBehavior", Enum::from_u32(behavior)),
+            );
+            let px = |x: i32, y: i32| UDim2::new(UDim::new(0.0, x), UDim::new(0.0, y));
+            let topbar = d.insert(
+                sg,
+                InstanceBuilder::new("Frame").with_name("Topbar").with_property("Size", px(200, 40)).with_property("ZIndex", 100),
+            );
+            let bar = d.insert(
+                topbar,
+                InstanceBuilder::new("TextButton").with_name("Bar").with_property("Size", px(200, 40)).with_property("ZIndex", 500),
+            );
+            let buttons = d.insert(topbar, InstanceBuilder::new("Folder").with_name("Buttons"));
+            let close = d.insert(
+                buttons,
+                InstanceBuilder::new("Frame")
+                    .with_name("Close")
+                    .with_property("Position", px(160, 0))
+                    .with_property("Size", px(40, 40))
+                    .with_property("ZIndex", 102),
+            );
+            let hit = d.insert(
+                close,
+                InstanceBuilder::new("TextButton").with_name("Hit").with_property("Size", px(40, 40)).with_property("ZIndex", 1000),
+            );
+            let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+            let ctx = egui::Context::default();
+            let mut gui = Gui::default();
+            let cam = Camera::default();
+            let mut store = AssetStore::default();
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let mut painter = ui.painter().clone();
+                painter.set_clip_rect(rect);
+                gui.draw(
+                    ui.ctx(),
+                    &painter,
+                    DrawIn {
+                        render_state: None,
+                        doc: &d,
+                        cam: &cam,
+                        rect,
+                        store: &mut store,
+                        doc_dir: None,
+                        playing: true,
+                        fixed_step: true,
+                        roots: Roots::View,
+                    },
+                );
+            });
+            out.textures_delta.clear();
+            let p = Pos2::new(180.0, mech::GUI_TOP_INSET + 20.0);
+            (gui.object_at(p), bar, hit)
+        };
+        let (got, _, hit) = hit_at(0);
+        assert_eq!(got, Some(hit), "Global: the ZIndex 1000 close button is on top");
+        let (got, bar, _) = hit_at(1);
+        assert_eq!(got, Some(bar), "Sibling: the ZIndex 500 title bar button is on top");
     }
 
     #[test]
