@@ -325,6 +325,13 @@ pub struct Schema {
     pub global_props: Vec<(u16, u16)>,
     /// (class index, event index) by global event index.
     pub global_events: Vec<(u16, u16)>,
+    /// The content id prefixes a prefixed ContentId's tag byte indexes
+    /// (`tag >> 1`): `""` first, then the schema packet's list
+    /// (`rbxassetid://`, `rbxgameasset://`, `http://www.roblox.com/`, …),
+    /// so tag 0 carries a whole URI [verified: matches Roblox: the list is
+    /// `""` followed by the packet's strings, indexed with `tag >> 1`]. Read
+    /// without the leading "", every prefixed id took the next prefix:
+    /// `rbxassetid://N` arrived as `rbxgameasset://N`.
     pub content_prefixes: Vec<String>,
     /// The common-name dictionary used by Name values (`0x80 | index`).
     pub names: Vec<String>,
@@ -402,7 +409,9 @@ impl Schema {
                 events,
             });
         }
-        for _ in 0..c.varint()? {
+        let prefixes = c.varint()?;
+        s.content_prefixes.push(String::new());
+        for _ in 0..prefixes {
             s.content_prefixes.push(c.varstr()?);
         }
         for _ in 0..c.varint()? {
@@ -444,14 +453,11 @@ impl Schema {
         }
         let tag = c.u8()?;
         let idx = usize::from(tag >> 1);
-        let prefix = if idx == 0 && self.content_prefixes.is_empty() {
-            ""
-        } else {
-            self.content_prefixes
-                .get(idx)
-                .map(String::as_str)
-                .ok_or_else(|| DecodeError::Bad(format!("content prefix index {idx}")))?
-        };
+        let prefix = self
+            .content_prefixes
+            .get(idx)
+            .map(String::as_str)
+            .ok_or_else(|| DecodeError::Bad(format!("content prefix index {idx}")))?;
         if tag & 1 != 0 {
             let id = c.zigzag()?;
             Ok(format!("{prefix}{id}"))
@@ -2323,6 +2329,27 @@ mod tests {
         assert!(dec.decode_frame(0x97, &m).is_empty());
         assert!(dec.errors.is_empty(), "{:?}", dec.errors);
         dec
+    }
+
+    #[test]
+    fn prefixed_content_ids_index_after_an_empty_prefix() {
+        // The schema lists ["rbxassetid://"]; the reader puts "" before it.
+        let dec = decoder();
+        let schema = dec.schema.as_ref().unwrap();
+        assert_eq!(schema.content_prefixes, ["", "rbxassetid://"]);
+        // tag (1 << 1) | 1: prefix 1, then zigzag id 113804694136285.
+        let mut id = vec![0x03];
+        crate::handshake::put_varint(&mut id, crate::handshake::zigzag(113804694136285));
+        let (v, used) = schema.decode_value_bytes(0x21, &id, true).unwrap();
+        assert_eq!(v, PropValue::String("rbxassetid://113804694136285".into()));
+        assert_eq!(used, id.len());
+        // tag 0: no prefix, the whole URI follows.
+        let mut whole = vec![0x00];
+        varstr(&mut whole, "rbxasset://textures/face.png");
+        let (v, _) = schema.decode_value_bytes(0x21, &whole, true).unwrap();
+        assert_eq!(v, PropValue::String("rbxasset://textures/face.png".into()));
+        // An index past the list is refused, as Roblox's reader throws.
+        assert!(schema.decode_value_bytes(0x21, &[0x05, 0x02], true).is_err());
     }
 
     #[test]

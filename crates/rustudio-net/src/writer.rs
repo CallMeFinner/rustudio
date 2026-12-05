@@ -701,6 +701,8 @@ mod tests {
             let schema = Schema {
                 classes: vec![SchemaClass { name: class.into(), props: vec![SchemaProp { name: name.into(), ty }], events: vec![] }],
                 global_props: vec![(0, 0)],
+                // as a parsed schema always has it: tag 0, no prefix
+                content_prefixes: vec![String::new()],
                 ..Default::default()
             };
             let wire = crate::model::typed_value(&value)
