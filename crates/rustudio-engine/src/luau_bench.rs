@@ -79,6 +79,17 @@ for i = 1, 10 do
 end
 m.Parent = workspace
 m.P1:SetAttribute("A", 5)
+local g = Instance.new("ScreenGui")
+g.Name = "G"
+local f = Instance.new("Frame")
+f.Name = "F"
+f.Size = UDim2.fromScale(1, 1)
+f.Parent = g
+local l = Instance.new("TextLabel")
+l.Name = "L"
+l.Size = UDim2.new(0, 100, 0, 20)
+l.Parent = f
+g.Parent = game:GetService("StarterGui")
 "#;
 
 /// Pure Luau and API cases: name, then `function(n)` that does n ops.
@@ -100,6 +111,11 @@ local be = Instance.new("BindableEvent")
 local hits = 0
 for _ = 1, 10 do be.Event:Connect(function() hits += 1 end) end
 local sink
+-- React-lua shaped: a GUI tree whose props a reconciler writes, prop
+-- values made once (as elements carry them).
+local gui = game:GetService("StarterGui").G
+local lbl = gui.F.L
+local sizes = {UDim2.new(0, 100, 0, 20), UDim2.new(0, 120, 0, 24)}
 local c = {}
 
 c.empty_loop = function(n) for i = 1, n do end end
@@ -162,6 +178,25 @@ c.get_service = function(n) local x for i = 1, n do x = game:GetService("RunServ
 c.instance_new_destroy = function(n) for i = 1, n do Instance.new("Folder"):Destroy() end end
 c.bindable_fire_10 = function(n) for i = 1, n do be:Fire(i) end end
 c.task_spawn = function(n) for i = 1, n do task.spawn(noop) end end
+c.alloc_table_closure = function(n) local x for i = 1, n do local props = {Text = "a", Size = i, [1] = i} x = function() return props end end sink = x end
+c.alloc_element = function(n) local x for i = 1, n do x = {type = "TextLabel", props = {Text = "a", LayoutOrder = i, children = {}}, key = i} end sink = x end
+c.recursion_depth_32 = function(n) local function rec(d) if d == 0 then return 0 end return rec(d - 1) + 1 end
+    local s = 0 for i = 1, n do s += rec(32) end sink = s end
+c.task_spawn_closure = function(n) local s = 0 for i = 1, n do task.spawn(function() s += i end) end sink = s end
+c.connect_disconnect = function(n) for i = 1, n do be.Event:Connect(noop):Disconnect() end end
+c.changed_signal_get = function(n) local x for i = 1, n do x = lbl:GetPropertyChangedSignal("Text") end sink = x end
+c.changed_signal_connect_disconnect = function(n) for i = 1, n do lbl:GetPropertyChangedSignal("Text"):Connect(noop):Disconnect() end end
+c.gui_set_text = function(n) for i = 1, n do lbl.Text = i % 2 == 0 and "a" or "b" end end
+c.gui_set_size = function(n) for i = 1, n do lbl.Size = sizes[i % 2 + 1] end end
+c.gui_set_position = function(n) for i = 1, n do lbl.Position = sizes[i % 2 + 1] end end
+c.gui_set_visible = function(n) for i = 1, n do lbl.Visible = i % 2 == 0 end end
+c.gui_get_text = function(n) local x for i = 1, n do x = lbl.Text end sink = x end
+c.gui_get_absolute_size = function(n) local x for i = 1, n do x = lbl.AbsoluteSize end sink = x end
+c.instance_new_frame_destroy = function(n) for i = 1, n do local f = Instance.new("Frame") f.Size = sizes[1] f.Parent = gui.F f:Destroy() end end
+c.instance_new_part_destroy = function(n) for i = 1, n do Instance.new("Part"):Destroy() end end
+c.wait_for_child_gui = function(n) local x for i = 1, n do x = gui.F:WaitForChild("L") end sink = x end
+c.color3_from_rgb = function(n) local x for i = 1, n do x = Color3.fromRGB(i % 256, 128, 0) end sink = x end
+c.udim2_from_offset = function(n) local x for i = 1, n do x = UDim2.fromOffset(i, 20) end sink = x end
 return c
 "#;
 
@@ -210,7 +245,112 @@ const SCHED: &[(&str, &str, u64)] = &[
         local t = 0 return {frame = function() t = 0.5 - t p.Transparency = t end}"#,
         10,
     ),
+    (
+        "task_defer_closure_x100",
+        r#"local s = 0 return {frame = function() for i = 1, 100 do task.defer(function() s += i end) end end}"#,
+        100,
+    ),
+    (
+        "gui_changed_handler_x10",
+        r#"local l = game:GetService("StarterGui").G.F.L local s = 0
+        for _ = 1, 10 do l:GetPropertyChangedSignal("Text"):Connect(function() s += 1 end) end
+        local t = false return {frame = function() t = not t l.Text = t and "a" or "b" end}"#,
+        10,
+    ),
 ];
+
+/// React-lua from Studio's data model patch (CorePackages), as the
+/// CoreScripts and the app use it: a legacy root over a list of 50 rows,
+/// each a TextLabel whose Text and Visible follow one state value.
+/// `react_update_50` is one setState (50 Text and 25 Visible writes);
+/// `react_mount_unmount_50` mounts and unmounts the whole list.
+const REACT: &str = r#"
+local CorePackages = game:GetService("CorePackages")
+local React = require(CorePackages.Packages.React)
+local ReactRoblox = require(CorePackages.Packages.ReactRoblox)
+local e = React.createElement
+local function Row(props)
+    return e("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 20),
+        Position = UDim2.fromOffset(0, props.i * 20),
+        Text = props.text,
+        Visible = props.visible,
+        BackgroundTransparency = 1,
+        LayoutOrder = props.i,
+    })
+end
+local function rows(n)
+    local kids = {}
+    for i = 1, 50 do kids["r" .. i] = e(Row, {i = i, text = "item " .. i .. " " .. n, visible = (i + n) % 2 == 0}) end
+    return e("Frame", {Size = UDim2.fromScale(1, 1)}, kids)
+end
+local set
+local function List()
+    local n, setN = React.useState(0)
+    set = setN
+    return rows(n)
+end
+local function Static() return rows(0) end
+local function holder(name)
+    local sg = Instance.new("ScreenGui")
+    sg.Name = name
+    sg.Parent = game:GetService("StarterGui")
+    return sg
+end
+local root = ReactRoblox.createLegacyRoot(holder("ReactList"))
+root:render(e(List))
+local other = holder("ReactMount")
+local tick = 0
+local c = {}
+c.react_update_50 = function(n) for _ = 1, n do tick += 1 set(tick) end end
+c.react_mount_unmount_50 = function(n)
+    for _ = 1, n do
+        local r = ReactRoblox.createLegacyRoot(other)
+        r:render(e(Static))
+        r:unmount()
+    end
+end
+return c
+"#;
+
+/// The REACT cases at CoreScript identity in a Runtime holding Studio's
+/// data model patch; None (skipped) without a Studio install.
+fn react_cases(filter: &str, report: &mut dyn FnMut(&str, (f64, f64))) {
+    if !["react_update_50", "react_mount_unmount_50"].iter().any(|n| n.contains(filter)) {
+        return;
+    }
+    let Some(path) = rustudio_core::core_scripts::patch_path() else {
+        println!("react_*: skipped (no Studio data model patch)");
+        return;
+    };
+    let mut doc = Document::new_place();
+    let installed = rustudio_core::core_scripts::install_cached(&mut doc, &path).unwrap().0;
+    let rt = Runtime::new().unwrap();
+    rt.enter(World::new(doc, RunMode::Run));
+    rt.bind_globals().unwrap();
+    crate::runtime::world(&rt.lua).unwrap().core_scripts = installed;
+    let core = crate::runtime::security::CORE;
+    let cases = crate::runtime::security::with_main_identity(&rt.lua, core, || load(&rt, REACT));
+    rt.dispatch();
+    for name in ["react_update_50", "react_mount_unmount_50"] {
+        if !name.contains(filter) {
+            continue;
+        }
+        let f: Function = cases.get(name).unwrap();
+        let r = crate::runtime::security::with_main_identity(&rt.lua, core, || {
+            measure(
+                |n| {
+                    f.call::<()>(n).unwrap();
+                    rt.dispatch();
+                },
+                1,
+            )
+        });
+        report(name, r);
+    }
+    let out = rt.leave().output;
+    assert!(out.iter().all(|(l, _)| *l != rustudio_core::log::Level::Error), "react: {out:?}");
+}
 
 #[test]
 #[ignore]
@@ -278,6 +418,7 @@ fn luau_bench() {
         let out = rt.leave().output;
         assert!(out.iter().all(|(l, _)| *l != rustudio_core::log::Level::Error), "{name}: {out:?}");
     }
+    react_cases(&filter, &mut report);
 
     if let Ok(path) = std::env::var("RUSTUDIO_LUAU_BENCH_OUT") {
         let json: serde_json::Map<String, serde_json::Value> = rows
