@@ -1721,6 +1721,34 @@ enum Disp {
     Other,
 }
 
+/// The method tables by name: each name's base classes in the order the
+/// route computes used to scan the chained tables for it. `lua`: the
+/// Lua-written methods (core, ext, the domains'); `rust`: the others (core,
+/// marked true, then ext, editable, the domains'). A route is worked out
+/// once per (class, key), but a client's first frames work out tens of
+/// thousands (every child name a script indexes is one), and scanning every
+/// table for each was ~0.3 s of a CoreScripts start (measured). Built on
+/// first use, inside a runtime: after the plugin domain is registered.
+struct MethodNames {
+    lua: rustc_hash::FxHashMap<&'static str, Vec<&'static str>>,
+    rust: rustc_hash::FxHashMap<&'static str, Vec<(&'static str, bool)>>,
+}
+
+static METHOD_NAMES: std::sync::LazyLock<MethodNames> = std::sync::LazyLock::new(|| {
+    let mut lua = rustc_hash::FxHashMap::<&'static str, Vec<&'static str>>::default();
+    for (m, base) in LUA_METHODS.iter().chain(ext::LUA_METHODS).chain(domains::lua_methods()) {
+        lua.entry(*m).or_default().push(*base);
+    }
+    let mut rust = rustc_hash::FxHashMap::<&'static str, Vec<(&'static str, bool)>>::default();
+    for (m, base) in METHODS.iter() {
+        rust.entry(*m).or_default().push((*base, true));
+    }
+    for (m, base) in ext::METHODS.iter().chain(editable::METHODS).chain(domains::methods()) {
+        rust.entry(*m).or_default().push((*base, false));
+    }
+    MethodNames { lua, rust }
+});
+
 fn disp(class: rbx_dom_weak::Ustr, key: &str) -> Disp {
     thread_local! {
         static CACHE: std::cell::RefCell<rustc_hash::FxHashMap<rbx_dom_weak::Ustr, rustc_hash::FxHashMap<Box<str>, Disp>>> =
@@ -1738,15 +1766,14 @@ fn disp(class: rbx_dom_weak::Ustr, key: &str) -> Disp {
         }
         // Old scripts use deprecated spellings (findFirstChild, clone, remove…).
         let method = ext::canonical(key).unwrap_or(key);
-        let domain_lua_methods = domains::lua_methods();
-        for (m, base) in LUA_METHODS.iter().chain(ext::LUA_METHODS).chain(domain_lua_methods) {
-            if *m == method && doc::is_a(&class, base) {
+        let names = &*METHOD_NAMES;
+        if let Some((m, bases)) = names.lua.get_key_value(method) {
+            if let Some(base) = bases.iter().find(|b| doc::is_a(&class, b)) {
                 return Disp::LuaMethod(m, base);
             }
         }
-        let domain_methods = domains::methods();
-        for (m, base) in METHODS.iter().chain(ext::METHODS).chain(editable::METHODS).chain(domain_methods) {
-            if *m == method && doc::is_a(&class, base) {
+        if let Some((m, bases)) = names.rust.get_key_value(method) {
+            if let Some((base, _)) = bases.iter().find(|(b, _)| doc::is_a(&class, b)) {
                 return Disp::Method(m, base);
             }
         }
@@ -1768,9 +1795,9 @@ fn method_owner(class: rbx_dom_weak::Ustr, name: &str) -> (bool, bool) {
     if let Some(v) = CACHE.with(|c| c.borrow().get(&class).and_then(|m| m.get(name).copied())) {
         return v;
     }
-    let core = METHODS.iter().any(|(m, b)| *m == name && doc::is_a(&class, b));
-    let domain_methods = domains::methods();
-    let extended = ext::METHODS.iter().chain(editable::METHODS).chain(domain_methods).any(|(m, b)| *m == name && doc::is_a(&class, b));
+    let bases = METHOD_NAMES.rust.get(name).map_or(&[][..], Vec::as_slice);
+    let core = bases.iter().any(|(b, core)| *core && doc::is_a(&class, b));
+    let extended = bases.iter().any(|(b, core)| !*core && doc::is_a(&class, b));
     CACHE.with(|c| c.borrow_mut().entry(class).or_default().insert(name.into(), (core, extended)));
     (core, extended)
 }
@@ -2874,16 +2901,9 @@ fn index_routed(
 /// Whether rustudio itself implements `name` on `class` (a method, an event
 /// or a reflected property), as opposed to answering it with a stub.
 fn real_member(class: &str, name: &str) -> bool {
-    let domain_lua_methods = domains::lua_methods();
-    let domain_methods = domains::methods();
-    LUA_METHODS
-        .iter()
-        .chain(ext::LUA_METHODS)
-        .chain(domain_lua_methods)
-        .chain(METHODS.iter())
-        .chain(ext::METHODS)
-        .chain(editable::METHODS).chain(domain_methods)
-        .any(|(m, base)| *m == name && doc::is_a(class, base))
+    let names = &*METHOD_NAMES;
+    names.lua.get(name).is_some_and(|bases| bases.iter().any(|b| doc::is_a(class, b)))
+        || names.rust.get(name).is_some_and(|bases| bases.iter().any(|(b, _)| doc::is_a(class, b)))
         || event_exists(class, name)
         || ext::event_exists(class, name)
         || domains::event_exists(class, name)
