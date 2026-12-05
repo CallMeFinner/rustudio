@@ -12723,6 +12723,79 @@ mod weld_offset_tests {
         );
     }
 
+    /// With the CoreScripts running, SetCore / GetCore of a name no
+    /// CoreScript has registered yet fails as in Roblox, so a game's
+    /// `repeat pcall(SetCore, "ResetButtonCallback", be) until ok` keeps
+    /// trying until the settings CoreScript registers the name and then
+    /// hands it the game's BindableEvent (which the reset button fires).
+    /// It used to "succeed" at once and the callback was lost. Without the
+    /// CoreScripts an unknown name stays a no-op.
+    #[test]
+    fn set_core_waits_for_the_core_script_to_register() {
+        let script = r#"
+            local sg = game:GetService("StarterGui")
+            local be = Instance.new("BindableEvent")
+            be.Event:Connect(function() print("RESET fired") end)
+            print("GET", pcall(function() return sg:GetCore("ResetButtonCallback") end))
+            print("SETERR", pcall(function() sg:SetCore("ResetButtonCallback", be) end))
+            local tries = 0
+            repeat
+                tries += 1
+                local ok = pcall(function() sg:SetCore("ResetButtonCallback", be) end)
+                task.wait()
+            until ok
+            print("SET after", tries)
+        "#;
+        let run_with = |core_scripts: bool| {
+            let mut d = Document::new_place();
+            let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+            let p = d.dom.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+            let pg = d.dom.insert(p, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+            let s = d.dom.insert(pg, InstanceBuilder::new("LocalScript").with_property("Source", script.to_string()));
+            let rt = Runtime::new().unwrap();
+            let mut w = World::new(d, RunMode::Play);
+            w.side = Side::Client;
+            if core_scripts {
+                w.core_scripts.scripts.insert("Probe".into(), std::sync::Arc::from(&b""[..]));
+            }
+            rt.enter(w);
+            rt.bind_globals().unwrap();
+            rt.run_script(s);
+            for _ in 0..3 {
+                rt.step(1.0 / 60.0);
+            }
+            // The settings CoreScript registers the name and, as its reset
+            // button does, fires the callback it was given.
+            let f = rt.lua.load(r#"
+                game:GetService("StarterGui"):RegisterSetCore("ResetButtonCallback", function(v)
+                    if typeof(v) == "Instance" then v:Fire() end
+                end)
+            "#).into_function().unwrap();
+            let th = rt.lua.create_thread(f).unwrap();
+            crate::runtime::security::set(&th, crate::runtime::security::CORE);
+            th.resume::<()>(()).unwrap();
+            for _ in 0..3 {
+                rt.step(1.0 / 60.0);
+            }
+            rt.leave().output
+        };
+        let out = run_with(true);
+        assert!(
+            out.iter().any(|(_, s)| s.starts_with("GET false GetCore: ResetButtonCallback has not been registered by the CoreScripts")),
+            "{out:?}"
+        );
+        assert!(
+            out.iter().any(|(_, s)| s.starts_with("SETERR false SetCore: ResetButtonCallback has not been registered by the CoreScripts")),
+            "{out:?}"
+        );
+        assert!(out.iter().any(|(_, s)| s.starts_with("SET after") && !s.starts_with("SET after 1")), "{out:?}");
+        assert!(out.iter().any(|(_, s)| s.starts_with("RESET fired")), "{out:?}");
+        // No CoreScripts: the engine's own answer, at once (nothing fires it).
+        let out = run_with(false);
+        assert!(out.iter().any(|(_, s)| s.starts_with("GET true")), "{out:?}");
+        assert!(out.iter().any(|(_, s)| s.starts_with("SET after 1")), "{out:?}");
+    }
+
     #[test]
     fn get_last_input_type_defaults_to_device_kind() {
         let out = run(|_| {}, r#"

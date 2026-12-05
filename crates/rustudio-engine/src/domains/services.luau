@@ -141,12 +141,18 @@ do
 	end
 end
 -- StarterGui:GetCore runs on the caller's thread (it yields while a
--- CoreScript handler does: services_core.luau __rs_core_get_core); a name no
--- handler registered gets the engine's answer (rs.get_core).
+-- CoreScript handler does: services_core.luau __rs_core_get_core). With
+-- Roblox's CoreScripts running, a name none of them registered fails, as
+-- SetCore's does (runtime_ext.rs) [verified: matches Roblox's error
+-- "GetCore: %s has not been registered by the CoreScripts"]; without them
+-- the engine answers (rs.get_core).
 function LM.GetCore(self, name)
 	if type(name) == "string" then
 		local found, value = __rs_core_get_core(name)
 		if found then return value end
+		if rs.core_scripts_running() then
+			fail(string.format("GetCore: %s has not been registered by the CoreScripts", name))
+		end
 	end
 	return rs.get_core(name)
 end

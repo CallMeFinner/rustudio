@@ -6899,6 +6899,15 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                             return none();
                         }
                     }
+                    // With Roblox's CoreScripts running, every SetCore name is
+                    // one a CoreScript registers; until it has, SetCore fails
+                    // (games retry it in a pcall loop until it succeeds)
+                    // [verified: matches Roblox's error "SetCore: %s has
+                    // not been registered by the CoreScripts"]. Without them
+                    // the engine answers the names it knows itself.
+                    if !world(lua)?.core_scripts.scripts.is_empty() {
+                        return Err(rt_err(format!("SetCore: {ks} has not been registered by the CoreScripts")));
+                    }
                     if ks == "TopbarEnabled" {
                         let on = matches!(arg(args, 2), Value::Boolean(true));
                         if let Ok(f) = lua.globals().get::<Function>("__rs_pc_set_core") {
