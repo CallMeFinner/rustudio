@@ -1325,6 +1325,7 @@ mod cull_tests {
     /// into the sun's cascades all the same.
     #[test]
     fn moving_caster_outside_the_view_still_casts_into_it() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some((mut r, rs, block)) = setup() else {
             eprintln!("no GPU adapter here: skipped");
             return;
@@ -1348,6 +1349,7 @@ mod cull_tests {
     /// or out of view, is drawn in the very frame the camera moves to see it.
     #[test]
     fn part_revealed_by_camera_motion_is_drawn_that_frame() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some((mut r, rs, block)) = setup() else {
             eprintln!("no GPU adapter here: skipped");
             return;

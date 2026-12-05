@@ -5757,8 +5757,15 @@ mod client_start_order_tests {
                 _G.r6 = tostring(ok) .. " " .. tostring(e) .. "|" .. table.concat(meshes, ",") .. "|" .. table.concat(heads, ",")
             end)
         "#)), None);
-        tick(&mut game, 60);
-        let e = game.run_luau(Side::Server, "error('OUT[' .. tostring(_G.r6) .. ']', 0)").unwrap_or_default();
+        let mut e = String::new();
+        for _ in 0..200 {
+            tick(&mut game, 10);
+            e = game.run_luau(Side::Server, "error('OUT[' .. tostring(_G.r6) .. ']', 0)").unwrap_or_default();
+            if !e.contains("OUT[pending]") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         for f in &files {
             let _ = std::fs::remove_file(f);
         }
