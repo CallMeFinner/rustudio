@@ -3586,8 +3586,10 @@ impl Walk<'_, '_> {
         }
         let it = num(d, r, "ImageTransparency", 0.0);
         let ic = color(d, r, "ImageColor3", [1.0, 1.0, 1.0]);
-        // (no CurrentCamera: the background alone)
-        if !matches!(d.prop(r, "CurrentCamera"), Some(Variant::Ref(c)) if d.exists(c)) {
+        // Every frame renders, from its camera or else its own CameraCFrame
+        // (gui.rs `vf_camera`); one holding nothing is its background alone,
+        // drawn here without a render target.
+        if d.dom.get_by_ref(r).is_none_or(|i| i.children().is_empty()) {
             let bt = num(d, r, "BackgroundTransparency", 0.0);
             let bg = color(d, r, "BackgroundColor3", [1.0, 1.0, 1.0]);
             if bt < 1.0 {

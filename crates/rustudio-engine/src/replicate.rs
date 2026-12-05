@@ -375,8 +375,54 @@ fn copy_one(
         dst.insert(parent, builder)
     };
     map.link(r, c);
+    if i.class == "ViewportFrame" {
+        if let (Some(mirror), Some(copy)) = (camera_mirror(src, r), dst.get_by_ref_mut(c)) {
+            copy.properties.extend(mirror);
+        }
+    }
     created.push(c);
     Some(c)
+}
+
+/// A ViewportFrame's `CameraCFrame` and `CameraFieldOfView` (radians), the
+/// copy of its CurrentCamera's CFrame and vertical FieldOfView that Roblox
+/// keeps on the frame and replicates in place of the camera (gui.rs
+/// `vf_camera` has the evidence). None without a camera: the frame's own
+/// values, if any, stand.
+fn camera_mirror(dom: &WeakDom, vpf: Ref) -> Option<[(Ustr, Variant); 2]> {
+    let Some(Variant::Ref(cam)) = dom.get_by_ref(vpf)?.properties.get(&ustr("CurrentCamera")) else {
+        return None;
+    };
+    let cam = dom.get_by_ref(*cam)?;
+    let Some(Variant::CFrame(cf)) = cam.properties.get(&ustr("CFrame")) else {
+        return None;
+    };
+    let fov = match cam.properties.get(&ustr("FieldOfView")) {
+        Some(Variant::Float32(f)) => *f,
+        _ => 70.0,
+    };
+    Some([(ustr("CameraCFrame"), Variant::CFrame(*cf)), (ustr("CameraFieldOfView"), Variant::Float32(fov.to_radians()))])
+}
+
+/// Sends ViewportFrame `vpf`'s camera mirror (`camera_mirror`) to its
+/// client copy, after its CurrentCamera, or that camera's CFrame or
+/// FieldOfView, changed on the server. A frame left without a camera has
+/// it reset to the identity CFrame and 70°, as Roblox does.
+fn send_camera_mirror(server: &Document, client: &Runtime, map: &RepMap, vpf: Ref) {
+    let Some(&c) = map.s2c.get(&vpf) else { return };
+    let mirror = camera_mirror(&server.dom, vpf).unwrap_or([
+        (ustr("CameraCFrame"), Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+            rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0),
+            rbx_dom_weak::types::Matrix3::identity(),
+        ))),
+        (ustr("CameraFieldOfView"), Variant::Float32(70f32.to_radians())),
+    ]);
+    // (hidden properties: stored as they arrive, read by the frame's draw)
+    if let Some(mut w) = client.world_mut() {
+        if let Some(i) = w.dm().dom.get_by_ref_mut(c) {
+            i.properties.extend(mirror);
+        }
+    }
 }
 
 /// Points Ref properties of freshly copied client instances at their client
@@ -944,10 +990,26 @@ fn apply_op(
             if !seen_props.insert((r, RepKey::Prop(ustr(&name)))) {
                 return;
             }
+            // A server Camera's move reaches the client only as the
+            // CameraCFrame of the frames showing it; a camera such a frame
+            // shows sits inside it, here looked for among its ancestors.
+            if (name == "CFrame" || name == "FieldOfView") && server.class_of(r).is_some_and(|k| k == "Camera") {
+                let mut cur = server.dom.get_by_ref(r).map_or_else(Ref::none, |i| i.parent());
+                while let Some(i) = server.dom.get_by_ref(cur) {
+                    if i.class == "ViewportFrame" && i.properties.get(&ustr("CurrentCamera")) == Some(&Variant::Ref(r)) {
+                        send_camera_mirror(server, client, map, cur);
+                    }
+                    cur = i.parent();
+                }
+                return;
+            }
             let Some(c) = map.s2c.get(&r).copied() else {
                 return;
             };
             if server.class_of(r).is_some_and(|k| NOT_REPLICATED_PROPS.contains(&(k.as_str(), name.as_str()))) {
+                if name == "CurrentCamera" && server.class_of(r).is_some_and(|k| k == "ViewportFrame") {
+                    send_camera_mirror(server, client, map, r);
+                }
                 return;
             }
             let Some(v) = server
@@ -2063,6 +2125,55 @@ mod tests {
             return tostring(rs.Gui.View.CurrentCamera) .. "|" .. tostring(rs.Points.Value)
         "#).eval().unwrap();
         assert_eq!(got, "Mine|nil");
+    }
+
+    /// What a server ViewportFrame's camera shows reaches the client as the
+    /// frame's CameraCFrame and CameraFieldOfView (radians), kept up as the
+    /// camera moves and reset when the frame loses it (gui.rs `vf_camera`).
+    #[test]
+    fn server_viewport_frame_cameras_arrive_as_the_frames_view() {
+        let (s, c, mut map) = pair();
+        s.lua.load(r#"
+            local gui = Instance.new("ScreenGui")
+            gui.Name = "Gui"
+            local vf = Instance.new("ViewportFrame")
+            vf.Name = "View"
+            local cam = Instance.new("Camera")
+            cam.CFrame = CFrame.new(1, 2, 3)
+            cam.FieldOfView = 30
+            cam.Parent = vf
+            vf.CurrentCamera = cam
+            vf.Parent = gui
+            gui.Parent = game:GetService("ReplicatedStorage")
+        "#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        let view = |c: &Runtime| {
+            let w = c.world_mut().unwrap();
+            let d = w.d();
+            let rs = d.find_child(d.dom.root_ref(), "ReplicatedStorage").unwrap();
+            // (find_child goes by class)
+            let v = d.find_child(d.find_child(rs, "ScreenGui").unwrap(), "ViewportFrame").unwrap();
+            let pos = match d.prop(v, "CameraCFrame") {
+                Some(Variant::CFrame(cf)) => [cf.position.x, cf.position.y, cf.position.z],
+                other => panic!("{other:?}"),
+            };
+            let fov = match d.prop(v, "CameraFieldOfView") {
+                Some(Variant::Float32(f)) => f.to_degrees().round(),
+                other => panic!("{other:?}"),
+            };
+            (pos, fov)
+        };
+        assert_eq!(view(&c), ([1.0, 2.0, 3.0], 30.0));
+        s.lua.load(r#"
+            local cam = game:GetService("ReplicatedStorage").Gui.View.Camera
+            cam.CFrame = CFrame.new(4, 5, 6)
+            cam.FieldOfView = 50
+        "#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        assert_eq!(view(&c), ([4.0, 5.0, 6.0], 50.0));
+        s.lua.load(r#"game:GetService("ReplicatedStorage").Gui.View.CurrentCamera = nil"#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        assert_eq!(view(&c), ([0.0, 0.0, 0.0], 70.0));
     }
 
     /// A Camera the client makes stays on the client (client changes never

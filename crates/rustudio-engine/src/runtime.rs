@@ -333,6 +333,8 @@ pub struct World {
     // Indexed by owner so collecting an unrelated instance takes one lookup.
     prop_ref_edges: HashMap<Ref, Vec<(rbx_dom_weak::Ustr, Ref)>>,
     pub prop_ref_counts: HashMap<Ref, usize>,
+    /// Camera → the ViewportFrames showing it (`mirror_vf_camera`).
+    vf_cameras: HashMap<Ref, Vec<Ref>>,
     /// Roblox's CoreScripts and CorePackages put in this DataModel
     /// (`Runtime::start_core_scripts`): the modules' bytecode by instance
     /// and the CoreScripts by name.
@@ -944,6 +946,7 @@ impl World {
             gc_queue: Vec::new(),
             prop_ref_edges: HashMap::new(),
             prop_ref_counts: HashMap::new(),
+            vf_cameras: HashMap::new(),
             core_scripts: Default::default(),
             step_physics: HashMap::new(),
             requests: Default::default(),
@@ -2766,10 +2769,66 @@ fn store_in_place(w: &mut World, r: Ref, key: rbx_dom_weak::Ustr, value: &Varian
     };
     *slot = value.clone();
     d.mark_prop(r, key);
+    mirror_vf_camera(w, r, key.as_str());
     if w.side == Side::Server && w.has_peer {
         w.record(RepOp::Prop(r, key.as_str().to_string()));
     }
     true
+}
+
+/// Keeps a ViewportFrame's `CameraCFrame` / `CameraFieldOfView` (radians)
+/// a copy of its CurrentCamera's CFrame and FieldOfView, as Roblox does
+/// (gui.rs `vf_camera` has the evidence): after its CurrentCamera is set
+/// (nil: the identity CFrame and 70°) and after that camera's CFrame or
+/// FieldOfView changes. The frame draws from them when the camera is not
+/// in the drawn document: a Camera no instance parents (a script's
+/// `Instance.new("Camera")` only set as CurrentCamera) never is.
+fn mirror_vf_camera(w: &mut World, r: Ref, name: &str) {
+    let class = w.d().class_of(r);
+    let frames: Vec<Ref> = match (name, class.as_deref()) {
+        ("CurrentCamera", Some("ViewportFrame")) => {
+            for list in w.vf_cameras.values_mut() {
+                list.retain(|f| *f != r);
+            }
+            w.vf_cameras.retain(|_, list| !list.is_empty());
+            if let Some(Variant::Ref(c)) = w.d().prop(r, "CurrentCamera") {
+                if c.is_some() {
+                    w.vf_cameras.entry(c).or_default().push(r);
+                }
+            }
+            vec![r]
+        }
+        ("CFrame" | "FieldOfView", Some("Camera")) => match w.vf_cameras.get(&r) {
+            Some(list) => list.clone(),
+            None => return,
+        },
+        _ => return,
+    };
+    for f in frames {
+        let cam = match w.d().prop(f, "CurrentCamera") {
+            Some(Variant::Ref(c)) if w.d().exists(c) => Some(c),
+            _ => None,
+        };
+        let cf = cam.and_then(|c| match w.d().prop(c, "CFrame") {
+            Some(Variant::CFrame(cf)) => Some(cf),
+            _ => None,
+        });
+        let cf = cf.unwrap_or_else(|| rbx_dom_weak::types::CFrame::new(
+            rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0),
+            rbx_dom_weak::types::Matrix3::identity(),
+        ));
+        let fov = match cam.and_then(|c| w.d().prop(c, "FieldOfView")) {
+            Some(Variant::Float32(f)) => f,
+            _ => 70.0,
+        };
+        let d = w.dm();
+        if let Some(i) = d.dom.get_by_ref_mut(f) {
+            i.properties.insert(ustr("CameraCFrame"), Variant::CFrame(cf));
+            i.properties.insert(ustr("CameraFieldOfView"), Variant::Float32(fov.to_radians()));
+        }
+        d.mark_prop(f, ustr("CameraCFrame"));
+        d.mark_prop(f, ustr("CameraFieldOfView"));
+    }
 }
 
 /// `inst.key = value` from a script (the Instance `__newindex`): the
@@ -3990,6 +4049,7 @@ fn store_prop_in_world(
     }
     if changed {
         w.dm().mark_prop(r, key);
+        mirror_vf_camera(&mut w, r, name);
         // (The record only when a peer takes it: no name copied per write
         // on a client or in Edit.)
         if w.side == Side::Server && w.has_peer {
@@ -11337,6 +11397,55 @@ mod legacy_tests {
             InstanceBuilder::new("Script")
                 .with_name("Later")
                 .with_property("Disabled", true)
+
+    /// A ViewportFrame keeps a copy of its CurrentCamera's view, also for a
+    /// Camera nothing parents, kept up as the camera changes and reset when
+    /// the frame loses it (`mirror_vf_camera`).
+    #[test]
+    fn viewport_frames_copy_their_cameras_view() {
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_property("Source", r#"
+                local vf = Instance.new("ViewportFrame")
+                vf.Name = "View"
+                vf.Parent = workspace
+                local cam = Instance.new("Camera")
+                cam.FieldOfView = 20
+                vf.CurrentCamera = cam
+                cam.CFrame = CFrame.new(1, 2, 3)
+                local other = Instance.new("ViewportFrame")
+                other.Name = "Other"
+                other.Parent = workspace
+                other.CurrentCamera = cam
+                other.CurrentCamera = nil
+                _G.cam = cam
+            "#.to_string()),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        rt.step(1.0 / 60.0);
+        let w = rt.leave();
+        let d = w.d();
+        let ws = d.workspace().unwrap();
+        let view = |name: &str| {
+            let f = d.dom.get_by_ref(ws).unwrap().children().iter().copied().find(|c| d.dom.get_by_ref(*c).unwrap().name == name).unwrap();
+            let pos = match d.prop(f, "CameraCFrame") {
+                Some(Variant::CFrame(cf)) => [cf.position.x, cf.position.y, cf.position.z],
+                other => panic!("{other:?}"),
+            };
+            let fov = match d.prop(f, "CameraFieldOfView") {
+                Some(Variant::Float32(r)) => r.to_degrees().round(),
+                other => panic!("{other:?}"),
+            };
+            (pos, fov)
+        };
+        assert_eq!(view("View"), ([1.0, 2.0, 3.0], 20.0));
+        assert_eq!(view("Other"), ([0.0, 0.0, 0.0], 70.0));
+    }
                 .with_property("Source", "print('later ran')".to_string()),
         );
         let s = d.dom.insert(
