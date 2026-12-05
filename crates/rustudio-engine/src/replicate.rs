@@ -1099,8 +1099,13 @@ fn apply_op(
                     return;
                 }
             }
-            // Studio's DestroyInstance item: the client runs Destroy on its
-            // copy (one op, however big the subtree).
+            // One DeleteInstance item, however big the subtree; the client
+            // only takes its copy out of the tree (Parent nil): no Destroy,
+            // so no Destroying, no parent lock, connections stay, and the
+            // copy keeps its children [verified: matches Roblox].
+            // A CollectionService removed handler that waits for a child of
+            // a deleted model finds it (a game's vehicle handler waited
+            // forever on `car:WaitForChild("Info")` for every car removed).
             let Some(c) = map.s2c.get(&r).copied() else {
                 return;
             };
@@ -1109,7 +1114,7 @@ fn apply_op(
                 .world_mut()
                 .map(|mut w| w.dm().subtree(c))
                 .unwrap_or_default();
-            client.apply_destroy(c);
+            client.apply_parent(c, Ref::none());
             for d in subtree {
                 map.unlink_client(d);
             }
@@ -1569,18 +1574,22 @@ mod tests {
     }
 
     /// A server Destroy reaches the client as one op (Studio's
-    /// DestroyInstance item), and the client destroys its copy: Destroying
-    /// fires there, every descendant is cut loose and locked.
+    /// DeleteInstance item), and the client only unparents its copy:
+    /// no Destroying, the copy keeps its descendants and isn't locked, and
+    /// a CollectionService removed handler still finds its children.
     #[test]
     fn destroy_replicates_as_one_op() {
         let (s, c, mut map) = pair();
         s.lua.load("local m = Instance.new('Model') m.Name = 'Map'\n\
             for i = 1, 300 do local p = Instance.new('Part') p.Name = 'P' .. i\n\
             local a = Instance.new('Attachment') a.Parent = p p.Parent = m end\n\
+            game:GetService('CollectionService'):AddTag(m, 'Vehicle')\n\
             m.Parent = workspace").exec().unwrap();
         sync(&s, &c, &mut map, false);
         c.lua.load("_G.log = {} local m = workspace:FindFirstChild('Map')\n\
             m.Destroying:Connect(function() table.insert(_G.log, 'destroying') end)\n\
+            game:GetService('CollectionService'):GetInstanceRemovedSignal('Vehicle'):Connect(function(x)\n\
+              table.insert(_G.log, 'removed:' .. tostring(x:FindFirstChild('P7') ~= nil)) end)\n\
             _G.m = m _G.p = m:FindFirstChild('P7')").exec().unwrap();
         s.lua.load("workspace.Map:Destroy()").exec().unwrap();
         let o = ops(&s);
@@ -1596,7 +1605,7 @@ mod tests {
             return table.concat(_G.log, ',') .. '|' .. tostring(_G.m.Parent) .. '|' .. tostring(p.Parent) ..\n\
             '|' .. #_G.m:GetChildren() .. '|' .. #p:GetChildren() .. '|' ..\n\
             tostring(pcall(function() p.Parent = workspace end))").eval::<String>().map(|x| vec![x]).unwrap();
-        assert_eq!(out[0], "destroying|nil|nil|0|0|false");
+        assert_eq!(out[0], "removed:true|nil|Map|300|1|true");
         let w = c.world_mut().unwrap();
         assert!(w.d().find_named(w.d().workspace().unwrap(), "Map").is_none());
         assert_eq!(map.c2s.len(), map.s2c.len());
