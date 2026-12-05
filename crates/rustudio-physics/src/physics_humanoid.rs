@@ -1923,9 +1923,48 @@ impl Physics {
             return;
         }
         let Some(cws) = cd.workspace() else { return };
-        let asms: HashSet<_> = owned.iter().filter_map(|r| self.parts.get(r).and_then(|p| p.asm)).collect();
+        let mut asms: HashSet<_> = owned.iter().filter_map(|r| self.parts.get(r).and_then(|p| p.asm)).collect();
         if asms.is_empty() {
             return;
+        }
+        // The joint constraints, with their attachments' parts (client, server).
+        let cons: Vec<(Ref, Ref, Vec<(Ref, Ref)>)> = self
+            .joint_cons
+            .iter()
+            .filter_map(|r| s2c.get(r).map(|c| (*r, *c)))
+            .map(|(r, cr)| {
+                let parts = ["Attachment0", "Attachment1"]
+                    .iter()
+                    .filter_map(|n| match cd.prop(cr, n) {
+                        Some(Variant::Ref(a)) if !a.is_none() => cd.dom.get_by_ref(a).map(|i| i.parent()),
+                        _ => None,
+                    })
+                    .filter_map(|cp| c2s.get(&cp).map(|sp| (cp, *sp)))
+                    .collect();
+                (r, cr, parts)
+            })
+            .collect();
+        // Ownership goes by mechanism, the assemblies constraints join (a
+        // car's wheels on their hinges, the knuckles its servos turn): Roblox
+        // gives a whole network ownership unit one owner [verified: matches
+        // Roblox; the mechanism as the unit is an inference].
+        // Only moving assemblies: a hinge to an anchored part ends the unit.
+        let asm_of = |sp: &Ref| {
+            self.parts
+                .get(sp)
+                .and_then(|p| p.asm)
+                .filter(|a| self.asms.get(a).and_then(|x| self.world.bodies.get(x.body)).is_some_and(|b| b.is_dynamic()))
+        };
+        loop {
+            let before = asms.len();
+            for (_, _, parts) in &cons {
+                if parts.iter().any(|(_, sp)| asm_of(sp).is_some_and(|a| asms.contains(&a))) {
+                    asms.extend(parts.iter().filter_map(|(_, sp)| asm_of(sp)));
+                }
+            }
+            if asms.len() == before {
+                break;
+            }
         }
         let list: Vec<Ref> = self
             .movers
@@ -1972,6 +2011,25 @@ impl Physics {
                     }
                 }
                 if let Some(d) = self.studio_desc(cd, cws, cr) {
+                    self.hums.owned_descs.insert(r, d);
+                }
+            }
+            self.hums.desc_remap.clear();
+        }
+        // Joint constraints on the unit act with the client's values too: a
+        // LocalScript driving its car's HingeConstraint motors and servos
+        // (AngularVelocity, TargetAngle) moves the car for everyone as its
+        // owner, though the server never hears the values (the owner steps
+        // its mechanism from its own DataModel, as with the movers above).
+        if self.studio.is_some() {
+            for (r, cr, parts) in cons {
+                if !parts.iter().any(|(_, sp)| self.parts.get(sp).and_then(|p| p.asm).is_some_and(|a| asms.contains(&a))) {
+                    continue;
+                }
+                self.hums.desc_remap.clear();
+                self.hums.desc_remap.extend(parts);
+                if let Some(d) = self.studio_desc(cd, cws, cr) {
+                    self.hums.owned_movers.insert(r);
                     self.hums.owned_descs.insert(r, d);
                 }
             }

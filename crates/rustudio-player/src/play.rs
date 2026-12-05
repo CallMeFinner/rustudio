@@ -443,6 +443,8 @@ pub struct PlaySession {
     handover: HashMap<Ref, rustudio_physics::physics::hum_body::Handover>,
     pub time: f64,
     keys_prev: HashSet<String>,
+    /// The driver's key throttle / steer last written to its seat.
+    vehicle_keys: Option<(Ref, f32, f32)>,
     /// Keys whose InputBegan was game-processed (pressed into a TextBox):
     /// their InputEnded is too.
     keys_processed: HashSet<String>,
@@ -509,6 +511,17 @@ pub struct PlaySession {
     pub(crate) own_client: std::cell::RefCell<Option<((u64, usize, u64), rustc_hash::FxHashSet<Ref>)>>,
 }
 
+/// `VehicleSeat.Throttle` / `Steer` for a ThrottleFloat / SteerFloat: the
+/// float rounded half away from zero, clamped to ±1 (the ints are views of
+/// the floats) [verified: matches Roblox].
+pub(crate) fn vehicle_seat_int(f: f32) -> i32 {
+    if f.abs() >= 0.5 {
+        f.signum() as i32
+    } else {
+        0
+    }
+}
+
 impl PlaySession {
     pub(super) fn new(mode: RunMode, saved_doc: Document, saved_cam: Camera, saved_sel: Vec<Ref>) -> Self {
         Self {
@@ -538,6 +551,7 @@ impl PlaySession {
             handover: HashMap::default(),
             time: 0.0,
             keys_prev: HashSet::new(),
+            vehicle_keys: None,
             keys_processed: HashSet::new(),
             window_focused: true,
             gamepads: Default::default(),
@@ -1912,6 +1926,45 @@ impl Game {
                 }
             }
             let _sc = rustudio_core::bench::scope("rep_dispatch");
+            rt.dispatch();
+        });
+    }
+
+    /// The driver's seat inputs to the server, after the client's scripts
+    /// (the PlayerModule's VehicleController, a game's own): a client's
+    /// `VehicleSeat.ThrottleFloat` / `SteerFloat` are the seat properties a
+    /// Roblox server takes from it (accepted from any client with no
+    /// ownership check), and the server's Throttle / Steer follow them
+    /// [verified: matches Roblox].
+    fn replicate_vehicle_seat(&mut self, seat: Ref, cseat: Ref) {
+        let floats = |d: &Document, r: Ref| {
+            let f = |k: &str| match d.prop(r, k) {
+                Some(Variant::Float32(f)) => f,
+                Some(Variant::Int32(n)) => n as f32,
+                _ => 0.0,
+            };
+            [f("ThrottleFloat"), f("SteerFloat")]
+        };
+        let Some(client) = self.with_side(Side::Client, |rt, _, _| rt.world_mut().map(|w| floats(w.d(), cseat))).flatten() else {
+            return;
+        };
+        let server = floats(&self.doc, seat);
+        let changed: Vec<(&'static str, f32)> = ["ThrottleFloat", "SteerFloat"]
+            .into_iter()
+            .zip(client)
+            .zip(server)
+            .filter(|((_, c), s)| (c - s).abs() > 1e-4)
+            .map(|(c, _)| c)
+            .collect();
+        if changed.is_empty() {
+            return;
+        }
+        self.with_side(Side::Server, |rt, _, _| {
+            for (name, f) in &changed {
+                rt.apply_prop(seat, name, Variant::Float32(*f));
+                let int = if *name == "ThrottleFloat" { "Throttle" } else { "Steer" };
+                rt.apply_prop(seat, int, Variant::Int32(vehicle_seat_int(*f)));
+            }
             rt.dispatch();
         });
     }
@@ -4337,7 +4390,7 @@ impl Game {
                     }
                     (seat, cseat, tf, sf)
                 });
-            let mut vehicle_changed: Option<(Ref, i32, f32, i32, f32)> = None;
+            let vehicle_seat = vehicle_input.map(|(seat, cseat, _, _)| (seat, cseat));
             // The client's own joints follow this frame's replicated parts
             // before its scripts run: parts only the client has (a place's
             // LocalScript-built limbs on a server Torso) were still where the
@@ -4359,10 +4412,19 @@ impl Game {
             }
             let lua_sc = rustudio_core::bench::scope("p6b_lua");
             let server_doc_id = self.doc.id;
+            // The keys' throttle / steer go to the seat when they change, so a
+            // script's own write between key changes is what the server hears
+            // (the PlayerModule's VehicleController writes them on
+            // RenderStepped, before a Heartbeat script's write replicates;
+            // here the keys are read before the frame's scripts run).
+            let keys_now = vehicle_input.map(|(seat, _, tf, sf)| (seat, tf, sf));
+            let key_write = vehicle_input.filter(|_| self.play.as_ref().is_some_and(|s| s.vehicle_keys != keys_now));
+            if let Some(s) = self.play.as_mut() {
+                s.vehicle_keys = keys_now;
+            }
             self.with_side(Side::Client, |rt, _, _| {
-                if let Some((seat, cseat, tf, sf)) = vehicle_input {
-                    let ti = if tf > 0.0 { 1 } else if tf < 0.0 { -1 } else { 0 };
-                    let si = if sf > 0.0 { 1 } else if sf < 0.0 { -1 } else { 0 };
+                if let Some((_, cseat, tf, sf)) = key_write {
+                    let (ti, si) = (vehicle_seat_int(tf), vehicle_seat_int(sf));
                     let (cur_t, cur_tf, cur_s, cur_sf) = rt
                         .world_mut()
                         .map(|w| {
@@ -4393,7 +4455,6 @@ impl Game {
                         if (cur_sf - sf).abs() > 1e-4 {
                             rt.apply_prop(cseat, "SteerFloat", Variant::Float32(sf));
                         }
-                        vehicle_changed = Some((seat, ti, tf, si, sf));
                     }
                 }
                 if let Some(mut w) = rt.world_mut() {
@@ -4770,14 +4831,8 @@ impl Game {
                 }
             });
             drop(lua_sc);
-            if let Some((seat, ti, tf, si, sf)) = vehicle_changed {
-                self.with_side(Side::Server, |rt, _, _| {
-                    rt.apply_prop(seat, "Throttle", Variant::Int32(ti));
-                    rt.apply_prop(seat, "ThrottleFloat", Variant::Float32(tf));
-                    rt.apply_prop(seat, "Steer", Variant::Int32(si));
-                    rt.apply_prop(seat, "SteerFloat", Variant::Float32(sf));
-                    rt.dispatch();
-                });
+            if let Some((seat, cseat)) = vehicle_seat {
+                self.replicate_vehicle_seat(seat, cseat);
             }
             self.fire_server_gui_buttons(server_buttons);
             let req = rustudio_core::bench::scope("p6c_requests");
@@ -7502,6 +7557,180 @@ mod respawn_gui_tests {
             game.run_luau(Side::Client, r#"
                 local cam = workspace.CurrentCamera
                 assert(cam.CameraSubject == workspace.DriveSeat, "CameraSubject: " .. tostring(cam.CameraSubject))
+            "#),
+            None
+        );
+    }
+
+    /// The driver's client sets its seat's ThrottleFloat / SteerFloat each
+    /// frame (as the PlayerModule's VehicleController does) and the server's
+    /// seat follows, its Throttle / Steer the floats rounded half away from
+    /// zero (a Roblox server takes those two floats from a client).
+    #[test]
+    fn a_drivers_seat_floats_reach_the_server() {
+        let mut game = Game::new(None);
+        let ws = game.doc.workspace().unwrap();
+        for (name, class, pos, size) in [
+            ("DriveSeat", "VehicleSeat", rbx_types::Vector3::new(30.0, 1.5, 0.0), rbx_types::Vector3::new(2.0, 1.0, 2.0)),
+            ("Floor", "Part", rbx_types::Vector3::new(0.0, 0.0, 0.0), rbx_types::Vector3::new(200.0, 2.0, 200.0)),
+        ] {
+            game.doc.dom.insert(
+                ws,
+                InstanceBuilder::new(class)
+                    .with_name(name)
+                    .with_property("Size", Variant::Vector3(size))
+                    .with_property("CFrame", Variant::CFrame(rbx_types::CFrame::new(pos, rbx_types::Matrix3::identity())))
+                    .with_property("Anchored", Variant::Bool(true)),
+            );
+        }
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 30);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local hum = game:GetService("Players"):GetPlayers()[1].Character:WaitForChild("Humanoid")
+                workspace.DriveSeat:Sit(hum)
+            "#),
+            None
+        );
+        tick(&mut game, 15);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local seat = workspace.DriveSeat
+                -- after the PlayerModule's VehicleController, which writes
+                -- the seat each render step from the (idle) keys
+                game:GetService("RunService"):BindToRenderStep("Drive", Enum.RenderPriority.Last.Value, function()
+                    seat.ThrottleFloat = 0.7
+                    seat.SteerFloat = -0.3
+                end)
+            "#),
+            None
+        );
+        tick(&mut game, 3);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local seat = workspace.DriveSeat
+                local hum = game:GetService("Players").LocalPlayer.Character.Humanoid
+                assert(hum.SeatPart == seat, "client SeatPart " .. tostring(hum.SeatPart))
+                assert(math.abs(seat.ThrottleFloat - 0.7) < 1e-4, "client ThrottleFloat " .. seat.ThrottleFloat)
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local seat = workspace.DriveSeat
+                assert(math.abs(seat.ThrottleFloat - 0.7) < 1e-4, "ThrottleFloat " .. seat.ThrottleFloat)
+                assert(math.abs(seat.SteerFloat + 0.3) < 1e-4, "SteerFloat " .. seat.SteerFloat)
+                assert(seat.Throttle == 1, "Throttle " .. seat.Throttle)
+                assert(seat.Steer == 0, "Steer " .. seat.Steer)
+            "#),
+            None
+        );
+    }
+
+    /// The seated driver's client simulates its car with its own values: a
+    /// LocalScript setting the car's HingeConstraint motors drives it,
+    /// though the server's motors never change (the client owns the whole
+    /// mechanism, the wheels on their hinges included).
+    #[test]
+    fn a_drivers_client_motors_drive_its_car() {
+        let mut game = Game::new(None);
+        let ws = game.doc.workspace().unwrap();
+        let cf = |x: f32, y: f32, z: f32| Variant::CFrame(rbx_types::CFrame::new(rbx_types::Vector3::new(x, y, z), rbx_types::Matrix3::identity()));
+        let v3 = |x: f32, y: f32, z: f32| Variant::Vector3(rbx_types::Vector3::new(x, y, z));
+        game.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Floor")
+                .with_property("Size", v3(400.0, 2.0, 400.0))
+                .with_property("CFrame", cf(0.0, 0.0, 0.0))
+                .with_property("Anchored", Variant::Bool(true)),
+        );
+        let car = game.doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Car"));
+        let chassis = game.doc.dom.insert(
+            car,
+            InstanceBuilder::new("Part")
+                .with_name("Chassis")
+                .with_property("Size", v3(6.0, 1.0, 10.0))
+                .with_property("CFrame", cf(30.0, 3.0, 0.0))
+                .with_property("Anchored", Variant::Bool(false)),
+        );
+        let seat = game.doc.dom.insert(
+            car,
+            InstanceBuilder::new("VehicleSeat")
+                .with_name("DriveSeat")
+                .with_property("Size", v3(2.0, 1.0, 2.0))
+                .with_property("CFrame", cf(30.0, 4.0, 1.0))
+                .with_property("Anchored", Variant::Bool(false)),
+        );
+        game.doc.dom.insert(
+            seat,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0", Variant::Ref(chassis))
+                .with_property("Part1", Variant::Ref(seat)),
+        );
+        for (x, z) in [(-3.5, -3.5), (3.5, -3.5), (-3.5, 3.5), (3.5, 3.5)] {
+            let a0 = game.doc.dom.insert(
+                chassis,
+                InstanceBuilder::new("Attachment").with_property("CFrame", cf(x, -0.5, z)),
+            );
+            let wheel = game.doc.dom.insert(
+                car,
+                InstanceBuilder::new("Part")
+                    .with_name("Wheel")
+                    .with_property("Shape", Variant::Enum(rbx_types::Enum::from_u32(2)))
+                    .with_property("Size", v3(1.0, 3.0, 3.0))
+                    .with_property("CFrame", cf(30.0 + x, 2.5, z))
+                    .with_property("Anchored", Variant::Bool(false)),
+            );
+            let a1 = game.doc.dom.insert(wheel, InstanceBuilder::new("Attachment").with_property("CFrame", cf(0.0, 0.0, 0.0)));
+            game.doc.dom.insert(
+                chassis,
+                InstanceBuilder::new("HingeConstraint")
+                    .with_name("Motor")
+                    .with_property("Attachment0", Variant::Ref(a0))
+                    .with_property("Attachment1", Variant::Ref(a1))
+                    .with_property("ActuatorType", Variant::Enum(rbx_types::Enum::from_u32(1)))
+                    .with_property("MotorMaxTorque", Variant::Float32(20000.0))
+                    .with_property("AngularVelocity", Variant::Float32(0.0)),
+            );
+        }
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 30);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local hum = game:GetService("Players"):GetPlayers()[1].Character:WaitForChild("Humanoid")
+                workspace.Car.DriveSeat:Sit(hum)
+            "#),
+            None
+        );
+        tick(&mut game, 30);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                for _, h in workspace.Car.Chassis:GetChildren() do
+                    if h:IsA("HingeConstraint") then h.AngularVelocity = -10 end
+                end
+            "#),
+            None
+        );
+        tick(&mut game, 90);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local car = workspace.Car
+                assert(car.DriveSeat.Occupant ~= nil, "seated")
+                assert(car.Chassis.Motor.AngularVelocity == 0, "the server's motors stay")
+                assert(car.Chassis.Position.Z < -4, "the car drove forward: " .. tostring(car.Chassis.Position))
             "#),
             None
         );
