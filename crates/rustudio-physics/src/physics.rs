@@ -367,6 +367,34 @@ fn root_priority(doc: &Document, r: Ref) -> i32 {
     }
 }
 
+/// How strongly a part claims its assembly's root once Anchored, Massless
+/// and RootPriority tie: its largest face (the product of its two largest
+/// dimensions, each at least 0.05) times 20 for a Seat, VehicleSeat or
+/// SkateboardPlatform, 10 for a part named HumanoidRootPart, 5 for one
+/// named Torso, 1 otherwise. So a car's 2×1×2 VehicleSeat (80) roots it
+/// over its 6×1×10 chassis (60), and a server takes the car's states only
+/// for the seat [verified: matches Roblox; the creator docs' Assemblies
+/// page states the same order].
+pub fn root_weight(doc: &Document, r: Ref) -> f32 {
+    let Some(inst) = doc.dom.get_by_ref(r) else { return 0.0 };
+    let s = match inst.properties.get(&ustr("Size")) {
+        Some(Variant::Vector3(s)) => Vec3::new(s.x, s.y, s.z).max(Vec3::splat(0.05)),
+        _ => Vec3::ONE,
+    };
+    let mut d = s.to_array();
+    d.sort_by(f32::total_cmp);
+    let multiplier = if matches!(inst.class.as_str(), "Seat" | "VehicleSeat" | "SkateboardPlatform") {
+        20.0
+    } else if inst.name == "HumanoidRootPart" {
+        10.0
+    } else if inst.name == "Torso" {
+        5.0
+    } else {
+        1.0
+    };
+    d[2] * d[1] * multiplier
+}
+
 /// Lightweight pose + size read for `follow_client`: avoids `part_sig`'s
 /// MeshId String allocation and shape/collision reads when only CFrame and Size
 /// are compared.
@@ -1907,18 +1935,21 @@ impl Physics {
     }
 
     /// The moving assemblies holding an owned part: (root part, linear
-    /// velocity, angular velocity). Root priority order matches Studio:
-    /// Anchored > non-Massless > RootPriority > bounding volume.
+    /// velocity, angular velocity). The root is Studio's: Anchored >
+    /// non-Massless > RootPriority > `root_weight`. A server moves a
+    /// remotely owned assembly by its root's states only, so another
+    /// part's state (a car's chassis, where its seat is the root) moves
+    /// nothing [verified: matches Roblox, which interpolates assembly
+    /// roots; on a networked session, a test place's
+    /// three VehicleSeat cars: their server positions stayed at the start
+    /// while the chassis' states were sent, and followed the driver once
+    /// the seat's were].
     pub fn owned_assemblies(&self, doc: &Document) -> Vec<(Ref, Vec3, Vec3)> {
         let root_key = |r: Ref| {
             let anchored = matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true)));
             let massless = matches!(doc.prop(r, "Massless"), Some(Variant::Bool(true)));
             let prio = root_priority(doc, r);
-            let vol = match doc.prop(r, "Size") {
-                Some(Variant::Vector3(s)) => s.x * s.y * s.z,
-                _ => 0.0,
-            };
-            ((anchored, !massless, prio), vol)
+            ((anchored, !massless, prio), root_weight(doc, r))
         };
         self.asms
             .values()
@@ -2501,7 +2532,7 @@ impl Physics {
             }
             return;
         }
-        // Studio assembly root priority: Anchored > non-Massless > RootPriority > bounding volume.
+        // Studio assembly root priority: Anchored > non-Massless > RootPriority > `root_weight`.
         let root = *group
             .iter()
             .max_by(|a, b| {
@@ -2509,10 +2540,7 @@ impl Physics {
                 let sb = &info[*b].1;
                 (sa.anchored, !sa.massless, sa.root_priority)
                     .cmp(&(sb.anchored, !sb.massless, sb.root_priority))
-                    .then_with(|| {
-                        (sa.size.x * sa.size.y * sa.size.z)
-                            .total_cmp(&(sb.size.x * sb.size.y * sb.size.z))
-                    })
+                    .then_with(|| root_weight(doc, **a).total_cmp(&root_weight(doc, **b)))
             })
             .expect("non-empty assembly");
         let root_pose = pose(&info[&root].0);
@@ -7554,6 +7582,49 @@ mod tests {
         }
         let sent: HashSet<Ref> = p.owned_assemblies(&doc).into_iter().map(|(r, _, _)| r).collect();
         assert_eq!(sent, [chassis, wheel].into_iter().collect(), "the unit's roots go to the server");
+    }
+
+    /// The root a client sends a car's state for is the one its server
+    /// applies states to: the VehicleSeat (2 × 2 face × 20) over the
+    /// 6 × 10 chassis (× 1). Before, the client picked the chassis by its
+    /// volume, and the server never moved the car (on a networked session
+    /// the demo cars' server positions stayed where they started).
+    #[test]
+    fn a_vehicle_seat_roots_its_car_like_studio() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let chassis = doc.dom.insert(ws, part("Chassis", Vec3::new(0.0, 20.0, 0.0), false).with_property("Size", Vector3::new(6.0, 1.0, 10.0)));
+        let seat = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("VehicleSeat")
+                .with_name("VehicleSeat")
+                .with_property("Size", Vector3::new(2.0, 1.0, 2.0))
+                .with_property("CFrame", CFrame::new(Vector3::new(0.0, 21.0, 1.0), CFrame::identity().orientation)),
+        );
+        doc.dom.insert(seat, InstanceBuilder::new("WeldConstraint").with_property("Part0", seat).with_property("Part1", chassis));
+        let mut p = Physics::new(&mut doc);
+        p.make_all_external(&mut doc);
+        p.set_owned(&doc, [chassis].into_iter().collect());
+        run(&mut p, &mut doc, 2);
+        let sent: Vec<Ref> = p.owned_assemblies(&doc).into_iter().map(|(r, _, _)| r).collect();
+        assert_eq!(sent, vec![seat], "the seat roots the car");
+    }
+
+    /// `root_weight`'s multipliers: a HumanoidRootPart outweighs a Torso of
+    /// the same size, and a plain part needs ten times its face to match it.
+    #[test]
+    fn root_weight_follows_studio_multipliers() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let sized = |name: &str, x: f32, y: f32, z: f32| part(name, Vec3::ZERO, false).with_property("Size", Vector3::new(x, y, z));
+        let hrp = doc.dom.insert(ws, sized("HumanoidRootPart", 2.0, 2.0, 1.0));
+        let torso = doc.dom.insert(ws, sized("Torso", 2.0, 2.0, 1.0));
+        let plate = doc.dom.insert(ws, sized("Plate", 8.0, 0.01, 5.0));
+        let seat = doc.dom.insert(ws, InstanceBuilder::new("Seat").with_property("Size", Vector3::new(2.0, 1.0, 2.0)));
+        assert_eq!(root_weight(&doc, hrp), 40.0);
+        assert_eq!(root_weight(&doc, torso), 20.0);
+        assert_eq!(root_weight(&doc, plate), 40.0, "largest face 8 × 5, thickness ignored");
+        assert_eq!(root_weight(&doc, seat), 80.0);
     }
 
     /// A networked client's character holding a balloon gear: the server's
