@@ -4759,6 +4759,7 @@ dependencies = [
  "rbx_types",
  "ring",
  "rsa",
+ "rustc-hash 2.1.3",
  "rustls",
  "rustudio-account",
  "rustudio-core",

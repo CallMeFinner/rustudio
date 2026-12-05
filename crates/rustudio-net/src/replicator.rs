@@ -2084,14 +2084,15 @@ impl Decoder {
 
 /// Maps the server's instance referents to rbx-dom [`Ref`]s as instances
 /// arrive. Pending parents (a child seen before its parent) are not resolved
-/// here; the model holds them.
+/// here; the model holds them. (Fx-hashed: never iterated; with SipHash its
+/// inserts were ~15% of applying a 55k-instance snapshot, callgrind.)
 #[derive(Default)]
 pub struct RefMap {
-    fwd: std::collections::HashMap<u64, Ref>,
-    reverse: std::collections::HashMap<Ref, u64>,
+    fwd: rustc_hash::FxHashMap<u64, Ref>,
+    reverse: rustc_hash::FxHashMap<Ref, u64>,
     /// Instances whose referent another instance took (an id handed out
     /// twice): they still exist on the server, but can't be named there.
-    lost: std::collections::HashSet<Ref>,
+    lost: rustc_hash::FxHashSet<Ref>,
 }
 
 impl RefMap {
