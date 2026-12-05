@@ -1445,8 +1445,12 @@ pub struct Physics {
     pub all_external: bool,
     /// Parts the server gave this client to simulate (network ownership:
     /// `BasePart.NetworkOwnerV3` = its peer id): dynamic here even when
-    /// `all_external`, and their state goes back to the server.
+    /// `all_external`, and their state goes back to the server. Each part
+    /// the server names brings its whole ownership unit (`owned_given`,
+    /// `ownership_unit`).
     owned: HashSet<Ref>,
+    /// The parts the server named (`set_owned`).
+    owned_given: HashSet<Ref>,
     /// Bumped whenever a dynamic body is added or removed.
     dyn_version: u64,
     /// RUSTUDIO_SOLVER=studio: the connector descriptions of the last frame and what
@@ -1751,6 +1755,7 @@ impl Physics {
             external: HashSet::default(),
             all_external: false,
             owned: HashSet::default(),
+            owned_given: HashSet::default(),
             dyn_version: 0,
             sj_cache: None,
             joint_reads: Default::default(),
@@ -1817,12 +1822,80 @@ impl Physics {
         self.reconcile(doc);
     }
 
-    /// The parts this client owns now; the ones that changed are
-    /// rebuilt (dynamic, or back to following their CFrame) on the next sync.
-    pub fn set_owned(&mut self, owned: HashSet<Ref>) {
+    /// The parts the server says this client owns now, each with its
+    /// ownership unit (`ownership_unit`); the ones that changed are rebuilt
+    /// (dynamic, or back to following their CFrame) on the next sync.
+    pub fn set_owned(&mut self, doc: &Document, owned: HashSet<Ref>) {
+        self.owned_given = owned;
+        let changed = self.update_owned_units(doc);
+        self.refresh(changed);
+    }
+
+    /// `owned` from `owned_given` again; returns the parts that changed
+    /// (to rebuild).
+    fn update_owned_units(&mut self, doc: &Document) -> Vec<Ref> {
+        let owned = self.ownership_unit(doc, &self.owned_given);
         let changed: Vec<Ref> = self.owned.symmetric_difference(&owned).copied().collect();
         self.owned = owned;
-        self.refresh(changed);
+        changed
+    }
+
+    /// `given` with the rest of each part's ownership unit: the unanchored
+    /// parts its rigid joints and its constraints join (a car's chassis
+    /// with its seat and body, the wheels on its hinges, the knuckles its
+    /// servos turn), up to anchored parts and this client's own character.
+    /// A server names one part of a unit when the unit changes owner: a
+    /// seated driver's client got `NetworkOwnerChanged` for the chassis
+    /// alone, while the server's `GetNetworkOwner` reported the player
+    /// owning the chassis and a knuckle hinged to it [verified: a networked
+    /// session on a test place]; Roblox gives a whole network ownership unit
+    /// one owner [verified: matches Roblox; the unit's extent, rigid joints
+    /// plus constraints, is an inference].
+    fn ownership_unit(&self, doc: &Document, given: &HashSet<Ref>) -> HashSet<Ref> {
+        if given.is_empty() {
+            return HashSet::default();
+        }
+        // Each part's constraint neighbours (the parts of its constraints'
+        // other attachments). A NoCollisionConstraint joins nothing.
+        let mut linked: HashMap<Ref, Vec<Ref>> = HashMap::default();
+        for &c in self.joint_cons.iter().chain(self.ropes.iter()) {
+            if doc.class_of(c).is_some_and(|k| k == "NoCollisionConstraint") {
+                continue;
+            }
+            let ends: Vec<Ref> = ["Attachment0", "Attachment1"]
+                .iter()
+                .filter_map(|n| match doc.prop(c, n) {
+                    Some(Variant::Ref(a)) if !a.is_none() => attachment_part(doc, a),
+                    _ => None,
+                })
+                .collect();
+            if let [a, b] = ends[..] {
+                if a != b {
+                    linked.entry(a).or_default().push(b);
+                    linked.entry(b).or_default().push(a);
+                }
+            }
+        }
+        let mine = |r: &Ref| self.skip.contains(r) || self.hums.of_part.contains_key(r);
+        let anchored = |r: Ref| matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true)));
+        let mut unit: HashSet<Ref> = HashSet::default();
+        let mut stack: Vec<Ref> = given.iter().copied().collect();
+        while let Some(r) = stack.pop() {
+            if mine(&r) || !unit.insert(r) || anchored(r) {
+                continue;
+            }
+            stack.extend(self.neighbours(r).filter(|n| !unit.contains(n)));
+            stack.extend(linked.get(&r).into_iter().flatten().copied().filter(|n| !unit.contains(n)));
+        }
+        // A named part stays this client's even if anchored; the anchored
+        // parts reached through it were only walls of the walk.
+        unit.retain(|r| given.contains(r) || !anchored(*r));
+        unit
+    }
+
+    /// The parts the server gave this client to simulate (`set_owned`).
+    pub fn owned(&self) -> &HashSet<Ref> {
+        &self.owned
     }
 
     /// Whether this client simulates `r` though `all_external`: a part the
@@ -1934,6 +2007,7 @@ impl Physics {
             dead_parts: HashSet::default(),
             all_external: false,
             owned: HashSet::default(),
+            owned_given: HashSet::default(),
             external: HashSet::default(),
             dyn_version: 0,
             sj_cache: None,
@@ -2995,6 +3069,12 @@ impl Physics {
         if terrain {
             let _p = rustudio_core::bench::scope("ps_terrain");
             self.build_terrain(doc);
+        }
+        // A part joining or leaving an owned unit (a wheel streamed in after
+        // its car changed owner, a joint made or broken) goes with the unit.
+        if !self.owned_given.is_empty() && !seeds.is_empty() {
+            let changed = self.update_owned_units(doc);
+            seeds.extend(changed);
         }
         seeds.retain(|r| {
             self.parts.contains_key(r)
@@ -7432,6 +7512,48 @@ mod tests {
         }
         let sent: HashSet<Ref> = p.owned_assemblies(&doc).into_iter().map(|(r, _, _)| r).collect();
         assert!(parts.iter().all(|(r, _)| sent.contains(r)), "each loose part's state goes to the server: {sent:?}");
+    }
+
+    /// A networked client the server names as the owner of one part of a
+    /// car (`NetworkOwnerChanged` for the chassis alone) simulates the
+    /// car's whole ownership unit: the seat welded to the chassis and the
+    /// wheel on its hinge fall with it, and each assembly's root state goes
+    /// back to the server; a loose part nothing joins to the car, and an
+    /// anchored part a constraint joins it to, stay the server's. Before, only the
+    /// chassis was this client's: its welded seat kept the assembly fixed and
+    /// the wheel stayed a fixed collider, so nothing moved or was sent.
+    #[test]
+    fn owned_part_brings_its_ownership_unit() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let chassis = doc.dom.insert(ws, part("Chassis", Vec3::new(0.0, 20.0, 0.0), false).with_property("Size", Vector3::new(6.0, 1.0, 10.0)));
+        let seat = doc.dom.insert(ws, part("Seat", Vec3::new(0.0, 21.5, 0.0), false));
+        doc.dom.insert(seat, InstanceBuilder::new("WeldConstraint").with_property("Part0", seat).with_property("Part1", chassis));
+        let wheel = doc.dom.insert(ws, part("Wheel", Vec3::new(4.0, 20.0, 0.0), false));
+        let at = |x: f32| CFrame::new(Vector3::new(x, 0.0, 0.0), CFrame::identity().orientation);
+        let axle = doc.dom.insert(chassis, InstanceBuilder::new("Attachment").with_property("CFrame", at(4.0)));
+        let hub = doc.dom.insert(wheel, InstanceBuilder::new("Attachment"));
+        doc.dom.insert(chassis, InstanceBuilder::new("HingeConstraint").with_property("Attachment0", axle).with_property("Attachment1", hub));
+        // An anchored post a (disabled) spring joins to the wheel: the walk
+        // stops there.
+        let post = doc.dom.insert(ws, part("Post", Vec3::new(30.0, 20.0, 0.0), true));
+        let post_att = doc.dom.insert(post, InstanceBuilder::new("Attachment"));
+        let wheel_att = doc.dom.insert(wheel, InstanceBuilder::new("Attachment"));
+        doc.dom.insert(post, InstanceBuilder::new("SpringConstraint").with_property("Attachment0", post_att).with_property("Attachment1", wheel_att).with_property("Enabled", false));
+        let crate_part = doc.dom.insert(ws, part("Crate", Vec3::new(-30.0, 20.0, 0.0), false));
+        let start: Vec<(Ref, f32)> = [chassis, seat, wheel, crate_part].iter().map(|r| (*r, xform_of(&doc, *r).unwrap().pos.y)).collect();
+        let mut p = Physics::new(&mut doc);
+        p.make_all_external(&mut doc);
+        p.set_owned(&doc, [chassis].into_iter().collect());
+        assert!(p.owned().contains(&seat) && p.owned().contains(&wheel), "the unit: {:?}", p.owned());
+        assert!(!p.owned().contains(&post) && !p.owned().contains(&crate_part), "not the unit: {:?}", p.owned());
+        run(&mut p, &mut doc, 30);
+        for (r, y0) in &start {
+            let y = xform_of(&doc, *r).unwrap().pos.y;
+            assert_eq!(y < y0 - 1.0, *r != crate_part, "{r:?} from {y0} to {y}");
+        }
+        let sent: HashSet<Ref> = p.owned_assemblies(&doc).into_iter().map(|(r, _, _)| r).collect();
+        assert_eq!(sent, [chassis, wheel].into_iter().collect(), "the unit's roots go to the server");
     }
 
     /// A networked client's character holding a balloon gear: the server's

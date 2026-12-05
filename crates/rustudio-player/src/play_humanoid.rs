@@ -220,10 +220,15 @@ impl Game {
         }
         // Movers on client-owned assemblies and on the player's character
         // (both client-created and client-edited replicated movers like
-        // VectorForce on HumanoidRootPart).
+        // VectorForce on HumanoidRootPart). Client-owned: a server script's
+        // SetNetworkOwner(player), the seat it sits in, and every part a
+        // networked server gave this client (NetworkOwnerV3: a seated
+        // driver's whole car, whose motors and servos it steps from its own
+        // values).
         if let (Some(cd), Some(mc)) = (s.other_doc.as_ref(), model_c) {
             let mut owned = rustudio_engine::runtime::domains::world::part::player_owned_roots(self.doc.id);
             owned.extend(s.character.as_ref().and_then(|c| c.seat));
+            owned.extend(s.physics.owned().iter().copied());
             s.physics.set_owned_movers(cd, &s.map.s2c, &s.map.c2s, &owned);
             s.physics.set_client_movers(cd, &s.map.c2s, mc);
         }
