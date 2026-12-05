@@ -38,6 +38,16 @@ pub(crate) mod reflect;
 #[path = "services_stream.rs"]
 pub mod stream;
 
+/// The web answer Roblox's CoreScripts wait on first as they start (the
+/// GUAC app policy), fetched on a thread of its own so a client about to
+/// start them finds it answered: called before its DataModel is ready
+/// (Play's).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn prefetch_for_core_scripts() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| core_members::prefetch_guac("app-policy"));
+}
+
 pub const METHODS: &[(&str, &str)] = &[
     ("IsPropertyModified", "Instance"),
     ("ResetPropertyToDefault", "Instance"),
