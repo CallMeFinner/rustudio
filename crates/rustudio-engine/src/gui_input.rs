@@ -194,6 +194,16 @@ impl Gui {
             doc::Marks::Some(marks) if d.id == self.roots_doc => {
                 for m in marks {
                     let doc::Mark::Tree(t) = m else { continue };
+                    // (the CoreGui plan changes only if a container or layered
+                    // GUI it went through moved, or one came into one of them:
+                    // not for the Frames React makes and drops under CoreGui)
+                    if let Some(p) = self.core_plan.as_mut().filter(|p| !p.stale && p.key.0 == d.id) {
+                        p.stale = p.seen.contains(&t)
+                            || d.dom.get_by_ref(t).is_some_and(|i| {
+                                p.seen.contains(&i.parent())
+                                    && matches!(i.class.as_str(), "ScreenGui" | "Folder" | "BillboardGui" | "SurfaceGui")
+                            });
+                    }
                     for r in d.subtree(t) {
                         let adorn = d.dom.get_by_ref(r).is_some_and(|i| {
                             doc::is_a(&i.class, "HandleAdornment") || doc::is_a(&i.class, "HandlesBase")
@@ -235,9 +245,14 @@ impl Gui {
                         self.humanoid_roots_set.retain(|r| d.exists(*r));
                     }
                 }
+                // (every tree change up to now was looked at for it)
+                if let Some(p) = self.core_plan.as_mut().filter(|p| !p.stale && p.key.0 == d.id) {
+                    p.rev = d.tree_revision;
+                }
             }
             _ => {
                 self.roots_doc = d.id;
+                self.core_plan = None;
                 self.surface_specs.clear();
                 self.root_props.clear();
                 self.surface_geo.clear();
@@ -1110,18 +1125,21 @@ impl Gui {
         let core_layered = layered.len();
         if inp.playing && inp.roots == Roots::View && !self.hide_core_gui {
             if let Some(core) = d.find_child(root, "CoreGui") {
-                // (where its GUIs are only changes with the tree: listed
-                // again then, not walked every frame through RobloxGui's
-                // thousands of module Folders)
-                let key = (d.id, d.tree_revision, core);
-                if self.core_plan.as_ref().is_none_or(|p| p.0 != key) {
-                    let mut plan = Vec::new();
+                // (where its GUIs are only changes with CoreGui's tree:
+                // listed again then, not walked every frame through
+                // RobloxGui's thousands of module Folders, nor on every
+                // tree change elsewhere: `sync_roots` marks it stale from
+                // the journal, and a tree change it didn't see rebuilds it)
+                let key = (d.id, core);
+                if self.core_plan.as_ref().is_none_or(|p| p.key != key || p.stale || p.rev != d.tree_revision) {
+                    let mut plan = CorePlan { key, nodes: Vec::new(), seen: Default::default(), rev: d.tree_revision, stale: false };
+                    plan.seen.insert(core);
                     for c in children(d, core) {
-                        core_plan(d, c, &mut plan);
+                        core_plan(d, c, &mut plan.nodes, &mut plan.seen);
                     }
-                    self.core_plan = Some((key, plan));
+                    self.core_plan = Some(plan);
                 }
-                let plan = &self.core_plan.as_ref().expect("planned").1;
+                let plan = &self.core_plan.as_ref().expect("planned").nodes;
                 let mut i = 0;
                 while i < plan.len() {
                     match plan[i] {
@@ -4027,14 +4045,28 @@ pub(super) enum CoreNode {
     Layered(Ref),
 }
 
+/// The CoreGui roots (`core_plan`) as listed for (document, CoreGui), with
+/// CoreGui and every ScreenGui, Folder and layered GUI the listing went
+/// through: a tree mark on one of those, or one of those classes coming
+/// into one of them, makes it `stale` (`sync_roots`), and it was up to date
+/// at tree revision `rev`.
+pub(super) struct CorePlan {
+    key: (u64, Ref),
+    nodes: Vec<CoreNode>,
+    seen: rustc_hash::FxHashSet<Ref>,
+    rev: u64,
+    stale: bool,
+}
+
 /// Lists the CoreGui roots under `g` (a CoreGui child) in the order the
 /// per-frame walk found them: a ScreenGui's BillboardGuis / SurfaceGuis
 /// in reverse child order, then its ScreenGuis and Folders in order, and a
-/// Folder's children in order.
-fn core_plan(d: &Document, g: Ref, plan: &mut Vec<CoreNode>) {
+/// Folder's children in order. `seen` gets the containers and layered GUIs.
+fn core_plan(d: &Document, g: Ref, plan: &mut Vec<CoreNode>, seen: &mut rustc_hash::FxHashSet<Ref>) {
     let Some(class) = d.class_of(g) else { return };
     match class.as_str() {
         "ScreenGui" => {
+            seen.insert(g);
             let at = plan.len();
             plan.push(CoreNode::Screen { gui: g, end: 0 });
             // Nested ScreenGuis (e.g. CoreGui.ExperienceChat.bubbleChat)
@@ -4043,21 +4075,28 @@ fn core_plan(d: &Document, g: Ref, plan: &mut Vec<CoreNode>) {
             let mut nested = Vec::new();
             for &c in sub.iter().rev() {
                 match d.class_of(c).as_deref() {
-                    Some("BillboardGui" | "SurfaceGui") => plan.push(CoreNode::Layered(c)),
+                    Some("BillboardGui" | "SurfaceGui") => {
+                        seen.insert(c);
+                        plan.push(CoreNode::Layered(c));
+                    }
                     Some("ScreenGui" | "Folder") => nested.push(c),
                     _ => {}
                 }
             }
             for &c in nested.iter().rev() {
-                core_plan(d, c, plan);
+                core_plan(d, c, plan, seen);
             }
             let end = plan.len();
             plan[at] = CoreNode::Screen { gui: g, end };
         }
-        "BillboardGui" | "SurfaceGui" => plan.push(CoreNode::Layered(g)),
+        "BillboardGui" | "SurfaceGui" => {
+            seen.insert(g);
+            plan.push(CoreNode::Layered(g));
+        }
         "Folder" => {
+            seen.insert(g);
             for c in children(d, g) {
-                core_plan(d, c, plan);
+                core_plan(d, c, plan, seen);
             }
         }
         _ => {}

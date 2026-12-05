@@ -655,8 +655,8 @@ pub struct Gui {
     /// lists start that large (a lobby GUI walked every frame grew its
     /// replayed items by doubling, copying them about twice more).
     walk_sizes: rustc_hash::FxHashMap<Ref, [usize; 3]>,
-    /// The CoreGui roots as listed at a (document, tree revision, CoreGui).
-    core_plan: Option<((u64, u64, Ref), Vec<input::CoreNode>)>,
+    /// The CoreGui roots as listed, kept from the journal (input::CorePlan).
+    core_plan: Option<input::CorePlan>,
     /// Each drawn GuiObject's output from its last walk (gui_walk.rs
     /// `Memo`), replayed while its inputs are the same and no mark touched
     /// it or anything under it: Studio's per-node LayoutDirty /
