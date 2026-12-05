@@ -2263,6 +2263,9 @@ impl Physics {
         // order — come out the same on every run.)
         let mut stack: Vec<Ref> = seeds.iter().copied().collect();
         stack.sort_unstable_by_key(|r| rbx_dom_weak::ref_order(*r));
+        // Each old assembly's parts go on the stack once, not once per part
+        // reached (a 300-part welded model pushed 90 000 refs).
+        let mut asms_seen: HashSet<u32> = HashSet::default();
         while let Some(r) = stack.pop() {
             if !all.insert(r) {
                 continue;
@@ -2271,8 +2274,10 @@ impl Physics {
                 continue;
             }
             if let Some(id) = self.parts.get(&r).and_then(|p| p.asm) {
-                if let Some(a) = self.asms.get(&id) {
-                    stack.extend(a.parts.iter().copied());
+                if asms_seen.insert(id) {
+                    if let Some(a) = self.asms.get(&id) {
+                        stack.extend(a.parts.iter().copied());
+                    }
                 }
             }
             // Keep the existing fixed part as support in the rebuilt group
