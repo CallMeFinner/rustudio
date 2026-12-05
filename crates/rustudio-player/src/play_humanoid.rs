@@ -2026,6 +2026,72 @@ mod script_moves_player_character_tests {
         );
     }
 
+    /// Slow frames (1/15 s: the world catches up several ticks at once)
+    /// while the character walks and its joints animate: in every frame
+    /// the client publishes, each limb is where its joint puts it
+    /// (Part0 · C0 · Transform · C1⁻¹).
+    #[test]
+    fn limbs_stay_on_their_joints_through_catch_up_frames() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        tick(&mut game, &ctx, 30);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local plr = game:GetService("Players"):GetPlayers()[1]
+                if not plr.Character then plr:LoadCharacter() end
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 120);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local ch = game.Players.LocalPlayer.Character
+                _G.start = ch.HumanoidRootPart.Position
+                _G.worst = 0
+                -- (Motor6D rigs, and R15 rigs of AnimationConstraints)
+                local joints = {}
+                for _, d in ch:GetDescendants() do
+                    if d:IsA("Motor6D") or d:IsA("AnimationConstraint") then table.insert(joints, d) end
+                end
+                _G.joints = joints
+                -- An Animator's pose, every frame.
+                game:GetService("RunService").PreAnimation:Connect(function()
+                    local a = math.sin(os.clock() * 9) * 0.7
+                    for _, j in joints do j.Transform = CFrame.Angles(a, 0, 0) end
+                end)
+                ch.Humanoid:MoveTo(ch.HumanoidRootPart.Position + Vector3.new(0, 0, -200))
+            "#),
+            None
+        );
+        for _ in 0..40 {
+            game.play_tick(&ctx, 1.0 / 15.0, &mut (), true, false);
+            assert_eq!(
+                game.run_luau(Side::Client, r#"
+                    for _, j in _G.joints do
+                        local want, part1
+                        if j:IsA("Motor6D") then
+                            want, part1 = j.Part0.CFrame * j.C0 * j.Transform * j.C1:Inverse(), j.Part1
+                        else
+                            want, part1 = j.Attachment0.WorldCFrame * j.Transform * j.Attachment1.CFrame:Inverse(), j.Attachment1.Parent
+                        end
+                        _G.worst = math.max(_G.worst, (want.Position - part1.Position).Magnitude)
+                    end
+                "#),
+                None
+            );
+        }
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local moved = (game.Players.LocalPlayer.Character.HumanoidRootPart.Position - _G.start).Magnitude
+                assert(#_G.joints >= 6, "joints " .. #_G.joints)
+                assert(moved > 8, "the character didn't walk: " .. moved)
+                assert(_G.worst < 1e-3, string.format("a limb %.4f studs off its joint", _G.worst))
+            "#),
+            None
+        );
+    }
+
     #[test]
     fn local_character_falls_through_a_streamed_out_floor() {
         use rbx_dom_weak::types::{Enum, Variant};
