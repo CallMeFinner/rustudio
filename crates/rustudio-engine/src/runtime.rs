@@ -481,6 +481,33 @@ struct Timer {
     args: Option<Vec<Value>>,
     legacy: bool,
     scheduled_step: u64,
+    /// A WaitForChild's once-a-frame check (`child_wait_tick`) instead of a
+    /// resume: `thread` is the waiting thread.
+    child_wait: Option<Box<ChildWait>>,
+}
+
+/// What a pending `Instance:WaitForChild` (the prelude's) checks once a
+/// frame, natively: the child by name (one renamed to it, which its
+/// ChildAdded handler misses), the timeout and the "Infinite yield" warning.
+struct ChildWait {
+    id: u64,
+    parent: Ref,
+    key: String,
+    /// `time()` at the call.
+    start: f64,
+    timeout: ChildWaitTimeout,
+    /// Seconds until the "Infinite yield possible" warning.
+    warn_after: f64,
+    warned: bool,
+    /// The waiter's ChildAdded connection (disconnected if it dies waiting).
+    conn: Value,
+}
+
+enum ChildWaitTimeout {
+    None,
+    After(f64),
+    /// Not a number: the waiter fails on it when woken, so it's woken.
+    Invalid,
 }
 
 #[derive(Default)]
@@ -489,6 +516,9 @@ struct Sched {
     ready: VecDeque<Timer>,
     deferred: VecDeque<(Thread, Vec<Value>)>,
     step: u64,
+    /// WaitForChild calls still waiting (`ChildWait::id`).
+    child_waits: HashSet<u64>,
+    next_child_wait: u64,
 }
 
 // Public Windows Studio uses 0.1 / 60 seconds by default.
@@ -506,6 +536,7 @@ impl Sched {
             args,
             legacy,
             scheduled_step: self.step,
+            child_wait: None,
         });
     }
 }
@@ -6384,7 +6415,7 @@ fn call_method_routed(
 
 /// Lua side of the runtime: everything that yields, plus the signal type.
 const PRELUDE: &str = r##"
-local rs_wait, rs_wait_signal, rs_output, rs_connect, rs_load_module, rs_index, rs_newindex = ...
+local rs_wait, rs_wait_signal, rs_output, rs_connect, rs_load_module, rs_index, rs_newindex, rs_child_wait, rs_child_wait_done = ...
 local yield, running = coroutine.yield, coroutine.running
 -- A wait where the thread can't yield (called through an engine call: a
 -- GetCore handler run from Rust) fails as the yield would, before it is
@@ -6636,6 +6667,8 @@ function __rs_member_check(self, class, name)
     end
 end
 local member = __rs_member_check
+-- (WaitForChild's "Infinite yield possible" warning, seconds)
+local WAIT_WARN_AFTER = 5
 function __rs_lua_methods.WaitForChild(self, name, timeout)
     local c = self:FindFirstChild(name)
     if c then return c end
@@ -6655,8 +6688,12 @@ function __rs_lua_methods.WaitForChild(self, name, timeout)
     -- whose handler is built; one tool's handler waits on its ToolWeld,
     -- which arrives in the batch that also brings a second tool, and the
     -- second tool was equipped instead.) A tick each frame still checks the
-    -- name (a renamed child), the timeout and the warning.
-    local thread, armed, waiting = coroutine.running(), false, true
+    -- name (a renamed child), the timeout and the warning: natively
+    -- (rs_child_wait, the scheduler's `child_wait_tick`), waking this thread
+    -- only when one of them is due. A Lua ticker woke it every frame to look:
+    -- two thread resumes a frame for each call still waiting, and Roblox's
+    -- CoreScripts keep ~15 waits that never end.
+    local thread, armed = coroutine.running(), false
     local key = tostring(name)
     local function wake()
         if armed and coroutine.status(thread) == "suspended" then
@@ -6667,25 +6704,19 @@ function __rs_lua_methods.WaitForChild(self, name, timeout)
     local added = self.ChildAdded:Connect(function(child)
         if child.Name == key then wake() end
     end)
-    task.spawn(function()
-        while waiting and coroutine.status(thread) ~= "dead" do
-            task.wait()
-            wake()
-        end
-        added:Disconnect()
-    end)
+    local tick = rs_child_wait(self, key, thread, start, timeout, WAIT_WARN_AFTER, added)
     while true do
         armed = true
         coroutine.yield()
         c = self:FindFirstChild(name)
         if c then break end
         if timeout and time() - start >= timeout then break end
-        if not timeout and not warned and time() - start >= 5 then
+        if not timeout and not warned and time() - start >= WAIT_WARN_AFTER then
             warned = true
             rs_output("warn_stack", "Infinite yield possible on '" .. full .. ":WaitForChild(\"" .. tostring(name) .. "\")'", debug.traceback(nil, 2), line)
         end
     end
-    waiting = false
+    rs_child_wait_done(tick)
     added:Disconnect()
     return c
 end
@@ -7053,8 +7084,10 @@ impl Runtime {
             lua.create_function(move |lua, th: Thread| {
                 {
                     let mut s = sched(lua)?;
-                    s.timers.retain(|t| t.thread != th);
-                    s.ready.retain(|t| t.thread != th);
+                    // (a WaitForChild's tick stays: it disconnects the
+                    // waiter's ChildAdded once it sees the thread dead)
+                    s.timers.retain(|t| t.thread != th || t.child_wait.is_some());
+                    s.ready.retain(|t| t.thread != th || t.child_wait.is_some());
                     s.deferred.retain(|(t, _)| *t != th);
                 }
                 {
@@ -7116,6 +7149,33 @@ impl Runtime {
         let rs_wait = lua.create_function(|lua, (th, t, legacy): (Thread, f64, bool)| {
             let now = world(lua)?.time;
             sched(lua)?.schedule(now, t, th, None, legacy);
+            Ok(())
+        })?;
+        // A WaitForChild still waiting (the prelude's): its once-a-frame
+        // check, a timer the scheduler runs natively (`child_wait_tick`) the
+        // way the Lua ticker's `task.wait()` was run. Returns its id, for
+        // rs_child_wait_done when the wait ends.
+        let rs_child_wait = lua.create_function(
+            |lua, (inst, key, th, start, timeout, warn_after, conn): (LInst, String, Thread, f64, Value, f64, Value)| {
+                let timeout = match timeout {
+                    Value::Nil | Value::Boolean(false) => ChildWaitTimeout::None,
+                    Value::Number(n) => ChildWaitTimeout::After(n),
+                    Value::Integer(n) => ChildWaitTimeout::After(n as f64),
+                    _ => ChildWaitTimeout::Invalid,
+                };
+                let now = world(lua)?.time;
+                let mut s = sched(lua)?;
+                s.next_child_wait += 1;
+                let id = s.next_child_wait;
+                s.child_waits.insert(id);
+                s.schedule(now, 0.0, th, None, false);
+                let cw = ChildWait { id, parent: inst.0, key, start, timeout, warn_after, warned: false, conn };
+                s.timers.last_mut().expect("just scheduled").child_wait = Some(Box::new(cw));
+                Ok(id)
+            },
+        )?;
+        let rs_child_wait_done = lua.create_function(|lua, id: u64| {
+            sched(lua)?.child_waits.remove(&id);
             Ok(())
         })?;
         let rs_wait_signal =
@@ -7296,6 +7356,8 @@ impl Runtime {
                 rs_load_module,
                 rs_index,
                 rs_newindex,
+                rs_child_wait,
+                rs_child_wait_done,
             ))?;
         // Roblox's are C functions, and Adonis checks (crates/rustudio-engine/src/cmeta.rs); the
         // prelude's Lua shims stay for anything that calls them directly.
@@ -8116,6 +8178,10 @@ impl Runtime {
                 }
                 continue;
             }
+            if let Some(cw) = t.child_wait {
+                child_wait_tick(lua, t.thread, cw);
+                continue;
+            }
             let args = t
                 .args
                 .unwrap_or_else(|| {
@@ -8694,6 +8760,62 @@ fn resume_thread_timed(lua: &Lua, th: &Thread, args: Vec<Value>) {
     } else {
         resume(lua, th, args)
     }
+}
+
+/// One frame's tick of a WaitForChild still waiting (`ChildWait`), run where
+/// the prelude's Lua ticker ran (a timer due each frame): resumes the waiting
+/// thread only when what it checks on waking is due (the child there by name,
+/// the timeout passed, the warning's time come) instead of resuming a ticker
+/// and the waiter every frame, then ticks again next frame while it waits.
+/// A waiter that died waiting (task.cancel, an error) loses its ChildAdded
+/// connection, as the ticker disconnected it.
+fn child_wait_tick(lua: &Lua, th: Thread, mut cw: Box<ChildWait>) {
+    if !sched(lua).is_ok_and(|s| s.child_waits.contains(&cw.id)) {
+        return;
+    }
+    let dead = |th: &Thread| matches!(th.status(), ThreadStatus::Finished | ThreadStatus::Error);
+    if th.status() == ThreadStatus::Resumable {
+        let Ok((time, edit)) = world(lua).map(|w| (w.time, w.mode == RunMode::Edit)) else { return };
+        // (time() as the waiter reads it: 0 in the edit DataModel)
+        let elapsed = if edit { 0.0 } else { time } - cw.start;
+        let warn = matches!(cw.timeout, ChildWaitTimeout::None) && !cw.warned && elapsed >= cw.warn_after;
+        let due = warn
+            || match cw.timeout {
+                ChildWaitTimeout::After(t) => elapsed >= t,
+                ChildWaitTimeout::Invalid => true,
+                ChildWaitTimeout::None => false,
+            }
+            // (FindFirstChild as the waiter calls it: at its identity, which
+            // decides whether a hidden service answers on `game`; an error
+            // is the waiter's to raise)
+            || security::with_main_identity(lua, security::of(&th), || find_named_child(lua, cw.parent, &cw.key))
+                .map_or(true, |c| c.is_some());
+        if due {
+            cw.warned |= warn;
+            crate::script_profiler::with_entry(
+                crate::script_profiler::EntryKind::Timer,
+                || (None, None),
+                || resume_thread_timed(lua, &th, Vec::new()),
+            );
+        }
+    }
+    let Ok(mut s) = sched(lua) else { return };
+    if !s.child_waits.contains(&cw.id) {
+        return;
+    }
+    if dead(&th) {
+        s.child_waits.remove(&cw.id);
+        drop(s);
+        let _ = match &cw.conn {
+            Value::UserData(u) => mlua::ObjectLike::call_method::<()>(u, "Disconnect", ()),
+            Value::Table(t) => mlua::ObjectLike::call_method::<()>(t, "Disconnect", ()),
+            _ => Ok(()),
+        };
+        return;
+    }
+    let Ok(now) = world(lua).map(|w| w.time) else { return };
+    s.schedule(now, 0.0, th, None, false);
+    s.timers.last_mut().expect("just scheduled").child_wait = Some(cw);
 }
 
 /// Resumes a coroutine under the script timeout, routing errors to Output.
@@ -10634,6 +10756,49 @@ mod tests {
         assert!(has("order plain,keep,plain,plain,keep,plain,plain,resumed,yield"), "{out:?}");
         assert!(out.iter().any(|(_, s)| s.contains("boom")), "{out:?}");
         assert!(has("main true"), "{out:?}");
+    }
+
+    /// A pending WaitForChild is checked natively once a frame: it warns
+    /// once at 5 s, a child that arrives wakes it, and one cancelled while
+    /// waiting leaves no tick behind once its tick sees it dead.
+    #[test]
+    fn wait_for_child_ticks_natively() {
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("T").with_property(
+                "Source",
+                r#"
+                    task.spawn(function() workspace:WaitForChild("Never") end)
+                    local gone = task.spawn(function() workspace:WaitForChild("Gone") end)
+                    task.cancel(gone)
+                    task.spawn(function() print("got " .. workspace:WaitForChild("Later").Name) end)
+                    task.wait(0.2)
+                    local f = Instance.new("Folder")
+                    f.Name = "Later"
+                    f.Parent = workspace
+                "#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        for _ in 0..390 {
+            rt.step(1.0 / 60.0);
+        }
+        let (waits, ticks) = {
+            let s = rt.lua.app_data_ref::<Sched>().unwrap();
+            (s.child_waits.len(), s.timers.iter().filter(|t| t.child_wait.is_some()).count())
+        };
+        let out = rt.leave().output;
+        let warned = out.iter().filter(|(_, s)| s.starts_with("Infinite yield possible on 'Workspace:WaitForChild(\"Never\")'")).count();
+        assert_eq!(warned, 1, "{out:?}");
+        assert!(!out.iter().any(|(_, s)| s.contains("\"Gone\"")), "{out:?}");
+        assert!(out.iter().any(|(_, s)| s.starts_with("got Later")), "{out:?}");
+        assert_eq!((waits, ticks), (1, 1), "only the endless wait still ticks");
     }
 
     #[test]
