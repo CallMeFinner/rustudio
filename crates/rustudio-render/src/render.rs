@@ -3474,11 +3474,12 @@ pub struct Renderer {
     /// Sample count used by the env probe faces and ViewportFrame targets
     /// (`startup_samples(&caps)`: 4 with sampled MSAA, 1 on OpenGL).
     probe_samples: u32,
-    /// The one-sample pipelines being made on a worker since startup, for
-    /// a session that will draw with them (Automatic on a weak GPU, Low):
-    /// the first frame takes them instead of compiling them itself (seconds
-    /// on Mesa ANV the first time a build's shaders are seen).
-    lower_pending: Option<std::sync::mpsc::Receiver<ViewportPipelines>>,
+    /// Pipeline sets being made on a worker since startup, by sample slot
+    /// (the startup count's, and the one-sample set for a session that will
+    /// draw with it: Automatic on a weak GPU, Low): the frame that first
+    /// needs one takes it instead of compiling it itself (seconds on Mesa
+    /// ANV the first time a build's shaders are seen).
+    pipelines_pending: [Option<std::sync::mpsc::Receiver<ViewportPipelines>>; 3],
     terrain_layout: wgpu::BindGroupLayout,
     /// Skinned parts deformed on the GPU (skin_gpu.rs).
     skin: crate::skin_gpu::SkinGpu,
@@ -4467,7 +4468,7 @@ impl Renderer {
         let mut r = Renderer {
             pipelines: [None, None, None],
             probe_samples,
-            lower_pending: None,
+            pipelines_pending: [None, None, None],
             terrain_layout: terrain_bgl,
             skin: crate::skin_gpu::SkinGpu::new(device, caps.compute()),
             gui_fog: ([0.0, 1e9, 0.0, 0.0], [0.0; 3]),
@@ -4615,30 +4616,35 @@ impl Renderer {
         // set is the viewport's own: compiling it on a second thread holds the
         // shared GL context, and wgpu-hal's context lock gives up after 1 s
         // ("Could not lock adapter context").
-        if !cfg!(target_arch = "wasm32")
-            && startup_samples(&r.caps) != 1
-            && one_sample_likely
-            && std::env::var_os("RUSTUDIO_NO_PIPELINE_PREBUILD").is_none()
-        {
-            let (device, queue) = (device.clone(), queue.clone());
-            let (g, t, gl, tr, reduced, clamp, storage_lights, full_mat) = (
-                r.globals_layout.clone(),
-                r.tex_layout.clone(),
-                r.glass_layout.clone(),
-                r.terrain_layout.clone(),
-                r.reduced,
-                r.caps.depth_bias_clamp(),
-                r.caps.storage_buffers(),
-                full_mat_params(&r.caps),
-            );
-            let (tx, rx) = std::sync::mpsc::channel();
-            let spawned = std::thread::Builder::new().name("rustudio-pipelines".into()).spawn(move || {
-                let Some(_gpu) = crate::render_thread::gpu_work() else { return };
-                let (device, queue, g, t, gl, tr, tx) = (device, queue, g, t, gl, tr, tx);
-                let _ = tx.send(ViewportPipelines::new(&device, &queue, &g, &t, &gl, &tr, 1, reduced, clamp, storage_lights, full_mat));
-            });
-            if spawned.is_ok() {
-                r.lower_pending = Some(rx);
+        let start = startup_samples(&r.caps);
+        if !cfg!(target_arch = "wasm32") && start != 1 && std::env::var_os("RUSTUDIO_NO_PIPELINE_PREBUILD").is_none() {
+            // The set the first frame draws with, made while the window,
+            // the place and the first frame's draw lists are (0.7 s with
+            // a primed pipeline cache, seconds without, that frame waited
+            // for: measured); and the one-sample set for a session that
+            // will draw with it (Automatic on a weak GPU, Low).
+            let sets: &[u32] = if one_sample_likely { &[start, 1] } else { &[start] };
+            for &samples in sets {
+                let (device, queue) = (device.clone(), queue.clone());
+                let (g, t, gl, tr, reduced, clamp, storage_lights, full_mat) = (
+                    r.globals_layout.clone(),
+                    r.tex_layout.clone(),
+                    r.glass_layout.clone(),
+                    r.terrain_layout.clone(),
+                    r.reduced,
+                    r.caps.depth_bias_clamp(),
+                    r.caps.storage_buffers(),
+                    full_mat_params(&r.caps),
+                );
+                let (tx, rx) = std::sync::mpsc::channel();
+                let spawned = std::thread::Builder::new().name("rustudio-pipelines".into()).spawn(move || {
+                    let Some(_gpu) = crate::render_thread::gpu_work() else { return };
+                    let (device, queue, g, t, gl, tr, tx) = (device, queue, g, t, gl, tr, tx);
+                    let _ = tx.send(ViewportPipelines::new(&device, &queue, &g, &t, &gl, &tr, samples, reduced, clamp, storage_lights, full_mat));
+                });
+                if spawned.is_ok() {
+                    r.pipelines_pending[sample_slot(samples)] = Some(rx);
+                }
             }
         }
         r
@@ -6146,13 +6152,11 @@ impl Renderer {
     fn ensure_pipelines(&mut self, rs: &egui_wgpu::RenderState, samples: u32) -> &ViewportPipelines {
         let slot = sample_slot(samples);
         if self.pipelines[slot].is_none() {
-            if samples == 1 {
-                // (the worker's, when it was started: the same pipelines)
-                if let Some(rx) = self.lower_pending.take() {
-                    let _p = rustudio_core::bench::scope("r_pipelines_wait");
-                    if let Ok(p) = rx.recv() {
-                        self.pipelines[slot] = Some(p);
-                    }
+            // (the worker's, when it was started: the same pipelines)
+            if let Some(rx) = self.pipelines_pending[slot].take() {
+                let _p = rustudio_core::bench::scope("r_pipelines_wait");
+                if let Ok(p) = rx.recv() {
+                    self.pipelines[slot] = Some(p);
                 }
             }
             if self.pipelines[slot].is_none() {
