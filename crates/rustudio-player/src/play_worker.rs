@@ -469,6 +469,7 @@ struct Presentation {
     showing: Side,
     mouse_behavior: u32,
     mouse_icon: bool,
+    camera_scriptable: bool,
     cursor_image: Option<String>,
     clickable: bool,
     kicked: Option<String>,
@@ -810,6 +811,7 @@ impl Publication {
                 showing: s.showing,
                 mouse_behavior: s.mouse_behavior,
                 mouse_icon: s.mouse_icon,
+                camera_scriptable: s.camera_scriptable,
                 cursor_image: s.cursor_image.clone(),
                 clickable: s.game.clickable,
                 kicked: s.game.kicked.clone(),
@@ -859,6 +861,7 @@ impl Publication {
         s.time = frame.time;
         s.mouse_behavior = frame.mouse_behavior;
         s.mouse_icon = frame.mouse_icon;
+        s.camera_scriptable = frame.camera_scriptable;
         s.cursor_image = frame.cursor_image;
         s.game.clickable = frame.clickable;
         s.game.kicked = frame.kicked;

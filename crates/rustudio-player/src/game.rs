@@ -101,6 +101,10 @@ pub struct Game {
     pub look_grab: Option<crate::game_view::LookGrab>,
     /// Locked grab failed once (e.g. X11): use Confined from then on.
     pub grab_use_confined: bool,
+    /// The engine's right-mouse pan is on: a right press the GUI didn't
+    /// take holds the mouse until the button comes up (game_view
+    /// `update_game_mouse`).
+    pub right_pan: bool,
     pub render_state: Option<egui_wgpu::RenderState>,
     pub renderer: Option<Renderer>,
     pub(crate) automatic_quality: rustudio_render::quality::Automatic,
@@ -424,6 +428,7 @@ impl Game {
             game_grab: None,
             look_grab: None,
             grab_use_confined: !rustudio_engine::mouse_lock::platform_locks(),
+            right_pan: false,
             render_state,
             renderer,
             automatic_quality: Default::default(),

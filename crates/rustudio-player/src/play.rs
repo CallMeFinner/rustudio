@@ -493,6 +493,9 @@ pub struct PlaySession {
     /// 2 LockCurrentPosition) and MouseIconEnabled, read after its scripts ran.
     pub mouse_behavior: u32,
     pub mouse_icon: bool,
+    /// The client's CurrentCamera is Scriptable: a right press then doesn't
+    /// start the engine's right-mouse pan (game_view `update_game_mouse`).
+    pub camera_scriptable: bool,
     /// The game's cursor image: UserInputService.MouseIcon, else the
     /// PlayerMouse's Icon (None = the system arrow).
     pub cursor_image: Option<String>,
@@ -560,6 +563,7 @@ impl PlaySession {
             wheel_processed: false,
             mouse_behavior: 0,
             mouse_icon: true,
+            camera_scriptable: false,
             cursor_image: None,
             camera_relative: false,
         }
@@ -3044,6 +3048,13 @@ impl Game {
     fn read_client_input_state(&mut self) {
         let Some(s) = self.play.as_mut() else { return };
         if let Some(cd) = s.other_doc.as_ref() {
+            s.camera_scriptable = cd
+                .workspace()
+                .and_then(|ws| match cd.prop(ws, "CurrentCamera") {
+                    Some(Variant::Ref(r)) if cd.exists(r) => Some(r),
+                    _ => None,
+                })
+                .is_some_and(|cam| rustudio_render::scene::enum_u32(cd.prop(cam, "CameraType")) == Some(6));
             if let Some(u) = cd.find_child(cd.dom.root_ref(), "UserInputService") {
                 let inst = cd.dom.get_by_ref(u);
                 s.mouse_behavior = match inst.and_then(|i| i.properties.get(&ustr("MouseBehavior")))
@@ -5576,6 +5587,51 @@ mod client_start_order_tests {
         .clear();
         assert!(game.game_grab.is_none());
         assert!(!game.cursor_log.iter().any(|c| c.starts_with("game-grab")), "{:?}", game.cursor_log);
+    }
+
+    /// A right press over the game view that no GUI takes holds the mouse
+    /// while MouseBehavior stays Default (the engine's right-mouse pan) and
+    /// lets go when the button comes up; a Scriptable camera gets no pan.
+    #[test]
+    fn right_press_pans_with_default_mouse_behavior() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        tick(&mut game, 5);
+        game.play.as_mut().unwrap().mouse_behavior = 0;
+        let ctx = egui::Context::default();
+        let at = egui::pos2(200.0, 200.0);
+        let frame = |game: &mut Game, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                let resp = ui.allocate_rect(ui.max_rect(), egui::Sense::click_and_drag());
+                game.update_game_mouse(ui.ctx(), &resp, egui::Vec2::ZERO, &[]);
+            })
+            .textures_delta
+            .clear();
+        };
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut game, vec![egui::Event::PointerMoved(at)]);
+        assert!(game.game_grab.is_none());
+        frame(&mut game, vec![button(true)]);
+        assert!(game.game_grab.is_some(), "the right press holds the mouse: {:?}", game.cursor_log);
+        frame(&mut game, vec![]);
+        assert!(game.game_grab.is_some(), "held while the button is down");
+        frame(&mut game, vec![button(false)]);
+        assert!(game.game_grab.is_none(), "let go with the button");
+        game.play.as_mut().unwrap().camera_scriptable = true;
+        frame(&mut game, vec![button(true)]);
+        assert!(game.game_grab.is_none(), "a Scriptable camera gets no pan");
+        frame(&mut game, vec![button(false)]);
     }
 
     /// A Play started with a device already chosen: the first client script

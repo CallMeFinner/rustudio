@@ -367,6 +367,23 @@ impl Game {
         let core_menu = self.show_core_gui && rustudio_engine::gui::share().core_menu_open;
         let menu = (self.show_core_gui && menu) || core_menu || ctx.memory(|m| m.top_modal_layer()).is_some();
         let (behavior, icon) = if menu { (0, true) } else { (behavior, icon) };
+        // The engine's right-mouse pan: a right press over the game view
+        // that no GUI took holds the mouse (its motion reported as Delta)
+        // until the button comes up, whatever MouseBehavior says, unless the
+        // camera is Scriptable. Cameras that keep MouseBehavior at Default
+        // while they turn (older PlayerModule copies) rely on it [verified:
+        // matches Roblox; the right-button lock is read ahead of
+        // MouseBehavior and of a shown Modal button].
+        let (rmb_pressed, rmb_down) =
+            ctx.input(|i| (i.pointer.button_pressed(egui::PointerButton::Secondary), i.pointer.secondary_down()));
+        let scriptable = self.play.as_ref().is_some_and(|s| s.camera_scriptable);
+        if !rmb_down || menu {
+            self.right_pan = false;
+        }
+        if rmb_pressed && rmb_down && !menu && !scriptable && resp.hovered() && !self.gui.pointer_over_sink() {
+            self.right_pan = true;
+        }
+        let behavior = if behavior == 0 && self.right_pan { 2 } else { behavior };
         // A simulated touch device never takes the cursor (the bar and the
         // frame stay reachable): touch has no mouse lock.
         let touch = self.touch_mode();
