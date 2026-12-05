@@ -61,6 +61,9 @@ pub(crate) struct HumDyn {
     /// The seat this character left last (it alone is refused during the
     /// re-sit cooldown).
     pub seat_left: Option<Ref>,
+    /// Seated by a SeatWeld made elsewhere (`update_seat`): a Disabled seat
+    /// keeps it, as Roblox ejects only when Disabled is set.
+    pub seat_by_weld: bool,
     /// The root's CFrame on the server and on the client as the world's step
     /// starts (`hum_roots_seen`): a side that differs at the publish (`hum_post`)
     /// had a script move it while the world stepped.
@@ -81,7 +84,7 @@ impl Default for HumDyn {
     /// A new character is in the air (it spawns above its SpawnLocation).
     fn default() -> Self {
         let hum = Humanoid { state: State::Freefall, bal_p: rustudio_physics::humanoid::BAL_P_FREEFALL, ..Default::default() };
-        HumDyn { hum, had_floor: false, floor_part: None, transforms: HashMap::new(), seat_wait: None, seat_left: None, roots_seen: None, script_root: None }
+        HumDyn { hum, had_floor: false, floor_part: None, transforms: HashMap::new(), seat_wait: None, seat_left: None, seat_by_weld: false, roots_seen: None, script_root: None }
     }
 }
 
