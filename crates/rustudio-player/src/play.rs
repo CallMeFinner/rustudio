@@ -509,6 +509,9 @@ pub struct PlaySession {
     /// The client refs of the physics skip set (play_game.rs `own_parts`),
     /// with the fingerprint of the set and map sizes it was mapped from.
     pub(crate) own_client: std::cell::RefCell<Option<((u64, usize, u64), rustc_hash::FxHashSet<Ref>)>>,
+    /// The model the client last saw as its Player.Character (server ref)
+    /// (`reset_client_player_gui`).
+    gui_character: Option<Ref>,
 }
 
 /// `VehicleSeat.Throttle` / `Steer` for a ThrottleFloat / SteerFloat: the
@@ -527,6 +530,7 @@ impl PlaySession {
         Self {
             npcs: Default::default(),
             own_client: Default::default(),
+            gui_character: None,
             mode,
             _scripts_running: None,
             saved_doc: Some(saved_doc),
@@ -2531,6 +2535,9 @@ impl Game {
                     .unwrap_or_default()
             })
             .unwrap_or_default();
+        // The Character change has reached the client: its own PlayerGui
+        // resets now, before its CharacterAdded.
+        self.reset_client_player_gui(player, m);
         let (cplayer, cmodel) = match self.play.as_ref() {
             Some(s) => (s.map.s2c.get(&player).copied(), s.map.s2c.get(&m).copied()),
             None => (None, None),
@@ -2588,11 +2595,12 @@ impl Game {
         }
         // StarterGui into PlayerGui after CharacterAdded on both sides (Studio:
         // StarterGui's LocalScripts start after the client's CharacterAdded
-        // and the deferred work it queued).
+        // and the deferred work it queued). The client's PlayerGui was reset
+        // when the Character change reached it (`reset_client_player_gui`).
         let gui_copies = self.reset_player_gui(player, first);
         self.replicate_now();
         if let Some(cp) = cplayer {
-            self.start_client_gui(cp, &gui_copies, first);
+            self.start_client_gui(cp, &gui_copies);
         }
         // Then the new character's (and its tools') LocalScripts: Studio Play's
         // client runs Added → the new GUI LocalScript → the new character
@@ -2657,24 +2665,31 @@ impl Game {
         copies
     }
 
-    /// The client's side of a PlayerGui reset, after its CharacterAdded:
-    /// what it made there goes too unless kept (the server's went by replication),
-    /// then the replicated StarterGui copies' LocalScripts start.
-    fn start_client_gui(&mut self, cplayer: Ref, copies: &[Ref], first: bool) {
-        let Some((gone, local)) = self.play.as_ref().and_then(|s| {
+    /// The client's own PlayerGui reset, done as a Roblox client does it:
+    /// the moment the server's Player.Character change reaches it, before
+    /// its CharacterAdded fires: from the second character on, while
+    /// StarterGui.ResetPlayerGuiOnSpawn is on, it destroys every child that
+    /// isn't a LayerCollector with ResetOnSpawn false [verified: matches
+    /// Roblox]. What a CharacterAdded handler
+    /// or a GUI script puts in PlayerGui from then on stays; done after
+    /// CharacterAdded, the reset destroyed a HUD such a handler had just
+    /// cloned in.
+    fn reset_client_player_gui(&mut self, player: Ref, m: Ref) {
+        let Some(s) = self.play.as_mut() else { return };
+        match s.gui_character.replace(m) {
+            Some(seen) if seen != m => {}
+            _ => return,
+        }
+        let root = self.doc.dom.root_ref();
+        let reset = !self
+            .doc
+            .find_child(root, "StarterGui")
+            .is_some_and(|sg| matches!(self.doc.prop(sg, "ResetPlayerGuiOnSpawn"), Some(Variant::Bool(false))));
+        let Some(gone) = self.play.as_ref().filter(|_| reset).and_then(|s| {
             let cd = s.other_doc.as_ref()?;
-            let pg = cd.find_child(cplayer, "PlayerGui")?;
-            let ccopies: Vec<Ref> = copies.iter().filter_map(|c| s.map.s2c.get(c).copied()).collect();
-            let gone: Vec<Ref> = cd
-                .dom
-                .get_by_ref(pg)
-                .map(|i| i.children().to_vec())
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|c| !first && !ccopies.contains(c) && !kept_on_spawn(cd, *c))
-                .collect();
-            let under: Vec<Option<Ref>> = ccopies.into_iter().map(Some).collect();
-            Some((gone, client_scripts(cd, &under)))
+            let pg = cd.find_child(*s.map.s2c.get(&player)?, "PlayerGui")?;
+            let children = cd.dom.get_by_ref(pg)?.children().to_vec();
+            Some(children.into_iter().filter(|c| !kept_on_spawn(cd, *c)).collect::<Vec<Ref>>())
         }) else {
             return;
         };
@@ -2682,6 +2697,23 @@ impl Game {
             for c in gone {
                 rt.apply_destroy(c);
             }
+            rt.dispatch();
+        });
+    }
+
+    /// The client's side of a spawn's GUI, after its CharacterAdded: the
+    /// replicated StarterGui copies' LocalScripts start (its PlayerGui was
+    /// reset before, `reset_client_player_gui`).
+    fn start_client_gui(&mut self, cplayer: Ref, copies: &[Ref]) {
+        let Some(local) = self.play.as_ref().and_then(|s| {
+            let cd = s.other_doc.as_ref()?;
+            cd.find_child(cplayer, "PlayerGui")?;
+            let under: Vec<Option<Ref>> = copies.iter().map(|c| s.map.s2c.get(c).copied()).filter(Option::is_some).collect();
+            Some(client_scripts(cd, &under))
+        }) else {
+            return;
+        };
+        self.with_side(Side::Client, |rt, _, _| {
             for r in local {
                 rt.start_collected(r);
             }
@@ -6897,6 +6929,41 @@ mod client_start_order_tests {
                 assert(n("MadeResets") == 0, "MadeResets survived")
                 assert(n("MadeKeeps") == 1, "MadeKeeps went")
                 assert(n("MadeFolder") == 0, "MadeFolder survived")
+            "#),
+            None
+        );
+    }
+
+    /// What a client's CharacterAdded handler puts in PlayerGui survives the
+    /// respawn: the client's own PlayerGui reset runs as the Character
+    /// change reaches it, before CharacterAdded fires (as in Roblox), not
+    /// after it. It used to run after, and took
+    /// the HUD such a handler had just cloned in.
+    #[test]
+    fn character_added_gui_survives_the_respawn_reset() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        tick(&mut game, 30);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local lp = game:GetService("Players").LocalPlayer
+                _G.adds = 0
+                lp.CharacterAdded:Connect(function()
+                    _G.adds += 1
+                    local g = Instance.new("ScreenGui"); g.Name = "Hud" .. _G.adds; g.Parent = lp.PlayerGui
+                end)
+                local old = Instance.new("ScreenGui"); old.Name = "Old"; old.Parent = lp.PlayerGui
+            "#),
+            None
+        );
+        assert_eq!(game.run_luau(Side::Server, "game:GetService('Players'):GetPlayers()[1]:LoadCharacter()"), None);
+        tick(&mut game, 30);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local pg = game:GetService("Players").LocalPlayer.PlayerGui
+                assert(_G.adds == 1, "CharacterAdded " .. _G.adds)
+                assert(pg:FindFirstChild("Hud1"), "the HUD CharacterAdded made went")
+                assert(pg:FindFirstChild("Old") == nil, "the old GUI survived")
             "#),
             None
         );
