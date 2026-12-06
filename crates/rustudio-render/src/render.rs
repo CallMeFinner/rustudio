@@ -2508,31 +2508,6 @@ impl Mesh {
         self.bounds
     }
 
-    /// Shares identical corners, stopping as soon as the vertex budget is exceeded.
-    fn indexed(verts: &[Vertex], max_unique: usize) -> Option<(Vec<Vertex>, Vec<u32>)> {
-        use std::collections::hash_map::Entry;
-
-        let mut seen = std::collections::HashMap::<&[u8], u32>::with_capacity(verts.len().min(max_unique));
-        let mut unique: Vec<Vertex> = Vec::new();
-        let mut index = Vec::with_capacity(verts.len());
-        for v in verts {
-            let at = match seen.entry(bytemuck::bytes_of(v)) {
-                Entry::Occupied(entry) => *entry.get(),
-                Entry::Vacant(entry) => {
-                    if unique.len() == max_unique {
-                        return None;
-                    }
-                    let at = unique.len() as u32;
-                    entry.insert(at);
-                    unique.push(*v);
-                    at
-                }
-            };
-            index.push(at);
-        }
-        Some((unique, index))
-    }
-
     /// Uploads a triangle list, using indices when they save work or make
     /// the mesh fit. A mesh that exceeds the device limit draws nothing.
     fn upload(device: &wgpu::Device, label: &str, verts: &[Vertex], usage: wgpu::BufferUsages, cull: Option<bool>) -> Mesh {
@@ -2553,37 +2528,57 @@ impl Mesh {
     }
 
     fn try_upload_in(pool: Option<&mut MeshPool>, device: &wgpu::Device, label: &str, verts: &[Vertex], usage: wgpu::BufferUsages, cull: Option<bool>) -> Option<Mesh> {
+        use rustudio_core::vertex::indexed;
         let max = device.limits().max_buffer_size;
-        let indexed = if std::mem::size_of_val(verts) as u64 > max {
+        let shared = if std::mem::size_of_val(verts) as u64 > max {
             let index_bytes = verts.len() as u64 * std::mem::size_of::<u32>() as u64;
             if index_bytes > max {
                 return None;
             }
-            Some(Self::indexed(verts, (max / std::mem::size_of::<Vertex>() as u64) as usize)?)
+            Some(indexed(verts, (max / std::mem::size_of::<Vertex>() as u64) as usize)?)
         } else if verts.len() >= 48 {
             // Use indices for a mesh that already fits when they save at least 25% of its vertices.
-            Self::indexed(verts, verts.len() - verts.len().div_ceil(4))
+            indexed(verts, verts.len() - verts.len().div_ceil(4))
         } else {
             None
         };
-        let bounds = verts.iter().fold(None, |b: Option<(Vec3, Vec3)>, v| {
-            let p = Vec3::from(v.pos);
-            Some(b.map_or((p, p), |(lo, hi)| (lo.min(p), hi.max(p))))
-        });
+        let bounds = rustudio_core::vertex::bounds_of(verts.iter().map(|v| v.pos));
+        Some(match shared {
+            Some((unique, index)) => Self::place(pool, device, label, &unique, Some(index), bounds, usage, cull),
+            None => Self::place(pool, device, label, verts, None, bounds, usage, cull),
+        })
+    }
+
+    /// A mesh laid out on the asset workers (`vertex::Prepared`) into the
+    /// pool: only copies here. None when it doesn't fit a buffer as laid out.
+    fn upload_prepared(pool: &mut MeshPool, device: &wgpu::Device, label: &str, p: &rustudio_core::vertex::Prepared, usage: wgpu::BufferUsages) -> Option<Mesh> {
+        let max = device.limits().max_buffer_size;
+        match &p.indexed {
+            Some((unique, index)) => {
+                if std::mem::size_of_val(unique.as_slice()) as u64 > max || index.len() as u64 * 4 > max {
+                    return None;
+                }
+                Some(Self::place(Some(pool), device, label, unique, Some(index.clone()), p.bounds, usage, None))
+            }
+            None if std::mem::size_of_val(p.corners.as_slice()) as u64 > max => None,
+            None => Some(Self::place(Some(pool), device, label, &p.corners, None, p.bounds, usage, None)),
+        }
+    }
+
+    /// Puts vertices (shared through `index`, or a corner list) into the
+    /// pool's slabs, or buffers of their own when they don't fit one.
+    #[allow(clippy::too_many_arguments)]
+    fn place(pool: Option<&mut MeshPool>, device: &wgpu::Device, label: &str, vdata: &[Vertex], index: Option<Vec<u32>>, bounds: Option<(Vec3, Vec3)>, usage: wgpu::BufferUsages, cull: Option<bool>) -> Mesh {
         let vsize = std::mem::size_of::<Vertex>() as u64;
         // (into a slab: storage meshes, the skinning pass's, keep their own)
         if let Some(pool) = pool.filter(|_| !usage.contains(wgpu::BufferUsages::STORAGE)) {
-            let (vdata, index): (&[Vertex], Option<&[u32]>) = match &indexed {
-                Some((unique, index)) => (unique, Some(index)),
-                None => (verts, None),
-            };
             let vlen = vdata.len() as u64 * vsize;
-            let ilen = index.map_or(0, |i| i.len() as u64 * 4);
+            let ilen = index.as_ref().map_or(0, |i| i.len() as u64 * 4);
             if let Some(range) = pool.place(device, vlen, ilen) {
                 let slab = range.slab.clone();
                 let base_vertex = (range.v.0 / vsize) as u32;
                 pool.pending.push((slab.clone(), 0, range.v.0, bytemuck::cast_slice(vdata).to_vec()));
-                if let (Some(i), Some((at, _))) = (index, range.i) {
+                if let (Some(i), Some((at, _))) = (&index, range.i) {
                     if cfg!(target_arch = "wasm32") && base_vertex != 0 {
                         let shifted: Vec<u32> = i.iter().map(|&idx| idx + base_vertex).collect();
                         pool.pending.push((slab.clone(), 1, at, bytemuck::cast_slice(&shifted).to_vec()));
@@ -2591,8 +2586,8 @@ impl Mesh {
                         pool.pending.push((slab.clone(), 1, at, bytemuck::cast_slice(i).to_vec()));
                     }
                 }
-                let count = index.map_or(vdata.len(), |i| i.len()) as u32;
-                return Some(Mesh {
+                let count = index.as_ref().map_or(vdata.len(), |i| i.len()) as u32;
+                return Mesh {
                     vbuf: slab.vbuf.clone(),
                     base_vertex,
                     first_index: range.i.map_or(0, |i| (i.0 / 4) as u32),
@@ -2601,34 +2596,34 @@ impl Mesh {
                     lod_offsets: None,
                     high_quality_lods: 1,
                     fidelity: MeshFidelity::Precise,
-                    ibuf: index.map(|_| slab.ibuf.clone()),
-                    remap: indexed.map(|(_, index)| std::sync::Arc::from(index)),
+                    ibuf: index.as_ref().map(|_| slab.ibuf.clone()),
+                    remap: index.map(std::sync::Arc::from),
                     bounds,
                     cull,
                     storage: false,
                     occluder: None,
                     _pool_range: Some(std::sync::Arc::new(range)),
-                });
+                };
             }
         }
-        let (vdata, ibuf, remap, count) = match indexed {
-            Some((unique, index)) => {
+        let (ibuf, remap, count) = match index {
+            Some(index) => {
                 let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some(label),
                     contents: bytemuck::cast_slice(&index),
                     usage: wgpu::BufferUsages::INDEX,
                 });
                 let count = index.len() as u32;
-                (std::borrow::Cow::Owned(unique), Some(ibuf), Some(std::sync::Arc::from(index)), count)
+                (Some(ibuf), Some(std::sync::Arc::from(index)), count)
             }
-            None => (std::borrow::Cow::Borrowed(verts), None, None, verts.len() as u32),
+            None => (None, None, vdata.len() as u32),
         };
         let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(label),
-            contents: bytemuck::cast_slice(&vdata),
+            contents: bytemuck::cast_slice(vdata),
             usage,
         });
-        Some(Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf, remap, bounds, cull, storage: false, occluder: None })
+        Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf, remap, bounds, cull, storage: false, occluder: None }
     }
 
     /// `corners` (one vertex per corner, as uploaded) as this mesh's
@@ -6349,6 +6344,7 @@ impl Renderer {
             crate::matpack::LAYER_SIZE
         };
         if layer >= self.materials.capacity || self.materials.size != target_size {
+            let _grow = rustudio_core::bench::scope("mat_layer_grow");
             let need = layer + 1;
             let cap = if (low_vram || cfg!(any(target_os = "ios", target_os = "android"))) && need > 16 {
                 need.div_ceil(8) * 8
@@ -6376,6 +6372,7 @@ impl Renderer {
             drop(old);
             self.rebind_globals(device);
         }
+        let _upload = rustudio_core::bench::scope("mat_layer_upload");
         self.materials.upload(queue, layer, &pixels);
         // On the GPU now: the 14 MB of maps go (see matpack::Maps).
         maps.release_pixels();
@@ -9589,39 +9586,34 @@ impl Renderer {
         self.add_mesh_with(device, positions, normals, uvs, colors, planes, false)
     }
 
-    /// Upload all levels together. The ordinary draw and collision-independent
-    /// tools use the first range. Scene batches may choose another range.
-    #[allow(clippy::too_many_arguments)]
-    pub fn add_mesh_lods(
-        &mut self,
-        device: &wgpu::Device,
-        positions: &[Vec3],
-        normals: &[Vec3],
-        uvs: &[glam::Vec2],
-        colors: &[glam::Vec4],
-        planes: &[glam::Vec4],
-        lods: &rustudio_core::mesh::MeshLods,
-    ) -> u32 {
-        let index = self.add_mesh_projected(device, positions, normals, uvs, colors, planes);
-        let mesh = &mut self.meshes[index as usize + BUILTIN_MESHES];
-        if let [0, first_end, _, ..] = lods.face_offsets.as_slice() {
-            if mesh.count as usize == positions.len() {
+    /// Uploads a mesh laid out on the asset workers (`vertex::Prepared`),
+    /// all its levels together: the ordinary draw and collision-independent
+    /// tools use the first range; scene batches may choose another range.
+    pub fn add_mesh_prepared(&mut self, device: &wgpu::Device, p: &rustudio_core::vertex::Prepared) -> u32 {
+        let usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let mesh = Mesh::upload_prepared(&mut self.pool, device, "loaded mesh", p, usage)
+            .unwrap_or_else(|| Mesh::upload_pooled(&mut self.pool, device, "loaded mesh", &p.corner_list(), usage, None));
+        let mesh = if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
+            crate::gpu_health::mark_oom("loaded mesh", &err.to_string());
+            self.meshes[0].clone()
+        } else {
+            mesh
+        };
+        self.meshes.push(mesh);
+        let index = (self.meshes.len() - 1 - BUILTIN_MESHES) as u32;
+        if let [0, first_end, _, ..] = p.lods.face_offsets.as_slice() {
+            let mesh = &mut self.meshes[index as usize + BUILTIN_MESHES];
+            if mesh.count as usize == p.count {
                 mesh.count = first_end * 3;
-                mesh.high_quality_lods = lods.high_quality_count.max(1);
-                mesh.lod_offsets = Some(lods.face_offsets.iter().map(|offset| offset * 3).collect());
-                let lod0 = &positions[..(*first_end as usize * 3)];
-                mesh.bounds = Some(lod0.iter().fold(
-                    (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
-                    |(lo, hi), point| (lo.min(*point), hi.max(*point)),
-                ));
+                mesh.high_quality_lods = p.lods.high_quality_count.max(1);
+                mesh.lod_offsets = Some(p.lods.face_offsets.iter().map(|offset| offset * 3).collect());
+                mesh.bounds = p.lod0_bounds;
             } else {
                 // The combined geometry may exceed the device buffer limit
                 // even when LOD0 fits. Keep the full-detail draw available.
-                let end = *first_end as usize * 3;
-                let retry = self.add_mesh_projected(
-                    device, &positions[..end], &normals[..end], &uvs[..end],
-                    colors.get(..end).unwrap_or(&[]), &planes[..end],
-                );
+                let end = (*first_end as usize * 3).min(p.count);
+                let retry = self.add_corners_pooled(device, &p.corner_list()[..end]);
                 let full = self.meshes.pop().expect("LOD0 upload creates a mesh slot");
                 debug_assert_eq!(retry, index + 1);
                 self.meshes[index as usize + BUILTIN_MESHES] = full;
@@ -9630,49 +9622,49 @@ impl Renderer {
         index
     }
 
-    /// `add_mesh_projected`; `storage` also lets the skinning pass write it.
-    #[allow(clippy::too_many_arguments)]
-    fn add_mesh_with(
-        &mut self, device: &wgpu::Device, positions: &[Vec3], normals: &[Vec3],
-        uvs: &[glam::Vec2], colors: &[glam::Vec4], planes: &[glam::Vec4], storage: bool,
-    ) -> u32 {
-        let verts: Vec<Vertex> = positions
-            .iter()
-            .zip(normals)
-            .enumerate()
-            .map(|(i, (p, n))| Vertex {
-                pos: p.to_array(),
-                normal: n.to_array(),
-                projection: planes.get(i).map(|p| p.to_array()).unwrap_or([0.0; 4]),
-                uv: uvs.get(i).map(|u| u.to_array()).unwrap_or([0.0, 0.0]),
-                color: colors.get(i).map(|c| c.to_array()).unwrap_or([0.0; 4]),
-            })
-            .collect();
-        // (a skinning slot stays a list: the compute pass writes corners)
+    /// A corner list into the pool, as a new loaded mesh.
+    fn add_corners_pooled(&mut self, device: &wgpu::Device, verts: &[Vertex]) -> u32 {
         let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let mesh = if storage {
-            let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("loaded mesh"),
-                contents: bytemuck::cast_slice(&verts),
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::STORAGE,
-            });
-            Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count: verts.len() as u32, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf: None, remap: None, bounds: None, cull: None, storage, occluder: None }
-        } else {
-            Mesh::upload_pooled(&mut self.pool, device, "loaded mesh", &verts, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, None)
-        };
+        let mesh = Mesh::upload_pooled(&mut self.pool, device, "loaded mesh", verts, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, None);
         let mesh = if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
             crate::gpu_health::mark_oom("loaded mesh", &err.to_string());
             self.meshes[0].clone()
         } else {
             mesh
         };
-        if storage {
-            if let Some(reused) = self.free_skin_slots.pop() {
-                let slot = reused as usize + BUILTIN_MESHES;
-                if slot < self.meshes.len() {
-                    self.meshes[slot] = mesh;
-                    return reused;
-                }
+        self.meshes.push(mesh);
+        (self.meshes.len() - 1 - BUILTIN_MESHES) as u32
+    }
+
+    /// `add_mesh_projected`; `storage` also lets the skinning pass write it.
+    #[allow(clippy::too_many_arguments)]
+    fn add_mesh_with(
+        &mut self, device: &wgpu::Device, positions: &[Vec3], normals: &[Vec3],
+        uvs: &[glam::Vec2], colors: &[glam::Vec4], planes: &[glam::Vec4], storage: bool,
+    ) -> u32 {
+        let verts = rustudio_core::vertex::corners(positions, normals, uvs, colors, planes);
+        if !storage {
+            return self.add_corners_pooled(device, &verts);
+        }
+        // (a skinning slot stays a list: the compute pass writes corners)
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("loaded mesh"),
+            contents: bytemuck::cast_slice(&verts),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::STORAGE,
+        });
+        let mesh = Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count: verts.len() as u32, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf: None, remap: None, bounds: None, cull: None, storage, occluder: None };
+        let mesh = if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
+            crate::gpu_health::mark_oom("loaded mesh", &err.to_string());
+            self.meshes[0].clone()
+        } else {
+            mesh
+        };
+        if let Some(reused) = self.free_skin_slots.pop() {
+            let slot = reused as usize + BUILTIN_MESHES;
+            if slot < self.meshes.len() {
+                self.meshes[slot] = mesh;
+                return reused;
             }
         }
         self.meshes.push(mesh);
