@@ -272,6 +272,33 @@ fn paint_right_fade(painter: &egui::Painter, rect: Rect, bg: Color32) {
     painter.add(egui::Shape::mesh(mesh));
 }
 
+/// Paints a smooth horizontal alpha fade-out from solid `bg` on the left to
+/// transparent on the right (used on the left overflow edge of a scrolled ribbon).
+fn paint_left_fade(painter: &egui::Painter, rect: Rect, bg: Color32) {
+    if rect.width() <= 0.5 || rect.height() <= 0.5 {
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    let uv = egui::epaint::WHITE_UV;
+    mesh.vertices.push(egui::epaint::Vertex { pos: rect.left_top(), uv, color: bg });
+    mesh.vertices.push(egui::epaint::Vertex { pos: rect.right_top(), uv, color: Color32::TRANSPARENT });
+    mesh.vertices.push(egui::epaint::Vertex { pos: rect.right_bottom(), uv, color: Color32::TRANSPARENT });
+    mesh.vertices.push(egui::epaint::Vertex { pos: rect.left_bottom(), uv, color: bg });
+    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+#[derive(Clone, Default)]
+struct RibbonScrollState {
+    last_tab: Option<RibbonTab>,
+    scroll_x: f32,
+    target_x: Option<f32>,
+    vel_x: f32,
+    content_w: f32,
+    dragging: bool,
+    drag_accum: Vec2,
+}
+
 impl Editor {
     fn right_controls_width(&self, ui: &egui::Ui, compact_extras: bool, compact_collab: bool) -> f32 {
         let spacing = if compact_collab {
@@ -1164,38 +1191,123 @@ impl Editor {
     }
 
     /// The selected ribbon tab's buttons, grouped with dividers like Studio's.
-    /// Scrolls smoothly with the mouse wheel when narrower than the tab's buttons.
+    /// Scrolls smoothly via touch/pointer drag (with fling inertia), mouse wheel /
+    /// trackpad, or the edge overflow chevrons when narrower than the tab's buttons.
     pub fn studio_ribbon(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let mut act: Option<String> = None;
         if self.ui.tab != RibbonTab::Plugins {
             self.plugins_tab_hidden();
         }
-        let scroll_id = egui::Id::new("studio_ribbon_scroll");
-        let last_tab_id = egui::Id::new("studio_ribbon_last_tab");
-        let width_id = egui::Id::new("studio_ribbon_content_w");
-        let prev_tab: Option<RibbonTab> = ctx.data_mut(|d| d.get_temp(last_tab_id));
-        let mut scroll_x: f32 = if prev_tab != Some(self.ui.tab) {
-            ctx.data_mut(|d| d.insert_temp(last_tab_id, self.ui.tab));
-            0.0
-        } else {
-            ctx.data_mut(|d| d.get_temp(scroll_id).unwrap_or(0.0))
-        };
-        let prev_content_w: f32 = ctx.data_mut(|d| d.get_temp(width_id).unwrap_or(0.0));
+        let scroll_id = egui::Id::new("studio_ribbon_scroll_state");
+        let mut state: RibbonScrollState = ctx.data_mut(|d| d.get_temp(scroll_id).unwrap_or_default());
+        if state.last_tab != Some(self.ui.tab) {
+            state = RibbonScrollState {
+                last_tab: Some(self.ui.tab),
+                ..Default::default()
+            };
+        }
 
         let strip_h = 50.0;
         let strip_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), strip_h));
-        let max_scroll = (prev_content_w - strip_rect.width()).max(0.0);
-        if max_scroll > 1.0 && ui.rect_contains_pointer(strip_rect) {
-            let delta = ui.input(|i| {
-                let s = i.smooth_scroll_delta;
-                if s.x.abs() > 0.1 { s.x } else { s.y }
-            });
-            if delta.abs() > 0.1 {
-                scroll_x -= delta;
+        self.hud.ribbon_rect = Some(strip_rect);
+        self.hud.ribbon_layer = Some(ui.layer_id());
+
+        let dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.1);
+        let max_scroll = (state.content_w - strip_rect.width()).max(0.0);
+
+        // Register a background drag-only interaction BEFORE adding ribbon buttons
+        // so child buttons keep `Sense::click()` priority for taps/clicks and
+        // `DragValue` (snap controls) keeps `Sense::DRAG` priority, while swiping
+        // anywhere else on an overflowing ribbon scrolls it cleanly.
+        let drag_resp = if max_scroll > 1.0 {
+            Some(ui.interact(strip_rect, egui::Id::new("studio_ribbon_drag"), Sense::DRAG))
+        } else {
+            state.dragging = false;
+            state.drag_accum = Vec2::ZERO;
+            state.vel_x = 0.0;
+            state.target_x = None;
+            None
+        };
+
+        if drag_resp.as_ref().is_some_and(|r| r.drag_started()) {
+            state.vel_x = 0.0;
+            state.target_x = None;
+            state.dragging = false;
+            state.drag_accum = Vec2::ZERO;
+        }
+        if drag_resp.as_ref().is_some_and(|r| r.dragged()) {
+            let (delta, decided) = ui.input(|i| (i.pointer.delta(), i.pointer.is_decidedly_dragging()));
+            if !state.dragging {
+                state.drag_accum += delta;
+                if decided
+                    && state.drag_accum.x.abs() > 0.5
+                    && state.drag_accum.x.abs() >= state.drag_accum.y.abs() * 0.5
+                {
+                    state.dragging = true;
+                    state.scroll_x -= state.drag_accum.x;
+                    state.drag_accum = Vec2::ZERO;
+                    state.target_x = None;
+                    state.vel_x = 0.0;
+                }
+            } else {
+                state.scroll_x -= delta.x;
+                state.target_x = None;
+                if delta.x.abs() > 0.01 {
+                    let inst_v = (-delta.x / dt).clamp(-2800.0, 2800.0);
+                    state.vel_x = state.vel_x * 0.45 + inst_v * 0.55;
+                } else {
+                    state.vel_x *= 0.6;
+                }
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
+        } else {
+            if drag_resp.as_ref().is_some_and(|r| r.drag_stopped()) {
+                if !state.dragging || state.vel_x.abs() < 60.0 {
+                    state.vel_x = 0.0;
+                }
+                state.dragging = false;
+                state.drag_accum = Vec2::ZERO;
+            } else if state.dragging {
+                state.dragging = false;
+                state.drag_accum = Vec2::ZERO;
+            }
+
+            if max_scroll > 1.0 && ui.rect_contains_pointer(strip_rect) {
+                let wheel_delta = ui.input(|i| {
+                    let s = i.smooth_scroll_delta;
+                    if s.x.abs() > 0.1 { s.x } else { s.y }
+                });
+                if wheel_delta.abs() > 0.1 {
+                    state.scroll_x -= wheel_delta;
+                    state.vel_x = 0.0;
+                    state.target_x = None;
+                }
+            }
+
+            if let Some(target) = state.target_x {
+                let clamped_target = target.clamp(0.0, max_scroll);
+                let diff = clamped_target - state.scroll_x;
+                if diff.abs() < 0.75 {
+                    state.scroll_x = clamped_target;
+                    state.target_x = None;
+                } else {
+                    let t = 1.0 - (-16.0 * dt).exp();
+                    state.scroll_x += diff * t;
+                    ctx.request_repaint();
+                }
+            } else if state.vel_x.abs() > 20.0 {
+                state.scroll_x += state.vel_x * dt;
+                state.vel_x *= (-5.2 * dt).exp();
+                if state.scroll_x <= 0.0 || state.scroll_x >= max_scroll || state.vel_x.abs() <= 20.0 {
+                    state.vel_x = 0.0;
+                } else {
+                    ctx.request_repaint();
+                }
             }
         }
-        scroll_x = scroll_x.clamp(0.0, max_scroll);
+        state.scroll_x = state.scroll_x.clamp(0.0, max_scroll);
+        let scroll_x = state.scroll_x;
 
         let content_rect = Rect::from_min_size(
             egui::pos2(strip_rect.min.x - scroll_x, strip_rect.min.y),
@@ -1388,10 +1500,101 @@ impl Editor {
         }
         let content_w = ribbon_ui.min_rect().width();
         let next_max_scroll = (content_w - strip_rect.width()).max(0.0);
-        scroll_x = scroll_x.clamp(0.0, next_max_scroll);
+        state.content_w = content_w;
+        state.scroll_x = state.scroll_x.clamp(0.0, next_max_scroll);
+
+        self.ui_rects.remove("ribbon.scroll_left");
+        self.ui_rects.remove("ribbon.scroll_right");
+        if next_max_scroll > 1.0 && strip_rect.width() > 48.0 {
+            let can_left = state.scroll_x > 1.0;
+            let can_right = state.scroll_x < next_max_scroll - 1.0;
+            let btn_w = 22.0_f32.min(strip_rect.width() * 0.12);
+            let fade_w = 24.0_f32.min(strip_rect.width() * 0.14);
+            let step = (strip_rect.width() * 0.65).max(160.0);
+            let panel_bg = theme::panel();
+            let p = ui.painter_at(strip_rect);
+
+            if can_left {
+                let solid_r = Rect::from_min_max(
+                    strip_rect.min,
+                    egui::pos2(strip_rect.min.x + btn_w, strip_rect.max.y),
+                );
+                let fade_r = Rect::from_min_max(
+                    egui::pos2(solid_r.max.x, strip_rect.min.y),
+                    egui::pos2((solid_r.max.x + fade_w).min(strip_rect.max.x), strip_rect.max.y),
+                );
+                p.rect_filled(solid_r, 0.0, panel_bg);
+                paint_left_fade(&p, fade_r, panel_bg);
+                let resp = ui
+                    .interact(solid_r, egui::Id::new("studio_ribbon_scroll_left"), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                let pill_r = solid_r.shrink2(Vec2::new(2.0, 8.0));
+                if resp.is_pointer_button_down_on() {
+                    p.rect_filled(pill_r, 4.0, theme::active_tab());
+                } else if resp.hovered() {
+                    p.rect_filled(pill_r, 4.0, theme::hover_bg());
+                }
+                let col = if resp.hovered() || resp.is_pointer_button_down_on() {
+                    theme::text()
+                } else {
+                    theme::text().gamma_multiply(0.8)
+                };
+                rustudio_engine::ti::paint(
+                    &p,
+                    Rect::from_center_size(solid_r.center(), Vec2::splat(14.0)),
+                    "chevron-left",
+                    col,
+                );
+                self.ui_rects.insert("ribbon.scroll_left", solid_r);
+                if resp.clicked() {
+                    state.vel_x = 0.0;
+                    state.target_x = Some((state.scroll_x - step).max(0.0));
+                    ctx.request_repaint();
+                }
+            }
+
+            if can_right {
+                let solid_r = Rect::from_min_max(
+                    egui::pos2(strip_rect.max.x - btn_w, strip_rect.min.y),
+                    strip_rect.max,
+                );
+                let fade_r = Rect::from_min_max(
+                    egui::pos2((solid_r.min.x - fade_w).max(strip_rect.min.x), strip_rect.min.y),
+                    egui::pos2(solid_r.min.x, strip_rect.max.y),
+                );
+                p.rect_filled(solid_r, 0.0, panel_bg);
+                paint_right_fade(&p, fade_r, panel_bg);
+                let resp = ui
+                    .interact(solid_r, egui::Id::new("studio_ribbon_scroll_right"), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                let pill_r = solid_r.shrink2(Vec2::new(2.0, 8.0));
+                if resp.is_pointer_button_down_on() {
+                    p.rect_filled(pill_r, 4.0, theme::active_tab());
+                } else if resp.hovered() {
+                    p.rect_filled(pill_r, 4.0, theme::hover_bg());
+                }
+                let col = if resp.hovered() || resp.is_pointer_button_down_on() {
+                    theme::text()
+                } else {
+                    theme::text().gamma_multiply(0.8)
+                };
+                rustudio_engine::ti::paint(
+                    &p,
+                    Rect::from_center_size(solid_r.center(), Vec2::splat(14.0)),
+                    "chevron-right",
+                    col,
+                );
+                self.ui_rects.insert("ribbon.scroll_right", solid_r);
+                if resp.clicked() {
+                    state.vel_x = 0.0;
+                    state.target_x = Some((state.scroll_x + step).min(next_max_scroll));
+                    ctx.request_repaint();
+                }
+            }
+        }
+
         ctx.data_mut(|d| {
-            d.insert_temp(scroll_id, scroll_x);
-            d.insert_temp(width_id, content_w);
+            d.insert_temp(scroll_id, state);
         });
         ui.advance_cursor_after_rect(strip_rect);
         self.ribbon_color_popup(&ctx);
@@ -2178,5 +2381,208 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn studio_ribbon_drag_scroll_and_overflow_chevrons() {
+        use crate::app::Tool;
+        use super::RibbonScrollState;
+
+        let ctx = egui::Context::default();
+        rustudio_engine::theme::apply(&ctx);
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            crate::app::Harness::test_empty(),
+            false,
+        );
+        let ed = &mut app.ed;
+        let scroll_id = egui::Id::new("studio_ribbon_scroll_state");
+
+        let mut time = 0.0_f64;
+        let mut run_frame = |ed: &mut crate::app::Editor, width: f32, events: Vec<egui::Event>| {
+            time += 0.016;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 400.0),
+                )),
+                time: Some(time),
+                predicted_dt: 0.016,
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::Panel::top("toolbar")
+                    .frame(
+                        egui::Frame::new()
+                            .fill(rustudio_engine::theme::panel())
+                            .inner_margin(egui::Margin::symmetric(6, 4)),
+                    )
+                    .show(ui, |ui| {
+                        ed.studio_ribbon(ui);
+                    });
+            });
+            out.textures_delta.clear();
+        };
+
+        // 1. Wide desktop: all Home ribbon buttons fit, so no overflow chevrons appear.
+        run_frame(ed, 1600.0, vec![]);
+        run_frame(ed, 1600.0, vec![]);
+        assert!(ed.ui_rects.get("ribbon.scroll_left").is_none());
+        assert!(ed.ui_rects.get("ribbon.scroll_right").is_none());
+
+        // 2. iPad width (1024px): Home tab overflows on the right -> right chevron appears.
+        run_frame(ed, 1024.0, vec![]);
+        run_frame(ed, 1024.0, vec![]);
+        assert!(ed.ui_rects.get("ribbon.scroll_left").is_none());
+        assert!(ed.ui_rects.get("ribbon.scroll_right").is_some());
+
+        // 3. Short tap on a visible button clicks normally without scrolling.
+        ed.tool = Tool::Select;
+        let scale_tap = ed.ui_rects["tool.scale"].center();
+        run_frame(
+            ed,
+            1024.0,
+            vec![
+                egui::Event::PointerMoved(scale_tap),
+                egui::Event::PointerButton {
+                    pos: scale_tap,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        run_frame(
+            ed,
+            1024.0,
+            vec![egui::Event::PointerButton {
+                pos: scale_tap,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(ed.tool, Tool::Scale, "tapping a ribbon button should activate it");
+        let after_tap = ctx.data_mut(|d| d.get_temp::<RibbonScrollState>(scroll_id).unwrap_or_default()).scroll_x;
+        assert!(after_tap < 0.5, "tapping a ribbon button must not move scroll ({after_tap})");
+
+        // 4. Horizontal drag starting over the Move button scrolls the ribbon WITHOUT activating Move.
+        let start = ed.ui_rects["tool.move"].center();
+        run_frame(
+            ed,
+            1024.0,
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        for step in 1..=6 {
+            let p = egui::pos2(start.x - step as f32 * 20.0, start.y);
+            run_frame(ed, 1024.0, vec![egui::Event::PointerMoved(p)]);
+        }
+        let end = egui::pos2(start.x - 120.0, start.y);
+        run_frame(
+            ed,
+            1024.0,
+            vec![egui::Event::PointerButton {
+                pos: end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let state: RibbonScrollState = ctx.data_mut(|d| d.get_temp(scroll_id).unwrap_or_default());
+        assert!(
+            state.scroll_x > 80.0,
+            "horizontal drag should scroll ribbon right, got scroll_x={}",
+            state.scroll_x
+        );
+        assert_eq!(ed.tool, Tool::Scale, "dragging over Move button must not click it");
+        assert!(ed.ui_rects.get("ribbon.scroll_left").is_some(), "scrolled ribbon should show left chevron");
+
+        // 5. After fling settles, tapping a button that scrolled into the visible area works without scrolling.
+        for _ in 0..45 {
+            run_frame(ed, 1024.0, vec![]);
+        }
+        let part_rect = ed.ui_rects["insert.part"];
+        assert!(
+            part_rect.center().x > 40.0 && part_rect.center().x < 980.0,
+            "Part button should be clearly visible after scrolling ({part_rect:?})"
+        );
+        let tap = part_rect.center();
+        let before_part_tap = ctx.data_mut(|d| d.get_temp::<RibbonScrollState>(scroll_id).unwrap_or_default()).scroll_x;
+        let rev_before = ed.game.doc.revision;
+        run_frame(
+            ed,
+            1024.0,
+            vec![
+                egui::Event::PointerMoved(tap),
+                egui::Event::PointerButton {
+                    pos: tap,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        run_frame(
+            ed,
+            1024.0,
+            vec![egui::Event::PointerButton {
+                pos: tap,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(ed.game.doc.revision > rev_before, "tapping Part after scrolling should insert a part");
+        let after_part_tap = ctx.data_mut(|d| d.get_temp::<RibbonScrollState>(scroll_id).unwrap_or_default()).scroll_x;
+        assert!(
+            (after_part_tap - before_part_tap).abs() < 0.5,
+            "tapping a visible button after scrolling must not shift scroll ({before_part_tap} -> {after_part_tap})"
+        );
+
+        // 6. Clicking the left overflow chevron smoothly scrolls back toward 0.
+        let left_btn = ed.ui_rects["ribbon.scroll_left"].center();
+        run_frame(
+            ed,
+            1024.0,
+            vec![
+                egui::Event::PointerMoved(left_btn),
+                egui::Event::PointerButton {
+                    pos: left_btn,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        run_frame(
+            ed,
+            1024.0,
+            vec![egui::Event::PointerButton {
+                pos: left_btn,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        for _ in 0..30 {
+            run_frame(ed, 1024.0, vec![]);
+        }
+        let scrolled_back = ctx.data_mut(|d| d.get_temp::<RibbonScrollState>(scroll_id).unwrap_or_default()).scroll_x;
+        assert!(
+            scrolled_back < 1.0,
+            "clicking left overflow chevron should animate scroll back to start, got {scrolled_back}"
+        );
     }
 }

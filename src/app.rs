@@ -130,6 +130,8 @@ pub struct HudStats {
     pub output_lines: usize,
     pub viewport_drawn: bool,
     pub viewport_layer: Option<egui::LayerId>,
+    pub ribbon_rect: Option<egui::Rect>,
+    pub ribbon_layer: Option<egui::LayerId>,
     pub toolbar_buttons: usize,
     pub status_drawn: bool,
 }
@@ -3979,6 +3981,47 @@ fn apply_wayland_paste_events(events: &mut Vec<egui::Event>) -> bool {
     has_paste
 }
 
+/// Returns the final `OutputCommand::CopyText` payload queued in `commands`.
+#[cfg_attr(not(any(target_os = "ios", target_os = "android", test)), allow(dead_code))]
+fn last_copy_text_command(commands: &[egui::OutputCommand]) -> Option<&str> {
+    commands.iter().rev().find_map(|cmd| match cmd {
+        egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+        _ => None,
+    })
+}
+
+/// `egui-winit` disables OS clipboard integration on iOS and Android and only
+/// stores `ctx.copy_text(...)` in an in-memory string. Mirror every queued
+/// `OutputCommand::CopyText` to the native OS pasteboard so Desktop UI copy
+/// buttons and keyboard copy shortcuts work on iOS and Android too.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+fn flush_mobile_clipboard_commands(ctx: &egui::Context) {
+    let copied = ctx.output(|o| last_copy_text_command(&o.commands).map(str::to_owned));
+    if let Some(text) = copied {
+        crate::android_bridge::clipboard_set(&text);
+    }
+}
+
+/// Hydrates `Event::Paste` on iOS and Android from the live OS pasteboard when
+/// a paste shortcut or `Event::Paste` arrives (`egui-winit` only reads its own
+/// in-memory fallback clipboard on mobile targets).
+#[cfg(any(target_os = "ios", target_os = "android"))]
+fn apply_mobile_paste_events(events: &mut Vec<egui::Event>, paste_key_pressed: bool) {
+    let has_paste = events.iter().any(|e| matches!(e, egui::Event::Paste(_)));
+    if !has_paste && !paste_key_pressed {
+        return;
+    }
+    if let Some(text) = crate::android_bridge::clipboard_get() {
+        let norm = text.replace("\r\n", "\n");
+        if !norm.is_empty() {
+            if has_paste {
+                events.retain(|e| !matches!(e, egui::Event::Paste(_)));
+            }
+            events.push(egui::Event::Paste(norm));
+        }
+    }
+}
+
 impl eframe::App for RustudioApp {
     fn on_exit(&mut self) {
         self.ed.flush_camera_state();
@@ -4138,6 +4181,8 @@ impl eframe::App for RustudioApp {
         crate::wayland_dnd::drain_into_raw_input(ctx, raw);
         if raw.focused || self.panels.popped.is_empty() {
             if let Some(shift) = crate::os_clipboard::take_pending_paste_key() {
+                #[cfg(any(target_os = "ios", target_os = "android"))]
+                apply_mobile_paste_events(&mut raw.events, true);
                 let has_paste = apply_wayland_paste_events(&mut raw.events);
                 if !ctx.egui_wants_keyboard_input() && !self.ed.gui_gizmo.is_editing_text() {
                     if !has_paste {
@@ -4147,6 +4192,9 @@ impl eframe::App for RustudioApp {
                         self.ed.pending_paste_into = true;
                     }
                 }
+            } else {
+                #[cfg(any(target_os = "ios", target_os = "android"))]
+                apply_mobile_paste_events(&mut raw.events, false);
             }
         }
         if let Some(t) = self.ed.harness.selftest.as_mut() {
@@ -4634,6 +4682,8 @@ impl RustudioApp {
                 ctx.request_repaint();
             }
             crate::christmas::paint_overlay(&ctx);
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            flush_mobile_clipboard_commands(&ctx);
             #[cfg(target_arch = "wasm32")]
             self.sync_web_unsaved_guard();
             self.watchdog.complete();
@@ -5336,6 +5386,8 @@ impl RustudioApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         ed.export_jobs.modal(&ctx, rustudio_core::rustudio_settings::mobile_ui());
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        flush_mobile_clipboard_commands(&ctx);
         crate::christmas::paint_overlay(&ctx);
         ed.harness_tick(&ctx);
         #[cfg(unix)]
@@ -6138,5 +6190,17 @@ mod mobile_max_texture_side_tests {
         let mut desktop = egui::RawInput { max_texture_side: Some(8192), ..Default::default() };
         clamp_mobile_max_texture_side(&mut desktop, 8192, false);
         assert_eq!(desktop.max_texture_side, Some(8192));
+    }
+
+    #[test]
+    fn last_copy_text_command_picks_latest_payload() {
+        use super::last_copy_text_command;
+        assert_eq!(last_copy_text_command(&[]), None);
+        let cmds = vec![
+            egui::OutputCommand::CopyText("first".into()),
+            egui::OutputCommand::OpenUrl(egui::OpenUrl::new_tab("https://example.com")),
+            egui::OutputCommand::CopyText("second".into()),
+        ];
+        assert_eq!(last_copy_text_command(&cmds), Some("second"));
     }
 }

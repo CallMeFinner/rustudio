@@ -578,8 +578,12 @@ public func rustudio_ios_haptic(_ kind: UInt8) {
 public func rustudio_ios_clipboard_set(_ text: UnsafePointer<CChar>?) {
     guard let text else { return }
     let s = String(cString: text)
-    DispatchQueue.main.async {
+    if Thread.isMainThread {
         UIPasteboard.general.string = s
+    } else {
+        DispatchQueue.main.async {
+            UIPasteboard.general.string = s
+        }
     }
 }
 

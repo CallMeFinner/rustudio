@@ -179,7 +179,7 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
             WindowEvent::KeyboardInput { event: key_ev, is_synthetic, .. }
                 if !is_synthetic && key_ev.state == ElementState::Pressed =>
             {
-                let command = if cfg!(target_os = "macos") {
+                let command = if cfg!(any(target_os = "macos", target_os = "ios")) {
                     self.modifiers.super_key()
                 } else {
                     self.modifiers.control_key()
