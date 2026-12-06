@@ -4819,8 +4819,14 @@ mod tests {
         let _ = std::fs::create_dir_all(&sub);
         let file = sub.join("Hammer.png");
         std::fs::write(&file, b"png").unwrap();
-        let found = resolve_case_insensitive(&tmp, "Textures/Tools/hammer.PNG");
-        assert_eq!(found.as_deref(), Some(file.as_path()));
+        // On a case-insensitive filesystem (Windows, macOS) the queried
+        // spelling already exists and comes back as is; elsewhere the walk
+        // returns the stored spelling. Either way it is that same file.
+        let found = resolve_case_insensitive(&tmp, "Textures/Tools/hammer.PNG").unwrap();
+        assert_eq!(std::fs::read(&found).unwrap(), b"png");
+        if !tmp.join("Textures").exists() {
+            assert_eq!(found, file);
+        }
         let _ = std::fs::remove_dir_all(&tmp);
 
         // retry_ids bumps retry_epoch so UI caches drop stale Img::Failed entries.
