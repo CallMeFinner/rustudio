@@ -529,6 +529,18 @@ impl PluginUi {
         self.text_focus.is_some() || self.core.focus.is_some()
     }
 
+    /// Returns the plugin `CoreGui` object under `p`, if any (e.g. F3X toolbars
+    /// drawn over the viewport).
+    pub fn core_object_at(&self, p: egui::Pos2) -> Option<Ref> {
+        self.core.core_hit_at(p)
+    }
+
+    /// True when a painted or interactive `CoreGui` object (such as a floating
+    /// plugin toolbar or button) covers screen point `p`.
+    pub fn core_gui_at(&self, p: Pos2) -> bool {
+        self.core.core_hit_at(p).is_some()
+    }
+
     /// ViewportFrames drawn inside edit plugin widgets or CoreGui.
     pub fn collect_viewport_frames(&self, out: &mut HashSet<Ref>) {
         out.extend(self.core.viewport_frames().iter().copied());
@@ -1312,8 +1324,41 @@ impl Editor {
         let doc_dir = self.game.doc.path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
         // (a Toolbox card dragged in and inserted: the plugin drags it, so
         // its mouse follows the pointer though egui's drag owns it)
+        let btn_or_touch_pos = ctx.input(|i| {
+            i.events.iter().rev().find_map(|e| match *e {
+                egui::Event::PointerButton { pos, .. } => Some(pos),
+                egui::Event::Touch { pos, .. } => Some(pos),
+                _ => None,
+            })
+        });
+        let joy_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("edit_fly_joystick_area"));
+        let alt_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("edit_fly_altitude_area"));
+        let allow_joy_pass = !self.mobile_ui.joystick_active;
+        self.plugin_ui.core.pass_through_layers.clear();
+        if allow_joy_pass {
+            self.plugin_ui.core.pass_through_layers.push(joy_layer);
+            self.plugin_ui.core.pass_through_layers.push(alt_layer);
+        }
+        let vp_layer = resp.layer_id;
+        let on_vp_layer = |p: Pos2| {
+            ctx.layer_id_at(p).is_none_or(|l| {
+                l == vp_layer
+                    || l.order == egui::Order::Background
+                    || (allow_joy_pass
+                        && (l == joy_layer || l == alt_layer)
+                        && self.plugin_ui.core_gui_at(p))
+            })
+        };
         let pointer = resp
             .hover_pos()
+            .or_else(|| resp.interact_pointer_pos().filter(|p| on_vp_layer(*p)))
+            .or_else(|| {
+                if resp.sense.interactive() {
+                    btn_or_touch_pos.filter(|p| rect.contains(*p) && on_vp_layer(*p))
+                } else {
+                    None
+                }
+            })
             .or_else(|| if self.toolbox_drag_in_live() { ctx.pointer_hover_pos() } else { None })
             .filter(|p| rect.contains(*p));
         let prev_xy = self.plugin_ui.view.xy;
@@ -1359,7 +1404,7 @@ impl Editor {
         if !events.is_empty() {
             plugin_ui.queue.push(In::Gui(events));
         }
-        let over_gui = pointer.is_some_and(|p| plugin_ui.core.object_at(p).is_some());
+        let over_gui = pointer.is_some_and(|p| plugin_ui.core.core_hit_at(p).is_some());
         let xy = plugin_ui.view.xy.unwrap_or([0.0, 0.0]);
         // The active plugin's PluginMouse (F57: not over CoreGui GUI).
         let active = self.plugins.active_plugin().is_some();

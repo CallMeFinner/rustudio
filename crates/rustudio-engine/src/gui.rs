@@ -625,6 +625,10 @@ pub struct Gui {
     humanoid_roots_set: HashSet<Ref>,
     /// Handle adornments under Workspace (gui_adorn.rs).
     adorn_roots: HashSet<Ref>,
+    /// Overlay egui layers (such as the idle mobile Fly joystick zone) that
+    /// yield pointer/touch events to painted/interactive `CoreGui` controls
+    /// directly underneath them.
+    pub pass_through_layers: Vec<egui::LayerId>,
     /// Adornments under the LocalPlayer's PlayerGui (`adorn_pg_of`), kept
     /// from the journal; their tree order once asked for (None: stale).
     adorn_pg: HashSet<Ref>,

@@ -2622,6 +2622,7 @@ impl Editor {
                             || !is_viewport_layer(pos)
                             || in_pad_zone(pos)
                             || self.gui_gizmo_wants_pointer(rect, pos)
+                            || self.plugin_ui.core_gui_at(pos)
                         {
                             continue;
                         }
@@ -2956,6 +2957,7 @@ impl Editor {
                                 && is_viewport_layer(pos)
                                 && !in_pad_zone(pos)
                                 && !self.gui_gizmo_wants_pointer(rect, pos)
+                                && !self.plugin_ui.core_gui_at(pos)
                                 && self.handle_at(rect, &handles, pos).is_none()
                             {
                                 self.mobile_ui.long_press = Some((
@@ -3002,6 +3004,7 @@ impl Editor {
                             && is_viewport_layer(pos)
                             && !in_pad_zone(pos)
                             && !self.gui_gizmo_wants_pointer(rect, pos)
+                            && !self.plugin_ui.core_gui_at(pos)
                             && self.drag.is_none()
                             && self.part_drag.is_none()
                             && self.handle_at(rect, &handles, pos).is_none()
