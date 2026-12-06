@@ -396,6 +396,7 @@ impl Gui {
         let marks = d.marks_for(doc::Reader::Gui);
         self.cache_marks(d, &marks);
         let ws = d.workspace();
+        let cg = d.find_child(d.dom.root_ref(), "CoreGui");
         let layer = |d: &Document, r: Ref| {
             d.dom
                 .get_by_ref(r)
@@ -439,10 +440,11 @@ impl Gui {
                             });
                     }
                     for r in d.subtree(t) {
-                        let adorn = d.dom.get_by_ref(r).is_some_and(|i| {
-                            doc::is_a(&i.class, "HandleAdornment") || doc::is_a(&i.class, "HandlesBase")
-                        });
-                        if adorn && ws.is_some_and(|w| d.is_ancestor(w, r)) {
+                        let adorn = d.dom.get_by_ref(r).is_some_and(|i| super::adorn::is_adornment(&i.class));
+                        if adorn
+                            && (ws.is_some_and(|w| d.is_ancestor(w, r))
+                                || cg.is_some_and(|c| d.is_ancestor(c, r)))
+                        {
                             self.adorn_roots.insert(r);
                         } else {
                             self.adorn_roots.remove(&r);
@@ -510,15 +512,16 @@ impl Gui {
                     None => Vec::new(),
                 };
                 self.humanoid_roots_set = self.humanoid_roots.iter().copied().collect();
-                self.adorn_roots = match ws {
-                    Some(ws) => d
-                        .dom
-                        .descendants_of(ws)
-                        .filter(|i| doc::is_a(&i.class, "HandleAdornment") || doc::is_a(&i.class, "HandlesBase"))
-                        .map(|i| i.referent())
-                        .collect(),
-                    None => HashSet::new(),
-                };
+                self.adorn_roots = ws
+                    .into_iter()
+                    .chain(cg)
+                    .flat_map(|top| {
+                        d.dom
+                            .descendants_of(top)
+                            .filter(|i| super::adorn::is_adornment(&i.class))
+                            .map(|i| i.referent())
+                    })
+                    .collect();
                 self.root_boxes.clear();
                 self.layout.clear();
                 self.layout_from.clear();
@@ -1238,6 +1241,18 @@ impl Gui {
         self.hits.clear();
         self.world_batches.clear();
         super::note_text_pass(ctx);
+        let retry_epoch = inp.store.retry_epoch();
+        if retry_epoch != self.last_retry_epoch {
+            self.last_retry_epoch = retry_epoch;
+            let prev_img = self.images.len();
+            self.images.retain(|_, v| !matches!(v, Img::Failed));
+            self.fx_images.retain(|_, v| !matches!(v, FxImg::Failed));
+            if self.images.len() != prev_img {
+                self.memo.clear();
+                self.cache.clear();
+                self.clear_billboard_canvases();
+            }
+        }
         self.poll_images(ctx);
         self.cache_check(ctx, inp.doc, inp.render_state);
         self.wake_image_waiters(inp.doc, &mut *inp.store, inp.doc_dir);
@@ -2806,8 +2821,31 @@ impl Gui {
         let touching = self.touch_id.is_none()
             || ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_released() || i.pointer.primary_pressed());
         let bounds = self.device.map_or(rect, |f| f.screen);
-        let pointer = self.pointer_override
-            .or(resp.hover_pos())
+        let (btn_event_pos, touch_event_pos): (Option<Pos2>, Option<Pos2>) = ctx.input(|i| {
+            let bp = i.events.iter().rev().find_map(|e| match *e {
+                egui::Event::PointerButton { pos, .. } => Some(pos),
+                _ => None,
+            });
+            let tp = i.events.iter().rev().find_map(|e| match *e {
+                egui::Event::Touch { pos, .. } => Some(pos),
+                _ => None,
+            });
+            (bp, tp)
+        });
+        let resp_layer = resp.layer_id;
+        let pointer = self
+            .pointer_override
+            .or_else(|| resp.hover_pos())
+            .or_else(|| resp.interact_pointer_pos().filter(|p| self.pointer_layer_ok(ctx, resp_layer, *p)))
+            .or_else(|| {
+                if resp.sense.interactive() {
+                    btn_event_pos
+                        .or(touch_event_pos)
+                        .filter(|p| rect.contains(*p) && self.pointer_layer_ok(ctx, resp_layer, *p))
+                } else {
+                    None
+                }
+            })
             .or_else(|| self.touch_id.and_then(|_| ctx.input(|i| i.pointer.latest_pos())))
             .map(|p| map.map_or(p, |m| m * p))
             .filter(|p| bounds.contains(*p) && touching);
@@ -3697,6 +3735,31 @@ impl Gui {
             .rev()
             .find(|h| {
                 h.painted
+                    && point_in_quad(&h.quad, p)
+                    && h.clip.is_none_or(|c| point_in_quad(&c, p))
+            })
+            .map(|h| h.r)
+    }
+
+    fn pointer_layer_ok(&self, ctx: &egui::Context, resp_layer: egui::LayerId, p: Pos2) -> bool {
+        ctx.layer_id_at(p).is_none_or(|l| {
+            l == resp_layer
+                || (resp_layer.order == egui::Order::Background && l.order == egui::Order::Background)
+                || (self.pass_through_layers.contains(&l) && self.core_hit_at(p).is_some())
+        })
+    }
+
+    /// Topmost painted or interactive (`GuiButton` / `TextBox` / `Active`)
+    /// `GuiObject` under screen point `p`. Used for plugin `CoreGui` overlays
+    /// (such as F3X toolbars) so transparent clickable buttons still capture
+    /// touches while empty non-active layout `Frame`s pass through.
+    pub fn core_hit_at(&self, p: Pos2) -> Option<Ref> {
+        let p = self.pointer_map.map_or(p, |m| m * p);
+        self.hits
+            .iter()
+            .rev()
+            .find(|h| {
+                (h.painted || h.button || h.textbox || h.sink)
                     && point_in_quad(&h.quad, p)
                     && h.clip.is_none_or(|c| point_in_quad(&c, p))
             })
@@ -5964,6 +6027,81 @@ mod device_screen_tests {
         assert_eq!(inline_res.text.as_deref(), Some("Hey"));
         assert!(out5.platform_output.ime.is_some());
         gui.blur_inline_edit(lbl);
+    }
+
+    #[test]
+    fn core_gui_tap_passes_through_joystick_overlay_layer() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let cg = d.insert(root, InstanceBuilder::new("CoreGui").with_name("CoreGui"));
+        let sg = d.insert(cg, InstanceBuilder::new("ScreenGui").with_name("F3XPanel"));
+        let btn = d.insert(
+            sg,
+            InstanceBuilder::new("TextButton")
+                .with_name("LocalBtn")
+                .with_property("BackgroundTransparency", Variant::Float32(1.0))
+                .with_property("Text", Variant::String(String::new()))
+                .with_property("Position", Variant::UDim2(rbx_dom_weak::types::UDim2::new(
+                    rbx_dom_weak::types::UDim::new(0.0, 60),
+                    rbx_dom_weak::types::UDim::new(0.0, 260),
+                )))
+                .with_property("Size", Variant::UDim2(rbx_dom_weak::types::UDim2::new(
+                    rbx_dom_weak::types::UDim::new(0.0, 80),
+                    rbx_dom_weak::types::UDim::new(0.0, 32),
+                ))),
+        );
+        let mut gui = Gui::default();
+        gui.input_inset = Some(0.0);
+        let joy_id = egui::Id::new("edit_fly_joystick_area");
+        gui.pass_through_layers.push(egui::LayerId::new(egui::Order::Middle, joy_id));
+        let mut store = AssetStore::default();
+        let cam = rustudio_render::camera::Camera::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 480.0));
+        let tap_pos = Pos2::new(90.0, 275.0);
+        let ctx = egui::Context::default();
+        let touch_dev = egui::TouchDeviceId(1);
+        let touch_id = egui::TouchId(7);
+
+        let mut raw0 = egui::RawInput::default();
+        raw0.screen_rect = Some(rect);
+        let mut out0 = ctx.run_ui(raw0, |ui| {
+            let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+            let painter = ui.painter_at(rect);
+            gui.draw(ui.ctx(), &painter, DrawIn {
+                render_state: None, doc: &d, cam: &cam, rect,
+                store: &mut store, doc_dir: None, playing: false,
+                fixed_step: true, roots: Roots::CoreGui,
+            });
+            let _ = gui.input(ui.ctx(), &resp, rect);
+            egui::Area::new(joy_id)
+                .order(egui::Order::Middle)
+                .fixed_pos(Pos2::new(0.0, 200.0))
+                .show(ui.ctx(), |ui| {
+                    let _ = ui.allocate_exact_size(egui::vec2(260.0, 260.0), egui::Sense::click_and_drag());
+                });
+        });
+        out0.textures_delta.clear();
+        assert_eq!(gui.core_hit_at(tap_pos), Some(btn), "core_hit_at must find transparent TextButton");
+
+        let mut raw1 = egui::RawInput::default();
+        raw1.screen_rect = Some(rect);
+        raw1.events = vec![
+            egui::Event::Touch { device_id: touch_dev, id: touch_id, phase: egui::TouchPhase::Start, pos: tap_pos, force: None },
+            egui::Event::PointerButton { pos: tap_pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        ];
+        let mut took1 = false;
+        let mut out1 = ctx.run_ui(raw1, |ui| {
+            let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+            let painter = ui.painter_at(rect);
+            gui.draw(ui.ctx(), &painter, DrawIn {
+                render_state: None, doc: &d, cam: &cam, rect,
+                store: &mut store, doc_dir: None, playing: false,
+                fixed_step: true, roots: Roots::CoreGui,
+            });
+            took1 = gui.input(ui.ctx(), &resp, rect);
+        });
+        out1.textures_delta.clear();
+        assert!(took1, "CoreGui button tap must pass through idle joystick overlay layer on frame 1");
     }
 }
 

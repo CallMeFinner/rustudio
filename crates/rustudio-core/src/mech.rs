@@ -183,7 +183,10 @@ pub fn setter_clamp(class: &str, prop: &str, v: f32) -> Option<f32> {
         ("Smoke", "Size") => v.clamp(SMOKE_SIZE_MIN, SMOKE_SIZE_MAX),
         ("Smoke", "RiseVelocity") => v.clamp(SMOKE_RISE_MIN, SMOKE_RISE_MAX),
         ("Smoke", "Opacity") => v.clamp(0.0, 1.0),
-        ("Fire" | "Smoke" | "Sparkles" | "ParticleEmitter" | "Beam" | "Trail", "LocalTransparencyModifier") => {
+        // Explosion setter clamps (BlastRadius, DestroyJointRadiusPercent, LocalTransparencyModifier).
+        ("Explosion", "BlastRadius") => v.clamp(0.0, EXPLOSION_BLAST_RADIUS_MAX),
+        ("Explosion", "DestroyJointRadiusPercent") => v.clamp(0.0, 1.0),
+        ("Fire" | "Smoke" | "Sparkles" | "Explosion" | "ParticleEmitter" | "Beam" | "Trail", "LocalTransparencyModifier") => {
             v.clamp(0.0, 1.0)
         }
         _ => return None,
@@ -469,9 +472,17 @@ pub const CLICK_DISTANCE: f32 = 32.0; // ClickDetector.MaxActivationDistance def
 pub const CLICK_SEE_THROUGH: f32 = 0.95; // a ClickDetector click passes parts above this Transparency that have no detector (Studio probe: 0.95 blocks, 0.96 passes)
 pub const MOVE_TO_REACHED: f32 = 1.0; // Humanoid:MoveTo counts as reached within this many studs (estimated)
 pub const MOVE_TO_TIMEOUT_S: f32 = 8.0; // Humanoid:MoveTo gives up after 8 s (Roblox docs)
-pub const EXPLOSION_PUSH: f32 = 0.0004; // speed change per (BlastPressure / mass) for unanchored parts hit (estimated)
-pub const EXPLOSION_MAX_SPEED: f32 = 150.0; // cap on that speed change, studs/s (estimated)
-pub const EXPLOSION_FLASH_S: f32 = 0.6; // how long the explosion flash shows (estimated)
+pub const EXPLOSION_BLAST_RADIUS_MAX: f32 = 100.0; // Explosion.BlastRadius setter clamp
+pub const EXPLOSION_IMPULSE_SCALE: f32 = 0.00021929825; // Explosion linear impulse = dir * primRadius^2 * BlastPressure / 4560
+pub const EXPLOSION_ANGULAR_IMPULSE_FACTOR: f32 = 0.5; // Explosion angular impulse = linearImpulse * 0.5 * primRadius
+pub const EXPLOSION_MAX_PART_RADIUS_RATIO: f32 = 2.0; // parts with primRadius >= 2 * BlastRadius are skipped by Explosion
+pub const EXPLOSION_LIFETIME_BASE_S: f32 = 3.0; // Explosion auto-cleanup base duration: (r >= 1 ? 3 - 1/r : 3) / max(TimeScale, 0.01)
+pub const EXPLOSION_MIN_TIMESCALE: f32 = 0.01; // minimum TimeScale divisor for Explosion auto-cleanup
+pub const EXPLOSION_CRATER_BOUND_MAX: f32 = 128_004.0; // Explosion terrain crater upper coordinate guard
+pub const EXPLOSION_CRATER_BOUND_MIN: f32 = -128_000.0; // Explosion terrain crater lower coordinate guard
+pub const EXPLOSION_PUSH: f32 = 0.0004; // legacy fallback constant
+pub const EXPLOSION_MAX_SPEED: f32 = 150.0; // legacy fallback constant
+pub const EXPLOSION_FLASH_S: f32 = 0.6; // legacy fallback constant
 pub const CHAT_SHOW_S: f32 = 30.0; // chat lines stay over the viewport this long (estimated)
 pub const THUMB_PENDING_RETRIES: u32 = 5; // an rbxthumb:// thumbnail the API reports Pending is asked for again this many times (Roblox retries Pending items; the count is estimated)
 pub const THUMB_PENDING_WAIT_S: f32 = 1.0; // first wait before asking again, doubling each time (estimated)

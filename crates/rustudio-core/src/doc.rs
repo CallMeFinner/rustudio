@@ -483,6 +483,15 @@ pub fn constructor_default(class: &str, name: &str) -> Option<Variant> {
         ("Smoke", "TimeScale") => Some(Variant::Float32(1.0)),
         ("Smoke", "Enabled") => Some(Variant::Bool(true)),
         ("Smoke", "LocalTransparencyModifier") => Some(Variant::Float32(0.0)),
+        // Explosion constructor defaults.
+        ("Explosion", "Position") => Some(Variant::Vector3(rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0))),
+        ("Explosion", "BlastPressure") => Some(Variant::Float32(500_000.0)),
+        ("Explosion", "BlastRadius") => Some(Variant::Float32(4.0)),
+        ("Explosion", "DestroyJointRadiusPercent") => Some(Variant::Float32(1.0)),
+        ("Explosion", "ExplosionType") => Some(Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1))),
+        ("Explosion", "LocalTransparencyModifier") => Some(Variant::Float32(0.0)),
+        ("Explosion", "TimeScale") => Some(Variant::Float32(1.0)),
+        ("Explosion", "Visible") => Some(Variant::Bool(true)),
         ("Sparkles" | "ParticleEmitter" | "Beam" | "Trail", "LocalTransparencyModifier") => Some(Variant::Float32(0.0)),
         _ => None,
     }

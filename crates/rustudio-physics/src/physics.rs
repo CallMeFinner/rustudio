@@ -1557,6 +1557,10 @@ pub struct Physics {
     pending_vel: HashMap<Ref, (Vec3, u8)>,
     /// The same for angular impulses (accumulated spin, frames waited).
     pending_spin: HashMap<Ref, (Vec3, u8)>,
+    /// Explosion linear + angular impulses queued after BreakJoints so they
+    /// apply once `sync` / `apply_joints` have split broken assemblies into
+    /// dynamic bodies (part, linear_impulse, at_world_pos, angular_impulse, frames_left).
+    pending_explosion_impulses: Vec<(Ref, Vec3, Vec3, Vec3, u8)>,
     /// Anchored parts whose collider is where (and how big) the client has
     /// them, by server part: the client's pose and Size (follow_client;
     /// build() keeps them through rebuilds).
@@ -1848,6 +1852,7 @@ impl Physics {
             anchored_vel: HashMap::default(),
             pending_vel: HashMap::default(),
             pending_spin: HashMap::default(),
+            pending_explosion_impulses: Vec::new(),
             client_over: HashMap::default(),
             server_moved: HashSet::default(),
             parts: Default::default(),
@@ -2138,6 +2143,7 @@ impl Physics {
             anchored_vel: HashMap::default(),
             pending_vel: HashMap::default(),
             pending_spin: HashMap::default(),
+            pending_explosion_impulses: Vec::new(),
             client_over: HashMap::default(),
             server_moved: HashSet::default(),
             parts: Default::default(),
@@ -4828,6 +4834,16 @@ impl Physics {
         }
     }
 
+    /// Queue an Explosion linear impulse (applied at `at`) plus angular torque
+    /// impulse on `r`, applied right after `apply_joints` so parts just freed
+    /// by `BreakJoints` already have dynamic bodies.
+    pub fn queue_explosion_impulse(&mut self, r: Ref, linear: Vec3, at: Vec3, angular: Vec3) {
+        if !linear.is_finite() || !at.is_finite() || !angular.is_finite() {
+            return;
+        }
+        self.pending_explosion_impulses.push((r, linear, at, angular, 30));
+    }
+
     /// RUSTUDIO_TICK_DUMP=FILE (checks/humanoid-physics/ticks/solver, character
     /// scenes in Play): once Workspace.StepLab holds a child named "Tick0", every
     /// world tick appends `tick name` + the 18 columns of --solver-ticks for the
@@ -5245,6 +5261,27 @@ impl Physics {
         {
             let _a = rustudio_core::bench::scope("pj_apply_joints");
             self.apply_joints(doc);
+        }
+        if !self.pending_explosion_impulses.is_empty() {
+            let queued = std::mem::take(&mut self.pending_explosion_impulses);
+            for (r, linear, at, angular, left) in queued {
+                if !self.parts.contains_key(&r) && !self.hums.of_part.contains_key(&r) {
+                    if left > 0 {
+                        self.pending_explosion_impulses.push((r, linear, at, angular, left - 1));
+                    }
+                    continue;
+                }
+                if let Some(b) = self.body_of(r).and_then(|body| self.world.bodies.get_mut(body)) {
+                    if b.is_dynamic() {
+                        if linear != Vec3::ZERO {
+                            b.apply_impulse_at_point(rv(linear), rv(at), true);
+                        }
+                        if angular != Vec3::ZERO {
+                            b.apply_torque_impulse(rv(angular), true);
+                        }
+                    }
+                }
+            }
         }
         {
             let _r = rustudio_core::bench::scope("pj_prune_ropes");

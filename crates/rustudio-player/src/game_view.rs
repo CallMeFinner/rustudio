@@ -5496,26 +5496,8 @@ impl Game {
             }
         }
 
-        // 5. Explosion flashes & kick banner over this Client's viewport.
-        for f in flashes {
-            let age = ((now - f.born) as f32 / mech::EXPLOSION_FLASH_S).clamp(0.0, 1.0);
-            if let (Some(c), Some(edge)) = (
-                self.cam.project(rect, f.pos),
-                self.cam.project(rect, f.pos + self.cam.right() * f.radius.max(1.0) * (0.6 + age)),
-            ) {
-                let a = ((1.0 - age) * 200.0) as u8;
-                painter.circle_filled(
-                    c,
-                    (edge - c).length(),
-                    Color32::from_rgba_unmultiplied(255, 150, 40, a / 2),
-                );
-                painter.circle_stroke(
-                    c,
-                    (edge - c).length(),
-                    egui::Stroke::new(3.0, Color32::from_rgba_unmultiplied(255, 220, 120, a)),
-                );
-            }
-        }
+        // 5. Kick banner over this Client's viewport (3D Explosion visuals render in effects.rs).
+        let _ = (flashes, now);
         if let Some(msg) = kicked {
             crate::play::game::draw_kicked(&painter, rect, &msg);
         }

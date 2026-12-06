@@ -526,6 +526,8 @@ pub struct Gui {
     vram_frame: u64,
     /// Last `gpu_health::oom_epoch()` reacted to by reclaiming optional VRAM.
     last_oom_epoch: u64,
+    /// Last `AssetStore::retry_epoch()` observed; advancing clears stale `Img::Failed` / `FxImg::Failed`.
+    last_retry_epoch: u64,
     /// EditableImage textures (runtime/editable.rs) by id without the
     /// generation: the generation shown (updated in place when it moves on).
     editable_gens: HashMap<String, u64>,
@@ -623,6 +625,10 @@ pub struct Gui {
     humanoid_roots_set: HashSet<Ref>,
     /// Handle adornments under Workspace (gui_adorn.rs).
     adorn_roots: HashSet<Ref>,
+    /// Overlay egui layers (such as the idle mobile Fly joystick zone) that
+    /// yield pointer/touch events to painted/interactive `CoreGui` controls
+    /// directly underneath them.
+    pub pass_through_layers: Vec<egui::LayerId>,
     /// Adornments under the LocalPlayer's PlayerGui (`adorn_pg_of`), kept
     /// from the journal; their tree order once asked for (None: stale).
     adorn_pg: HashSet<Ref>,
@@ -2217,7 +2223,29 @@ pub(crate) fn fallback_fonts() -> &'static [&'static [u8]] {
                 files.push(cjk);
             }
         }
-        files.extend(rustudio_core::platform::fallback_font_files().iter().map(std::path::PathBuf::from));
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        let mut sys_budget: u64 = 8 * 1024 * 1024;
+        for p in rustudio_core::platform::fallback_font_files().iter().map(std::path::PathBuf::from) {
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            {
+                let is_ttc = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("ttc") || e.eq_ignore_ascii_case("otc"));
+                if is_ttc {
+                    continue;
+                }
+                let Ok(meta) = std::fs::metadata(&p) else {
+                    continue;
+                };
+                let len = meta.len();
+                if len == 0 || len > 6 * 1024 * 1024 || len > sys_budget {
+                    continue;
+                }
+                sys_budget -= len;
+            }
+            files.push(p);
+        }
         files
             .iter()
             .filter_map(|p| std::fs::read(p).ok())
