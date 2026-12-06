@@ -1638,21 +1638,57 @@ const ENV_OWED_MAX: u32 = (mech::MAX_FRAME_DT * mech::PHYSICS_HZ) as u32;
 /// (throttle.rs).
 const ENV_STARVE_MAX: u32 = 15;
 
-/// The bodies of the Humanoid assemblies (the throttle's exempt set, throttle.rs): each
-/// Humanoid's body and, seated on a loose seat, the seat's body (the SeatWeld makes the
-/// vehicle part of the character's assembly in Studio; here they are two bodies joined).
-fn humanoid_assemblies<'a>(
-    hums: &'a hum_body::Hums,
-    parts: &'a rustc_hash::FxHashMap<Ref, PartBody>,
-    asms: &'a HashMap<u32, Assembly>,
-) -> impl Iterator<Item = rp::RigidBodyHandle> + 'a {
-    hums.by_model.values().flat_map(move |hb| {
-        let seat = match hb.seat {
-            Some((part, Some(_))) => parts.get(&part).and_then(|pb| pb.asm).and_then(|id| asms.get(&id)).map(|a| a.body),
-            _ => None,
-        };
-        std::iter::once(hb.body).chain(seat)
-    })
+/// The bodies a throttled tick still steps (the throttle's exempt set, throttle.rs):
+/// each Humanoid's body and, seated on a loose seat, the seat's body (the SeatWeld makes
+/// the vehicle part of the character's assembly in Studio; here they are two bodies
+/// joined), with every dynamic body the solver's constraints join to those, through
+/// any number of constraints. Studio keeps a Humanoid's assembly at full rate
+/// and a joint throttles only when both its assemblies may [verified: matches
+/// Roblox]. That the
+/// whole constraint-joined mechanism steps with it is an inference: a car's wheel held
+/// still on its hinge while the seated driver's chassis drove on pulled the joint apart,
+/// and its kept impulses flung the car (thousands of studs a second on a networked
+/// session, a test place with the throttle forced to Skip4; the same fling on a streamed-in batch's slow
+/// frames unforced).
+fn throttle_exempt_bodies(
+    hums: &hum_body::Hums,
+    parts: &rustc_hash::FxHashMap<Ref, PartBody>,
+    asms: &HashMap<u32, Assembly>,
+    joints: &crate::solver::joints::JointList,
+    bodies: &rp::RigidBodySet,
+) -> HashSet<rp::RigidBodyHandle> {
+    let mut out: HashSet<rp::RigidBodyHandle> = hums
+        .by_model
+        .values()
+        .flat_map(|hb| {
+            let seat = match hb.seat {
+                Some((part, Some(_))) => parts.get(&part).and_then(|pb| pb.asm).and_then(|id| asms.get(&id)).map(|a| a.body),
+                _ => None,
+            };
+            std::iter::once(hb.body).chain(seat)
+        })
+        .collect();
+    if out.is_empty() {
+        return out;
+    }
+    let mut adj: HashMap<rp::RigidBodyHandle, Vec<rp::RigidBodyHandle>> = HashMap::default();
+    for inst in joints.insts.iter().flatten().filter(|i| i.in_world) {
+        if let (Some(a), Some(b)) = (inst.a.body, inst.b.body) {
+            if a != b {
+                adj.entry(a).or_default().push(b);
+                adj.entry(b).or_default().push(a);
+            }
+        }
+    }
+    let mut stack: Vec<rp::RigidBodyHandle> = out.iter().copied().collect();
+    while let Some(h) = stack.pop() {
+        for &n in adj.get(&h).into_iter().flatten() {
+            if bodies.get(n).is_some_and(|b| b.is_dynamic()) && out.insert(n) {
+                stack.push(n);
+            }
+        }
+    }
+    out
 }
 
 /// RUSTUDIO_PHYSICS_HURRY=0: a publication waits for the whole world's batch (A/B).
@@ -5305,7 +5341,7 @@ impl Physics {
         // lost: `catch_up_environment` steps them while no frame is waiting.
         let can_hurry = studio && frame.adaptive && doc.is_none() && hurry_enabled();
         if let Some(sv) = self.studio.as_mut().filter(|sv| sv.throttled && sv.throttle_exempt.is_empty()) {
-            sv.throttle_exempt.extend(humanoid_assemblies(&self.hums, &self.parts, &self.asms));
+            sv.throttle_exempt = throttle_exempt_bodies(&self.hums, &self.parts, &self.asms, &sv.joints, &self.world.bodies);
         }
         let mut hurried_frames = 0u64;
         // The environmental throttle decides per 60 Hz frame (a group of
@@ -5342,8 +5378,7 @@ impl Physics {
                     hurried_frames += 1;
                 }
                 if sv.throttled && (sv.ticks % 4 == 0 || !was_throttled) {
-                    sv.throttle_exempt.clear();
-                    sv.throttle_exempt.extend(humanoid_assemblies(&self.hums, &self.parts, &self.asms));
+                    sv.throttle_exempt = throttle_exempt_bodies(&self.hums, &self.parts, &self.asms, &sv.joints, &self.world.bodies);
                 }
                 if self.env_hurried {
                     self.env_owed += 1;
@@ -5427,7 +5462,7 @@ impl Physics {
         let Some(sv) = self.studio.as_mut() else { return };
         let saved = std::mem::take(&mut sv.throttle_exempt);
         let was_throttled = std::mem::replace(&mut sv.throttled, false);
-        sv.throttle_exempt.extend(humanoid_assemblies(&self.hums, &self.parts, &self.asms));
+        sv.throttle_exempt = throttle_exempt_bodies(&self.hums, &self.parts, &self.asms, &sv.joints, &self.world.bodies);
         sv.throttle_exempt.extend(self.link.proxy_bodies());
         let mut ticks = 0u64;
         let mut catchup_ms = 0.0f32;
@@ -7677,6 +7712,56 @@ mod tests {
         let (held, _) = fall(0.8);
         assert!((free + g_t).abs() < 0.05 * g_t, "falls freely without lift: {free} vs {}", -g_t);
         assert!((held + 0.2 * g_t).abs() < 0.05 * g_t, "the balloon holds 0.8 of the weight: {held} vs {}", -0.2 * g_t);
+    }
+
+    /// A throttled tick (Workspace.PhysicsEnvironmentalThrottle Always: the environment
+    /// never steps) still steps what a Humanoid's assembly is constrained to: a wheel on
+    /// a hinge to the falling character falls with it, its hinge holding, while a loose
+    /// block stays. Before, the wheel was held still with the environment while the
+    /// character fell away from it, and the stretched joint's kept impulses flung the
+    /// pair when it next stepped (a networked session: a seated driver's car, flung on a streamed
+    /// batch's slow frames).
+    #[test]
+    fn throttled_ticks_step_what_a_humanoid_is_constrained_to() {
+        if crate::solver::kind() == crate::solver::SolverKind::Rapier {
+            return; // the legacy solver steps everything (no throttle)
+        }
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        for name in ["SpawnLocation", "Baseplate"] {
+            if let Some(r) = doc.find_named(ws, name) {
+                doc.dom.destroy(r);
+            }
+        }
+        doc.dom.get_by_ref_mut(ws).unwrap().properties.insert(
+            ustr("PhysicsEnvironmentalThrottle"),
+            Variant::Enum(rbx_dom_weak::types::Enum::from_u32(2)),
+        );
+        let model = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Character"));
+        doc.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let root = doc.dom.insert(model, part("HumanoidRootPart", Vec3::new(0.0, 200.0, 0.0), false).with_property("Size", Vector3::new(2.0, 2.0, 1.0)));
+        doc.dom.insert(model, part("UpperTorso", Vec3::new(0.0, 201.0, 0.0), false).with_property("Size", Vector3::new(2.0, 1.6, 1.0)));
+        let wheel = doc.dom.insert(ws, part("Wheel", Vec3::new(4.0, 200.0, 0.0), false));
+        let at = |x: f32| CFrame::new(Vector3::new(x, 0.0, 0.0), CFrame::identity().orientation);
+        let axle = doc.dom.insert(root, InstanceBuilder::new("Attachment").with_property("CFrame", at(4.0)));
+        let hub = doc.dom.insert(wheel, InstanceBuilder::new("Attachment"));
+        doc.dom.insert(root, InstanceBuilder::new("HingeConstraint").with_property("Attachment0", axle).with_property("Attachment1", hub));
+        let block = doc.dom.insert(ws, part("Block", Vec3::new(40.0, 200.0, 0.0), false));
+        let parts: Vec<(Ref, Xform)> =
+            doc.dom.descendants_of(model).filter(|i| doc::is_a(&i.class, "BasePart")).filter_map(|i| Some((i.referent(), xform_of(&doc, i.referent())?))).collect();
+        let mut p = Physics::new(&mut doc);
+        p.skip.extend(parts.iter().map(|(r, _)| *r));
+        p.reconcile(&doc);
+        p.add_humanoid(&doc, model, root, &parts);
+        run(&mut p, &mut doc, 30);
+        let fell = 200.0 - p.humanoid_root(model).unwrap().0.pos.y;
+        let g_t = p.gravity * 0.5;
+        assert!(fell > 0.25 * g_t * 0.5, "the character falls: {fell}");
+        let wheel_at = pos_of(&doc, wheel);
+        let axle_at = p.humanoid_root(model).unwrap().0.pos + Vec3::new(4.0, 0.0, 0.0);
+        assert!(wheel_at.distance(axle_at) < 0.5, "the hinge holds the wheel at the axle: {wheel_at} vs {axle_at}");
+        assert!(vel_of(&p, wheel).length() < 1.5 * g_t, "no fling: {}", vel_of(&p, wheel));
+        assert_eq!(pos_of(&doc, block).y, 200.0, "the environment is held");
     }
 
     /// A Plane LinearVelocity's walk (Place A's pmove) goes up a ramp at exactly
