@@ -3828,7 +3828,7 @@ mod tests {
                 .with_property("Source", "local x = 1\nprint(x)\n"),
         );
 
-        let mut draw_frame = |app: &mut crate::app::RustudioApp| {
+        let draw_frame = |app: &mut crate::app::RustudioApp| {
             let mut full = ctx.run_ui(egui::RawInput::default(), |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     app.ed.script_tab_ui(ui, script);

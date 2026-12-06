@@ -109,6 +109,11 @@ impl LiveJoinConsent {
     }
 }
 
+/// Maximum total time spent waiting on Roblox's matchmaker before giving up.
+/// Cold Team Create servers occasionally take ~2–3 minutes when Roblox is
+/// allocating or failing over an RCC instance; cancelling exits immediately.
+pub const MAX_MATCHMAKER_WAIT_SECS: u64 = 180;
+
 /// Polling budget: Studio uses `FIntStudioTeamCreateGamejoinRequestTimeoutMs`
 /// = 10000 per attempt (docs/TEAMCREATE.md §3.3).
 #[derive(Debug, Clone, Copy)]
@@ -119,9 +124,10 @@ pub struct PollBudget {
 impl Default for PollBudget {
     fn default() -> Self {
         PollBudget {
-            // A cold Team Create server (nobody in the place) takes well
-            // over 10 s to start; Studio keeps polling, so wait up to ~90 s.
-            attempts: 90,
+            // Warm/normal joins finish in 1–15 s; cold starts or RCC failovers
+            // can take 90–180 s. Stepped polling (`poll_delay_ms`) keeps early
+            // polls at 1 s and eases to 2–3 s for longer waits.
+            attempts: 120,
             delay_ms: 1000,
         }
     }
@@ -248,7 +254,7 @@ impl<'a> Matchmaker<'a> {
     ) -> Result<JoinResult> {
         use std::sync::atomic::Ordering;
         let started = rustudio_core::time::Instant::now();
-        let total = rustudio_core::time::Duration::from_secs(90);
+        let total = rustudio_core::time::Duration::from_secs(MAX_MATCHMAKER_WAIT_SECS);
         if cancel.load(Ordering::Acquire) {
             return Err(NetError::Other("Cancelled".into()));
         }
@@ -364,8 +370,12 @@ impl<'a> Matchmaker<'a> {
                 last_logged_state = Some(state_key);
             }
             last = waiting_summary(&resp);
-            let wait = rustudio_core::time::Duration::from_millis(budget.delay_ms)
-                .min(total.saturating_sub(started.elapsed()));
+            progress(polls, &last);
+            let wait = rustudio_core::time::Duration::from_millis(poll_delay_ms(
+                budget.delay_ms,
+                polls,
+            ))
+            .min(total.saturating_sub(started.elapsed()));
             if sleep_cancellable(wait, cancel) {
                 log::info!("Team Create matchmaker cancelled (place={place_id}, attempt={polls})");
                 return Err(NetError::Other("Cancelled".into()));
@@ -436,7 +446,7 @@ impl<'a> Matchmaker<'a> {
     ) -> Result<JoinResult> {
         use std::sync::atomic::Ordering;
         let started = rustudio_core::time::Instant::now();
-        let total = rustudio_core::time::Duration::from_secs(90);
+        let total = rustudio_core::time::Duration::from_secs(MAX_MATCHMAKER_WAIT_SECS);
         self.can_collaborate_async(universe_id).await?;
         if cancel.load(Ordering::Acquire) {
             return Err(NetError::Other("Cancelled".into()));
@@ -542,8 +552,12 @@ impl<'a> Matchmaker<'a> {
                 last_logged_state = Some(state_key);
             }
             last = waiting_summary(&resp);
-            let wait = rustudio_core::time::Duration::from_millis(budget.delay_ms)
-                .min(total.saturating_sub(started.elapsed()));
+            progress(polls, &last);
+            let wait = rustudio_core::time::Duration::from_millis(poll_delay_ms(
+                budget.delay_ms,
+                polls,
+            ))
+            .min(total.saturating_sub(started.elapsed()));
             rustudio_account::web::web_http::sleep_ms(wait.as_millis() as u32).await;
         }
         log::warn!(
@@ -556,6 +570,19 @@ impl<'a> Matchmaker<'a> {
 
 pub(crate) fn retryable_http(status: u16) -> bool {
     matches!(status, 408 | 429 | 500..=599)
+}
+
+/// Stepped poll cadence while waiting on `status = 0 | 1`: fast (1× base) for
+/// the first 10 polls so warm/normal joins connect immediately, then 2× for
+/// polls 11..=25, then 3× (capped at 3 s) for longer cold starts so we don't
+/// hammer `gamejoin.roblox.com` at 1 Hz over a multi-minute boot.
+pub(crate) fn poll_delay_ms(base_ms: u64, polls: u32) -> u64 {
+    let mult = match polls {
+        0..=10 => 1,
+        11..=25 => 2,
+        _ => 3,
+    };
+    base_ms.saturating_mul(mult).min(3_000)
 }
 
 /// Bounded exponential backoff for consecutive HTTP 408/429/5xx or transport
@@ -665,6 +692,26 @@ mod tests {
         assert_eq!(parts.len(), 5);
         assert_eq!(parts[0].len(), 8);
         assert_eq!(parts[4].len(), 12);
+    }
+
+    #[test]
+    fn poll_delay_steps_up_for_slow_cold_starts() {
+        assert_eq!(poll_delay_ms(1000, 1), 1000);
+        assert_eq!(poll_delay_ms(1000, 10), 1000);
+        assert_eq!(poll_delay_ms(1000, 11), 2000);
+        assert_eq!(poll_delay_ms(1000, 25), 2000);
+        assert_eq!(poll_delay_ms(1000, 26), 3000);
+        assert_eq!(poll_delay_ms(1000, 100), 3000);
+        assert_eq!(poll_delay_ms(0, 50), 0);
+    }
+
+    #[test]
+    fn default_poll_budget_covers_max_wait() {
+        let budget = PollBudget::default();
+        let total_sleep_ms: u64 = (1..=budget.attempts)
+            .map(|p| poll_delay_ms(budget.delay_ms, p))
+            .sum();
+        assert!(total_sleep_ms >= MAX_MATCHMAKER_WAIT_SECS * 1000);
     }
 
     #[test]
