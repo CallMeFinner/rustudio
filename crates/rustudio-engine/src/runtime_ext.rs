@@ -1402,6 +1402,9 @@ struct QueryCache {
     /// across journal invalidations so unrelated changes do not discard meshes.
     terrain: Option<TerrainQuery>,
     terrain_source: Option<Vec<u8>>,
+    /// The shared grid `terrain` copies (`rustudio_core::terrain_store`) and
+    /// the revision the copy is at, when the SmoothGrid stands for one.
+    terrain_shared: Option<(std::sync::Arc<rustudio_core::terrain_store::Shared>, u64)>,
     terrain_valid: bool,
     /// The material of the last ray that hit terrain (for its RaycastResult).
     terrain_material: Option<u8>,
@@ -2869,16 +2872,53 @@ fn terrain_state(lua: &Lua) -> mlua::Result<Option<(Ref, std::sync::Arc<rustudio
         Some(c) if c.terrain_valid => c.terrain.clone(),
         Some(mut c) => {
             use rustudio_core::terrain::Voxels;
+            use rustudio_core::terrain_store::{resolve, Update};
+            let c = &mut *c;
             let w = world(lua)?;
             let d = w.d();
             let r = d.workspace().and_then(|ws| d.find_child(ws, "Terrain"));
             let source = Voxels::smooth_grid_bytes(&d.dom).and_then(Result::ok);
-            if c.terrain.as_ref().map(|t| t.0) != r || c.terrain_source.as_deref() != source {
-                c.terrain = match (r, source) {
-                    (Some(r), Some(bytes)) => Voxels::decode(bytes).ok().filter(|v| v.count() > 0).map(|v| {
+            let shared = source.and_then(resolve).and_then(Result::ok);
+            // A shared grid's stand-in: the copy takes the chunks that
+            // changed and only their meshes are dropped.
+            let follows = shared.as_ref().is_some_and(|s| c.terrain_shared.as_ref().is_some_and(|(h, _)| h.id() == s.id()))
+                && c.terrain.as_ref().map(|t| t.0) == r;
+            if let (true, Some(shared), Some((_, synced)), Some(t)) = (follows, &shared, c.terrain_shared.as_mut(), c.terrain.as_mut()) {
+                let voxels = std::sync::Arc::make_mut(&mut t.1);
+                match shared.update(voxels, synced) {
+                    Update::Same => {}
+                    Update::Chunks(changed) => {
+                        for k in changed.solid.iter().chain(&changed.water) {
+                            c.terrain_tris.remove(k);
+                            c.terrain_water.remove(k);
+                            c.terrain_index.remove(k);
+                        }
+                    }
+                    Update::Whole => {
+                        c.terrain_tris.clear();
+                        c.terrain_water.clear();
+                        c.terrain_index.clear();
+                    }
+                }
+                t.2 = voxels.world_bounds();
+                c.terrain_source = source.map(<[u8]>::to_vec);
+            } else if c.terrain.as_ref().map(|t| t.0) != r || c.terrain_source.as_deref() != source {
+                let decoded = match &shared {
+                    Some(s) => {
+                        let (v, rev) = s.snapshot();
+                        c.terrain_shared = Some((s.clone(), rev));
+                        Ok(v)
+                    }
+                    None => {
+                        c.terrain_shared = None;
+                        source.map_or(Err(String::new()), Voxels::decode)
+                    }
+                };
+                c.terrain = match (r, decoded) {
+                    (Some(r), Ok(v)) if v.count() > 0 || shared.is_some() => {
                         let bounds = v.world_bounds();
-                        (r, std::sync::Arc::new(v), bounds)
-                    }),
+                        Some((r, std::sync::Arc::new(v), bounds))
+                    }
                     _ => None,
                 };
                 c.terrain_source = source.map(<[u8]>::to_vec);
