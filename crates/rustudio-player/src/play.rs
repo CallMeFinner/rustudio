@@ -1971,7 +1971,7 @@ impl Game {
                     Some(s)
                 }
                 Err(e) => {
-                    log::warn!("play: failed to spill saved_doc blobs: {e}");
+                    rustudio_core::platform::log_memory(&format!("play: failed to spill saved_doc blobs: {e}"));
                     None
                 }
             }
