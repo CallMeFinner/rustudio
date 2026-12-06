@@ -785,6 +785,9 @@ impl Game {
         if regen && !layered && !cfg!(target_arch = "wasm32") {
             self.lighting.lightgrid_dirty = true;
         }
+        // (a material layer put off by the renderer's per-frame budget: the
+        // parts waiting on it try again)
+        let regen = regen || self.renderer.as_mut().is_some_and(|r| r.take_material_deferred());
         if !changes.full
             && changes.changed.is_empty()
             && changes.removed.is_empty()

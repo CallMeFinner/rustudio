@@ -498,6 +498,14 @@ impl Renderer {
 }
 
 #[cfg(test)]
+impl Renderer {
+    /// Every part waiting for its cell is in its batches (none building).
+    pub(super) fn statics_settled(&self) -> bool {
+        self.st.cells.in_flight == 0 && self.st.cells.list.iter().all(|c| c.pending == 0 && !c.building)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

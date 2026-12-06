@@ -1407,8 +1407,15 @@ mod cull_tests {
         };
         r.set_item(Ref::new(), vec![part(block, MeshKind::Block, Vec3::new(0.0, 0.0, -25.0), Vec3::new(100.0, 100.0, 4.0))]);
         r.set_item(Ref::new(), vec![part(block, MeshKind::Ball, Vec3::new(40.0, 0.0, -50.0), Vec3::splat(4.0))]);
-        // Behind the wall: the ball's batch is occluded.
-        let hidden = draw(&mut r, &rs, Vec3::ZERO, -Vec3::Z);
+        // Behind the wall: the ball's batch is occluded (once both parts are
+        // in their cells' batches; the worker sorts them a frame or two on).
+        let mut hidden = draw(&mut r, &rs, Vec3::ZERO, -Vec3::Z);
+        let t0 = std::time::Instant::now();
+        while !r.statics_settled() {
+            assert!(t0.elapsed().as_secs() < 20, "cells never settled");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            hidden = draw(&mut r, &rs, Vec3::ZERO, -Vec3::Z);
+        }
         assert_eq!(hidden.drawn_instances, 1, "{hidden:?}");
         assert!(hidden.culled_batches >= 1, "{hidden:?}");
         // Stepped past the wall's edge: wall and ball, this frame.
@@ -3969,6 +3976,11 @@ pub struct Renderer {
     /// Material texture packs (matpack.rs): one array layer per pack,
     /// colour + height and normal + roughness + metalness.
     materials: MaterialArrays,
+    /// Material layers uploaded since this frame began (`MATERIAL_LAYERS_PER_FRAME`).
+    material_uploads: usize,
+    /// A layer was put off by that budget: the parts waiting on it are
+    /// resolved again next frame (`take_material_deferred`).
+    material_deferred: bool,
     /// Size of the loaded skybox faces (0 = none, draw the gradient).
     pub sky_size: u32,
     /// 1×1 black: the emissive mask of textures without one.
@@ -4973,6 +4985,8 @@ impl Renderer {
             studs_sampler,
             low_material_sampler,
             materials,
+            material_uploads: 0,
+            material_deferred: false,
             sky_size: 0,
             meshes,
             free_skin_slots: Vec::new(),
@@ -6292,6 +6306,14 @@ impl Renderer {
             crate::matpack::request_pixels(maps);
             return -1;
         };
+        // One pack's 14 MB of maps (and any growth of the arrays) a frame:
+        // a streamed area's new materials arrive together, and one frame on
+        // a busy laptop spent 13 s growing the arrays and 4.6 s uploading.
+        if self.material_uploads >= rustudio_core::mech::MATERIAL_LAYERS_PER_FRAME {
+            self.material_deferred = true;
+            return -1;
+        }
+        self.material_uploads += 1;
         let layer = self.materials.cpu.len() as u32;
         self.materials.cpu.push(maps.clone());
         self.materials.layers.insert(maps.pack, layer);
@@ -6340,6 +6362,12 @@ impl Renderer {
         // On the GPU now: the 14 MB of maps go (see matpack::Maps).
         maps.release_pixels();
         layer as i32
+    }
+
+    /// Whether `material_layer` put a layer off since the last call: the
+    /// parts that asked for it wait for a later frame and are resolved again.
+    pub fn take_material_deferred(&mut self) -> bool {
+        std::mem::take(&mut self.material_deferred)
     }
 
     /// Studio's material constants for the parts drawn with material layer
@@ -7222,6 +7250,7 @@ impl Renderer {
         // (the last frame's post chain, had nobody recorded it)
         self.finish_frame(rs);
         self.pool.flush();
+        self.material_uploads = 0;
         let max_dim = self.caps.limits.max_texture_dimension_2d.clamp(1, 8192);
         let size = [size[0].clamp(1, max_dim), size[1].clamp(1, max_dim)];
         crate::gpu_timing::set_automatic(frame.quality.is_some());
