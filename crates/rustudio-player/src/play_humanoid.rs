@@ -650,6 +650,11 @@ impl Game {
                 )
             })
             .unwrap_or((None, false, Vec3::ZERO));
+        // The client's Humanoid Jump goes to the server (JumpReplicate) with
+        // each set: this step's request stands for it (`replicate_owner_props`).
+        if let Some(ch) = self.play.as_mut().and_then(|s| s.character.as_mut()) {
+            ch.jump_request = jump_req;
+        }
         // MoveDirection (H), else Humanoid:MoveTo's (H).
         let mut dir = move_dir;
         let mut mag = move_dir.length().min(1.0);

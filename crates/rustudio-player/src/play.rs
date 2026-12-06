@@ -72,6 +72,8 @@ pub struct Character {
     /// starts touching it, not whoever stands on it).
     seat_seen: HashSet<Ref>,
     pub state: State,
+    /// A jump was asked for this step (Humanoid.Jump set by the controls).
+    pub jump_request: bool,
     landed_for: f32,
     last_speed: f32,
     /// Where the controller last put the HumanoidRootPart (a script moving
@@ -512,6 +514,9 @@ pub struct PlaySession {
     /// The model the client last saw as its Player.Character (server ref)
     /// (`reset_client_player_gui`).
     gui_character: Option<Ref>,
+    /// The owner-sent properties' client values last seen
+    /// (`replicate_owner_props`): (server ref, property) → value.
+    owner_sent: HashMap<(Ref, &'static str), Variant>,
 }
 
 /// `VehicleSeat.Throttle` / `Steer` for a ThrottleFloat / SteerFloat: the
@@ -531,6 +536,7 @@ impl PlaySession {
             npcs: Default::default(),
             own_client: Default::default(),
             gui_character: None,
+            owner_sent: HashMap::new(),
             mode,
             _scripts_running: None,
             saved_doc: Some(saved_doc),
@@ -1973,6 +1979,61 @@ impl Game {
         });
     }
 
+    /// The properties a Roblox server takes from the client that owns them,
+    /// sent as that client changes them, after its scripts: its character
+    /// Humanoid's MoveDirection (as MoveDirectionInternal, whose setter
+    /// raises MoveDirection's Changed on the server), Jump (as
+    /// JumpReplicate, which raises Jump's) and Sit [verified: matches
+    /// Roblox; the API dump tags MoveDirection and Jump NotReplicated, so
+    /// the hidden twins are their only way over]. A server script reading the player's
+    /// `Humanoid.MoveDirection` saw zero while it walked. Only a value the
+    /// client's copy changed to is sent (one replicated to it is the
+    /// server's own, and is skipped), and none comes back to it.
+    fn replicate_owner_props(&mut self) {
+        let Some(s) = self.play.as_ref() else { return };
+        let Some(cd) = s.other_doc.as_ref() else { return };
+        let mut keys: Vec<(Ref, &'static str)> = Vec::new();
+        let mut jumped = false;
+        if let Some(ch) = s.character.as_ref().filter(|c| !c.dead) {
+            keys.extend(OWNER_HUMANOID_PROPS.iter().map(|p| (ch.humanoid, *p)));
+            jumped = ch.jump_request;
+        }
+        let now: Vec<((Ref, &'static str), Variant)> = keys
+            .into_iter()
+            .filter_map(|k| {
+                let c = *s.map.s2c.get(&k.0)?;
+                let v = cd.prop(c, k.1).unwrap_or_else(|| owner_prop_default(k.1));
+                // A Jump set and cleared again within the frame (the
+                // PlayerModule writes it every RenderStepped) still went:
+                // JumpReplicate goes with each set. This step's jump request
+                // stands for it.
+                let v = if k.1 == "Jump" && jumped { Variant::Bool(true) } else { v };
+                cd.exists(c).then_some((k, v))
+            })
+            .collect();
+        let mut sends = Vec::new();
+        let mut seen = HashMap::with_capacity(now.len());
+        for (k, v) in now {
+            let moved = s.owner_sent.get(&k).is_some_and(|last| *last != v);
+            if moved && self.doc.prop(k.0, k.1).unwrap_or_else(|| owner_prop_default(k.1)) != v {
+                sends.push((k, v.clone()));
+            }
+            seen.insert(k, v);
+        }
+        if let Some(s) = self.play.as_mut() {
+            s.owner_sent = seen;
+        }
+        if sends.is_empty() {
+            return;
+        }
+        self.with_side(Side::Server, |rt, _, _| {
+            for ((r, name), v) in sends {
+                rt.apply_prop_from_client(r, name, v);
+            }
+            rt.dispatch();
+        });
+    }
+
     /// Legacy button input can reach server Scripts in the player's
     /// replicated PlayerGui during local Play.
     fn fire_server_gui_buttons(&mut self, buttons: Vec<GuiEvent>) {
@@ -2433,6 +2494,7 @@ impl Game {
             touch_pairs: Default::default(),
             seat_seen: HashSet::new(),
             state: State::Freefall,
+            jump_request: false,
             landed_for: 0.0,
             last_speed: -1.0,
             last_root: None,
@@ -4870,6 +4932,7 @@ impl Game {
             if let Some((seat, cseat)) = vehicle_seat {
                 self.replicate_vehicle_seat(seat, cseat);
             }
+            self.replicate_owner_props();
             self.fire_server_gui_buttons(server_buttons);
             let req = rustudio_core::bench::scope("p6c_requests");
             self.game_requests(Side::Client);
@@ -5317,6 +5380,18 @@ fn feel_trace() -> bool {
 fn script_enabled(d: &Document, r: Ref) -> bool {
     !matches!(d.prop(r, "Disabled"), Some(Variant::Bool(true)))
         && !matches!(d.prop(r, "Enabled"), Some(Variant::Bool(false)))
+}
+
+/// The player's character Humanoid properties its client sends to the
+/// server (`Game::replicate_owner_props`).
+const OWNER_HUMANOID_PROPS: &[&str] = &["MoveDirection", "Jump", "Sit"];
+
+/// What an owner-sent property reads before anything set it.
+fn owner_prop_default(name: &str) -> Variant {
+    match name {
+        "MoveDirection" => Variant::Vector3(rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0)),
+        _ => Variant::Bool(false),
+    }
 }
 
 /// LocalScripts (and RunContext=Client Scripts) under the given client instances.
@@ -8154,6 +8229,65 @@ mod respawn_gui_tests {
             game.run_luau(Side::Server, r#"
                 local hum = game:GetService("Players"):GetPlayers()[1].Character.Humanoid
                 assert(hum.Health == 0, "server Health " .. hum.Health)
+            "#),
+            None
+        );
+    }
+
+    /// The server sees its player's Humanoid as the client drives it: the
+    /// client's MoveDirection and Jump reach the server's Humanoid, with
+    /// Changed there (MoveDirectionInternal / JumpReplicate), and the client
+    /// keeps its own. The server's MoveDirection used to read zero.
+    #[test]
+    fn the_server_hears_the_clients_move_direction_and_jump() {
+        let mut game = Game::new(None);
+        let ws = game.doc.workspace().unwrap();
+        game.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Floor")
+                .with_property("Size", Variant::Vector3(rbx_types::Vector3::new(200.0, 2.0, 200.0)))
+                .with_property("Anchored", Variant::Bool(true)),
+        );
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 30);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local hum = game:GetService("Players"):GetPlayers()[1].Character.Humanoid
+                _G.moves, _G.jumps = 0, {}
+                hum:GetPropertyChangedSignal("MoveDirection"):Connect(function() _G.moves += 1 end)
+                hum:GetPropertyChangedSignal("Jump"):Connect(function() table.insert(_G.jumps, hum.Jump) end)
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local hum = game.Players.LocalPlayer.Character.Humanoid
+                game:GetService("RunService").RenderStepped:Connect(function() hum:Move(Vector3.new(1, 0, 0)) end)
+                hum.Jump = true
+            "#),
+            None
+        );
+        tick(&mut game, 5);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local hum = game:GetService("Players"):GetPlayers()[1].Character.Humanoid
+                assert(hum.MoveDirection.X > 0.99, "server MoveDirection " .. tostring(hum.MoveDirection))
+                assert(_G.moves >= 1, "no MoveDirection Changed on the server")
+                assert(_G.jumps[1] == true, "server Jump changes: " .. #_G.jumps)
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local hum = game.Players.LocalPlayer.Character.Humanoid
+                assert(hum.MoveDirection.X > 0.99, "client MoveDirection " .. tostring(hum.MoveDirection))
             "#),
             None
         );

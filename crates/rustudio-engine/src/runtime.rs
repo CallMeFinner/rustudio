@@ -9571,6 +9571,23 @@ impl Runtime {
         self.apply_prop_opts(r, name, v, true)
     }
 
+    /// A server's side of a property its client sent (the owner's Humanoid
+    /// MoveDirection, its Player.GameplayPaused…): stored with Changed as
+    /// `apply_prop` does, and not queued back to that client, as a Roblox
+    /// replicator never echoes a peer's own change to it (the client keeps
+    /// its newer value instead of having it overwritten a frame later).
+    pub fn apply_prop_from_client(&self, r: Ref, name: &str, v: Variant) {
+        let before = self.world_mut().map_or(0, |w| w.rep.len());
+        self.apply_prop(r, name, v);
+        if let Some(mut w) = self.world_mut() {
+            let mut i = 0;
+            w.rep.retain(|op| {
+                i += 1;
+                i <= before || !matches!(op, RepOp::Prop(x, n) if *x == r && n.as_str() == name)
+            });
+        }
+    }
+
     /// A replicated Ref property whose target was still in flight when the
     /// instance was copied (`replicate::flush_refs`): both sides arrived
     /// from the server, which already posed them, so the joint assembly
