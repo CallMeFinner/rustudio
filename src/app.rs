@@ -4450,6 +4450,7 @@ impl RustudioApp {
         self.ed.last_frame = now;
         self.last_hidden_tick = now;
         self.ed.fps = 60.0;
+        self.ed.mcp.on_resumed();
         if let Some(ctx) = &self.egui_ctx {
             ctx.request_repaint();
         }
