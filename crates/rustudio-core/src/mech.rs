@@ -467,6 +467,24 @@ pub const PHYSICS_LENGTH_UNIT: f32 = 5.0; // rapier length scale in studs (sleep
 pub const MAX_FRAME_DT: f32 = 1.0 / 15.0; // Play's game step per frame at most (Studio 0.746: PreAnimation dt and DistributedGameTime stop at 0.0667 s however long the frame; waits keep wall time)
 pub const PLAY_STEP_WAIT_MS: f32 = 1000.0 / 15.0; // each display frame waits at most this long for the gameplay step in flight before it shows the last frame again: a Roblox frame draws the state its own DataModel step left; the bound is one MAX_FRAME_DT (estimated: a step this slow is a hitch either way)
 pub const SCRIPT_FRAME_BUDGET_MS: f64 = 6.0; // per side: waiting scripts past this resume next frame (estimated)
+// Replication apply budget (apply_budget.rs), Roblox's client packet budget
+// [verified: matches Roblox, with its DFInt defaults named below; its
+// ClientPacketLimiting fast flag is on].
+pub const APPLY_HEALTHY_PERCENT: f64 = 15.0; // a healthy apply step takes this share of the average frame (DFInt ClientPacketHealthyAllocationPercent)
+pub const APPLY_MIN_US: f64 = 1600.0; // ...and at least this long (DFInt ClientPacketMinMicroseconds)
+pub const APPLY_MAX_FRAME_US: f64 = 48_000.0; // a frame counts this long at most in the frame average (DFInt ClientPacketMaxFrameMicroseconds)
+pub const APPLY_FRAME_AVG_WEIGHT: f64 = 0.05; // the frame average's weight of each new frame [verified: matches Roblox]
+pub const APPLY_EXCESS_US: f64 = 500.0; // a step this much over its allowance was unhealthy (DFInt ClientPacketExcessMicroseconds)
+pub const APPLY_MAX_DELAY_MS: f64 = 100.0; // data older than this after an unhealthy step leaves the healthy budget for catch-up (DFInt ClientPacketMaxDelayMs)
+pub const APPLY_HEALTHY_MS_PER_S: f64 = 300.0; // unhealthy steps may take this many ms a second (a 0.3 s bucket draining over 2 s) before catch-up starts (DFInt ClientPacketHealthyMsPerSecondLimit)
+pub const APPLY_CATCH_UP_MS_PER_S: f64 = 750.0; // healthy steps fill this bucket (0.75 s draining over 2 s); once full, catch-up ends (DFInt ClientPacketUnhealthyContEscMsPerSecond)
+pub const APPLY_BUCKET_S: f64 = 2.0; // both buckets drain their capacity over this long [verified: matches Roblox]
+pub const APPLY_CATCH_UP_RATE: f64 = 60.0; // catch-up steps accrue at this rate [verified: matches Roblox]
+pub const APPLY_CATCH_UP_STEPS_PER_FRAME: f64 = 5.0; // catch-up steps a frame at most (DFInt MaxProcessPacketsStepsPerCyclic)
+pub const APPLY_CATCH_UP_STEPS_KEPT: f64 = 15.0; // catch-up steps carried to later frames at most (DFInt MaxProcessPacketsStepsAccumulated)
+pub const APPLY_CATCH_UP_WAITING_MAX: usize = 5; // waiting packets counted at most in a catch-up allowance [verified: matches Roblox]
+pub const APPLY_CATCH_UP_SCALING: f64 = 10.0; // packets × steps at most in a catch-up allowance (DFInt MaxProcessPacketsJobScaling)
+pub const APPLY_CATCH_UP_UNIT_S: f64 = 1.0 / 120.0; // a catch-up allowance is that many of these: at most 83 ms
 pub const BENCH_TURN_DEG_PER_S: f32 = 36.0; // edit-mode benchmark camera turn rate
 pub const BODY_MOVER_P_SCALE: f32 = 1.0; // legacy BodyMover P/D read as force (torque) per stud (radian) and per stud/s (rad/s) (estimated)
 pub const ALIGN_DAMPING_RATIO: f32 = 1.0; // AlignPosition/AlignOrientation: damped spring with natural frequency = Responsiveness (estimated)
