@@ -21,7 +21,10 @@ impl PlayWorker {
         init: impl FnOnce(&mut Game, &mut WorkerHost) + Send + 'static,
     ) -> io::Result<Self> {
         let (jobs, queue) = mpsc::channel::<Job>();
-        let thread = thread::Builder::new().name("rustudio-gameplay".into()).spawn(move || {
+        let thread = thread::Builder::new()
+            .name("rustudio-gameplay".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
             let mut game = Game::new(None);
             let mut host = WorkerHost { hooks, end_test: None };
             init(&mut game, &mut host);

@@ -2750,6 +2750,39 @@ impl ViewportPipelines {
         storage_lights: bool,
         full_mat: bool,
     ) -> Self {
+        crate::with_shader_stack(|| {
+            Self::new_inner(
+                device,
+                queue,
+                bgl,
+                tex_layout,
+                glass_layout,
+                terrain_bgl,
+                samples,
+                reduced,
+                tight,
+                bias_clamp,
+                storage_lights,
+                full_mat,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bgl: &wgpu::BindGroupLayout,
+        tex_layout: &wgpu::BindGroupLayout,
+        glass_layout: &wgpu::BindGroupLayout,
+        terrain_bgl: &wgpu::BindGroupLayout,
+        samples: u32,
+        reduced: bool,
+        tight: bool,
+        bias_clamp: bool,
+        storage_lights: bool,
+        full_mat: bool,
+    ) -> Self {
         let source = shader_source(reduced, tight, storage_lights, full_mat).replace("const VIEWPORT_SAMPLES: i32 = 4;", &format!("const VIEWPORT_SAMPLES: i32 = {samples};"));
         let spec_base = std::sync::Arc::new(crate::gpu_caps::shader_for(device, &if samples == 1 { single_sample_shader(source) } else { source }));
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -3570,6 +3603,14 @@ fn spec_source(base: &str, textured: bool, special_kinds: bool, mask: Option<u32
 /// depth write, Greater, no blend) over a module made from `source`.
 fn opaque_part_pipeline(
     device: &wgpu::Device,
+    spec: &(std::sync::Arc<String>, wgpu::PipelineLayout, wgpu::MultisampleState),
+    cull: Option<wgpu::Face>,
+) -> wgpu::RenderPipeline {
+    crate::with_shader_stack(|| opaque_part_pipeline_inner(device, spec, cull))
+}
+
+fn opaque_part_pipeline_inner(
+    device: &wgpu::Device,
     (source, layout, ms): &(std::sync::Arc<String>, wgpu::PipelineLayout, wgpu::MultisampleState),
     cull: Option<wgpu::Face>,
 ) -> wgpu::RenderPipeline {
@@ -3646,6 +3687,7 @@ impl ViewportPipelines {
                     let (device, src, cache) = (device.clone(), self.plain_src.clone(), self.plain_spec.clone());
                     std::thread::Builder::new()
                         .name("rustudio-pipeline".into())
+                        .stack_size(crate::SHADER_STACK_SIZE)
                         .spawn(move || {
                             // (GPU objects drop before the hold: render_thread::quiesce)
                             let Some(_gpu) = crate::render_thread::gpu_work() else { return };
@@ -4007,6 +4049,10 @@ impl Renderer {
     /// textures per stage (OpenGL) it builds the reduced binding set
     /// (REDUCED_BINDINGS) and skips the passes that only fed those bindings.
     pub fn with_caps(device: &wgpu::Device, queue: &wgpu::Queue, caps: &crate::gpu_caps::GpuCaps) -> Self {
+        crate::with_shader_stack(|| Self::with_caps_inner(device, queue, caps))
+    }
+
+    fn with_caps_inner(device: &wgpu::Device, queue: &wgpu::Queue, caps: &crate::gpu_caps::GpuCaps) -> Self {
         if crate::gpu_caps::single_context_backend(device) {
             crate::render_thread::set_inline(true);
             egui_wgpu::prewarm::set_single_thread_gpu(true);
@@ -4955,7 +5001,10 @@ impl Renderer {
                     full_mat_params(&r.caps),
                 );
                 let (tx, rx) = std::sync::mpsc::channel();
-                let spawned = std::thread::Builder::new().name("rustudio-pipelines".into()).spawn(move || {
+                let spawned = std::thread::Builder::new()
+                    .name("rustudio-pipelines".into())
+                    .stack_size(crate::SHADER_STACK_SIZE)
+                    .spawn(move || {
                     let Some(_gpu) = crate::render_thread::gpu_work() else { return };
                     let (device, queue, g, t, gl, tr, tx) = (device, queue, g, t, gl, tr, tx);
                     let made = ViewportPipelines::new(&device, &queue, &g, &t, &gl, &tr, samples, reduced, tight, clamp, storage_lights, full_mat);
@@ -6794,8 +6843,9 @@ impl Renderer {
                 }
             }
         }
-        let pass = self.forcefield[slot]
-            .get_or_insert_with(|| crate::forcefield::ForceFieldPass::new(&rs.device, &rs.queue, SCENE_FORMAT, t.samples));
+        let pass = self.forcefield[slot].get_or_insert_with(|| {
+            crate::with_shader_stack(|| crate::forcefield::ForceFieldPass::new(&rs.device, &rs.queue, SCENE_FORMAT, t.samples))
+        });
         let encoder = self
             .post_encoder
             .get_or_insert_with(|| rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport post") }));
@@ -6946,7 +6996,9 @@ impl Renderer {
             }
         }
         let pass = self.highlight[slot].get_or_insert_with(|| {
-            crate::highlight::HighlightPass::new(&rs.device, DISPLAY_FORMAT, DEPTH_FORMAT, t.samples, std::mem::size_of::<Vertex>() as u64)
+            crate::with_shader_stack(|| {
+                crate::highlight::HighlightPass::new(&rs.device, DISPLAY_FORMAT, DEPTH_FORMAT, t.samples, std::mem::size_of::<Vertex>() as u64)
+            })
         });
         let planes = frustum(self.last_cull_vp);
         let mut work = Vec::new();
@@ -7009,8 +7061,9 @@ impl Renderer {
             return;
         }
         let Some(t) = self.target.as_ref() else { return };
-        let pass = self.adorn[sample_slot(t.samples)]
-            .get_or_insert_with(|| crate::adorn::AdornPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, t.samples));
+        let pass = self.adorn[sample_slot(t.samples)].get_or_insert_with(|| {
+            crate::with_shader_stack(|| crate::adorn::AdornPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, t.samples))
+        });
         pass.draw(&rs.device, &rs.queue, &t.depth, &t.display_view, self.last_view_proj, list);
     }
 
