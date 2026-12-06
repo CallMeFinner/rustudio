@@ -2816,6 +2816,7 @@ impl Editor {
                         Self::send_collab_status(&mut live, 1);
                         self.cloud.open = false;
                         self.info(format!("Joined live Team Create place {}: {} instances", live.place, live.model.instance_count()));
+                        rustudio_core::platform::log_memory("after Team Create join");
                         if (live.terrain_lods.is_empty() && terrain_packets.is_empty()
                             && live_terrain_without_voxels(&self.game.doc).is_some())
                             || live_missing_terrain_style(&self.game.doc)
@@ -4540,7 +4541,13 @@ fn saved_terrain(client: rustudio_core::assets::SharedClient, place: u64) -> Opt
         .name("tc-saved-terrain".into())
         .spawn(move || {
             let Ok(bytes) = session.download_asset(place, None) else { return };
-            if let Some(saved) = saved_place_terrain_of_place(&bytes) {
+            let raw_kib = bytes.len() >> 10;
+            let saved = saved_place_terrain_of_place(&bytes);
+            drop(bytes);
+            rustudio_core::platform::log_memory(&format!(
+                "after saved_terrain (place={place}, rbxl={raw_kib} KiB)"
+            ));
+            if let Some(saved) = saved {
                 let _ = tx.send(saved);
             }
         })
@@ -4552,7 +4559,12 @@ fn saved_terrain(client: rustudio_core::assets::SharedClient, place: u64) -> Opt
 /// Use2022Materials from a place file (binary or XML).
 pub(crate) fn saved_place_terrain_of_place(bytes: &[u8]) -> Option<SavedPlaceTerrain> {
     let dom = if bytes.starts_with(b"<roblox!") {
-        rbx_binary::from_reader(bytes).ok()?
+        // Filter binary places down to only Workspace/Terrain/MaterialService
+        // and their 5 terrain/material properties before invoking `rbx_binary`,
+        // avoiding a +1.7 GB duplicate WeakDom allocation on 300k-instance
+        // Team Create places (e.g. heavy ReplicatedStorage/ServerStorage).
+        let filtered = rustudio_core::terrain_mat::filter_rbxl_for_terrain(bytes)?;
+        rbx_binary::from_reader(filtered.as_slice()).ok()?
     } else {
         rbx_xml::from_reader_default(bytes).ok()?
     };

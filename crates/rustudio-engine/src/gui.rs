@@ -2524,9 +2524,11 @@ impl Gui {
             budget.saturating_sub(needed_bytes)
         };
         let mut freed = 0usize;
+        let mut evicted_gui = false;
 
         // Pass 1: Drop optional GUI mipmap copies first (zero missing images).
         if !self.mips.is_empty() {
+            evicted_gui = true;
             self.mips.clear();
             for img in self.images.values_mut() {
                 if let Img::Ready { mip_bytes, .. } = img {
@@ -2575,6 +2577,7 @@ impl Gui {
                 if is_fx {
                     self.fx_images.remove(&key);
                 } else {
+                    evicted_gui = true;
                     self.images.remove(&key);
                     self.mips.remove(&key);
                 }
@@ -2612,12 +2615,22 @@ impl Gui {
                 if is_fx {
                     self.fx_images.remove(&key);
                 } else {
+                    evicted_gui = true;
                     self.images.remove(&key);
                     self.mips.remove(&key);
                 }
                 self.gui_vram_bytes = self.gui_vram_bytes.saturating_sub(bytes);
                 freed = freed.saturating_add(bytes);
             }
+        }
+
+        if evicted_gui {
+            // Cached ScreenGui/BillboardGui meshes retain TextureIds of evicted
+            // handles; clear caches so visible GUIs re-fetch fresh handles on
+            // the next frame instead of drawing missing textures every frame.
+            self.memo.clear();
+            self.cache.clear();
+            self.clear_billboard_canvases();
         }
 
         rustudio_render::gpu_health::note_vram_reclaimed("GUI/FX textures", freed);

@@ -214,6 +214,39 @@ pub fn drop_cursor_pos(ctx: &egui::Context) -> Option<egui::Pos2> {
     ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()))
 }
 
+/// Reads plain text from the active Wayland `wl_data_device` selection offer,
+/// if our primary `wl_data_device` holds one that advertises a text MIME type.
+///
+/// On compositors that dispatch `wl_data_device` events only to the first
+/// registered device per client (such as Hyprland), `wayland_dnd` owns
+/// `m_vDevices[0]` so `smithay-clipboard` never receives `Selection` offers.
+/// Exposing text reads here keeps Ctrl+V paste working without giving up DnD.
+pub fn read_selection_text() -> Option<String> {
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios")))]
+    {
+        imp::read_selection_text()
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"))))]
+    {
+        None
+    }
+}
+
+/// True when `wayland_dnd` is running under a single-device-dispatch Wayland
+/// compositor (Hyprland) and currently holds a live `wl_data_device` selection
+/// offer, meaning `smithay-clipboard` did not receive it and any `Event::Paste`
+/// produced by `egui-winit` came from `arboard`'s XWayland fallback.
+pub fn owns_primary_selection() -> bool {
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios")))]
+    {
+        crate::hypr::active() && imp::has_selection_offer()
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"))))]
+    {
+        false
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Linux X11 live pointer query on drop
 // ---------------------------------------------------------------------------
@@ -444,14 +477,76 @@ mod imp {
     const URI_LIST_MIME: &str = "text/uri-list";
     const GNOME_COPIED_MIME: &str = "x-special/gnome-copied-files";
     const MAX_URI_LIST_BYTES: usize = 1024 * 1024;
+    const TEXT_MIME_UTF8: &str = "text/plain;charset=utf-8";
+    const TEXT_MIME_UTF8_STRING: &str = "UTF8_STRING";
+    const TEXT_MIME_PLAIN: &str = "text/plain";
+    const MAX_SELECTION_BYTES: usize = 32 * 1024 * 1024;
+
+    struct ActiveSelection {
+        offer: WlDataOffer,
+        mimes: Vec<String>,
+        conn: Connection,
+    }
 
     static DROPPED: OnceLock<Mutex<(Vec<PathBuf>, Option<(f32, f32)>)>> = OnceLock::new();
     static LAST_DROP_POS: OnceLock<Mutex<Option<egui::Pos2>>> = OnceLock::new();
+    static ACTIVE_SELECTION: OnceLock<Mutex<Option<ActiveSelection>>> = OnceLock::new();
     static EGUI_CTX: OnceLock<egui::Context> = OnceLock::new();
     static STARTED: OnceLock<()> = OnceLock::new();
 
     fn dropped_queue() -> &'static Mutex<(Vec<PathBuf>, Option<(f32, f32)>)> {
         DROPPED.get_or_init(|| Mutex::new((Vec::new(), None)))
+    }
+
+    fn active_selection() -> &'static Mutex<Option<ActiveSelection>> {
+        ACTIVE_SELECTION.get_or_init(|| Mutex::new(None))
+    }
+
+    pub(super) fn pick_text_mime(mimes: &[String]) -> Option<String> {
+        let mut fallback = None;
+        for m in mimes {
+            if m == TEXT_MIME_UTF8 {
+                return Some(m.clone());
+            } else if m == TEXT_MIME_UTF8_STRING {
+                fallback = Some(m.clone());
+            } else if m == TEXT_MIME_PLAIN && fallback.is_none() {
+                fallback = Some(m.clone());
+            }
+        }
+        fallback
+    }
+
+    pub(super) fn normalize_clipboard_text(raw: &[u8]) -> Option<String> {
+        if raw.is_empty() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(raw)
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
+        if text.is_empty() { None } else { Some(text) }
+    }
+
+    pub(super) fn has_selection_offer() -> bool {
+        active_selection().lock().is_ok_and(|slot| slot.is_some())
+    }
+
+    pub(super) fn read_selection_text() -> Option<String> {
+        // Queue `wl_data_offer.receive` and flush while holding the lock so the
+        // worker thread cannot `destroy()` the offer before `receive` hits the wire.
+        let read_fd = {
+            let guard = active_selection().lock().ok()?;
+            let sel = guard.as_ref()?;
+            let mime = pick_text_mime(&sel.mimes)?;
+            let (read_fd, write_fd) = make_pipe()?;
+            sel.offer.receive(mime, write_fd.as_fd());
+            if sel.conn.flush().is_err() {
+                return None;
+            }
+            drop(write_fd);
+            read_fd
+        };
+        let bytes = read_fd_with_timeout(read_fd, Duration::from_millis(1500), MAX_SELECTION_BYTES);
+        normalize_clipboard_text(&bytes)
     }
 
     pub(super) fn set_ctx(ctx: egui::Context) {
@@ -599,7 +694,7 @@ mod imp {
         }
     }
 
-    fn make_pipe() -> Option<(OwnedFd, OwnedFd)> {
+    pub(super) fn make_pipe() -> Option<(OwnedFd, OwnedFd)> {
         let mut fds = [0i32; 2];
         // SAFETY: valid 2-int buffer.
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
@@ -609,7 +704,7 @@ mod imp {
         unsafe { Some((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))) }
     }
 
-    fn read_fd_with_timeout(fd: OwnedFd, timeout: Duration) -> Vec<u8> {
+    pub(super) fn read_fd_with_timeout(fd: OwnedFd, timeout: Duration, max_bytes: usize) -> Vec<u8> {
         let raw_fd = fd.as_raw_fd();
         let mut file = File::from(fd);
         let mut out = Vec::new();
@@ -633,12 +728,15 @@ mod imp {
                 }
                 break;
             }
+            if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                break;
+            }
             match file.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    let keep = n.min(MAX_URI_LIST_BYTES.saturating_sub(out.len()));
+                    let keep = n.min(max_bytes.saturating_sub(out.len()));
                     out.extend_from_slice(&buf[..keep]);
-                    if out.len() >= MAX_URI_LIST_BYTES {
+                    if out.len() >= max_bytes {
                         break;
                     }
                 }
@@ -789,7 +887,7 @@ mod imp {
                     let _ = std::thread::Builder::new()
                         .name("rustudio-wl-dnd-read".into())
                         .spawn(move || {
-                            let bytes = read_fd_with_timeout(read_fd, Duration::from_secs(3));
+                            let bytes = read_fd_with_timeout(read_fd, Duration::from_secs(3), MAX_URI_LIST_BYTES);
                             if offer.version() >= 3 && !selected_action.is_empty() {
                                 offer.finish();
                             }
@@ -809,9 +907,26 @@ mod imp {
                         });
                 }
                 wl_data_device::Event::Selection { id } => {
-                    if let Some(offer) = id {
-                        state.offers.remove(&offer.id());
-                        offer.destroy();
+                    let next = id.map(|offer| {
+                        let mimes = state
+                            .offers
+                            .remove(&offer.id())
+                            .map(|m| m.mimes)
+                            .unwrap_or_default();
+                        ActiveSelection {
+                            offer,
+                            mimes,
+                            conn: state.conn.clone().unwrap_or_else(|| conn.clone()),
+                        }
+                    });
+                    if let Ok(mut slot) = active_selection().lock() {
+                        if let Some(old) = std::mem::replace(&mut *slot, next) {
+                            old.offer.destroy();
+                            let _ = old.conn.flush();
+                        }
+                    } else if let Some(sel) = next {
+                        sel.offer.destroy();
+                        let _ = sel.conn.flush();
                     }
                 }
                 _ => {}
@@ -836,6 +951,10 @@ mod imp {
                 wl_data_offer::Event::Offer { mime_type } => {
                     if let Some(meta) = state.offers.get_mut(&offer.id()) {
                         meta.mimes.push(mime_type);
+                    } else if let Ok(mut slot) = active_selection().lock() {
+                        if let Some(sel) = slot.as_mut().filter(|s| s.offer.id() == offer.id()) {
+                            sel.mimes.push(mime_type);
+                        }
                     }
                 }
                 wl_data_offer::Event::Action { dnd_action: WEnum::Value(act) } => {
@@ -870,5 +989,61 @@ mod tests {
             parse_uri_list(gnome),
             vec![PathBuf::from("/tmp/a b.glb"), PathBuf::from("/tmp/c.ogg")]
         );
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios")))]
+    #[test]
+    fn picks_preferred_wayland_text_mime_and_normalizes_line_endings() {
+        let s = |v: &[&str]| v.iter().map(|m| m.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            imp::pick_text_mime(&s(&["text/plain", "UTF8_STRING", "text/plain;charset=utf-8"])),
+            Some("text/plain;charset=utf-8".to_string())
+        );
+        assert_eq!(
+            imp::pick_text_mime(&s(&["text/plain", "UTF8_STRING"])),
+            Some("UTF8_STRING".to_string())
+        );
+        assert_eq!(
+            imp::pick_text_mime(&s(&["UTF8_STRING", "text/plain"])),
+            Some("UTF8_STRING".to_string())
+        );
+        assert_eq!(
+            imp::pick_text_mime(&s(&["image/png", "text/plain"])),
+            Some("text/plain".to_string())
+        );
+        assert_eq!(
+            imp::pick_text_mime(&s(&["application/x-roblox-studio", "image/png"])),
+            None
+        );
+
+        assert_eq!(imp::normalize_clipboard_text(b""), None);
+        assert_eq!(
+            imp::normalize_clipboard_text(b"a\r\nb\rc\n"),
+            Some("a\nb\nc\n".to_string())
+        );
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios")))]
+    #[test]
+    fn read_fd_with_timeout_reads_pipe_and_respects_byte_limit() {
+        use std::io::Write;
+        use std::time::Duration;
+
+        let (read_fd, write_fd) = imp::make_pipe().expect("pipe");
+        let mut writer = std::fs::File::from(write_fd);
+        writer.write_all(b"local x = 1\r\nprint(x)").expect("write");
+        drop(writer);
+        let bytes = imp::read_fd_with_timeout(read_fd, Duration::from_secs(1), 1024);
+        assert_eq!(
+            imp::normalize_clipboard_text(&bytes).as_deref(),
+            Some("local x = 1\nprint(x)")
+        );
+
+        let (read_fd, write_fd) = imp::make_pipe().expect("pipe");
+        let mut writer = std::fs::File::from(write_fd);
+        writer.write_all(b"0123456789").expect("write");
+        drop(writer);
+        let capped = imp::read_fd_with_timeout(read_fd, Duration::from_secs(1), 4);
+        assert_eq!(capped, b"0123");
     }
 }

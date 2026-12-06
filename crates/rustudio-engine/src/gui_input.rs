@@ -921,7 +921,7 @@ impl Gui {
         *tess = GuiTessellator::new(ppp_out, ctx.pixels_per_point(), cur_atlas);
     }
 
-    fn clear_billboard_canvases(&mut self) {
+    pub(crate) fn clear_billboard_canvases(&mut self) {
         self.billboard_canvases.clear();
         self.billboard_archive_owner.clear();
     }

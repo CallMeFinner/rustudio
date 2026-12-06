@@ -4108,12 +4108,36 @@ impl eframe::App for RustudioApp {
         self.ed.pending_paste_into = false;
         crate::wayland_dnd::drain_into_raw_input(ctx, raw);
         if let Some(shift) = crate::os_clipboard::take_pending_paste_key() {
-            if !ctx.egui_wants_keyboard_input()
-                && !self.ed.gui_gizmo.is_editing_text()
-                && !raw.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))
-            {
-                self.ed.pending_paste_into = shift;
-                raw.events.push(egui::Event::Paste(String::new()));
+            let mut has_paste = raw.events.iter().any(|e| matches!(e, egui::Event::Paste(_)));
+            let owns_wayland_selection = crate::wayland_dnd::owns_primary_selection();
+            // On Wayland compositors that deliver `wl_data_device` events only
+            // to the first registered device (e.g. Hyprland), `wayland_dnd`
+            // receives `Selection` offers instead of `smithay-clipboard`, so
+            // `egui-winit` either emits nothing or falls back to stale XWayland
+            // (`arboard`) text. Read the live Wayland offer when `egui-winit`
+            // produced no `Event::Paste` or when `wayland_dnd` owns the primary
+            // selection.
+            if !has_paste || owns_wayland_selection {
+                if let Some(text) = crate::wayland_dnd::read_selection_text() {
+                    if has_paste {
+                        raw.events.retain(|e| !matches!(e, egui::Event::Paste(_)));
+                    }
+                    raw.events.push(egui::Event::Paste(text));
+                    has_paste = true;
+                } else if has_paste && owns_wayland_selection {
+                    // The live Wayland clipboard holds non-text data (e.g. an
+                    // image or Roblox Studio instance); drop stale XWayland text.
+                    raw.events.retain(|e| !matches!(e, egui::Event::Paste(_)));
+                    has_paste = false;
+                }
+            }
+            if !ctx.egui_wants_keyboard_input() && !self.ed.gui_gizmo.is_editing_text() {
+                if !has_paste {
+                    self.ed.pending_paste_into = shift;
+                    raw.events.push(egui::Event::Paste(String::new()));
+                } else if shift {
+                    self.ed.pending_paste_into = true;
+                }
             }
         }
         if let Some(t) = self.ed.harness.selftest.as_mut() {

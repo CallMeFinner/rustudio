@@ -1879,6 +1879,8 @@ impl Editor {
                     let digits = lines.to_string().len().max(2);
                     let caret_line = Some(buf.last_cursor.0);
                     let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+                    let atlas_gen = ui.ctx().fonts(|f| f.font_atlas_generation());
+                    let font_pack_rev = rustudio_engine::ti::font_pack_rev();
                     let gutter_key = {
                         use std::hash::{Hash, Hasher};
                         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1886,6 +1888,8 @@ impl Editor {
                         caret_line.hash(&mut h);
                         font.size.to_bits().hash(&mut h);
                         ppp_bits.hash(&mut h);
+                        atlas_gen.hash(&mut h);
+                        font_pack_rev.hash(&mut h);
                         script_theme.gutter_fg.to_array().hash(&mut h);
                         script_theme.gutter_active_fg.to_array().hash(&mut h);
                         theme::error().to_array().hash(&mut h);
@@ -1986,6 +1990,8 @@ impl Editor {
                         wrap.hash(&mut h);
                         font.size.to_bits().hash(&mut h);
                         ppp_bits.hash(&mut h);
+                        atlas_gen.hash(&mut h);
+                        font_pack_rev.hash(&mut h);
                         swatch_slot_w.to_bits().hash(&mut h);
                         script_theme.background.to_array().hash(&mut h);
                         script_theme.style_for(Tok::Plain).color.to_array().hash(&mut h);
@@ -3796,5 +3802,126 @@ mod tests {
             &st,
         );
         assert_eq!(job_huge.sections.len(), 1);
+    }
+
+    #[test]
+    fn font_atlas_rebuild_invalidates_cached_script_galleys() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            crate::app::Harness::test_empty(),
+            false,
+        );
+        let ws = app
+            .ed
+            .game
+            .doc
+            .find_child(app.ed.game.doc.dom.root_ref(), "Workspace")
+            .expect("Workspace");
+        let script = app.ed.game.doc.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Script")
+                .with_name("AtlasTest")
+                .with_property("Source", "local x = 1\nprint(x)\n"),
+        );
+
+        let mut draw_frame = |app: &mut crate::app::RustudioApp| {
+            let mut full = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.ed.script_tab_ui(ui, script);
+                });
+            });
+            full.textures_delta.clear();
+        };
+
+        draw_frame(&mut app);
+        let (galley_k1, galley_1) = app
+            .ed
+            .scripts
+            .bufs
+            .get(&script)
+            .and_then(|b| b.cached_galley.as_ref())
+            .map(|(k, g)| (*k, Arc::clone(g)))
+            .expect("cached_galley populated");
+        let (gutter_k1, gutter_1) = app
+            .ed
+            .scripts
+            .bufs
+            .get(&script)
+            .and_then(|b| b.cached_gutter.as_ref())
+            .map(|(k, g)| (*k, Arc::clone(g)))
+            .expect("cached_gutter populated");
+
+        // Second unchanged frame reuses both cached galleys.
+        draw_frame(&mut app);
+        let (galley_k2, galley_2) = app
+            .ed
+            .scripts
+            .bufs
+            .get(&script)
+            .and_then(|b| b.cached_galley.as_ref())
+            .map(|(k, g)| (*k, Arc::clone(g)))
+            .expect("cached_galley still populated");
+        let (gutter_k2, gutter_2) = app
+            .ed
+            .scripts
+            .bufs
+            .get(&script)
+            .and_then(|b| b.cached_gutter.as_ref())
+            .map(|(k, g)| (*k, Arc::clone(g)))
+            .expect("cached_gutter still populated");
+        assert_eq!(galley_k1, galley_k2);
+        assert!(Arc::ptr_eq(&galley_1, &galley_2));
+        assert_eq!(gutter_k1, gutter_k2);
+        assert!(Arc::ptr_eq(&gutter_1, &gutter_2));
+
+        // Adding a font rebuilds egui's font atlas (bumping font_atlas_generation);
+        // both script galley caches must miss and re-layout against the new atlas.
+        let base = ctx.fonts(|f| f.definitions().font_data.values().next().unwrap().clone());
+        ctx.add_font(egui::epaint::text::FontInsert::new(
+            "test:script_atlas_rebuild",
+            (*base).clone(),
+            vec![egui::epaint::text::InsertFontFamily {
+                family: egui::FontFamily::Name("test:script_atlas_rebuild".into()),
+                priority: egui::epaint::text::FontPriority::Highest,
+            }],
+        ));
+
+        draw_frame(&mut app);
+        let (galley_k3, galley_3) = app
+            .ed
+            .scripts
+            .bufs
+            .get(&script)
+            .and_then(|b| b.cached_galley.as_ref())
+            .map(|(k, g)| (*k, Arc::clone(g)))
+            .expect("cached_galley rebuilt");
+        let (gutter_k3, gutter_3) = app
+            .ed
+            .scripts
+            .bufs
+            .get(&script)
+            .and_then(|b| b.cached_gutter.as_ref())
+            .map(|(k, g)| (*k, Arc::clone(g)))
+            .expect("cached_gutter rebuilt");
+        assert_ne!(
+            galley_k1, galley_k3,
+            "rebuilding the font atlas must invalidate cached_galley key"
+        );
+        assert!(
+            !Arc::ptr_eq(&galley_1, &galley_3),
+            "rebuilding the font atlas must replace cached_galley with freshly laid-out UVs"
+        );
+        assert_ne!(
+            gutter_k1, gutter_k3,
+            "rebuilding the font atlas must invalidate cached_gutter key"
+        );
+        assert!(
+            !Arc::ptr_eq(&gutter_1, &gutter_3),
+            "rebuilding the font atlas must replace cached_gutter with freshly laid-out UVs"
+        );
     }
 }
