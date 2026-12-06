@@ -196,9 +196,16 @@ impl Editor {
                 });
             });
             if let SessionState::SignedOut(why) = &a.state {
-                if why != "signed out" && !why.starts_with("signed out (") {
+                if why != "signed out"
+                    && !why.starts_with("signed out (no session:")
+                    && why != "signed out (session closed for this run)"
+                {
+                    let detail = why
+                        .strip_prefix("signed out (")
+                        .and_then(|s| s.strip_suffix(')'))
+                        .unwrap_or(why);
                     ui.add_space(10.0);
-                    ui.label(RichText::new(why).size(12.0).color(theme::warn()));
+                    ui.label(RichText::new(detail).size(12.0).color(theme::warn()));
                 }
             }
         });

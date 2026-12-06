@@ -314,7 +314,7 @@ impl Drop for PostFxDofTargets {
     }
 }
 
-struct PostFxTargets {
+pub(crate) struct PostFxTargets {
     size: [u32; 2],
     samples: u32,
     hdr_view: wgpu::TextureView,
@@ -766,6 +766,13 @@ impl PostFx {
     /// target allocation on OOM).
     pub fn drop_targets(&mut self) {
         self.targets = None;
+    }
+
+    /// Swaps resolution-dependent post-FX targets with another viewport slot
+    /// so multi-window rendering keeps persistent per-window targets without
+    /// reallocating on every frame.
+    pub(crate) fn swap_targets(&mut self, other: &mut Option<PostFxTargets>) {
+        std::mem::swap(&mut self.targets, other);
     }
 
     fn ensure_depth_pipes(&mut self, device: &wgpu::Device, samples: u32) {

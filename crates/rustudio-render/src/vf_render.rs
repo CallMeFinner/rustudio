@@ -610,6 +610,7 @@ impl Renderer {
                 &self.brdf_view,
                 &self.lshadow,
                 self.reduced,
+                self.tight,
             );
             self.vf.targets.get_mut(&vf).unwrap().globals_bg = Some((bg_key.0, bg_key.1, bg_key.2, bg_key.3, bg));
         }
@@ -650,18 +651,18 @@ impl Renderer {
             };
             let viewport = self.pipelines(self.probe_samples);
             for r in &opaque_runs {
-                pass.set_pipeline(if self.culls_back(r.0 .0) { &viewport.linear_opaque } else { &viewport.linear_opaque_two_sided });
+                pass.set_pipeline(if self.culls_back(r.0 .0) { viewport.linear_opaque(device) } else { viewport.linear_opaque_two_sided(device) });
                 draw(&mut pass, r.0, r.1..r.2);
             }
             for r in &see_runs {
                 let cull = self.culls_back(r.0 .0);
                 pass.set_pipeline(if raw[r.1 as usize].extra[3] == super::DECAL_TEX_MODE {
                     // (on the face's plane, by Studio's decal depth bias)
-                    &viewport.linear_decal_color[usize::from(cull)]
+                    viewport.linear_decal_color(device, usize::from(cull))
                 } else if cull {
-                    &viewport.linear_transparent_culled
+                    viewport.linear_transparent_culled(device)
                 } else {
-                    &viewport.linear_transparent
+                    viewport.linear_transparent(device)
                 });
                 draw(&mut pass, r.0, r.1..r.2);
             }

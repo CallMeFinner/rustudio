@@ -582,6 +582,12 @@ pub struct Gui {
     tb_last_click: Option<(Ref, f64, Pos2)>,
     /// Caret blink anchor in `egui` input time (reset on every edit/navigation).
     tb_blink: f64,
+    /// Last focused `Ref` that published `PlatformOutput::ime` (detects focus
+    /// switches so `should_interrupt_composition` clears stale mobile/IME buffers).
+    tb_ime_last_focus: Option<Ref>,
+    /// `egui` input time (seconds) when the current `TextBox` or inline text edit
+    /// gained focus (guards against stale browser blur events on the opening frames).
+    tb_focus_at: f64,
     /// Internal clipboard mirror (synced alongside OS clipboard via `ctx.copy_text`,
     /// also enables headless Ctrl+C/X/V).
     tb_clipboard: String,

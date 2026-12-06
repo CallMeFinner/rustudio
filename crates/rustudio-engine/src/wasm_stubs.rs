@@ -266,6 +266,10 @@ pub mod audio {
         pub fn set_muted(&mut self, on: bool) {
             set_muted_global(on);
         }
+        pub fn set_local_muted(&mut self, _on: bool) {}
+        pub fn is_local_muted(&self) -> bool {
+            false
+        }
 
         pub fn pause(&mut self, key: u64) {
             let _ = call("pause", &[JsValue::from_str(&key.to_string())]);
@@ -373,6 +377,7 @@ pub mod audio_scene {
 
     use super::audio_dsp::{rolloff, Settings};
 
+    #[derive(Clone)]
     pub struct RemovedSound {
         pub source: Ref,
         pub id: String,
