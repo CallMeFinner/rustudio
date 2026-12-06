@@ -395,6 +395,102 @@ pub fn root_weight(doc: &Document, r: Ref) -> f32 {
     d[2] * d[1] * multiplier
 }
 
+/// A part's claim to be its assembly's root, in Studio's order: Anchored,
+/// then not Massless, then RootPriority, then `root_weight`.
+fn root_claim(doc: &Document, r: Ref) -> ((bool, bool, i32), f32) {
+    let anchored = matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true)));
+    let massless = matches!(doc.prop(r, "Massless"), Some(Variant::Bool(true)));
+    ((anchored, !massless, root_priority(doc, r)), root_weight(doc, r))
+}
+
+fn claim_cmp(a: &((bool, bool, i32), f32), b: &((bool, bool, i32), f32)) -> std::cmp::Ordering {
+    a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1))
+}
+
+/// Each assembly's root (`groups`: the parts of each rigidly joined
+/// assembly) where constraints join assemblies into a mechanism (`links`:
+/// the two parts holding each constraint's attachments). Roblox roots a
+/// mechanism at the part with the strongest claim (`root_claim`) among all
+/// its parts; every other assembly's root is the part through which the
+/// mechanism reaches it from there, the part holding the constraint's
+/// attachment, whatever that part's own claim. A car's wheel (a massless
+/// 0.5×0.9×0.9 hub welded to a 3×3×3 collision box, hung from the chassis
+/// by a CylindricalConstraint and a SpringConstraint on the hub) is rooted
+/// at its hub, though the box alone would root it; the same wheel on a
+/// lighter base roots at its box and the base at the part holding the
+/// attachment [verified: matches Roblox, `AssemblyRootPart` read by a
+/// server script for Cylindrical, Hinge, Spring, Rope and BallSocket constraints,
+/// with the base anchored or not; an AlignPosition joins nothing]. An
+/// anchored end roots the mechanism from outside it. Where several
+/// constraints reach one assembly, the strongest-claimed link joins it
+/// first (a maximum spanning tree grown from the root: an estimate of
+/// Roblox's spanning tree, not checked against it).
+pub fn mechanism_roots(doc: &Document, groups: &[Vec<Ref>], links: &[(Ref, Ref)]) -> Vec<Ref> {
+    let mut group_of: HashMap<Ref, usize> = HashMap::default();
+    for (gi, g) in groups.iter().enumerate() {
+        for r in g {
+            group_of.insert(*r, gi);
+        }
+    }
+    let best = |parts: &mut dyn Iterator<Item = Ref>| parts.max_by(|a, b| claim_cmp(&root_claim(doc, *a), &root_claim(doc, *b)));
+    let mut roots: Vec<Option<Ref>> = groups.iter().map(|g| best(&mut g.iter().copied())).collect();
+    // Each link from both ends: (from group or None for an anchored or
+    // unsimulated part, the far group, the part it enters by).
+    let mut adj: Vec<Vec<(usize, Ref, Ref)>> = vec![Vec::new(); groups.len()];
+    let mut entries: Vec<(Ref, usize)> = Vec::new();
+    for &(a, b) in links {
+        match (group_of.get(&a).copied(), group_of.get(&b).copied()) {
+            (Some(ga), Some(gb)) if ga != gb => {
+                adj[ga].push((gb, a, b));
+                adj[gb].push((ga, b, a));
+            }
+            (Some(ga), None) if root_claim(doc, b).0 .0 => entries.push((a, ga)),
+            (None, Some(gb)) if root_claim(doc, a).0 .0 => entries.push((b, gb)),
+            _ => {}
+        }
+    }
+    let mut seen = vec![false; groups.len()];
+    for start in 0..groups.len() {
+        if seen[start] || (adj[start].is_empty() && !entries.iter().any(|e| e.1 == start)) {
+            continue;
+        }
+        // The mechanism: every group the links reach from `start`.
+        let mut members = vec![start];
+        seen[start] = true;
+        let mut i = 0;
+        while i < members.len() {
+            for &(g, _, _) in &adj[members[i]] {
+                if !seen[g] {
+                    seen[g] = true;
+                    members.push(g);
+                }
+            }
+            i += 1;
+        }
+        // Grown from its anchored ends if it has any, else from the part
+        // with the strongest claim.
+        let mut placed: HashSet<usize> = HashSet::default();
+        let mut frontier: Vec<(usize, Ref)> = entries.iter().filter(|e| members.contains(&e.1)).map(|e| (e.1, e.0)).collect();
+        if frontier.is_empty() {
+            let top = members.iter().copied().filter_map(|g| roots[g].map(|r| (g, r))).max_by(|a, b| claim_cmp(&root_claim(doc, a.1), &root_claim(doc, b.1)));
+            frontier.extend(top);
+        }
+        while let Some(k) = (0..frontier.len()).max_by(|&x, &y| claim_cmp(&root_claim(doc, frontier[x].1), &root_claim(doc, frontier[y].1))) {
+            let (g, entry) = frontier.swap_remove(k);
+            if !placed.insert(g) {
+                continue;
+            }
+            roots[g] = Some(entry);
+            for &(far, _, by) in &adj[g] {
+                if !placed.contains(&far) {
+                    frontier.push((far, by));
+                }
+            }
+        }
+    }
+    roots.into_iter().zip(groups).map(|(r, g)| r.unwrap_or(g[0])).collect()
+}
+
 /// Lightweight pose + size read for `follow_client`: avoids `part_sig`'s
 /// MeshId String allocation and shape/collision reads when only CFrame and Size
 /// are compared.
@@ -2062,33 +2158,50 @@ impl Physics {
     }
 
     /// The moving assemblies holding an owned part: (root part, linear
-    /// velocity, angular velocity). The root is Studio's: Anchored >
-    /// non-Massless > RootPriority > `root_weight`. A server moves a
-    /// remotely owned assembly by its root's states only, so another
-    /// part's state (a car's chassis, where its seat is the root) moves
-    /// nothing [verified: matches Roblox, which interpolates assembly
-    /// roots; on a networked session, a test place's
-    /// three VehicleSeat cars: their server positions stayed at the start
-    /// while the chassis' states were sent, and followed the driver once
-    /// the seat's were].
+    /// velocity, angular velocity). The root is Studio's within the
+    /// assembly's mechanism (`mechanism_roots`). A server moves a remotely
+    /// owned assembly by its root's states only, so another part's state (a
+    /// car's chassis, where its seat is the root) moves nothing [verified:
+    /// matches Roblox, which interpolates assembly roots; on a networked
+    /// session, a test place's three VehicleSeat cars: their server
+    /// positions stayed at the start while the chassis' states were sent,
+    /// and followed the driver once the seat's were]. A car whose wheels
+    /// hang from its chassis by constraints is rooted at each wheel's hub:
+    /// the states sent for the wheels' collision boxes moved nothing, the
+    /// server's wheels stayed where the drive began while the chassis drove
+    /// off, and when the driver got out the server's constraints pulled the
+    /// two back together, flinging the car [verified: a networked session,
+    /// the server's wheel `AssemblyRootPart` and positions logged].
     pub fn owned_assemblies(&self, doc: &Document) -> Vec<(Ref, Vec3, Vec3)> {
-        let root_key = |r: Ref| {
-            let anchored = matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true)));
-            let massless = matches!(doc.prop(r, "Massless"), Some(Variant::Bool(true)));
-            let prio = root_priority(doc, r);
-            ((anchored, !massless, prio), root_weight(doc, r))
-        };
-        self.asms
-            .values()
-            .filter(|a| a.parts.iter().any(|r| self.simulates(r)))
-            .filter_map(|a| {
+        let asms: Vec<&Assembly> = self.asms.values().filter(|a| a.parts.iter().any(|r| self.simulates(r))).collect();
+        if asms.is_empty() {
+            return Vec::new();
+        }
+        let groups: Vec<Vec<Ref>> = asms.iter().map(|a| a.parts.clone()).collect();
+        let roots = mechanism_roots(doc, &groups, &self.mechanism_links(doc));
+        asms.iter()
+            .zip(roots)
+            .filter_map(|(a, root)| {
                 let b = self.world.bodies.get(a.body).filter(|b| b.is_dynamic())?;
-                let root = a.parts.iter().copied().max_by(|x, y| {
-                    let (kx, vx) = root_key(*x);
-                    let (ky, vy) = root_key(*y);
-                    kx.cmp(&ky).then_with(|| vx.total_cmp(&vy))
-                })?;
                 Some((root, gv(b.linvel()), gv(b.angvel())))
+            })
+            .collect()
+    }
+
+    /// The parts each mechanism constraint joins (`mechanism_roots`): its two
+    /// attachments' parts. NoCollisionConstraint and LineForce join nothing.
+    fn mechanism_links(&self, doc: &Document) -> Vec<(Ref, Ref)> {
+        self.joint_cons
+            .iter()
+            .chain(self.ropes.iter())
+            .filter(|c| doc.class_of(**c).is_some_and(|k| k != "NoCollisionConstraint" && k != "LineForce"))
+            .filter(|c| !matches!(doc.prop(**c, "Enabled"), Some(Variant::Bool(false))))
+            .filter_map(|&c| {
+                let part = |n: &str| match doc.prop(c, n) {
+                    Some(Variant::Ref(a)) if !a.is_none() => attachment_part(doc, a),
+                    _ => None,
+                };
+                Some((part("Attachment0")?, part("Attachment1")?))
             })
             .collect()
     }
@@ -7979,6 +8092,70 @@ mod tests {
         run(&mut p, &mut doc, 2);
         let sent: Vec<Ref> = p.owned_assemblies(&doc).into_iter().map(|(r, _, _)| r).collect();
         assert_eq!(sent, vec![seat], "the seat roots the car");
+    }
+
+    /// A wheel hung from a chassis by a CylindricalConstraint and a
+    /// SpringConstraint on its hub: a massless 0.5 × 0.9 × 0.9 hub welded to
+    /// a 3 × 3 × 3 collision box. Roblox roots the chassis at its
+    /// RootPriority 127 part and the wheel at the hub the constraints hold,
+    /// though alone the box would root it; the server takes the wheel's
+    /// states only for the hub. Sending the box's left the server's wheels
+    /// where the drive began, and the car flew apart when the driver got
+    /// out (a networked session).
+    #[test]
+    fn a_constraint_hung_wheel_is_rooted_at_its_hub_like_studio() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let sized = |name: &str, at: Vec3, s: Vec3| part(name, at, false).with_property("Size", Vector3::new(s.x, s.y, s.z));
+        let center = doc.dom.insert(ws, sized("Chassis", Vec3::new(0.0, 20.0, 0.0), Vec3::ONE).with_property("RootPriority", 127i32));
+        let body = doc.dom.insert(ws, sized("Body", Vec3::new(0.0, 20.0, 0.0), Vec3::new(10.0, 4.0, 20.0)));
+        doc.dom.insert(center, InstanceBuilder::new("WeldConstraint").with_property("Part0", center).with_property("Part1", body));
+        let mount = doc.dom.insert(ws, sized("FL", Vec3::new(4.0, 19.0, -6.0), Vec3::new(0.6, 0.2, 0.6)));
+        doc.dom.insert(mount, InstanceBuilder::new("WeldConstraint").with_property("Part0", center).with_property("Part1", mount));
+        let hub = doc.dom.insert(ws, sized("Hub", Vec3::new(4.0, 17.0, -6.0), Vec3::new(0.5, 0.9, 0.9)).with_property("Massless", true));
+        let boxp = doc.dom.insert(ws, sized("Tire", Vec3::new(4.0, 17.0, -6.0), Vec3::splat(3.0)));
+        doc.dom.insert(hub, InstanceBuilder::new("WeldConstraint").with_property("Part0", hub).with_property("Part1", boxp));
+        let a0 = doc.dom.insert(mount, InstanceBuilder::new("Attachment"));
+        let a1 = doc.dom.insert(hub, InstanceBuilder::new("Attachment"));
+        for class in ["CylindricalConstraint", "SpringConstraint"] {
+            doc.dom.insert(mount, InstanceBuilder::new(class).with_property("Attachment0", a0).with_property("Attachment1", a1));
+        }
+        let mut p = Physics::new(&mut doc);
+        p.make_all_external(&mut doc);
+        p.set_owned(&doc, [center, boxp].into_iter().collect());
+        run(&mut p, &mut doc, 2);
+        let sent: HashSet<Ref> = p.owned_assemblies(&doc).into_iter().map(|(r, _, _)| r).collect();
+        let want: HashSet<Ref> = [center, hub].into_iter().collect();
+        assert_eq!(sent, want, "the chassis by its RootPriority part, the wheel by its hub");
+    }
+
+    /// Which side of a constraint keeps its own root: the mechanism is
+    /// rooted at its strongest-claimed part, and the other assembly at the
+    /// part holding the constraint. A 3 × 3 × 3 wheel box on a 2 × 1 × 2
+    /// base (whose 0.5-stud attachment block is welded to it) roots the
+    /// wheel at its box and the base at the block; on a 4 × 1 × 4 base, or
+    /// a RootPriority 1 one, the base keeps its own root and the wheel is
+    /// rooted at its hub; an anchored base roots the wheel at its hub
+    /// [verified: matches Roblox, `AssemblyRootPart` read by a server script].
+    #[test]
+    fn mechanism_roots_follow_the_strongest_claim() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let roots = |doc: &mut Document, base: Vec3, priority: i32, anchored: bool| {
+            let sized = |name: &str, s: Vec3| part(name, Vec3::ZERO, anchored && name == "B1").with_property("Size", Vector3::new(s.x, s.y, s.z));
+            let b1 = doc.dom.insert(ws, sized("B1", base).with_property("RootPriority", priority));
+            let b2 = doc.dom.insert(ws, sized("B2", Vec3::splat(0.5)));
+            let hub = doc.dom.insert(ws, sized("Hub", Vec3::new(0.5, 0.9, 0.9)).with_property("Massless", true));
+            let boxp = doc.dom.insert(ws, sized("Tire", Vec3::splat(3.0)));
+            let groups = if anchored { vec![vec![hub, boxp]] } else { vec![vec![b1, b2], vec![hub, boxp]] };
+            let links = if anchored { vec![(b1, hub)] } else { vec![(b2, hub)] };
+            let names = mechanism_roots(doc, &groups, &links).into_iter().map(|r| doc.dom.get_by_ref(r).unwrap().name.clone()).collect::<Vec<_>>();
+            names.join(",")
+        };
+        assert_eq!(roots(&mut doc, Vec3::new(2.0, 1.0, 2.0), 0, false), "B2,Tire");
+        assert_eq!(roots(&mut doc, Vec3::new(4.0, 1.0, 4.0), 0, false), "B1,Hub");
+        assert_eq!(roots(&mut doc, Vec3::new(2.0, 1.0, 2.0), 1, false), "B1,Hub");
+        assert_eq!(roots(&mut doc, Vec3::new(4.0, 1.0, 4.0), 0, true), "Hub");
     }
 
     /// `root_weight`'s multipliers: a HumanoidRootPart outweighs a Torso of
