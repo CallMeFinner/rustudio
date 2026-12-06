@@ -208,18 +208,11 @@ impl GpuCaps {
     /// (as Studio does through quality level 16), which also leaves out the
     /// 4x-only HBAO.
     pub fn sampled_msaa(&self) -> bool {
-        #[cfg(target_os = "ios")]
-        {
-            return false;
-        }
         #[cfg(target_arch = "wasm32")]
         if self.weak_reason().is_some() {
             return false;
         }
-        #[cfg(not(target_os = "ios"))]
-        {
-            self.backend != wgpu::Backend::Gl
-        }
+        self.backend != wgpu::Backend::Gl
     }
 
     /// Compute shaders (skinning, HBAO, light grid builds).
@@ -250,11 +243,6 @@ impl GpuCaps {
         if rustudio_core::rustudio_settings::mobile_ui() {
             return 32 * 1024 * 1024;
         }
-        #[cfg(target_os = "ios")]
-        {
-            return 192 * 1024 * 1024;
-        }
-        #[cfg(not(target_os = "ios"))]
         texture_vram_budget_for(self.device_type, self.vram_bytes, self.weak_reason().is_some())
     }
 
@@ -269,11 +257,6 @@ impl GpuCaps {
         if web_constrained_gpu() {
             return 512;
         }
-        #[cfg(target_os = "ios")]
-        {
-            return 512;
-        }
-        #[cfg(not(target_os = "ios"))]
         if self.is_low_vram() {
             512
         } else {
@@ -394,29 +377,18 @@ pub fn gui_vram_budget() -> usize {
     if rustudio_core::rustudio_settings::mobile_ui() {
         return 24 * 1024 * 1024;
     }
-    #[cfg(target_os = "ios")]
-    {
-        return 64 * 1024 * 1024;
-    }
-    #[cfg(not(target_os = "ios"))]
-    {
-        let raw = GLOBAL_VRAM_BYTES.load(Ordering::Relaxed);
-        let vram = (raw > 0).then_some(raw);
-        let dtype = if GLOBAL_DISCRETE.load(Ordering::Relaxed) {
-            wgpu::DeviceType::DiscreteGpu
-        } else {
-            wgpu::DeviceType::IntegratedGpu
-        };
-        gui_vram_budget_for(dtype, vram, rustudio_core::rustudio_settings::weak_gpu())
-    }
+    let raw = GLOBAL_VRAM_BYTES.load(Ordering::Relaxed);
+    let vram = (raw > 0).then_some(raw);
+    let dtype = if GLOBAL_DISCRETE.load(Ordering::Relaxed) {
+        wgpu::DeviceType::DiscreteGpu
+    } else {
+        wgpu::DeviceType::IntegratedGpu
+    };
+    gui_vram_budget_for(dtype, vram, rustudio_core::rustudio_settings::weak_gpu())
 }
 
 /// Process-wide GPU memory budget (bytes) for `WorldGuiPass` mipmap copies.
 pub fn world_gui_mips_budget() -> usize {
-    #[cfg(target_os = "ios")]
-    {
-        return 0;
-    }
     #[cfg(target_arch = "wasm32")]
     if rustudio_core::rustudio_settings::weak_gpu() {
         // Mobile browsers (especially iOS Safari) run under strict ~350–500 MB
@@ -424,11 +396,8 @@ pub fn world_gui_mips_budget() -> usize {
         // particle textures and sample the base textures directly instead.
         return 0;
     }
-    #[cfg(not(target_os = "ios"))]
-    {
-        let b = gui_vram_budget();
-        if b == usize::MAX { usize::MAX } else { (b / 2).max(64 * 1024 * 1024) }
-    }
+    let b = gui_vram_budget();
+    if b == usize::MAX { usize::MAX } else { (b / 2).max(64 * 1024 * 1024) }
 }
 
 /// Intel's Gen7/Gen7.5/Gen8 graphics (HD 2500/4000, HD 4200-5200 Haswell,

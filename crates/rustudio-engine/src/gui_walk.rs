@@ -3226,7 +3226,7 @@ impl Walk<'_, '_> {
                 .unwrap_or(100.0)
                 .min(100.0)
                 * me.scale.max(1.0);
-            #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+            #[cfg(target_arch = "wasm32")]
             let max = if rustudio_core::rustudio_settings::mobile_ui() {
                 max.min(64.0)
             } else {
@@ -3238,10 +3238,10 @@ impl Walk<'_, '_> {
                 if let Some(c) = tsc {
                     size = size.max(num(d, c, "MinTextSize", 1.0) * me.scale);
                 }
-                // On mobile (wasm32/iOS), quantize dynamic TextScaled sizes so
+                // On mobile browsers, quantize dynamic TextScaled sizes so
                 // moving BillboardGuis / floating damage numbers don't thrash
                 // the font atlas with dozens of distinct rasterized sizes.
-                #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+                #[cfg(target_arch = "wasm32")]
                 if rustudio_core::rustudio_settings::mobile_ui() {
                     size = if self.screen.is_none() {
                         if size > 32.0 {

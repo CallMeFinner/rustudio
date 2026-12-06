@@ -59,10 +59,8 @@ pub const PART_BASE_MATERIAL_4K: bool = true;
 /// TEXCOORD0 = studs / 8); the pre-2022 table's are per material (`consts`).
 pub const STUDS_PER_TILE: f32 = 8.0;
 /// Every map is resized to this square layer size for the texture arrays.
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+#[cfg(not(target_arch = "wasm32"))]
 pub const LAYER_SIZE: u32 = 1024;
-#[cfg(target_os = "ios")]
-pub const LAYER_SIZE: u32 = 256;
 #[cfg(target_arch = "wasm32")]
 pub const LAYER_SIZE: u32 = 128;
 

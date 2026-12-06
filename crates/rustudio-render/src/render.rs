@@ -4299,10 +4299,6 @@ impl Renderer {
         {
             shadow_side = shadow_side.min(if rustudio_core::rustudio_settings::mobile_ui() { 512 } else { 1024 });
         }
-        #[cfg(target_os = "ios")]
-        {
-            shadow_side = shadow_side.min(1024);
-        }
         let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("sun shadow map"),
             size: wgpu::Extent3d {
@@ -4412,9 +4408,7 @@ impl Renderer {
         });
         let lshadow = LightShadows::new(
             device,
-            reduced
-                || cfg!(target_os = "ios")
-                || (cfg!(target_arch = "wasm32") && rustudio_core::rustudio_settings::mobile_ui()),
+            reduced || (cfg!(target_arch = "wasm32") && rustudio_core::rustudio_settings::mobile_ui()),
             storage_lights,
         );
         let sun = crate::sun_shadow::SunShadows::new(device, &shadow_view);
