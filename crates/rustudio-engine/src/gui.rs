@@ -2217,7 +2217,29 @@ pub(crate) fn fallback_fonts() -> &'static [&'static [u8]] {
                 files.push(cjk);
             }
         }
-        files.extend(rustudio_core::platform::fallback_font_files().iter().map(std::path::PathBuf::from));
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        let mut sys_budget: u64 = 8 * 1024 * 1024;
+        for p in rustudio_core::platform::fallback_font_files().iter().map(std::path::PathBuf::from) {
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            {
+                let is_ttc = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("ttc") || e.eq_ignore_ascii_case("otc"));
+                if is_ttc {
+                    continue;
+                }
+                let Ok(meta) = std::fs::metadata(&p) else {
+                    continue;
+                };
+                let len = meta.len();
+                if len == 0 || len > 6 * 1024 * 1024 || len > sys_budget {
+                    continue;
+                }
+                sys_budget -= len;
+            }
+            files.push(p);
+        }
         files
             .iter()
             .filter_map(|p| std::fs::read(p).ok())

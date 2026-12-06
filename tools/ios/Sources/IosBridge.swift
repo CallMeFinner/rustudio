@@ -754,20 +754,39 @@ public func rustudio_ios_alert(
 
 @_cdecl("rustudio_ios_fallback_fonts")
 public func rustudio_ios_fallback_fonts() -> UnsafeMutablePointer<CChar>? {
+    // Keep only lightweight single-face symbol/script fallbacks on iOS.
+    // Loading multi-face CJK `.ttc` collections (PingFang/Hiragino/AppleSDGothicNeo)
+    // and SFUI into Rust's leaked font Vec adds ~145 MiB of permanent heap at boot
+    // and pushes large places into repeated Jetsam memory warnings.
     let fontNames = [
         "AppleSymbols",
         "STIXGeneral-Regular",
-        "PingFangSC-Regular",
-        "PingFangTC-Regular",
-        "HiraginoSans-W3",
-        "AppleSDGothicNeo-Regular",
         "GeezaPro",
         "Thonburi",
         "DevanagariSangamMN",
         "KohinoorBangla-Regular",
         "ArialHebrew",
     ]
+    let maxSingleBytes: UInt64 = 6 * 1024 * 1024
+    let maxTotalBytes: UInt64 = 8 * 1024 * 1024
+    var totalBytes: UInt64 = 0
     var found: [String] = []
+    let fm = FileManager.default
+
+    func tryAdd(_ path: String) {
+        guard !path.isEmpty, !found.contains(path) else { return }
+        let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
+        guard ext != "ttc" && ext != "otc" else { return }
+        guard let attrs = try? fm.attributesOfItem(atPath: path),
+              let size = attrs[.size] as? UInt64,
+              size > 0,
+              size <= maxSingleBytes,
+              totalBytes + size <= maxTotalBytes
+        else { return }
+        totalBytes += size
+        found.append(path)
+    }
+
     for name in fontNames {
         let wanted = CTFontDescriptorCreateWithNameAndSize(name as CFString, 12.0)
         guard let matched = CTFontDescriptorCreateMatchingFontDescriptor(wanted, nil),
@@ -776,16 +795,9 @@ public func rustudio_ios_fallback_fonts() -> UnsafeMutablePointer<CChar>? {
         else {
             continue
         }
-        let path = url.path
-        if !path.isEmpty && !found.contains(path) {
-            found.append(path)
-        }
+        tryAdd(url.path)
     }
-    for fallback in ["/System/Library/Fonts/Core/AppleSymbols.ttf", "/System/Library/Fonts/Core/SFUI.ttf"] {
-        if FileManager.default.fileExists(atPath: fallback) && !found.contains(fallback) {
-            found.append(fallback)
-        }
-    }
+    tryAdd("/System/Library/Fonts/Core/AppleSymbols.ttf")
     return found.isEmpty ? nil : dupCString(found.joined(separator: "\n"))
 }
 

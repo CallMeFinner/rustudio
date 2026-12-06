@@ -378,7 +378,6 @@ pub fn fallback_font_files() -> &'static [&'static str] {
                     .collect();
                 if found.is_empty() {
                     found.push("/System/Library/Fonts/Core/AppleSymbols.ttf");
-                    found.push("/System/Library/Fonts/Core/SFUI.ttf");
                 }
                 found
             })
