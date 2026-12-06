@@ -2134,6 +2134,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         let sv = lg.x;
         let shadow = select(1.0, sun_visibility_with_voxel(in_world, in_world, lg.y) * sun_cover(), ndl > 0.0);
         c = base * (g.ambient.rgb + g.outdoor.rgb * sv * sky_gain()
+            + select(vec3<f32>(0.0), env_cube(n, sv), spec_pred(32u, g.env_spec.z > 0.5))
             + g.sun_color.rgb * g.sun_dir.w * ndl * shadow * sun_cover());
         if (spec_pred(4u, g.perf.w > 0.5)) {
             c += base * local_grid_light(in_world, geo_n);
