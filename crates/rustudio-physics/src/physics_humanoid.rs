@@ -1205,6 +1205,31 @@ impl Physics {
         }
     }
 
+    /// Each of the character's colliders takes the CollisionGroup its part
+    /// has now (`groups`: part, group name). Roblox filters a character's
+    /// collisions part by part, by each part's own group [documented:
+    /// BasePart.CollisionGroup], and a game moves its characters between
+    /// groups as they play (a car game's passengers into a group its car
+    /// bodies don't collide with, and back once they are out). The body kept
+    /// the groups its parts had when it was built: a passenger getting out
+    /// of a moving car still collided with the body around its seat, was
+    /// pressed into the road and left lying there under the car.
+    pub fn sync_humanoid_groups<'a>(&mut self, model: Ref, groups: impl IntoIterator<Item = (Ref, &'a str)>) {
+        let Some(h) = self.hums.by_model.get(&model) else { return };
+        let colliders: Vec<(Ref, rp::ColliderHandle)> = h.parts.iter().map(|p| (p.part, p.collider)).collect();
+        for (r, name) in groups {
+            let Some(&(_, c)) = colliders.iter().find(|(p, _)| *p == r) else { continue };
+            let g = self.interaction(name);
+            let Some(col) = self.world.colliders.get_mut(c) else { continue };
+            if col.collision_groups() != g {
+                col.set_collision_groups(g);
+                if let Some(sv) = self.studio.as_mut() {
+                    sv.support_changed(c);
+                }
+            }
+        }
+    }
+
     /// Bodies whose character left Workspace (destroyed, respawned,
     /// unparented) go: a LoadCharacter while the old character was alive
     /// left its assembly standing at the spawn, unseen, and the new
@@ -2232,7 +2257,10 @@ impl Physics {
 
     /// Sitting is a weld into the seat's assembly (SPEC §3): on an anchored
     /// seat the character is held where the SeatWeld puts its root; on a
-    /// loose one a fixed joint makes the two move as one.
+    /// loose one a fixed joint makes the two move as one. A character welded
+    /// to a loose part whose assembly it joins is held the same way (the
+    /// player's `weld_hold`), held while that part isn't dynamic here (a car
+    /// another machine simulates, moved by its states).
     pub fn seat_humanoid(&mut self, model: Ref, seat: Option<(Ref, Xform)>) {
         let Some(hb) = self.hums.by_model.get(&model) else { return };
         let body = hb.body;
