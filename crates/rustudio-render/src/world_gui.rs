@@ -1504,9 +1504,9 @@ fn ensure_buf(
     };
     let replace_slot = |slot: &mut Option<wgpu::Buffer>, next: Option<wgpu::Buffer>| {
         if let Some(old) = std::mem::replace(slot, next) {
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
             old.destroy();
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
             drop(old);
         }
     };

@@ -59,8 +59,10 @@ pub const PART_BASE_MATERIAL_4K: bool = true;
 /// TEXCOORD0 = studs / 8); the pre-2022 table's are per material (`consts`).
 pub const STUDS_PER_TILE: f32 = 8.0;
 /// Every map is resized to this square layer size for the texture arrays.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 pub const LAYER_SIZE: u32 = 1024;
+#[cfg(target_os = "ios")]
+pub const LAYER_SIZE: u32 = 512;
 #[cfg(target_arch = "wasm32")]
 pub const LAYER_SIZE: u32 = 128;
 
@@ -360,10 +362,12 @@ pub struct Pixels {
 /// HELD_LIMIT packs (a long first frame otherwise had every pack of the
 /// place built and waiting for its upload, most of a GB).
 static HELD: AtomicU64 = AtomicU64::new(0);
-#[cfg(target_os = "ios")]
-const HELD_LIMIT: u64 = 4;
-#[cfg(not(target_os = "ios"))]
-const HELD_LIMIT: u64 = 8;
+const HELD_LIMIT: u64 = if cfg!(target_os = "ios") { 3 } else { 8 };
+
+/// Number of built material packs currently retaining CPU pixel buffers awaiting GPU upload.
+pub fn held_count() -> u64 {
+    HELD.load(Ordering::Relaxed)
+}
 
 struct Held;
 
@@ -640,7 +644,7 @@ fn store() -> &'static Store {
     static S: OnceLock<Store> = OnceLock::new();
     S.get_or_init(|| {
         #[cfg(not(target_arch = "wasm32"))]
-        for _ in 0..2 {
+        for _ in 0..if cfg!(target_os = "ios") { 1 } else { 2 } {
             std::thread::Builder::new()
                 .name("material packs".into())
                 .spawn(|| loop {

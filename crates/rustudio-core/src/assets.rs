@@ -2494,6 +2494,11 @@ impl AssetStore {
         self.memory_bytes = 0;
     }
 
+    /// Bytes currently retained in `AssetStore::memory`.
+    pub fn memory_bytes(&self) -> usize {
+        self.memory_bytes
+    }
+
     fn insert_memory(&mut self, a: AssetRef, b: Arc<Vec<u8>>) {
         #[cfg(target_os = "ios")]
         {
@@ -2930,6 +2935,11 @@ pub struct MeshCache {
 }
 
 impl MeshCache {
+    /// (parsing or waiting to upload, asked for so far).
+    pub fn counts(&self) -> (usize, usize) {
+        (self.parses.len() + self.deriving.len(), self.entries.len())
+    }
+
     /// `id`'s mesh; `colors` false: without its vertex colours when the
     /// mesh is in a Roblox format (a SpecialMesh's, scene.rs
     /// MeshAsset::vertex_colors: Studio drops them), cached apart. Decided
@@ -3406,6 +3416,11 @@ impl TextureCache {
     /// (decoding or waiting to upload, asked for so far).
     pub fn counts(&self) -> (usize, usize) {
         (self.decoding.len() + self.decoded.len(), self.entries.len())
+    }
+
+    /// Total CPU pixel bytes currently held in `TextureCache::pixels` (pinned + loose).
+    pub fn pixels_bytes(&self) -> usize {
+        self.pixels.values().map(|p| p.pixels.len()).sum()
     }
 
     /// An EditableImage's pixels (`rbxtemp://rustudio/editable/img/<n>@<gen>`),
@@ -5398,12 +5413,38 @@ pub fn bump_mesh_generation() {
     MESH_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 
+static MESH_TRIANGLES_CACHE: Mutex<Option<HashMap<String, Option<Arc<Vec<[Vec3; 3]>>>>>> = Mutex::new(None);
+
+/// Total bytes held in the global parsed mesh triangle cache.
+pub fn mesh_triangles_bytes() -> usize {
+    MESH_TRIANGLES_CACHE
+        .lock()
+        .ok()
+        .and_then(|g| {
+            g.as_ref().map(|m| {
+                m.values()
+                    .flatten()
+                    .map(|v| v.len() * std::mem::size_of::<[Vec3; 3]>())
+                    .sum()
+            })
+        })
+        .unwrap_or(0)
+}
+
+/// Drops cached parsed mesh triangles under mobile/iOS memory pressure (re-parsed on demand from disk cache).
+pub fn clear_mesh_triangles_cache() {
+    if let Ok(mut g) = MESH_TRIANGLES_CACHE.lock() {
+        if let Some(map) = g.as_mut() {
+            map.clear();
+        }
+    }
+}
+
 pub fn mesh_triangles(id: &str) -> Option<Arc<Vec<[Vec3; 3]>>> {
-    static CACHE: Mutex<Option<HashMap<String, Option<Arc<Vec<[Vec3; 3]>>>>>> = Mutex::new(None);
     if !place_content_ok(id) {
         return None;
     }
-    if let Some(hit) = CACHE.lock().ok()?.get_or_insert_with(HashMap::new).get(id) {
+    if let Some(hit) = MESH_TRIANGLES_CACHE.lock().ok()?.get_or_insert_with(HashMap::new).get(id) {
         return hit.clone();
     }
     let bytes: Option<Vec<u8>> =
@@ -5431,9 +5472,21 @@ pub fn mesh_triangles(id: &str) -> Option<Arc<Vec<[Vec3; 3]>>> {
     // Retain successful parses only, so the overlay can follow the mesh once
     // its bytes arrive instead of permanently keeping the box fallback.
     if tris.is_some() {
-        if let Ok(mut g) = CACHE.lock() {
-            g.get_or_insert_with(HashMap::new)
-                .insert(id.to_string(), tris.clone());
+        if let Ok(mut g) = MESH_TRIANGLES_CACHE.lock() {
+            let map = g.get_or_insert_with(HashMap::new);
+            #[cfg(target_os = "ios")]
+            {
+                const IOS_TRIS_CAP: usize = 16 << 20;
+                let cur: usize = map
+                    .values()
+                    .flatten()
+                    .map(|v| v.len() * std::mem::size_of::<[Vec3; 3]>())
+                    .sum();
+                if cur > IOS_TRIS_CAP {
+                    map.clear();
+                }
+            }
+            map.insert(id.to_string(), tris.clone());
         }
         bump_mesh_generation();
     }

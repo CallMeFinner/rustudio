@@ -2719,6 +2719,14 @@ impl Game {
             let lvl = prof.map_or(cap, |p| p.level().min(cap));
             prof = Some(rustudio_render::quality::Profile::at(lvl));
         }
+        // On native iOS, cap Automatic quality at level 10 (keeps full PBR
+        // materials, per-pixel local lights, sun shadows, and bloom while
+        // preventing volumetric clouds [L11+], 6-face CPU-raycast env probes
+        // [L15+], DoF/SunRays [L16+], MSAA [L17+], and 5-pass SSAO [L20+]).
+        #[cfg(target_os = "ios")]
+        if let Some(p) = prof {
+            prof = Some(rustudio_render::quality::Profile::at(p.level().min(10)));
+        }
         prof
     }
 
@@ -2802,6 +2810,14 @@ impl Game {
         if rustudio_core::rustudio_settings::mobile_ui() && ppp > 1.25 {
             ppp = 1.25;
         }
+        // On native 3x Retina iOS displays (e.g. 2778x1284 = 3.57M pixels),
+        // cap the 3D scene target at 1.75x DPR (~1620x749 = 1.21M pixels, ~3x
+        // lower fragment fillrate & ~130 MiB less HDR/depth Metal VRAM) while
+        // keeping all egui UI, HUD, and text crisp at native 3x DPR.
+        #[cfg(target_os = "ios")]
+        if ppp > 1.75 {
+            ppp = 1.75;
+        }
         let mut size = [
             (rect.width() * ppp).round().max(1.0) as u32,
             (rect.height() * ppp).round().max(1.0) as u32,
@@ -2825,10 +2841,10 @@ impl Game {
             self.frame_lighting_opts(rrect, !bg_server, quality)
         };
         // Studio's scene environment probe (env_probe.rs): the PBR
-        // technologies' 128 px indoor reflection cube. Skipped on wasm32 where
-        // 6-face probe rendering + CPU raycasts stall single-threaded Playtest.
+        // technologies' 128 px indoor reflection cube. Skipped on wasm32/iOS
+        // where 6-face probe rendering + CPU raycasts stall frame times.
         let probe = (!bg_server
-            && !cfg!(target_arch = "wasm32")
+            && !cfg!(any(target_arch = "wasm32", target_os = "ios"))
             && quality.is_none_or(|p| p.detail() >= 2.0)
             && globals.env_spec[2] > 0.5
             && std::env::var_os("RUSTUDIO_NO_ENV_PROBE").is_none())
@@ -3055,7 +3071,7 @@ impl Game {
         }
         let touch_mode = self.touch_mode();
         let mut real_touches: Vec<(egui::TouchId, egui::TouchPhase, Pos2)> = if touch_mode {
-            ctx.input(|i| {
+            coalesce_touch_moves(ctx.input(|i| {
                 i.events
                     .iter()
                     .filter_map(|e| match e {
@@ -3063,7 +3079,7 @@ impl Game {
                         _ => None,
                     })
                     .collect()
-            })
+            }))
         } else {
             Vec::new()
         };
@@ -5840,6 +5856,31 @@ mod sky_turn_tests {
     }
 }
 
+/// Collapse multiple `TouchPhase::Move` samples for the same finger within a
+/// single UI frame (e.g. 120Hz iOS touch digitizer vs 44-60 FPS frames) into a
+/// single `Move` at the finger's latest position, preserving `Start`/`End`/`Cancel`
+/// ordering and interleaved multi-touch fingers.
+fn coalesce_touch_moves(
+    touches: Vec<(egui::TouchId, egui::TouchPhase, Pos2)>,
+) -> Vec<(egui::TouchId, egui::TouchPhase, Pos2)> {
+    let mut out: Vec<(egui::TouchId, egui::TouchPhase, Pos2)> = Vec::with_capacity(touches.len());
+    let mut last_move: std::collections::HashMap<u64, usize> =
+        std::collections::HashMap::new();
+    for (id, phase, pos) in touches {
+        if matches!(phase, egui::TouchPhase::Move) {
+            if let Some(&idx) = last_move.get(&id.0) {
+                out[idx].2 = pos;
+                continue;
+            }
+            last_move.insert(id.0, out.len());
+        } else {
+            last_move.remove(&id.0);
+        }
+        out.push((id, phase, pos));
+    }
+    out
+}
+
 #[cfg(test)]
 mod decal_tests {
     use super::*;
@@ -5871,5 +5912,29 @@ mod decal_tests {
                 assert!((b - a).cross(c - a).dot(n) > 0.0, "face {face}: triangle {t:?} faces into the part");
             }
         }
+    }
+
+    #[test]
+    fn coalesce_touch_moves_merges_same_finger_and_preserves_phases() {
+        let f1 = egui::TouchId(1);
+        let f2 = egui::TouchId(2);
+        let input = vec![
+            (f1, egui::TouchPhase::Start, egui::pos2(10.0, 10.0)),
+            (f1, egui::TouchPhase::Move, egui::pos2(15.0, 10.0)),
+            (f2, egui::TouchPhase::Move, egui::pos2(100.0, 20.0)),
+            (f1, egui::TouchPhase::Move, egui::pos2(25.0, 12.0)),
+            (f2, egui::TouchPhase::Move, egui::pos2(110.0, 25.0)),
+            (f1, egui::TouchPhase::End, egui::pos2(25.0, 12.0)),
+        ];
+        let got = coalesce_touch_moves(input);
+        assert_eq!(
+            got,
+            vec![
+                (f1, egui::TouchPhase::Start, egui::pos2(10.0, 10.0)),
+                (f1, egui::TouchPhase::Move, egui::pos2(25.0, 12.0)),
+                (f2, egui::TouchPhase::Move, egui::pos2(110.0, 25.0)),
+                (f1, egui::TouchPhase::End, egui::pos2(25.0, 12.0)),
+            ]
+        );
     }
 }

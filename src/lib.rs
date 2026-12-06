@@ -1318,8 +1318,12 @@ pub fn run() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("rustudio")
         .with_app_id("rustudio")
-        .with_inner_size(size)
         .with_icon(icon);
+    // On iOS, leave inner_size unset so winit uses the full native UIScreen bounds
+    // instead of a fixed desktop window size (which letterboxes the app).
+    if !cfg!(target_os = "ios") {
+        viewport = viewport.with_inner_size(size);
+    }
     // (--no-ui: any size, the view is the whole window; mobile screens are smaller)
     if !harness.run.no_ui && !cfg!(any(target_os = "android", target_os = "ios")) {
         viewport = viewport.with_min_inner_size([900.0, 560.0]);
@@ -1331,8 +1335,10 @@ pub fn run() -> eframe::Result<()> {
     if cfg!(windows) && is_test_run(&argv) {
         viewport = viewport.with_clamp_size_to_monitor_size(false);
     }
-    if let Some(l) = &saved_layout {
-        viewport = l.window_builder(viewport);
+    if !cfg!(target_os = "ios") {
+        if let Some(l) = &saved_layout {
+            viewport = l.window_builder(viewport);
+        }
     }
     // Driven for comparison captures (src/control.rs): open without taking
     // focus and stay below other windows, so it never covers the person's

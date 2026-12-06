@@ -885,6 +885,61 @@ impl Game {
             ((hi - lo).length() * 0.5).clamp(8.0, 2000.0),
         );
     }
+
+    /// Compact one-line subsystem memory breakdown for iOS Jetsam diagnostics.
+    pub fn memory_detail(&self) -> String {
+        let render = self
+            .renderer
+            .as_ref()
+            .map(|r| r.memory_summary())
+            .unwrap_or_else(|| "no_renderer".to_string());
+        let (tex_q, tex_total) = self.textures.counts();
+        let (mesh_q, mesh_total) = self.meshes.counts();
+        let voxels_chunks = self
+            .terrain_drawn
+            .as_ref()
+            .map_or(0, |(_, _, v)| v.chunk_count());
+        // Each 32^3 voxel chunk holds 32 KiB mat + 32 KiB occ (+ optional water).
+        let voxels_mib = (voxels_chunks * 64) >> 10;
+        let tris_mib = rustudio_core::assets::mesh_triangles_bytes() >> 20;
+        let (col_q, col_n) = rustudio_physics::collision::stats();
+        let (pcm_bytes, pcm_n) = rustudio_engine::runtime::domains::media::pcm_cache_stats();
+        let q_lvl = self.automatic_quality.profile().level();
+        let cpu_ms = self.quality_cpu_ms;
+        let (lua_s, lua_c) = self
+            .play
+            .as_ref()
+            .map_or((0usize, 0usize), |s| s.lua_memory_bytes());
+        let (c_orph, c_dest, c_slots, c_phys) = self
+            .play
+            .as_ref()
+            .map_or((0, 0, 0, 0), |s| s.play_diag_counts());
+        format!(
+            "q=L{} cpu={:.1}ms {render} | assets={}MiB tex_px={}MiB(q={}/{}) mesh(q={}/{}) tris={}MiB col=({}/{}) pcm={}MiB({}) lua=({}+{}MiB) cli=(orph={},dest={},slots={},phys={}) voxels={}MiB({}) scene_parts={}",
+            q_lvl,
+            cpu_ms,
+            self.assets.memory_bytes() >> 20,
+            self.textures.pixels_bytes() >> 20,
+            tex_q,
+            tex_total,
+            mesh_q,
+            mesh_total,
+            tris_mib,
+            col_q,
+            col_n,
+            pcm_bytes >> 20,
+            pcm_n,
+            lua_s >> 20,
+            lua_c >> 20,
+            c_orph,
+            c_dest,
+            c_slots,
+            c_phys,
+            voxels_mib,
+            voxels_chunks,
+            self.scene.parts.len(),
+        )
+    }
 }
 
 pub fn build_demo_parts(doc: &mut Document) -> Ref {

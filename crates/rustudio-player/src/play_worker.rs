@@ -1373,7 +1373,9 @@ impl Game {
         match std::env::var("RUSTUDIO_PLAY_WORKER").as_deref() {
             Ok("0") => false,
             Ok("1") => true,
-            _ => self.fixed_dt.is_none(),
+            // On iOS, running Play in-process avoids duplicating the full place
+            // DataModel and presentation mirror across threads under the 3 GiB Jetsam cap.
+            _ => !cfg!(target_os = "ios") && self.fixed_dt.is_none(),
         }
     }
 

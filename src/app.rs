@@ -4062,6 +4062,22 @@ impl eframe::App for RustudioApp {
                 }
             }
         }
+        #[cfg(target_os = "ios")]
+        {
+            // egui-winit 0.36 populates `raw.safe_area_insets` from UIKit's
+            // `UIWindow.safeAreaInsets`, which shrinks `ctx.content_rect()`.
+            // Our Mobile HUD / Start Page / Play UI already apply safe-area
+            // insets explicitly via `android_bridge::safe_insets_dp()` on top
+            // of `ctx.content_rect()`, so leaving egui's insets set would
+            // double-inset every edge (~100pt instead of ~47pt). Clear egui's
+            // safe_area_insets so `content_rect() == viewport_rect()` and
+            // full-bleed panels + HUD bars align cleanly.
+            // Note: do NOT clamp `raw.max_texture_side` to 4096 on iOS — Metal
+            // supports 16384px wide font atlases (16384x512 = same 32 MiB as
+            // 4096x2048), whereas clamping to 4096 on 3x Retina causes glyph
+            // atlas repacks/resets that corrupt cached text UVs.
+            raw.safe_area_insets = Some(egui::SafeAreaInsets::default());
+        }
         // A scripted run's window on Windows sits on the real desktop: the
         // person's (or an idle session's) mouse pointer over it would hover
         // and click like the script (a ribbon tooltip in a screenshot). Linux
@@ -4283,8 +4299,89 @@ impl RustudioApp {
         }
         // Files opened from iOS Files / AirDrop / Share Sheet.
         #[cfg(target_os = "ios")]
-        while let Some(p) = rustudio_core::ios_ffi::take_pending_open_url() {
-            ed.request(PendingAction::Open(Some(p)));
+        {
+            while let Some(p) = rustudio_core::ios_ffi::take_pending_open_url() {
+                ed.request(PendingAction::Open(Some(p)));
+            }
+            // Periodic iOS Jetsam footprint tracking (logs whenever footprint shifts >= 32 MiB or every 15s on first samples).
+            static LAST_MEM_LOG: std::sync::Mutex<Option<(std::time::Instant, u64)>> = std::sync::Mutex::new(None);
+            if let Ok(mut slot) = LAST_MEM_LOG.lock() {
+                let due = slot.is_none_or(|(t, _)| t.elapsed() >= std::time::Duration::from_secs(10));
+                if due {
+                    if let Some((used, avail)) = rustudio_core::platform::memory_stats_mb() {
+                        let prev = slot.map(|(_, u)| u).unwrap_or(u64::MAX);
+                        if prev == u64::MAX || used.abs_diff(prev) >= 32 {
+                            let (h_used, h_alloc, metal) =
+                                rustudio_core::platform::memory_breakdown_mb().unwrap_or((0, 0, 0));
+                            log::info!(
+                                target: "rustudio::mem",
+                                "[mem] heartbeat: footprint={used} MiB, avail={avail} MiB, heap={h_used}/{h_alloc} MiB, metal={metal} MiB, playing={} | {}",
+                                ed.game.is_playing(),
+                                ed.game.memory_detail(),
+                            );
+                            *slot = Some((std::time::Instant::now(), used));
+                        } else {
+                            *slot = Some((std::time::Instant::now(), prev));
+                        }
+                    }
+                }
+            }
+            // React to UIApplicationDidReceiveMemoryWarningNotification OR
+            // proactively trim when Jetsam headroom dips below 260 MiB. When
+            // headroom is still healthy (>= 450 MiB), throttle OS warning trims
+            // to once per 30s so repeated iOS warnings don't cause 70ms hitches
+            // every 5 seconds during steady-state gameplay.
+            static LAST_TRIM: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+            let avail_mb = rustudio_core::platform::memory_stats_mb().map(|(_, avail)| avail);
+            let os_warning = rustudio_core::platform::low_memory();
+            let low_headroom = !os_warning && avail_mb.is_some_and(|avail| avail < 260);
+            if os_warning || low_headroom {
+                let tight = avail_mb.is_none_or(|avail| avail < 450);
+                let cooldown = if os_warning && tight {
+                    std::time::Duration::from_secs(2)
+                } else if low_headroom {
+                    std::time::Duration::from_secs(12)
+                } else {
+                    std::time::Duration::from_secs(30)
+                };
+                let should_trim = LAST_TRIM.lock().ok().is_some_and(|mut slot| {
+                    let due = slot.is_none_or(|t| t.elapsed() >= cooldown);
+                    if due {
+                        *slot = Some(std::time::Instant::now());
+                    }
+                    due
+                });
+                if should_trim {
+                    let label = if os_warning {
+                        "iOS memory warning"
+                    } else {
+                        "iOS low-headroom trim"
+                    };
+                    rustudio_core::platform::log_memory(&format!(
+                        "{label} (before trim) | {}",
+                        ed.game.memory_detail()
+                    ));
+                    ed.game.trim_play_memory();
+                    ed.game.assets.trim_memory();
+                    ed.game.textures.evict_all_loose();
+                    rustudio_core::assets::clear_mesh_triangles_cache();
+                    rustudio_core::mesh_bvh::clear_cache();
+                    rustudio_physics::physics::clear_caches();
+                    rustudio_engine::gui::clear_measured_cache();
+                    rustudio_engine::runtime::domains::media::clear_pcm_cache();
+                    if let Some(rs) = ed.game.render_state.as_ref() {
+                        let _ = rs.device.poll(egui_wgpu::wgpu::PollType::Poll);
+                    }
+                    if os_warning {
+                        rustudio_render::gpu_health::mark_oom(
+                            "iOS memory warning",
+                            "UIApplicationDidReceiveMemoryWarningNotification",
+                        );
+                    }
+                    rustudio_core::heap::trim();
+                    rustudio_core::platform::log_memory(&format!("{label} (after trim)"));
+                }
+            }
         }
         ed.poll_file_dialogs();
         ed.poll_model_imports();

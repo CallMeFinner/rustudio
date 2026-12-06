@@ -122,23 +122,24 @@ pub fn decode_with_orig_size(bytes: &[u8], mobile_max_dim: u32) -> Result<(Rgba,
         ));
     };
     let orig = [img.width, img.height];
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
     let img = if crate::rustudio_settings::mobile_ui() && mobile_max_dim > 0 {
         downsample_max(img, mobile_max_dim)
     } else {
         img
     };
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     let _ = mobile_max_dim;
     Ok((img, orig))
 }
 
 /// Decodes PNG, JPEG or DDS bytes, detected by magic number.
 pub fn decode(bytes: &[u8]) -> Result<Rgba, String> {
-    decode_with_orig_size(bytes, 256).map(|(img, _)| img)
+    let max_dim = if cfg!(target_os = "ios") { 512 } else { 256 };
+    decode_with_orig_size(bytes, max_dim).map(|(img, _)| img)
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", target_os = "ios"))]
 fn downsample_max(mut img: Rgba, max_dim: u32) -> Rgba {
     while img.width > max_dim || img.height > max_dim {
         let nw = (img.width / 2).max(1);
@@ -844,10 +845,7 @@ pub type Decoded = Result<(Rgba, Option<Vec<u8>>, Option<Waiting>), String>;
 /// load's hundreds of images (each with its mip chain, ~10 MB at 1024²)
 /// otherwise all sat in memory at once.
 static WAITING_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-#[cfg(target_os = "ios")]
-const WAITING_LIMIT: usize = 24 << 20;
-#[cfg(not(target_os = "ios"))]
-const WAITING_LIMIT: usize = 192 << 20;
+const WAITING_LIMIT: usize = if cfg!(target_os = "ios") { 16 << 20 } else { 192 << 20 };
 
 /// A decoded image's share of WAITING_BYTES, given back when it is dropped
 /// (uploaded, or its cache gone).
@@ -936,11 +934,13 @@ pub fn decode_async(bytes: std::sync::Arc<Vec<u8>>, done: std::sync::mpsc::Sende
         let (tx, rx) = mpsc::channel::<Job>();
         let rx = std::sync::Arc::new(Mutex::new(rx));
         let n = if cfg!(target_os = "ios") {
-            2
+            // Single async decode worker on iOS avoids multi-thread 4K image
+            // spikes and extra libmalloc per-thread magazine arenas.
+            1
         } else {
-            std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8) / 2
+            (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8) / 2).max(1)
         };
-        for i in 0..n.max(1) {
+        for i in 0..n {
             let rx = rx.clone();
             let _ = std::thread::Builder::new().name(format!("tex-decode-{i}")).spawn(move || loop {
                 let job = rx.lock().ok().and_then(|r| r.recv().ok());

@@ -1121,6 +1121,17 @@ pub fn weak_gpu() -> bool {
 
 /// A Performance row's default when nothing is saved or set.
 fn choice_default(key: &str) -> Option<&'static str> {
+    if cfg!(target_os = "ios") {
+        return match key {
+            "resolution" => Some("50"),
+            "detail" => Some("medium"),
+            "ssao" => Some("off"),
+            "shadows" => Some("reduced"),
+            "grass" => Some("reduced"),
+            "present" => Some("fifo"),
+            _ => None,
+        };
+    }
     (key == "quality" && weak_gpu()).then_some("automatic")
 }
 

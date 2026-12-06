@@ -374,6 +374,10 @@ pub struct MobileUiState {
     /// Last rendered screen rects of each widget (used by Customize Mode overlay).
     widget_rects: HashMap<String, Rect>,
     drag_edit: Option<HudDragEdit>,
+    /// User-dragged top-left position of the Playtest Stop/FPS pill (`None` = default top-right).
+    play_pill_pos: Option<Pos2>,
+    /// Last measured size of the Playtest Stop/FPS pill (for safe-area clamping).
+    play_pill_size: Vec2,
     pub cmd_input: String,
     pub open_scripts: Vec<Ref>,
     pub active_script: Option<Ref>,
@@ -470,6 +474,8 @@ impl Default for MobileUiState {
             add_action_category: 0,
             widget_rects: HashMap::new(),
             drag_edit: None,
+            play_pill_pos: None,
+            play_pill_size: Vec2::ZERO,
             cmd_input: String::new(),
             open_scripts: Vec::new(),
             active_script: None,
@@ -2310,17 +2316,34 @@ impl Editor {
         let top_y = screen.min.y + insets[1] + if portrait { 12.0 } else { 10.0 };
         let right_pad = insets[2].max(if portrait { 8.0 } else { 16.0 });
         let mode = self.game.play.as_ref().map(|p| p.mode);
-        // Anchor top-right in the topbar row so it stays completely clear of
+        // Default top-right in the topbar row so it stays completely clear of
         // Roblox's top-left Chrome Unibar AND never overlaps SettingsHub's tabs.
+        // Users can also drag the FPS side to move the whole pill anywhere inside
+        // the safe screen bounds.
         let stop_w = if portrait { 54.0 } else { 62.0 };
         let btn_h = if portrait { 26.0 } else { 28.0 };
         let icon_btn_w = btn_h + 4.0;
         let stop_fs = if portrait { 11.5 } else { 12.5 };
         let sub_fs = if portrait { 10.5 } else { 11.5 };
-        egui::Area::new(egui::Id::new("mobile_play_top_pill"))
+        let est = if self.mobile_ui.play_pill_size.x > 1.0 && self.mobile_ui.play_pill_size.y > 1.0 {
+            self.mobile_ui.play_pill_size
+        } else {
+            Vec2::new(if portrait { 196.0 } else { 224.0 }, btn_h + 8.0)
+        };
+        let min_x = screen.min.x + insets[0].max(6.0);
+        let max_x = (screen.max.x - insets[2].max(6.0) - est.x).max(min_x);
+        let min_y = screen.min.y + insets[1].max(6.0);
+        let max_y = (screen.max.y - insets[3].max(6.0) - est.y).max(min_y);
+        let default_pos = Pos2::new((screen.max.x - right_pad - est.x).clamp(min_x, max_x), top_y.clamp(min_y, max_y));
+        let pill_pos = match self.mobile_ui.play_pill_pos {
+            Some(p) => Pos2::new(p.x.clamp(min_x, max_x), p.y.clamp(min_y, max_y)),
+            None => default_pos,
+        };
+        let area_resp = egui::Area::new(egui::Id::new("mobile_play_top_pill"))
             .order(egui::Order::Middle)
             .sense(Sense::click_and_drag())
-            .anchor(Align2::RIGHT_TOP, Vec2::new(-right_pad, top_y))
+            .fixed_pos(pill_pos)
+            .constrain(false)
             .show(ctx, |ui| {
                 glass_frame(Margin::symmetric(if portrait { 6 } else { 8 }, 4), 18, 0.88).show(ui, |ui| {
                     ui.horizontal_centered(|ui| {
@@ -2613,18 +2636,43 @@ impl Editor {
                                 }
                             }
                         }
-                        let fps_w = if portrait { 42.0 } else { 48.0 };
-                        let (fr, _) = ui.allocate_exact_size(Vec2::new(fps_w, btn_h), Sense::hover());
+                        // Draggable FPS handle: drag here to reposition the Stop/FPS pill anywhere.
+                        let fps_w = if portrait { 52.0 } else { 58.0 };
+                        let (fr, fps_resp) = ui.allocate_exact_size(Vec2::new(fps_w, btn_h), Sense::drag());
+                        if fps_resp.dragged() {
+                            ui.painter().rect_filled(fr, 10.0, glass_ink(28));
+                        }
+                        let text_center = Pos2::new(fr.center().x - 4.0, fr.center().y);
                         ui.painter().text(
-                            fr.center(),
+                            text_center,
                             Align2::CENTER_CENTER,
                             format!("{:.0} fps", self.fps),
                             FontId::monospace(sub_fs),
-                            theme::text_dim(),
+                            if fps_resp.dragged() { theme::text() } else { theme::text_dim() },
                         );
+                        // Subtle 2x3 grip dots on the right edge to hint draggability.
+                        let dot_col = theme::text_dim().gamma_multiply(if fps_resp.dragged() { 0.9 } else { 0.45 });
+                        for row in -1i32..=1 {
+                            for col in 0i32..=1 {
+                                let dp = Pos2::new(fr.max.x - 6.0 + col as f32 * 3.0, fr.center().y + row as f32 * 3.5);
+                                ui.painter().circle_filled(dp, 1.0, dot_col);
+                            }
+                        }
+                        if fps_resp.drag_started() {
+                            android_bridge::haptic(HapticKind::Tick);
+                        }
+                        if fps_resp.dragged() {
+                            let next = pill_pos + fps_resp.drag_delta();
+                            self.mobile_ui.play_pill_pos = Some(Pos2::new(
+                                next.x.clamp(min_x, max_x),
+                                next.y.clamp(min_y, max_y),
+                            ));
+                            ctx.request_repaint();
+                        }
                     });
                 });
             });
+        self.mobile_ui.play_pill_size = area_resp.response.rect.size();
     }
 
     /// Floating Output & Command Bar sheet shown during Mobile Playtest when
@@ -3729,6 +3777,7 @@ impl Editor {
         let mut pending_action: Option<MobileAction> = None;
         let mut pending_dropdown: Option<(String, Pos2)> = None;
         let mut pending_play = false;
+        let mut pending_play_pill_drag: Option<(String, [f32; 4], [f32; 2], [f32; 2], bool)> = None;
         let mut pending_switch_drawer_page: Option<usize> = None;
 
         for w in &widgets {
@@ -3778,16 +3827,45 @@ impl Editor {
                                     if ui.add_sized([play_w, play_h], play_btn).clicked() {
                                         pending_play = true;
                                     }
-                                    if !portrait || screen.width() > 380.0 {
-                                        let fps_w = 48.0 * pl.scale.clamp(0.85, 1.25);
-                                        let (fr, _) = ui.allocate_exact_size(Vec2::new(fps_w, play_h), Sense::hover());
+                                    if !portrait || screen.width() >= 340.0 {
+                                        let fps_w = 56.0 * pl.scale.clamp(0.85, 1.25);
+                                        let (fr, fps_resp) = ui.allocate_exact_size(
+                                            Vec2::new(fps_w, play_h),
+                                            if pill_interact { Sense::drag() } else { Sense::hover() },
+                                        );
+                                        if fps_resp.dragged() {
+                                            ui.painter().rect_filled(fr, 10.0, glass_ink(28));
+                                        }
+                                        let text_center = Pos2::new(fr.center().x - 4.0, fr.center().y);
                                         ui.painter().text(
-                                            fr.center(),
+                                            text_center,
                                             Align2::CENTER_CENTER,
                                             format!("{:.0} fps", self.fps),
                                             FontId::monospace(11.0 * pl.scale.clamp(0.85, 1.2)),
-                                            theme::text_dim(),
+                                            if fps_resp.dragged() { theme::text() } else { theme::text_dim() },
                                         );
+                                        let dot_col = theme::text_dim().gamma_multiply(if fps_resp.dragged() { 0.9 } else { 0.45 });
+                                        for row in -1i32..=1 {
+                                            for col in 0i32..=1 {
+                                                let dp = Pos2::new(fr.max.x - 6.0 + col as f32 * 3.0, fr.center().y + row as f32 * 3.5);
+                                                ui.painter().circle_filled(dp, 1.0, dot_col);
+                                            }
+                                        }
+                                        if fps_resp.drag_started() {
+                                            android_bridge::haptic(HapticKind::Tick);
+                                        }
+                                        if fps_resp.dragged() || fps_resp.drag_stopped() {
+                                            let d = if fps_resp.dragged() { fps_resp.drag_delta() } else { Vec2::ZERO };
+                                            let nx = (x + d.x).clamp(b[0], (b[2] - est[0]).max(b[0]));
+                                            let ny = (y + d.y).clamp(b[1], (b[3] - est[1]).max(b[1]));
+                                            pending_play_pill_drag = Some((
+                                                w.id.clone(),
+                                                b,
+                                                [nx, ny],
+                                                est,
+                                                fps_resp.drag_stopped(),
+                                            ));
+                                        }
                                     }
                                 });
                             });
@@ -4664,6 +4742,19 @@ impl Editor {
                     self.mobile_ui.anims.drawer,
                 );
             }
+        }
+        if let Some((wid, b, new_pos, sz, stopped)) = pending_play_pill_drag {
+            if let Some(w) = self.mobile_ui.layout.widget_mut(&wid) {
+                let pl_mut = w.placement_mut(portrait);
+                pl_mut.set_from_top_left(b, new_pos, sz);
+                if pl_mut.anchor_h == rustudio_core::mobile_layout::AnchorH::Center {
+                    pl_mut.offset_x = (new_pos[0] + sz[0] * 0.5) - screen.center().x;
+                }
+            }
+            if stopped {
+                android_bridge::save_mobile_layout(&self.mobile_ui.layout);
+            }
+            ctx.request_repaint();
         }
         if pending_play {
             android_bridge::haptic(HapticKind::Double);
@@ -8224,11 +8315,16 @@ impl Editor {
                                                 .corner_radius(CornerRadius::same(8));
                                                 if ui.add_sized([gfx_w, 30.0], btn).clicked() {
                                                     android_bridge::haptic(HapticKind::Tick);
-                                                    let q_def = if rustudio_core::rustudio_settings::weak_gpu() {
+                                                    let q_def = if cfg!(target_os = "ios") {
+                                                        "manual"
+                                                    } else if rustudio_core::rustudio_settings::weak_gpu() {
                                                         "automatic"
                                                     } else {
                                                         "manual"
                                                     };
+                                                    let sh_def = if cfg!(target_os = "ios") { "reduced" } else { "full" };
+                                                    let ssao_def = if cfg!(target_os = "ios") { "off" } else { "on" };
+                                                    let gr_def = if cfg!(target_os = "ios") { "reduced" } else { "full" };
                                                     match id {
                                                         "auto" => {
                                                             rustudio_core::rustudio_settings::set_choice("quality", "automatic", q_def);
@@ -8236,26 +8332,26 @@ impl Editor {
                                                         "low" => {
                                                             rustudio_core::rustudio_settings::set_choice("quality", "manual", q_def);
                                                             rustudio_core::rustudio_settings::set_choice("detail", "low", "high");
-                                                            rustudio_core::rustudio_settings::set_choice("shadows", "off", "full");
-                                                            rustudio_core::rustudio_settings::set_choice("ssao", "off", "on");
+                                                            rustudio_core::rustudio_settings::set_choice("shadows", "off", sh_def);
+                                                            rustudio_core::rustudio_settings::set_choice("ssao", "off", ssao_def);
                                                             rustudio_core::rustudio_settings::set_choice("bloom", "off", "on");
-                                                            rustudio_core::rustudio_settings::set_choice("grass", "off", "full");
+                                                            rustudio_core::rustudio_settings::set_choice("grass", "off", gr_def);
                                                         }
                                                         "med" => {
                                                             rustudio_core::rustudio_settings::set_choice("quality", "manual", q_def);
                                                             rustudio_core::rustudio_settings::set_choice("detail", "medium", "high");
-                                                            rustudio_core::rustudio_settings::set_choice("shadows", "reduced", "full");
-                                                            rustudio_core::rustudio_settings::set_choice("ssao", "off", "on");
+                                                            rustudio_core::rustudio_settings::set_choice("shadows", "reduced", sh_def);
+                                                            rustudio_core::rustudio_settings::set_choice("ssao", "off", ssao_def);
                                                             rustudio_core::rustudio_settings::set_choice("bloom", "off", "on");
-                                                            rustudio_core::rustudio_settings::set_choice("grass", "reduced", "full");
+                                                            rustudio_core::rustudio_settings::set_choice("grass", "reduced", gr_def);
                                                         }
                                                         _ => {
                                                             rustudio_core::rustudio_settings::set_choice("quality", "manual", q_def);
                                                             rustudio_core::rustudio_settings::set_choice("detail", "high", "high");
-                                                            rustudio_core::rustudio_settings::set_choice("shadows", "full", "full");
-                                                            rustudio_core::rustudio_settings::set_choice("ssao", "off", "on");
+                                                            rustudio_core::rustudio_settings::set_choice("shadows", "full", sh_def);
+                                                            rustudio_core::rustudio_settings::set_choice("ssao", "off", ssao_def);
                                                             rustudio_core::rustudio_settings::set_choice("bloom", "on", "on");
-                                                            rustudio_core::rustudio_settings::set_choice("grass", "full", "full");
+                                                            rustudio_core::rustudio_settings::set_choice("grass", "full", gr_def);
                                                         }
                                                     }
                                                     rustudio_core::rustudio_settings::flush();

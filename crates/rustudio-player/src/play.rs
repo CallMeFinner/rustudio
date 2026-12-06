@@ -213,6 +213,38 @@ impl PlaySession {
             None => self.presentation.as_ref().map_or_else(|| &self.physics.skip, |view| &view.skip),
         }
     }
+
+    /// (server, client) Luau VM heap bytes for mobile memory diagnostics.
+    pub(crate) fn lua_memory_bytes(&self) -> (usize, usize) {
+        let srv = self.server.as_ref().map_or(0, |x| x.runtime.lua.used_memory());
+        let mut cli = self.client.as_ref().map_or(0, |x| x.runtime.lua.used_memory());
+        for slot in &self.client_slots {
+            if let Some(c) = slot.as_ref().and_then(|s| s.side.as_ref()) {
+                cli = cli.saturating_add(c.runtime.lua.used_memory());
+            }
+        }
+        (srv, cli)
+    }
+
+    /// (client_orphans, client_destroyed, client_lua_slots, client_phys_fixed)
+    /// for iOS Jetsam diagnostics.
+    pub(crate) fn play_diag_counts(&self) -> (usize, usize, usize, usize) {
+        let (orph, dest, slots) = self
+            .client
+            .as_ref()
+            .map(|c| {
+                let (o, d) = c
+                    .with_world(|w| (w.orphans.len(), w.destroyed.len()))
+                    .unwrap_or((0, 0));
+                (o, d, c.runtime.lua_slots())
+            })
+            .unwrap_or((0, 0, 0));
+        let cphys = self
+            .client_sim
+            .physics()
+            .map_or(0, |p| p.counts().1);
+        (orph, dest, slots, cphys)
+    }
 }
 
 struct PlayFrameInput {
@@ -680,6 +712,7 @@ pub struct PlaySession {
     /// (assets::place_content_allowed).
     _scripts_running: Option<rustudio_core::assets::ScriptsRunning>,
     saved_doc: Option<Document>,
+    spilled_saved_blobs: Option<rustudio_core::doc::SpilledBlobs>,
     saved_cam: Camera,
     saved_sel: Vec<Ref>,
     server: Option<SideState>,
@@ -851,6 +884,7 @@ impl PlaySession {
             sa_stepped: false,
             _scripts_running: None,
             saved_doc: Some(saved_doc),
+            spilled_saved_blobs: None,
             saved_cam,
             saved_sel,
             server: None,
@@ -1332,6 +1366,85 @@ fn new_side(mode: RunMode, side: Side, peer: bool, signal_mode: SignalMode) -> R
 impl Game {
     pub fn is_playing(&self) -> bool {
         self.play.is_some()
+    }
+
+    /// Runs a full Luau garbage collection pass + orphan DOM sweep on any active
+    /// Play VMs to reclaim transient script allocations and destroyed zone parts
+    /// under iOS/mobile memory pressure. Must be called outside a play tick
+    /// (when the shown document is in `self.doc`).
+    pub fn trim_play_memory(&mut self) {
+        let can_gc = self
+            .play
+            .as_ref()
+            .is_some_and(|s| s.presentation.is_none() && s.server.is_some());
+        if !can_gc {
+            return;
+        }
+        self.server_front();
+        self.trim_play_memory_server_front();
+        self.shown_front();
+    }
+
+    /// Same as [`Self::trim_play_memory`], assuming `self.server_front()` is
+    /// already active (e.g. inside `tick_play`).
+    fn trim_play_memory_server_front(&mut self) {
+        let can_gc = self
+            .play
+            .as_ref()
+            .is_some_and(|s| s.presentation.is_none() && s.server.is_some());
+        if !can_gc {
+            return;
+        }
+        let (client_count, viewed_client, pinned_players, pinned_models) = self
+            .play
+            .as_ref()
+            .map(|s| {
+                (
+                    s.client_count,
+                    s.viewed_client,
+                    s.all_players().into_iter().collect::<HashSet<Ref>>(),
+                    s.all_player_character_models().into_iter().collect::<HashSet<Ref>>(),
+                )
+            })
+            .unwrap_or_default();
+        let mut more = false;
+        self.with_side(Side::Server, |rt, _, map| {
+            rt.gc_collect();
+            for _ in 0..4 {
+                let _ = rt.collect(
+                    &|r| pinned_players.contains(&r) || pinned_models.contains(&r) || map.s2c.contains_key(&r),
+                    60_000,
+                );
+                let cut = rt.world_mut().is_some_and(|w| w.gc_cut);
+                if !cut {
+                    return;
+                }
+            }
+            more = true;
+        });
+        for idx in 0..client_count {
+            self.swap_client(idx);
+            self.with_side(Side::Client, |rt, _, map| {
+                rt.gc_collect();
+                for _ in 0..4 {
+                    let freed = rt.collect(&|r| map.c2s.contains_key(&r), 60_000);
+                    map.forget_collected_client(&freed);
+                    let cut = rt.world_mut().is_some_and(|w| w.gc_cut);
+                    if !cut {
+                        return;
+                    }
+                }
+                more = true;
+            });
+        }
+        if client_count > 0 {
+            self.swap_client(viewed_client);
+        }
+        if more {
+            if let Some(s) = self.play.as_mut() {
+                s.gc_more = true;
+            }
+        }
     }
 
     /// The edit document Play keeps while it runs (the plugin host's).
@@ -1840,6 +1953,32 @@ impl Game {
         let mut server_doc = self
             .doc
             .clone_for_play(format!("{} ({label}: Server)", self.doc.title));
+        // On iOS, spill the paused edit document's heavy binary/script blobs to
+        // NVMe immediately (before client_doc, Physics, and Luau VMs allocate)
+        // while keeping every instance & Ref intact for Team Create.
+        #[cfg(target_os = "ios")]
+        let spilled_saved_blobs = {
+            let spill_path = rustudio_core::paths::cache().join("play-saved-doc.spill");
+            let doc_to_spill = edit_doc.as_mut().unwrap_or(&mut self.doc);
+            match doc_to_spill.spill_heavy_blobs(&spill_path) {
+                Ok(s) => {
+                    rustudio_core::platform::log_memory(&format!(
+                        "play: spilled {} MiB of saved_doc blobs ({} props, kept {})",
+                        s.total_bytes >> 20,
+                        s.spilled_props,
+                        s.kept_props,
+                    ));
+                    Some(s)
+                }
+                Err(e) => {
+                    log::warn!("play: failed to spill saved_doc blobs: {e}");
+                    None
+                }
+            }
+        };
+        #[cfg(not(target_os = "ios"))]
+        let spilled_saved_blobs: Option<rustudio_core::doc::SpilledBlobs> = None;
+        rustudio_core::platform::log_memory("play: after server_doc + spill");
         // Roblox's default PlayerModule, PlayerScriptsLoader and
         // RbxCharacterSounds join StarterPlayerScripts, as Studio does.
         // Every Roblox DataModel has these services, even when the file
@@ -2052,6 +2191,7 @@ impl Game {
         };
         self.play = Some(PlaySession {
             _scripts_running: Some(scripts_running),
+            spilled_saved_blobs,
             server: Some(server),
             client: first_client,
             other_doc: first_doc,
@@ -2155,7 +2295,7 @@ impl Game {
             }
         }
         self.start_autoplay_sounds();
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
         if rustudio_core::rustudio_settings::mobile_ui() {
             self.with_side(Side::Server, |rt, _, _| rt.gc_collect());
             for idx in 0..client_count {
@@ -2294,6 +2434,11 @@ impl Game {
         // and each Client renders in its own OS window.
         if self.play_shows_client && !self.is_multi_window() {
             self.show_play_side(Side::Client, host);
+        }
+        #[cfg(target_os = "ios")]
+        {
+            self.trim_play_memory();
+            rustudio_core::heap::trim();
         }
     }
 
@@ -2843,23 +2988,44 @@ impl Game {
         let Some(mut s) = self.play.take() else {
             return;
         };
-        if let Some(d) = s.saved_doc.take() {
+        let saved_doc = s.saved_doc.take();
+        let spilled_saved_blobs = s.spilled_saved_blobs.take();
+        let saved_sel = std::mem::take(&mut s.saved_sel);
+        let saved_cam = s.saved_cam.clone();
+        let had_presentation = s.presentation.is_some();
+        let play_time = s.time;
+        // Drop Play's Server/Client DataModels, Luau VMs, and Physics FIRST so
+        // RAM is freed before restoring spilled edit blobs on iOS.
+        drop(s);
+        #[cfg(target_os = "ios")]
+        {
+            rustudio_physics::physics::clear_all_caches();
+            rustudio_core::mesh_bvh::clear_cache();
+            rustudio_core::assets::clear_mesh_triangles_cache();
+            rustudio_engine::gui::clear_measured_cache();
+            rustudio_core::heap::trim();
+        }
+        if let Some(mut d) = saved_doc {
+            if let Some(spill) = spilled_saved_blobs {
+                d.restore_heavy_blobs(spill);
+            }
             self.doc = d;
         }
+        rustudio_core::platform::log_memory("play: after stop_play restore");
         self.edit_audio.stop_playback();
         self.doc.discard_marks_for(doc::Reader::EditAudio);
-        self.doc.selection = s.saved_sel.clone();
-        self.cam = s.saved_cam.clone();
+        self.doc.selection = saved_sel;
+        self.cam = saved_cam;
         self.scene = rustudio_render::scene::Scene::default();
         host.document_changed(&self.doc);
         if !teleporting {
             rustudio_engine::play_teleport::clear_request();
             rustudio_engine::play_teleport::set_in_flight(false);
         }
-        if s.presentation.is_none() && !teleporting {
+        if !had_presentation && !teleporting {
             self.info(format!(
                 "■ Stopped after {:.1} s; the edit DataModel is back as it was",
-                s.time
+                play_time
             ));
         }
     }
@@ -3230,6 +3396,37 @@ impl Game {
                 self.with_side(Side::Client, |rt, _, _| rt.gc_step(dt as f64));
             }
             self.swap_client(viewed_client);
+        }
+        // On iOS, trigger an aggressive Luau GC + orphan sweep when a VM bursts
+        // past 220 MiB (e.g. a zone streaming script creating/destroying
+        // 40k-part zones during teleports) immediately rather than waiting for
+        // a delayed OS memory warning cooldown while Lua bloats past 500 MiB.
+        #[cfg(target_os = "ios")]
+        {
+            static LAST_BURST_GC: std::sync::Mutex<Option<std::time::Instant>> =
+                std::sync::Mutex::new(None);
+            let (lua_s, lua_c) = self
+                .play
+                .as_ref()
+                .map_or((0usize, 0usize), |s| s.lua_memory_bytes());
+            const BURST_SIDE_BYTES: usize = 220 << 20;
+            const BURST_TOTAL_BYTES: usize = 260 << 20;
+            if lua_s >= BURST_SIDE_BYTES
+                || lua_c >= BURST_SIDE_BYTES
+                || lua_s.saturating_add(lua_c) >= BURST_TOTAL_BYTES
+            {
+                let due = LAST_BURST_GC.lock().ok().is_some_and(|mut slot| {
+                    let ok = slot.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(750));
+                    if ok {
+                        *slot = Some(std::time::Instant::now());
+                    }
+                    ok
+                });
+                if due {
+                    self.trim_play_memory_server_front();
+                    rustudio_core::heap::trim();
+                }
+            }
         }
         let Some(s) = self.play.as_mut() else { return };
         if !pass {
@@ -10124,5 +10321,61 @@ mod autoplay_sound_tests {
                 "{side:?}"
             );
         }
+    }
+
+    /// `trim_play_memory` is called from the host frame loop while the client
+    /// DataModel is in `self.doc` (`shown_front()`). It must swap the server
+    /// document back to front before entering `with_side`, otherwise the client
+    /// collector looks up client orphan Refs in the server DOM, drops them from
+    /// `w.orphans`, and leaks their destroyed instances in `client_doc` forever.
+    #[test]
+    fn trim_play_memory_reclaims_client_orphans_while_showing_client() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        assert!(game.is_playing());
+        assert_eq!(game.play.as_ref().unwrap().showing, Side::Client);
+        let before_dom = game.doc.dom.descendants().count();
+        let (orph_init, dest_init, slots_init, _) = game.play.as_ref().unwrap().play_diag_counts();
+        assert_eq!(
+            game.run_luau(
+                Side::Client,
+                r#"
+                local folder = Instance.new("Folder")
+                folder.Name = "TempZone"
+                for i = 1, 200 do
+                    local p = Instance.new("Part")
+                    p.Name = "P" .. i
+                    p.Parent = folder
+                end
+                folder.Parent = workspace
+                folder:Destroy()
+                "#,
+            ),
+            None
+        );
+        let (orph_before, dest_before, slots_before, _) = game.play.as_ref().unwrap().play_diag_counts();
+        assert!(
+            orph_before >= orph_init + 200,
+            "expected >=200 new client orphans before trim: init={orph_init}, before={orph_before}"
+        );
+        assert!(
+            dest_before >= dest_init + 200,
+            "expected >=200 new client destroyed before trim: init={dest_init}, before={dest_before}"
+        );
+
+        game.trim_play_memory();
+
+        let (orph_after, dest_after, slots_after, _) = game.play.as_ref().unwrap().play_diag_counts();
+        assert_eq!(
+            dest_after, 0,
+            "all destroyed client instances should be freed from client_doc and w.destroyed: init=({orph_init},{dest_init},{slots_init}) before=({orph_before},{dest_before},{slots_before}) after=({orph_after},{dest_after},{slots_after})"
+        );
+        assert!(
+            slots_after <= slots_init,
+            "all 201 destroyed client Lua slots should be reclaimed: init={slots_init}, after={slots_after}"
+        );
+        // Verify the client document is still in front and its DOM didn't leak the 201 instances.
+        assert_eq!(game.play.as_ref().unwrap().showing, Side::Client);
+        assert_eq!(game.doc.dom.descendants().count(), before_dom);
     }
 }

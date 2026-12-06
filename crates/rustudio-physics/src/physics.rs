@@ -490,13 +490,35 @@ fn part_sig(doc: &Document, r: Ref) -> Option<(Xform, Sig)> {
     ))
 }
 
+type MeshShapeKey = (String, u32, [u32; 3], bool);
+thread_local! {
+    static MESH_SHAPES: std::cell::RefCell<HashMap<MeshShapeKey, (rp::SharedShape, bool)>> = Default::default();
+}
+
+/// Drops cached Rapier mesh shapes, collision decompositions, and `PhysicalConfigData`
+/// collider caches on the current thread + global stores (used under iOS memory pressure
+/// and on Play stop).
+pub fn clear_caches() {
+    MESH_SHAPES.with(|m| m.borrow_mut().clear());
+    crate::collision::clear_cache();
+    crate::physics_mesh::clear_shape_caches();
+}
+
+/// Drops all physics/collision caches including decoded `PhysicalConfigData` pieces
+/// once no live `Physics` world exists (on Play stop).
+pub fn clear_all_caches() {
+    MESH_SHAPES.with(|m| m.borrow_mut().clear());
+    crate::collision::clear_cache();
+    crate::physics_mesh::clear_all_caches();
+}
+
 /// A MeshPart's collider by its CollisionFidelity (collision.rs): Box → its
 /// box; Hull → the mesh's convex hull; Default / PreciseConvexDecomposition →
 /// the convex decomposition. While a decomposition is still being computed
 /// an anchored part collides with the mesh's own triangles and a moving one
 /// with the hull; `pending` asks for a rebuild once it is ready.
 fn mesh_shape(sig: &Sig) -> Option<(rp::SharedShape, bool)> {
-    use crate::collision::{self as col, Lookup};
+    use crate::collision as col;
     let id = sig.mesh.as_deref()?;
     if sig.fidelity == col::FIDELITY_BOX {
         return None;
@@ -505,23 +527,18 @@ fn mesh_shape(sig: &Sig) -> Option<(rp::SharedShape, bool)> {
     // of one asset share their collider shape (SharedShape is an Arc).
     // Building each one (convex hulls / a trimesh BVH) was ~2.7 s when the live place's
     // Giant map (48k parts) was cloned in.
-    type Key = (String, u32, [u32; 3], bool);
-    // An interim shape (decomposition still running) is reused until the
-    // decomposition is ready.
-    thread_local! {
-        static SHAPES: std::cell::RefCell<HashMap<Key, (rp::SharedShape, bool)>> = Default::default();
-    }
-    let key: Key = (id.to_string(), sig.fidelity, sig.size.to_array().map(f32::to_bits), sig.anchored);
-    if let Some((s, pending)) = SHAPES.with(|m| m.borrow().get(&key).cloned()) {
+    let key: MeshShapeKey = (id.to_string(), sig.fidelity, sig.size.to_array().map(f32::to_bits), sig.anchored);
+    if let Some((s, pending)) = MESH_SHAPES.with(|m| m.borrow().get(&key).cloned()) {
         if !pending || col::is_pending(id, sig.fidelity) {
             return Some((s, pending));
         }
     }
     let built = mesh_shape_uncached(sig, id);
     if let Some(b) = &built {
-        SHAPES.with(|m| {
+        MESH_SHAPES.with(|m| {
             let mut m = m.borrow_mut();
-            if m.len() > 50_000 {
+            let cap = if cfg!(target_os = "ios") { 256 } else { 50_000 };
+            if m.len() > cap {
                 m.clear();
             }
             m.insert(key, b.clone());
@@ -556,7 +573,21 @@ fn mesh_shape_uncached(sig: &Sig, id: &str) -> Option<(rp::SharedShape, bool)> {
             Lookup::Unavailable => None,
         };
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_os = "ios")]
+    {
+        // On iOS (3 GiB Jetsam cap), never run V-HACD on top of interim
+        // trimeshes: anchored Default/Precise MeshParts keep exact concave
+        // trimesh collision directly, while Hull or unanchored MeshParts use a
+        // single convex hull.
+        if sig.anchored && sig.fidelity != col::FIDELITY_HULL {
+            return col::trimesh(id, sig.size).map(|s| (s, false));
+        }
+        return match col::hulls(id, col::FIDELITY_HULL) {
+            Lookup::Ready(h) => col::shape_from_hulls(&h, sig.size).map(|s| (s, false)),
+            Lookup::Pending | Lookup::Unavailable => None,
+        };
+    }
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     {
     // RUSTUDIO_DETERMINISTIC=1 (test runs): wait for the decomposition, so the part has
     // its final shape from its first tick on every run (the workers finish on wall time).
@@ -609,21 +640,28 @@ fn collider(sig: &Sig) -> (rp::ColliderBuilder, rp::Pose, bool) {
     // tumbleweeds (an 11-hull non-colliding mesh each) cost ~10 ms a step
     // that way, 0.6 ms as hulls.
     // (A Box fidelity, or a mesh the caller dropped, keeps the box.)
-    let stored = (sig.pieces != 0 && sig.mesh.is_some() && sig.fidelity != crate::collision::FIDELITY_BOX)
-        .then(|| crate::physics_mesh::collider_shape(sig.pieces, sig.piece_scale, !sig.collide, sig.anchored))
-        .flatten();
-    let mesh = if let Some(s) = stored {
-        Some((if sig.collide { s } else { crate::collision::touch_hull(&s) }, false))
-    } else if !sig.collide
-        && !sig.anchored
-        && sig.mesh.is_some()
-        && sig.fidelity != crate::collision::FIDELITY_BOX
-    {
-        let mut hull = sig.clone();
-        hull.fidelity = crate::collision::FIDELITY_HULL;
-        mesh_shape(&hull).map(|(s, p)| (crate::collision::touch_hull(&s), p))
+    // On iOS, CanCollide=false decorative MeshParts (foliage, props, fog
+    // planes) stay plain cuboid sensors so cloning tens of thousands of
+    // non-colliding meshes into Workspace never builds trimeshes or convex hulls.
+    let mesh = if cfg!(target_os = "ios") && !sig.collide {
+        None
     } else {
-        mesh_shape(sig)
+        let stored = (sig.pieces != 0 && sig.mesh.is_some() && sig.fidelity != crate::collision::FIDELITY_BOX)
+            .then(|| crate::physics_mesh::collider_shape(sig.pieces, sig.piece_scale, !sig.collide, sig.anchored))
+            .flatten();
+        if let Some(s) = stored {
+            Some((if sig.collide { s } else { crate::collision::touch_hull(&s) }, false))
+        } else if !sig.collide
+            && !sig.anchored
+            && sig.mesh.is_some()
+            && sig.fidelity != crate::collision::FIDELITY_BOX
+        {
+            let mut hull = sig.clone();
+            hull.fidelity = crate::collision::FIDELITY_HULL;
+            mesh_shape(&hull).map(|(s, p)| (crate::collision::touch_hull(&s), p))
+        } else {
+            mesh_shape(sig)
+        }
     };
     let b = match sig.kind {
         _ if mesh.is_some() => {

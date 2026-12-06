@@ -1875,7 +1875,7 @@ struct TerrainChunk {
     hi: Vec3,
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", target_os = "ios"))]
 impl Drop for TerrainChunk {
     fn drop(&mut self) {
         self.vbuf.destroy();
@@ -1892,7 +1892,7 @@ struct WaterChunk {
     bytes: usize,
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", target_os = "ios"))]
 impl Drop for WaterChunk {
     fn drop(&mut self) {
         self.vbuf.destroy();
@@ -2028,10 +2028,6 @@ impl MaterialArrays {
             }
         }
         queue.submit(Some(enc.finish()));
-        #[cfg(target_os = "ios")]
-        {
-            let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        }
     }
 
     fn upload(&self, queue: &wgpu::Queue, layer: u32, maps: &crate::matpack::Pixels) {
@@ -3671,12 +3667,12 @@ impl ViewportPipelines {
     /// The plain pipelines specialised to `mask`, once made; asks a worker
     /// to make them the first time (opaque_plain draws until then).
     fn plain_for(&self, device: &wgpu::Device, mask: u32) -> Option<[wgpu::RenderPipeline; 2]> {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
         {
             let _ = (device, mask);
             return None;
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
         {
             // Compiling GLSL pipelines on a worker holds the shared GL context
             // lock, which times out and panics after 1 s on Windows WGL.
@@ -4298,6 +4294,10 @@ impl Renderer {
         #[cfg(target_arch = "wasm32")]
         {
             shadow_side = shadow_side.min(if rustudio_core::rustudio_settings::mobile_ui() { 512 } else { 1024 });
+        }
+        #[cfg(target_os = "ios")]
+        {
+            shadow_side = shadow_side.min(1024);
         }
         let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("sun shadow map"),
@@ -6075,6 +6075,79 @@ impl Renderer {
         self.terrain_water_chunks.values().map(|c| c.bytes).sum()
     }
 
+    /// Compact one-line breakdown of GPU & CPU render buffers (in MiB) for
+    /// mobile/iOS Jetsam memory diagnostics.
+    pub fn memory_summary(&self) -> String {
+        let part_tex_mib = self.texture_vram_bytes >> 20;
+        let part_tex_cnt = self.textures.len();
+        // MaterialArrays: albedo (RGBA8) + surface (RGBA8) + emission (RG8) = 10 B/texel * ~4/3 mips.
+        let mat_size = self.materials.size as u64;
+        let mat_cap = self.materials.capacity as u64;
+        let mat_bytes = mat_size * mat_size * 10 * 4 / 3 * mat_cap;
+        let mat_mib = mat_bytes >> 20;
+        let mat_layers = self.materials.layers.len();
+        let mat_held = crate::matpack::held_count();
+
+        let slab_bytes: u64 = self
+            .pool
+            .slabs
+            .iter()
+            .map(|s| s.vbuf.size() + s.ibuf.size())
+            .sum();
+        let mut standalone_bytes: u64 = 0;
+        let mut remap_bytes: usize = 0;
+        for m in &self.meshes {
+            if m._pool_range.is_none() {
+                standalone_bytes += m.vbuf.size();
+                if let Some(ib) = &m.ibuf {
+                    standalone_bytes += ib.size();
+                }
+            }
+            if let Some(r) = &m.remap {
+                remap_bytes += r.len() * std::mem::size_of::<u32>();
+            }
+        }
+        let terrain_solid_bytes: u64 = self.terrain_chunks.values().map(|c| c.vbuf.size()).sum();
+        let terrain_water_bytes = self.terrain_water_bytes();
+        let terrain_grass_bytes: u64 = self.terrain_grass.values().map(|c| c.vbuf.size()).sum();
+        let inst_bytes = self.instance_buf.size() + self.static_buf.size();
+        let (vf_cnt, vf_bytes) = self.vf.target_memory();
+        let res = self.target.as_ref().map_or([0, 0], |t| t.size);
+        let st = &self.stats;
+        format!(
+            "res={}x{} drawn={}/{} calls={} batches={} pf={} | part_tex={}MiB({}) mat={}MiB({}/{},{}px,held={}) mesh_slabs={}MiB({}) mesh_solo={}MiB mesh_remap={}MiB(cnt={}) ter_solid={}MiB({}) ter_water={}MiB({}) ter_grass={}MiB({}) vf={}MiB({}) inst={}MiB items={}",
+            res[0],
+            res[1],
+            st.drawn_instances,
+            st.static_instances,
+            st.draw_calls,
+            st.batches,
+            st.per_frame_items,
+            part_tex_mib,
+            part_tex_cnt,
+            mat_mib,
+            mat_layers,
+            mat_cap,
+            mat_size,
+            mat_held,
+            slab_bytes >> 20,
+            self.pool.slabs.len(),
+            standalone_bytes >> 20,
+            remap_bytes >> 20,
+            self.meshes.len(),
+            terrain_solid_bytes >> 20,
+            self.terrain_chunks.len(),
+            terrain_water_bytes >> 20,
+            self.terrain_water_chunks.len(),
+            terrain_grass_bytes >> 20,
+            self.terrain_grass.len(),
+            vf_bytes >> 20,
+            vf_cnt,
+            inst_bytes >> 20,
+            self.items.len(),
+        )
+    }
+
     /// World-space bounding box of all currently resident streamed water chunks.
     pub fn terrain_water_bounds(&self) -> Option<(Vec3, Vec3)> {
         let mut iter = self.terrain_water_chunks.values();
@@ -6200,7 +6273,10 @@ impl Renderer {
         self.materials.cpu.push(maps.clone());
         self.materials.layers.insert(maps.pack, layer);
         let low_vram = crate::gpu_caps::is_low_vram_global();
-        let target_size = if low_vram {
+        let target_size = if cfg!(target_os = "ios") {
+            // iOS already sets matpack::LAYER_SIZE = 512 so CPU decode and GPU arrays match 1:1.
+            crate::matpack::LAYER_SIZE
+        } else if low_vram {
             (crate::matpack::LAYER_SIZE / 2)
                 .max(256)
                 .min(crate::matpack::LAYER_SIZE)
@@ -6222,7 +6298,17 @@ impl Renderer {
             // The layers already there are copied on the GPU (their maps
             // are no longer in memory).
             grown.copy_layers(device, queue, &self.materials, layer);
-            self.materials = grown;
+            let old = std::mem::replace(&mut self.materials, grown);
+            #[cfg(target_os = "ios")]
+            {
+                // Wait for copy_layers to finish and release the old Metal array textures immediately.
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                old.albedo.destroy();
+                old.surface.destroy();
+                old.emission.destroy();
+                old.params_buf.destroy();
+            }
+            drop(old);
             self.rebind_globals(device);
         }
         self.materials.upload(queue, layer, &pixels);
@@ -9666,7 +9752,7 @@ impl Renderer {
         let fallback = self.meshes[0].clone();
         let old = std::mem::replace(&mut self.meshes[idx], fallback);
         if old._pool_range.is_none() && old.bind_key != self.meshes[0].bind_key {
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
             {
                 old.vbuf.destroy();
                 if let Some(ib) = &old.ibuf {

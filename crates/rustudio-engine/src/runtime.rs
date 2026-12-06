@@ -9068,6 +9068,9 @@ impl Runtime {
     /// startup to reclaim script-compilation & bootstrap temporary allocations).
     pub fn gc_collect(&self) {
         let _ = self.lua.gc_collect();
+        // Second pass sweeps weak-table entries & userdata finalized by pass 1.
+        #[cfg(target_os = "ios")]
+        let _ = self.lua.gc_collect();
     }
 
     /// Nothing to do while no unparented instance is watched (except on mobile
@@ -9093,7 +9096,14 @@ impl Runtime {
         } else {
             heap_kb * (dt / mech::GC_IDLE_CYCLE_S).clamp(0.0, 1.0)
         };
-        let kb = kb.ceil().clamp(1.0, mech::GC_FRAME_MAX_KB);
+        let frame_max_kb = if cfg!(target_os = "ios") && heap_kb > 150_000.0 {
+            // Allow up to 1 MiB/frame of incremental GC when a large iOS place's
+            // Luau heap exceeds 150 MiB so GC keeps pace at 15–30 FPS.
+            1024.0
+        } else {
+            mech::GC_FRAME_MAX_KB
+        };
+        let kb = kb.ceil().clamp(1.0, frame_max_kb);
         let _ = unsafe {
             lua.exec_raw::<()>((), |state| {
                 mlua::ffi::lua_gc(state, mlua::ffi::LUA_GCSTEP, kb as std::ffi::c_int);

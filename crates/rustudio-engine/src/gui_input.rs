@@ -2316,6 +2316,13 @@ impl Gui {
             rustudio_core::bench::add("gui_text_deferred", 0.0, deferred);
             ctx.request_repaint();
         }
+        // `draw_world_gui` runs before `egui::Context::end_pass` uploads this
+        // frame's font atlas delta; request one follow-up repaint whenever
+        // world GUIs are visible and new glyphs or atlas rows are pending so
+        // idle Editor frames never stay stuck on stale/blank 3D text.
+        if !self.world_batches.is_empty() && ctx.fonts(|f| f.font_atlas_has_dirty()) {
+            ctx.request_repaint();
+        }
         rustudio_core::bench::add("gui_cached", 0.0, cached_roots);
         for (name, count) in ["gui_tris_flat", "gui_tris_surface_in", "gui_tris_out"].into_iter().zip(triangle_counts) {
             rustudio_core::bench::add(name, 0.0, count);

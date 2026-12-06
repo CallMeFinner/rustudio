@@ -2789,7 +2789,7 @@ impl Gui {
 
     fn gui_image_limits(&self) -> (u32, usize) {
         let low = rustudio_render::gpu_caps::is_low_vram_global();
-        let mobile = cfg!(target_arch = "wasm32") && rustudio_core::rustudio_settings::mobile_ui();
+        let mobile = cfg!(any(target_arch = "wasm32", target_os = "ios")) && rustudio_core::rustudio_settings::mobile_ui();
         let oom = rustudio_render::gpu_health::oom_seen();
         let budget = rustudio_render::gpu_caps::gui_vram_budget();
         let (mut max_dim, mut max_mips) = if mobile {
@@ -2821,7 +2821,7 @@ impl Gui {
 
     fn fx_image_max_dim(&self) -> u32 {
         let low = rustudio_render::gpu_caps::is_low_vram_global();
-        let mobile = cfg!(target_arch = "wasm32") && rustudio_core::rustudio_settings::mobile_ui();
+        let mobile = cfg!(any(target_arch = "wasm32", target_os = "ios")) && rustudio_core::rustudio_settings::mobile_ui();
         let oom = rustudio_render::gpu_health::oom_seen();
         let budget = rustudio_render::gpu_caps::gui_vram_budget();
         let mut max_dim = if low || mobile { 256u32 } else { u32::MAX };
@@ -4378,6 +4378,15 @@ fn measured_layout(ctx: &egui::Context, job: egui::text::LayoutJob) -> Arc<egui:
     }
     m.insert(key, (generation, galley.clone()));
     galley
+}
+
+/// Drops cached measured text galleys under mobile/iOS memory pressure or on Play stop.
+pub fn clear_measured_cache() {
+    if let Ok(mut m) = MEASURED.lock() {
+        if let Some(map) = m.as_mut() {
+            map.clear();
+        }
+    }
 }
 
 /// Fonts were added to the text context: what was measured before, and
