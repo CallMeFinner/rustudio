@@ -161,6 +161,9 @@ pub struct Game {
     /// Length + FNV-1a hash of the last decoded `Terrain.SmoothGrid` bytes so
     /// Edit ↔ Play switches with identical terrain skip re-decoding `Voxels`.
     pub terrain_grid_sig: Option<(usize, u64)>,
+    /// The shared grid the drawn voxels copy (`rustudio_core::terrain_store`)
+    /// and the revision they are at, when the SmoothGrid stands for one.
+    pub terrain_shared: Option<(std::sync::Arc<rustudio_core::terrain_store::Shared>, u64)>,
     /// Terrain shader parameters to rebuild (colours, packs arriving), and
     /// the material-pack generation they were built at.
     pub terrain_params_dirty: bool,
@@ -476,6 +479,7 @@ impl Game {
             terrain_tris: 0,
             terrain_drawn: None,
             terrain_grid_sig: None,
+            terrain_shared: None,
             terrain_params_dirty: true,
             terrain_params_gen: u64::MAX,
             terrain_present: [false; 23],

@@ -2292,19 +2292,56 @@ impl Game {
             self.terrain_drawn = Some((self.doc.id, terrain_ref, voxels));
             return;
         }
-        let (voxels, brushed) = match brushed {
-            Some((v, dirty, water)) => (Some(v), Some((dirty, water))),
-            None => match rustudio_core::terrain::Voxels::from_dom(&self.doc.dom) {
-                Some(Ok(v)) => (Some(v), None),
-                Some(Err(e)) => {
-                    self.warn(format!("Terrain couldn't be read: {e}"));
-                    return;
+        if self.renderer.is_none() || self.render_state.is_none() {
+            return;
+        }
+        // A shared grid's stand-in (rustudio_core::terrain_store): the drawn
+        // copy takes only the chunks that changed since it last looked, and
+        // only their meshes are built again.
+        let shared = brushed
+            .is_none()
+            .then(|| rustudio_core::terrain::Voxels::smooth_grid_bytes(&self.doc.dom))
+            .flatten()
+            .and_then(Result::ok)
+            .and_then(rustudio_core::terrain_store::resolve)
+            .and_then(Result::ok);
+        let mut followed = None;
+        if let (Some(shared), Some((id, r, drawn)), Some((held, synced))) =
+            (&shared, self.terrain_drawn.as_mut(), self.terrain_shared.as_mut())
+        {
+            if *id == self.doc.id && Some(*r) == terrain && held.id() == shared.id() {
+                let _p = rustudio_core::bench::scope("terrain_chunks");
+                let update = shared.update(drawn, synced);
+                followed = Some((std::mem::replace(drawn, rustudio_core::terrain::Voxels::empty()), update));
+            }
+        }
+        let (voxels, brushed, followed) = match (followed, brushed) {
+            (Some((v, update)), _) => (Some(v), None, Some(update)),
+            (None, Some((v, dirty, water))) => {
+                self.terrain_shared = None;
+                (Some(v), Some((dirty, water)), None)
+            }
+            (None, None) => match &shared {
+                Some(shared) => {
+                    let (v, rev) = shared.snapshot();
+                    self.terrain_shared = Some((shared.clone(), rev));
+                    (Some(v), None, None)
                 }
-                // A Terrain that was never drawn on has no SmoothGrid yet
-                // (every new place): it is empty terrain, which the Terrain
-                // Editor's brushes draw into. Without it they did nothing.
-                None if terrain.is_some() => (Some(rustudio_core::terrain::Voxels::empty()), None),
-                None => (None, None),
+                None => {
+                    self.terrain_shared = None;
+                    match rustudio_core::terrain::Voxels::from_dom(&self.doc.dom) {
+                        Some(Ok(v)) => (Some(v), None, None),
+                        Some(Err(e)) => {
+                            self.warn(format!("Terrain couldn't be read: {e}"));
+                            return;
+                        }
+                        // A Terrain that was never drawn on has no SmoothGrid yet
+                        // (every new place): it is empty terrain, which the Terrain
+                        // Editor's brushes draw into. Without it they did nothing.
+                        None if terrain.is_some() => (Some(rustudio_core::terrain::Voxels::empty()), None, None),
+                        None => (None, None, None),
+                    }
+                }
             },
         };
         let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref())
@@ -2358,31 +2395,23 @@ impl Game {
         renderer.set_terrain_water_look(&queue, water_rgb, transparency, reflectance);
         self.terrain_water_look = Some((water_rgb, transparency, reflectance));
 
-        let any_dirty = match (&brushed, old.as_ref()) {
-            (Some((dirty, _water)), _) => {
-                for k in renderer
-                    .terrain_stream
-                    .solid
-                    .apply_dirty(dirty, |k| voxels.has_solid_near(k))
-                {
-                    renderer.set_terrain_chunk(&device, k, &[]);
-                    self.terrain_grass_chunks.remove(&k);
-                    if self.terrain_grass_built.remove(&k) {
-                        renderer.set_terrain_grass(&device, k, &[]);
-                    }
-                }
-                for k in renderer
-                    .terrain_stream
-                    .water
-                    .apply_dirty(dirty, |k| voxels.has_water_near(k))
-                {
-                    renderer.set_terrain_water_chunk(&device, k, None);
-                }
-                !dirty.is_empty()
-            }
-            (None, Some(old_v)) if same => {
-                let dirty_s = rustudio_core::terrain::dirty_solid_chunks(old_v, &voxels);
-                let dirty_w = rustudio_core::terrain::dirty_water_chunks(old_v, &voxels);
+        // The chunks whose solid and water surfaces to mesh again: those a
+        // shared grid listed, a brush stroke's, or a comparison with what was
+        // drawn; None to mesh it all.
+        use rustudio_core::terrain_store::Update;
+        let dirty = match (followed, &brushed, old.as_ref()) {
+            (Some(Update::Same), ..) => Some((Vec::new(), Vec::new())),
+            (Some(Update::Chunks(c)), ..) => Some((c.solid, c.water)),
+            (Some(Update::Whole), ..) => None,
+            (None, Some((dirty, _water)), _) => Some((dirty.clone(), dirty.clone())),
+            (None, None, Some(old_v)) if same => Some((
+                rustudio_core::terrain::dirty_solid_chunks(old_v, &voxels),
+                rustudio_core::terrain::dirty_water_chunks(old_v, &voxels),
+            )),
+            _ => None,
+        };
+        let any_dirty = match dirty {
+            Some((dirty_s, dirty_w)) => {
                 for k in renderer
                     .terrain_stream
                     .solid
@@ -2403,7 +2432,7 @@ impl Game {
                 }
                 !dirty_s.is_empty() || !dirty_w.is_empty()
             }
-            _ => {
+            None => {
                 let solid_cands = voxels.solid_surface_chunks();
                 let water_cands = voxels.water_surface_chunks();
                 for k in renderer.terrain_stream.solid.reset_all(solid_cands) {

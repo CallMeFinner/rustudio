@@ -1602,6 +1602,9 @@ pub struct Physics {
     terrain_empty_chunks: HashSet<[i32; 3]>,
     /// Hash signature of `Terrain.SmoothGrid` bytes + `use2022` last decoded.
     terrain_grid_sig: Option<(usize, u64)>,
+    /// The shared grid `voxels` copies (`rustudio_core::terrain_store`) and
+    /// the revision the copy is at, when the SmoothGrid stands for one.
+    terrain_shared: Option<(std::sync::Arc<rustudio_core::terrain_store::Shared>, u64)>,
     /// Optional world-space focus point (camera / player spawn) for pre-streaming
     /// nearby terrain colliders.
     terrain_focus: Option<Vec3>,
@@ -1901,6 +1904,7 @@ impl Physics {
             terrain_chunks: HashMap::default(),
             terrain_empty_chunks: HashSet::default(),
             terrain_grid_sig: None,
+            terrain_shared: None,
             terrain_focus: None,
             terrain_stream_tick: 0,
             terrain_max_chunks: DEFAULT_TERRAIN_MAX_CHUNKS,
@@ -2192,6 +2196,7 @@ impl Physics {
             terrain_chunks: HashMap::default(),
             terrain_empty_chunks: HashSet::default(),
             terrain_grid_sig: None,
+            terrain_shared: None,
             terrain_focus: None,
             terrain_stream_tick: 0,
             terrain_max_chunks: DEFAULT_TERRAIN_MAX_CHUNKS,
@@ -2342,6 +2347,7 @@ impl Physics {
         self.terrain_chunks.clear();
         self.terrain_empty_chunks.clear();
         self.terrain_grid_sig = None;
+        self.terrain_shared = None;
         self.terrain_tris = 0;
         self.terrain = None;
         // The world is new: characters' bodies are built again by their owner.
@@ -3540,12 +3546,58 @@ impl Physics {
             self.sync_terrain_colliders();
             return;
         }
-        let voxels = {
-            let _dec = rustudio_core::bench::scope("pt_decode");
-            terrain
-                .and_then(|_| terrain::Voxels::from_dom(&doc.dom))
-                .and_then(|result| result.map_err(|e| eprintln!("physics: terrain not loaded: {e}")).ok())
+        // A shared grid's stand-in (rustudio_core::terrain_store): the copy
+        // here takes only the chunks that changed since it last looked, and
+        // only their colliders are built again.
+        let shared = terrain
+            .and_then(|_| terrain::Voxels::smooth_grid_bytes(&doc.dom))
+            .and_then(Result::ok)
+            .and_then(rustudio_core::terrain_store::resolve)
+            .and_then(Result::ok);
+        let followed = match (&shared, self.terrain_shared.as_mut(), self.voxels.as_mut()) {
+            (Some(shared), Some((held, synced)), Some(voxels)) if terrain == self.terrain && held.id() == shared.id() => {
+                let _s = rustudio_core::bench::scope("pt_chunks");
+                Some(shared.update(voxels, synced))
+            }
+            _ => None,
         };
+        match followed {
+            Some(rustudio_core::terrain_store::Update::Whole) => {
+                // (too far behind to list the changes: everything is built
+                // again below)
+                self.voxels = None;
+            }
+            Some(update) => {
+                if let rustudio_core::terrain_store::Update::Chunks(changes) = update {
+                    self.drop_terrain_chunks(&changes.solid);
+                    self.terrain_bounds = self
+                        .voxels
+                        .as_ref()
+                        .and_then(|v| v.chunk_world_bounds())
+                        .map(|(lo, hi)| (Vec3::from(lo), Vec3::from(hi)));
+                }
+                self.terrain_grid_sig = grid_sig;
+                self.sync_terrain_colliders();
+                return;
+            }
+            None => {}
+        }
+        let (voxels, synced) = {
+            let _dec = rustudio_core::bench::scope("pt_decode");
+            match &shared {
+                Some(shared) => {
+                    let (voxels, rev) = shared.snapshot();
+                    (Some(voxels), Some(rev))
+                }
+                None => (
+                    terrain
+                        .and_then(|_| terrain::Voxels::from_dom(&doc.dom))
+                        .and_then(|result| result.map_err(|e| eprintln!("physics: terrain not loaded: {e}")).ok()),
+                    None,
+                ),
+            }
+        };
+        self.terrain_shared = shared.zip(synced);
         // Incremental path when editing the same Terrain instance: diff only the
         // changed solid chunks so edits never discard or remesh the whole map.
         if terrain == self.terrain {
@@ -3565,27 +3617,7 @@ impl Physics {
                         self.sync_terrain_colliders();
                         return;
                     }
-                    if let Some(sv) = self.studio.as_mut() {
-                        let chunk_studs = terrain::VOXEL * 32.0;
-                        let mut lo = Vec3::splat(f32::MAX);
-                        let mut hi = Vec3::splat(f32::MIN);
-                        for k in &dirty_solid {
-                            let c_lo = Vec3::new(k[0] as f32, k[1] as f32, k[2] as f32) * chunk_studs;
-                            lo = lo.min(c_lo);
-                            hi = hi.max(c_lo + Vec3::splat(chunk_studs));
-                        }
-                        if lo.x <= hi.x {
-                            sv.region_changed(lo, hi);
-                        }
-                    }
-                    for k in &dirty_solid {
-                        self.terrain_empty_chunks.remove(k);
-                        if let Some(chunk) = self.terrain_chunks.remove(k) {
-                            self.terrain_tris = self.terrain_tris.saturating_sub(chunk.tris);
-                            self.by_collider.remove(&chunk.handle);
-                            self.world.remove_collider(chunk.handle);
-                        }
-                    }
+                    self.drop_terrain_chunks(&dirty_solid);
                     self.voxels = voxels;
                     self.terrain_grid_sig = grid_sig;
                     self.terrain_bounds = new_bounds;
@@ -3618,6 +3650,32 @@ impl Physics {
             .map(|(lo, hi)| (Vec3::from(lo), Vec3::from(hi)));
         self.voxels = Some(voxels);
         self.sync_terrain_colliders();
+    }
+
+    /// Drops the colliders of terrain chunks whose solid surface changed
+    /// (built again on demand), waking what rests in them.
+    fn drop_terrain_chunks(&mut self, dirty_solid: &[[i32; 3]]) {
+        if let Some(sv) = self.studio.as_mut() {
+            let chunk_studs = terrain::VOXEL * 32.0;
+            let mut lo = Vec3::splat(f32::MAX);
+            let mut hi = Vec3::splat(f32::MIN);
+            for k in dirty_solid {
+                let c_lo = Vec3::new(k[0] as f32, k[1] as f32, k[2] as f32) * chunk_studs;
+                lo = lo.min(c_lo);
+                hi = hi.max(c_lo + Vec3::splat(chunk_studs));
+            }
+            if lo.x <= hi.x {
+                sv.region_changed(lo, hi);
+            }
+        }
+        for k in dirty_solid {
+            self.terrain_empty_chunks.remove(k);
+            if let Some(chunk) = self.terrain_chunks.remove(k) {
+                self.terrain_tris = self.terrain_tris.saturating_sub(chunk.tris);
+                self.by_collider.remove(&chunk.handle);
+                self.world.remove_collider(chunk.handle);
+            }
+        }
     }
 
     /// Streams fixed terrain triangle-mesh colliders on demand for the 32^3
@@ -8972,6 +9030,56 @@ mod tests {
             .properties
             .insert(rbx_dom_weak::ustr("SmoothGrid"), Variant::BinaryString(grid));
         t
+    }
+
+    /// A SmoothGrid that stands for a shared grid (terrain_store) builds the
+    /// colliders of the grid it names, and a write to that grid rebuilds
+    /// only the changed chunks' colliders, ending where a full build of the
+    /// same voxels ends.
+    #[test]
+    fn shared_terrain_colliders_follow_by_chunk_as_a_full_build() {
+        use rustudio_core::terrain_store::Shared;
+        let rock = terrain::material_index("Rock").unwrap();
+        let cells = |x: std::ops::Range<i32>, y: std::ops::Range<i32>, z: std::ops::Range<i32>, mat: u8| {
+            let mut out = Vec::new();
+            for xi in x {
+                for yi in y.clone() {
+                    for zi in z.clone() {
+                        out.push(([xi, yi, zi], (mat, 255, 0)));
+                    }
+                }
+            }
+            out
+        };
+        let focus = Vec3::new(64.0, 10.0, 64.0);
+        let shared = Shared::new();
+        shared.write(cells(0..64, 0..2, 0..64, rock));
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let bp = doc.find_named(ws, "Baseplate").unwrap();
+        doc.dom.destroy(bp);
+        let t = set_smooth_grid(&mut doc, shared.stand_in().into());
+        let mut p = Physics::new(&mut doc);
+        p.set_terrain_focus(Some(focus));
+        let before = p.terrain_triangles();
+        assert!(before > 0);
+        // a pit dug at the focus, a mound beside it
+        shared.write(cells(12..20, 0..2, 12..20, 0));
+        shared.write(cells(24..28, 2..6, 24..28, rock));
+        doc.set_prop_live(t, ustr("SmoothGrid"), Variant::BinaryString(shared.stand_in().into()));
+        p.sync(&mut doc);
+        let copy = p.voxels.as_ref().unwrap().encode();
+        assert_eq!(copy, shared.read(terrain::Voxels::encode), "the physics' copy is the grid");
+        assert_eq!(p.terrain_shared.as_ref().map(|(_, rev)| *rev), Some(shared.snapshot().1));
+        let mut full = Document::new_place();
+        let bp = full.find_named(full.workspace().unwrap(), "Baseplate").unwrap();
+        full.dom.destroy(bp);
+        set_smooth_grid(&mut full, copy.into());
+        let mut q = Physics::new(&mut full);
+        q.set_terrain_focus(Some(focus));
+        let (p_tris, q_tris) = (p.terrain_triangles(), q.terrain_triangles());
+        let (p_chunks, q_chunks) = (p.terrain_collider_chunks(), q.terrain_collider_chunks());
+        assert_eq!((p_tris, p_chunks), (q_tris, q_chunks), "by chunk vs full build (before: {before} tris)");
     }
 
     #[test]

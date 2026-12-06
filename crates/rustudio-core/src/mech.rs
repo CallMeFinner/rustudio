@@ -490,6 +490,7 @@ pub const BODY_MOVER_P_SCALE: f32 = 1.0; // legacy BodyMover P/D read as force (
 pub const ALIGN_DAMPING_RATIO: f32 = 1.0; // AlignPosition/AlignOrientation: damped spring with natural frequency = Responsiveness (estimated)
 pub const CONSTRAINT_RIGID_FRACTION: f32 = 1.0; // LinearVelocity/AngularVelocity and RigidityEnabled aligns close this fraction of the error per step (estimated)
 pub const TERRAIN_COLLIDER_CELL: f32 = 64.0; // studs per side of one terrain triangle-mesh collider (estimated)
+pub const TERRAIN_STORE_LOG_MAX: usize = 16_384; // a shared terrain grid lists this many chunk changes for its readers to catch up by; a reader further behind copies the whole grid (terrain_store.rs; estimated: some hundreds of frames of a streamed map's arrivals)
 pub const TERRAIN_FRICTION: f32 = 0.4; // terrain collider friction, one value for all materials (estimated)
 pub const TERRAIN_ELASTICITY: f32 = 0.1; // terrain collider elasticity, one value for all materials (estimated)
 pub const CLICK_DISTANCE: f32 = 32.0; // ClickDetector.MaxActivationDistance default (Roblox docs)

@@ -2586,11 +2586,22 @@ impl Document {
     }
 
     pub fn encode(&self, refs: &[Ref], xml: bool) -> Result<Vec<u8>, String> {
+        // (a shared terrain grid's stand-in is saved as its voxels)
+        let copied;
+        let (dom, refs) = if crate::terrain_store::has_stand_in(&self.dom) {
+            let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+            let roots = self.dom.clone_multiple_into_external(refs, &mut dom);
+            crate::terrain_store::materialize(&mut dom);
+            copied = (dom, roots);
+            (&copied.0, copied.1.as_slice())
+        } else {
+            (&self.dom, refs)
+        };
         let mut out = Vec::new();
         if xml {
-            rbx_xml::to_writer_default(&mut out, &self.dom, refs).map_err(|e| e.to_string())?;
+            rbx_xml::to_writer_default(&mut out, dom, refs).map_err(|e| e.to_string())?;
         } else {
-            binary_to_writer(&mut out, &self.dom, refs).map_err(|e| e.to_string())?;
+            binary_to_writer(&mut out, dom, refs).map_err(|e| e.to_string())?;
         }
         Ok(out)
     }
@@ -2607,6 +2618,7 @@ impl Document {
     pub fn save_snapshot(&self) -> (WeakDom, Vec<Ref>) {
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
         let roots = self.dom.clone_multiple_into_external(&self.save_roots(), &mut dom);
+        crate::terrain_store::materialize(&mut dom);
         (dom, roots)
     }
 

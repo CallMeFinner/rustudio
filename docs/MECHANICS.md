@@ -444,6 +444,7 @@ now sit where Place A puts them (Attachment.WorldCFrame was missing).
 | Voxels | Workspace.Terrain.SmoothGrid, 4-stud voxels, occupancy (b + 1) / 256 | rbx-dom community docs |
 | Surface | surface nets at occupancy 0.5, one mesh per material | rustudio's choice |
 | Colours | the place's Terrain.MaterialColors, else rustudio's own flat colour per material; water 45% opaque | MaterialColors layout from rbx-dom docs; colours and water opacity estimated |
+| Shared grid | a grid that changes a few chunks at a time (a networked session's arriving terrain) is kept once, and Terrain.SmoothGrid holds a 20-byte stand-in naming it and its revision; the physics colliders and the drawn meshes copy only the 32³ chunks changed since they last looked and rebuild those chunks' surfaces; a reader more than 16 384 chunk changes behind copies the whole grid (`TERRAIN_STORE_LOG_MAX`); scripts reading the voxels get a copy, and a saved file the real blob (`rustudio_core::terrain_store`) | Roblox changes and meshes terrain by chunk (its voxel jobs and terrain meshing work a chunk at a time); the log length is estimated |
 
 ## Side by side with Roblox Studio (offline Studio, offline)
 

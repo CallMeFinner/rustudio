@@ -235,6 +235,7 @@ fn same_water_slices(a: Option<&[u16]>, b: Option<&[u16]>) -> bool {
     }
 }
 
+#[derive(Clone)]
 struct Chunk {
     /// The 32 Y layers, bottom first.
     layers: Box<[Layer]>,
@@ -397,6 +398,17 @@ impl Chunk {
     fn has_solid(&self) -> bool {
         (self.mat_mask & !((1u32 << 0) | (1u32 << WATER))) != 0
     }
+
+    /// Non-Air voxels (as `recompute_meta` counts them).
+    fn voxel_count(&self) -> usize {
+        self.layers
+            .iter()
+            .map(|layer| match layer {
+                Layer::Same(m, ..) => usize::from(*m != 0) * LAYER,
+                Layer::Mixed(l) => l.mat.iter().filter(|&&m| m != 0).count(),
+            })
+            .sum()
+    }
 }
 
 /// Sparse voxel grid, stored as 32^3 chunks keyed by chunk coordinate.
@@ -431,6 +443,7 @@ impl Sampler<'_> {
     }
 }
 
+#[derive(Clone)]
 pub struct Voxels {
     // (FxHash: a ray asks `chunk_near` 27 lookups for every chunk it crosses.)
     chunks: rustc_hash::FxHashMap<[i32; 3], Chunk>,
@@ -479,8 +492,12 @@ impl Voxels {
         }
     }
 
-    /// Decodes a SmoothGrid blob. An empty blob is an empty grid.
+    /// Decodes a SmoothGrid blob. An empty blob is an empty grid; a shared
+    /// grid's stand-in (`terrain_store`) is a copy of that grid as it is now.
     pub fn decode(bytes: &[u8]) -> Result<Voxels, String> {
+        if let Some(shared) = crate::terrain_store::resolve(bytes) {
+            return shared.map(|s| s.snapshot().0);
+        }
         let mut out = Voxels::empty();
         if bytes.is_empty() {
             return Ok(out);
@@ -1291,6 +1308,32 @@ impl Voxels {
             self.chunk_mut(key).write(local_index(v), 1, mat, occ, water);
         }
         self.finish();
+    }
+
+    /// Writes stored bytes as `set_raw_many` does, counting as it goes and
+    /// recounting only the chunks it changed (a big grid's full recount was
+    /// most of a small write's cost). The chunks whose voxels changed, sorted.
+    pub fn write_raw_cells(&mut self, cells: impl IntoIterator<Item = ([i32; 3], (u8, u8, u16))>) -> Vec<[i32; 3]> {
+        let mut touched: rustc_hash::FxHashSet<[i32; 3]> = Default::default();
+        for (v, (mat, occ, water)) in cells {
+            let new = if mat == 0 { (0, 0, 0) } else { (mat, occ, water) };
+            let old = self.get_raw(v);
+            if old == new {
+                continue;
+            }
+            let key = chunk_key(v);
+            self.chunk_mut(key).write(local_index(v), 1, new.0, new.1, new.2);
+            self.count = self.count + usize::from(new.0 != 0) - usize::from(old.0 != 0);
+            touched.insert(key);
+        }
+        let mut keys: Vec<[i32; 3]> = touched.into_iter().collect();
+        keys.sort_unstable();
+        for k in &keys {
+            if self.chunks.get_mut(k).is_some_and(|c| c.recompute_meta() == 0) {
+                self.chunks.remove(k);
+            }
+        }
+        keys
     }
 }
 
@@ -3019,60 +3062,26 @@ pub fn dirty_chunks(old: Option<&Voxels>, new: &Voxels) -> Vec<[i32; 3]> {
 /// Chunks whose solid (non-water) collision/render surface may differ between
 /// `old` and `new`. Skips water-only changes.
 pub fn dirty_solid_chunks(old: &Voxels, new: &Voxels) -> Vec<[i32; 3]> {
-    let solid_diff = |a: Option<&Chunk>, b: Option<&Chunk>| -> bool {
-        match (a, b) {
-            (None, None) => false,
-            (Some(c), None) | (None, Some(c)) => c.has_solid(),
-            (Some(a), Some(b)) => {
-                if !a.has_solid() && !b.has_solid() {
-                    return false;
-                }
-                solid_differs(Some(a), Some(b))
-            }
-        }
-    };
     let mut changed: Vec<[i32; 3]> = Vec::new();
     for (&k, c) in &new.chunks {
-        if solid_diff(old.chunks.get(&k), Some(c)) {
+        if solid_changed(old.chunks.get(&k), Some(c)) {
             changed.push(k);
         }
     }
     for (&k, c) in &old.chunks {
-        if !new.chunks.contains_key(&k) && c.has_solid() {
+        if !new.chunks.contains_key(&k) && solid_changed(Some(c), None) {
             changed.push(k);
         }
     }
-    if changed.is_empty() {
-        return Vec::new();
-    }
-    let mut out: rustc_hash::FxHashSet<[i32; 3]> = Default::default();
-    for k in changed {
-        for dz in -1..=1 {
-            for dy in -1..=1 {
-                for dx in -1..=1 {
-                    out.insert([k[0] + dx, k[1] + dy, k[2] + dz]);
-                }
-            }
-        }
-    }
-    let mut v: Vec<[i32; 3]> = out.into_iter().collect();
-    v.sort_unstable();
-    v
+    around(changed, |_| true)
 }
 
 /// Chunks whose water surface may differ between `old` and `new` (including
 /// shoreline water and adjacent solid bank changes).
 pub fn dirty_water_chunks(old: &Voxels, new: &Voxels) -> Vec<[i32; 3]> {
-    let chunk_diff = |a: Option<&Chunk>, b: Option<&Chunk>| -> bool {
-        match (a, b) {
-            (None, None) => false,
-            (Some(_), None) | (None, Some(_)) => true,
-            (Some(a), Some(b)) => !a.same_as(b, true),
-        }
-    };
     let mut changed: Vec<[i32; 3]> = Vec::new();
     for (&k, c) in &new.chunks {
-        if chunk_diff(old.chunks.get(&k), Some(c)) {
+        if chunk_water_changed(old.chunks.get(&k), Some(c)) {
             changed.push(k);
         }
     }
@@ -3081,16 +3090,37 @@ pub fn dirty_water_chunks(old: &Voxels, new: &Voxels) -> Vec<[i32; 3]> {
             changed.push(k);
         }
     }
-    if changed.is_empty() {
-        return Vec::new();
+    around(changed, |cand| old.has_water_near(cand) || new.has_water_near(cand))
+}
+
+/// Whether a chunk going from `a` to `b` may change a solid surface.
+fn solid_changed(a: Option<&Chunk>, b: Option<&Chunk>) -> bool {
+    match (a, b) {
+        (None, None) => false,
+        (Some(c), None) | (None, Some(c)) => c.has_solid(),
+        (Some(a), Some(b)) => (a.has_solid() || b.has_solid()) && solid_differs(Some(a), Some(b)),
     }
+}
+
+/// Whether a chunk going from `a` to `b` may change a water surface.
+fn chunk_water_changed(a: Option<&Chunk>, b: Option<&Chunk>) -> bool {
+    match (a, b) {
+        (None, None) => false,
+        (Some(_), None) | (None, Some(_)) => true,
+        (Some(a), Some(b)) => !a.same_as(b, true),
+    }
+}
+
+/// The chunks beside `changed` and themselves (a surface reads its
+/// neighbours' voxels) that `keep` accepts, sorted.
+fn around(changed: impl IntoIterator<Item = [i32; 3]>, keep: impl Fn([i32; 3]) -> bool) -> Vec<[i32; 3]> {
     let mut out: rustc_hash::FxHashSet<[i32; 3]> = Default::default();
     for k in changed {
         for dz in -1..=1 {
             for dy in -1..=1 {
                 for dx in -1..=1 {
                     let cand = [k[0] + dx, k[1] + dy, k[2] + dz];
-                    if old.has_water_near(cand) || new.has_water_near(cand) {
+                    if !out.contains(&cand) && keep(cand) {
                         out.insert(cand);
                     }
                 }
@@ -3100,6 +3130,49 @@ pub fn dirty_water_chunks(old: &Voxels, new: &Voxels) -> Vec<[i32; 3]> {
     let mut v: Vec<[i32; 3]> = out.into_iter().collect();
     v.sort_unstable();
     v
+}
+
+/// What copying chunks into a grid changed (`Voxels::copy_chunks`): the
+/// chunks whose solid and water surfaces to build again, as
+/// `dirty_solid_chunks` and `dirty_water_chunks` list them between the grid
+/// before and after.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ChunkChanges {
+    pub solid: Vec<[i32; 3]>,
+    pub water: Vec<[i32; 3]>,
+}
+
+impl Voxels {
+    /// Makes chunks `keys` what they are in `src` (gone where `src` has
+    /// none), leaving the rest: a copy of a grid brought up to date by the
+    /// chunks that changed, without comparing or copying the others.
+    pub fn copy_chunks(&mut self, src: &Voxels, keys: &[[i32; 3]]) -> ChunkChanges {
+        let (mut solid, mut water) = (Vec::new(), Vec::new());
+        for &k in keys {
+            let (a, b) = (self.chunks.get(&k), src.chunks.get(&k));
+            if solid_changed(a, b) {
+                solid.push(k);
+            }
+            if chunk_water_changed(a, b) {
+                water.push(k);
+            }
+        }
+        // (a water surface reads the banks beside it, before and after)
+        let water_near = around(water, |_| true);
+        let wet_before: rustc_hash::FxHashSet<[i32; 3]> =
+            water_near.iter().copied().filter(|&c| self.has_water_near(c)).collect();
+        for &k in keys {
+            if let Some(old) = self.chunks.remove(&k) {
+                self.count -= old.voxel_count();
+            }
+            if let Some(c) = src.chunks.get(&k) {
+                self.count += c.voxel_count();
+                self.chunks.insert(k, c.clone());
+            }
+        }
+        let water = water_near.into_iter().filter(|&c| wet_before.contains(&c) || self.has_water_near(c)).collect();
+        ChunkChanges { solid: around(solid, |_| true), water }
+    }
 }
 
 impl Voxels {
