@@ -50,6 +50,8 @@ fn op_name(op: &RepOp) -> &'static str {
         RepOp::Presence { .. } => "presence",
         RepOp::Event { .. } => "event",
         RepOp::Unhandled { .. } => "unhandled",
+        RepOp::StreamInfo { .. } => "stream_info",
+        RepOp::StreamRegions(_) => "stream_regions",
         RepOp::NetAsset { .. } => "net_asset",
         RepOp::Terrain { .. } => "terrain",
         RepOp::Services(_) => "services",

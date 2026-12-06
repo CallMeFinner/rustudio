@@ -129,6 +129,14 @@ pub enum RepOp {
     },
     /// Anything we recognise the kind of but can't decode the body of yet.
     Unhandled { kind: ItemKind },
+    /// `StreamDataInfoItem` (0x14): the 64-stud streaming region the server
+    /// streams this client around and how many rings of regions around it it
+    /// has finished sending [verified: matches Roblox: region id, then an
+    /// `i32`].
+    StreamInfo { region: [i32; 3], radius: i32 },
+    /// The streaming regions a `StreamDataItem` (0x0d / 0x25) completes: the
+    /// client counts them streamed in.
+    StreamRegions(Vec<[i32; 3]>),
     /// A net asset (a union's SolidMeshHolder contents) from the 0xa5
     /// channel, keyed by the id a holder property refers to.
     NetAsset { key: NetAssetId, data: Vec<u8> },
@@ -1323,6 +1331,9 @@ pub struct Decoder {
     /// Capability bit 56 (replicator capability flags): enables
     /// the optional third `u32` on `StreamDataInfoItem` (`0x14`).
     pub stream_data_info_v2: bool,
+    /// The streaming region a StreamDataItem's next marker steps from
+    /// (`stream_data`).
+    stream_region: [i32; 3],
     /// Capability bit 51 (replicator capability flags):
     /// enables the optional `f32` on `PingItem` (`0x05`/`0x06`) when `flags & 0x10`.
     pub ping_extra_float: bool,
@@ -1699,14 +1710,13 @@ impl Decoder {
             // coordinate, two u32 fields, plus optional third u32 when
             // capability bit 56 is enabled.
             0x14 => {
-                Self::skip_compact_region_coord(c)?;
-                c.take(8)?;
+                let region = Self::compact_region_coord(c)?;
+                let radius = c.u32()? as i32;
+                c.take(4)?;
                 if self.stream_data_info_v2 {
                     c.u32()?;
                 }
-                ops.push(RepOp::Unhandled {
-                    kind: ItemKind::StreamData,
-                });
+                ops.push(RepOp::StreamInfo { region, radius });
             }
             // ChangeAttributeItem (Studio 0.748): ref,
             // varint-length name, varint-length value (one attribute body:
@@ -1891,6 +1901,21 @@ impl Decoder {
 
     /// Compact region coordinate: `u8` mode (`0` → 3×i8,
     /// nonzero → 3×i32).
+    /// A streaming region id: a bool, then three `i32` when true, three `i8`
+    /// when false [verified: matches Roblox].
+    fn compact_region_coord(c: &mut Cur) -> R<[i32; 3]> {
+        if c.u8()? == 0 {
+            let b = c.take(3)?;
+            Ok([b[0] as i8 as i32, b[1] as i8 as i32, b[2] as i8 as i32])
+        } else {
+            let mut v = [0; 3];
+            for x in &mut v {
+                *x = c.u32()? as i32;
+            }
+            Ok(v)
+        }
+    }
+
     fn skip_compact_region_coord(c: &mut Cur) -> R<()> {
         if c.u8()? == 0 {
             c.take(3)?;
@@ -1918,16 +1943,43 @@ impl Decoder {
     /// `StreamDataItem` body, shared by `0x0d` and `0x25`.
     fn stream_data(&mut self, c: &mut Cur, ops: &mut Vec<RepOp>) -> R<()> {
         self.join_data_body(c, ops)?;
-        // Compact region marker list: bit 3 (0x08) means more
-        // markers follow; `(flags & !8) == 0` carries a compact region coord.
+        // Region markers: bit 3 (0x08) means more follow; the rest says
+        // which region: 0 one given next, 1 / 2 / 3 the last one's +Y / +Z /
+        // +X neighbour, 4 none [verified: matches Roblox]. The last region
+        // carries over between items.
+        let mut regions = Vec::new();
         loop {
             let flags = c.u8()?;
-            if (flags & !0x08) == 0 {
-                Self::skip_compact_region_coord(c)?;
+            let step = flags & !0x08;
+            let at = &mut self.stream_region;
+            let inserted = match step {
+                0 => {
+                    *at = Self::compact_region_coord(c)?;
+                    true
+                }
+                1 => {
+                    at[1] += 1;
+                    true
+                }
+                2 => {
+                    at[2] += 1;
+                    true
+                }
+                3 => {
+                    at[0] += 1;
+                    true
+                }
+                _ => false,
+            };
+            if inserted {
+                regions.push(*at);
             }
             if flags & 0x08 == 0 {
                 break;
             }
+        }
+        if !regions.is_empty() {
+            ops.push(RepOp::StreamRegions(regions));
         }
         Ok(())
     }
@@ -2629,12 +2681,7 @@ mod tests {
             ],
         );
         assert!(dec.errors.is_empty(), "{:?}", dec.errors);
-        assert!(matches!(
-            ops[0],
-            RepOp::Unhandled {
-                kind: ItemKind::StreamData
-            }
-        ));
+        assert!(matches!(ops[0], RepOp::StreamInfo { region: [0, 0, 0], .. }));
     }
 
     #[test]
@@ -2785,10 +2832,15 @@ mod tests {
     #[test]
     fn item_0x0d_stream_data_exact_length() {
         let mut dec = decoder();
-        // 0 records, two region markers: (flags 0x08 -> mode 0 compact 3B + more), (flags 0x05 -> non-zero mode, stop)
-        let b = vec![0x0d, 0, 0, 0, 0, 0x08, 0, 1, 2, 3, 0x05];
+        // 0 records, region markers: a given one (0x08: step 0 + more, the
+        // short i8 form), its +X neighbour (0x0b), +Y (0x09), +Z (0x0a), then none (0x04, last).
+        let b = vec![0x0d, 0, 0, 0, 0, 0x08, 0, 1, 2, 3, 0x0b, 0x09, 0x0a, 0x04];
         let ops = decode_then_marker(&mut dec, b);
-        assert!(ops.is_empty());
+        let [RepOp::StreamRegions(regions)] = ops.as_slice() else { panic!("{ops:?}") };
+        assert_eq!(regions, &[[1, 2, 3], [2, 2, 3], [2, 3, 3], [2, 3, 4]]);
+        // The next item steps on from the last region.
+        let ops = decode_then_marker(&mut dec, vec![0x0d, 0, 0, 0, 0, 0x03]);
+        assert!(matches!(ops.as_slice(), [RepOp::StreamRegions(r)] if r == &[[3, 3, 4]]));
     }
 
     #[test]
@@ -2847,10 +2899,14 @@ mod tests {
         dec.stream_data_info_v2 = true;
         // mode 1 (3×i32 = 12B) + 2×u32 + optional 3rd u32 (cap bit 56)
         let mut b = vec![0x14, 1];
-        b.extend_from_slice(&[0u8; 12]);
-        b.extend_from_slice(&[1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0]);
+        b.extend_from_slice(&[0xfe, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0xf3, 0xff, 0xff, 0xff]);
+        b.extend_from_slice(&[4, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0]);
         let ops = decode_then_marker(&mut dec, b);
-        assert!(matches!(ops.as_slice(), [RepOp::Unhandled { kind: ItemKind::StreamData }]));
+        assert!(matches!(ops.as_slice(), [RepOp::StreamInfo { region: [-2, 0, -13], radius: 4 }]));
+        // The short form: three i8.
+        dec.stream_data_info_v2 = false;
+        let ops = decode_then_marker(&mut dec, vec![0x14, 0, 0xff, 2, 0x80, 1, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(matches!(ops.as_slice(), [RepOp::StreamInfo { region: [-1, 2, -128], radius: 1 }]));
     }
 
     #[test]

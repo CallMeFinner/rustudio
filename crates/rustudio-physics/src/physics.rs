@@ -1479,6 +1479,9 @@ pub struct Physics {
     owned: HashSet<Ref>,
     /// The parts the server named (`set_owned`).
     owned_given: HashSet<Ref>,
+    /// The client's streaming integrity pause (`set_stream_pause`): None, or
+    /// whether only the focus (the character's mechanism) is held.
+    stream_pause: Option<bool>,
     /// Bumped whenever a dynamic body is added or removed.
     dyn_version: u64,
     /// RUSTUDIO_SOLVER=studio: the connector descriptions of the last frame and what
@@ -1820,6 +1823,7 @@ impl Physics {
             all_external: false,
             owned: HashSet::default(),
             owned_given: HashSet::default(),
+            stream_pause: None,
             dyn_version: 0,
             sj_cache: None,
             joint_reads: Default::default(),
@@ -1957,6 +1961,38 @@ impl Physics {
         unit
     }
 
+    /// Holds this client's simulation still while streaming integrity pauses
+    /// it, `Some(focus_only)`: Workspace.StreamingIntegrityMode
+    /// MinimumRadiusPause stops all client physics, PauseOutsideLoadedArea
+    /// only the replication focus's assembly [verified: matches Roblox].
+    /// Here the focus's is
+    /// the character's mechanism (`throttle_exempt_bodies`). The held bodies
+    /// keep their velocity and go on with it.
+    pub fn set_stream_pause(&mut self, pause: Option<bool>) {
+        self.stream_pause = pause;
+        if pause.is_none() {
+            if let Some(sv) = self.studio.as_mut() {
+                sv.paused.clear();
+            }
+        }
+    }
+
+    /// The streaming integrity pause (`set_stream_pause`).
+    pub fn stream_pause(&self) -> Option<bool> {
+        self.stream_pause
+    }
+
+    /// The bodies `stream_pause` holds this frame.
+    fn update_stream_paused(&mut self) {
+        let Some(focus_only) = self.stream_pause else { return };
+        let Some(sv) = self.studio.as_mut() else { return };
+        sv.paused = if focus_only {
+            throttle_exempt_bodies(&self.hums, &self.parts, &self.asms, &sv.joints, &self.world.bodies)
+        } else {
+            self.world.bodies.iter().filter(|(_, b)| b.is_dynamic()).map(|(h, _)| h).collect()
+        };
+    }
+
     /// The parts the server gave this client to simulate (`set_owned`).
     pub fn owned(&self) -> &HashSet<Ref> {
         &self.owned
@@ -2075,6 +2111,7 @@ impl Physics {
             all_external: false,
             owned: HashSet::default(),
             owned_given: HashSet::default(),
+            stream_pause: None,
             external: HashSet::default(),
             dyn_version: 0,
             sj_cache: None,
@@ -5348,6 +5385,7 @@ impl Physics {
         // maxLevel ticks); an unthrottled frame's wall time feeds its level
         // (its ticks may span two batches).
         let ticks_before = self.steps;
+        self.update_stream_paused();
         for _ in 0..max_steps {
             if self.accum <= due {
                 break;
