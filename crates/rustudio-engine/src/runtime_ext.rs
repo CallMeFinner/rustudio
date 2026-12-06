@@ -7218,7 +7218,69 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         }
         "GetNetworkOwner" => one(Value::Nil),
         "CanSetNetworkOwnership" => Ok(MultiValue::from_iter([Value::Boolean(true), Value::Nil])),
-        "Resize" | "CanCollideWith" => one(Value::Boolean(true)),
+        "CanCollideWith" => one(Value::Boolean(true)),
+        "Resize" => {
+            // BasePart:Resize(normalId, deltaAmount) -> bool
+            // Grows or shrinks the part along the local axis of `normalId` by
+            // `deltaAmount`, shifting its CFrame by half the delta along that
+            // face normal so the opposite face stays fixed (matching Studio).
+            let normal_val = match opt_ud::<LEnumItem>(&arg(args, 1)) {
+                Some(e) if e.enum_type == "NormalId" => e.value,
+                _ => match arg(args, 1) {
+                    Value::Integer(n) if (0..=5).contains(&n) => n as u32,
+                    Value::Number(n) if (0.0..=5.0).contains(&n) => n as u32,
+                    _ => return Err(rt_err("Unable to cast value to Enum.NormalId")),
+                },
+            };
+            let delta = match arg(args, 2) {
+                Value::Number(n) => n as f32,
+                Value::Integer(n) => n as f32,
+                other => return Err(rt_err(format!("Unable to cast {} to float", other.type_name()))),
+            };
+            let (class, size, xf) = {
+                let w = world(lua)?;
+                let d = w.d();
+                let cls = d.class_of(this).unwrap_or_default();
+                let sz = rustudio_render::scene::vec3_of(d.prop(this, "Size")).unwrap_or(Vec3::new(4.0, 1.0, 2.0));
+                let cf = rustudio_render::scene::xform_of(d, this).unwrap_or(Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY });
+                (cls, sz, cf)
+            };
+            let min_dim = if class == "TrussPart" { 2.0 } else { 0.05 };
+            // Enum.NormalId: Right=0 (+X), Top=1 (+Y), Back=2 (+Z), Left=3 (-X), Bottom=4 (-Y), Front=5 (-Z)
+            let (axis_idx, sign, local_n) = match normal_val {
+                0 => (0, 1.0_f32, Vec3::X),
+                1 => (1, 1.0_f32, Vec3::Y),
+                2 => (2, 1.0_f32, Vec3::Z),
+                3 => (0, -1.0_f32, -Vec3::X),
+                4 => (1, -1.0_f32, -Vec3::Y),
+                5 => (2, -1.0_f32, -Vec3::Z),
+                _ => return one(Value::Boolean(false)),
+            };
+            let mut new_size = size;
+            let cur = match axis_idx {
+                0 => size.x,
+                1 => size.y,
+                _ => size.z,
+            };
+            let target = cur + delta;
+            if !target.is_finite() || target < min_dim - 1e-4 {
+                return one(Value::Boolean(false));
+            }
+            let actual_delta = target.max(min_dim) - cur;
+            match axis_idx {
+                0 => new_size.x = cur + actual_delta,
+                1 => new_size.y = cur + actual_delta,
+                _ => new_size.z = cur + actual_delta,
+            }
+            let _ = sign;
+            let new_xf = Xform {
+                pos: xf.pos + xf.rot * (local_n * (actual_delta * 0.5)),
+                rot: xf.rot,
+            };
+            store_prop(lua, this, "Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(new_size.x, new_size.y, new_size.z)))?;
+            store_prop(lua, this, "CFrame", Variant::CFrame(new_xf.to_cframe()))?;
+            one(Value::Boolean(true))
+        }
         "GetVelocityAtPosition" => {
             let v = world(lua)?
                 .velocities

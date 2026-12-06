@@ -396,6 +396,7 @@ impl Gui {
         let marks = d.marks_for(doc::Reader::Gui);
         self.cache_marks(d, &marks);
         let ws = d.workspace();
+        let cg = d.find_child(d.dom.root_ref(), "CoreGui");
         let layer = |d: &Document, r: Ref| {
             d.dom
                 .get_by_ref(r)
@@ -439,10 +440,11 @@ impl Gui {
                             });
                     }
                     for r in d.subtree(t) {
-                        let adorn = d.dom.get_by_ref(r).is_some_and(|i| {
-                            doc::is_a(&i.class, "HandleAdornment") || doc::is_a(&i.class, "HandlesBase")
-                        });
-                        if adorn && ws.is_some_and(|w| d.is_ancestor(w, r)) {
+                        let adorn = d.dom.get_by_ref(r).is_some_and(|i| super::adorn::is_adornment(&i.class));
+                        if adorn
+                            && (ws.is_some_and(|w| d.is_ancestor(w, r))
+                                || cg.is_some_and(|c| d.is_ancestor(c, r)))
+                        {
                             self.adorn_roots.insert(r);
                         } else {
                             self.adorn_roots.remove(&r);
@@ -510,15 +512,16 @@ impl Gui {
                     None => Vec::new(),
                 };
                 self.humanoid_roots_set = self.humanoid_roots.iter().copied().collect();
-                self.adorn_roots = match ws {
-                    Some(ws) => d
-                        .dom
-                        .descendants_of(ws)
-                        .filter(|i| doc::is_a(&i.class, "HandleAdornment") || doc::is_a(&i.class, "HandlesBase"))
-                        .map(|i| i.referent())
-                        .collect(),
-                    None => HashSet::new(),
-                };
+                self.adorn_roots = ws
+                    .into_iter()
+                    .chain(cg)
+                    .flat_map(|top| {
+                        d.dom
+                            .descendants_of(top)
+                            .filter(|i| super::adorn::is_adornment(&i.class))
+                            .map(|i| i.referent())
+                    })
+                    .collect();
                 self.root_boxes.clear();
                 self.layout.clear();
                 self.layout_from.clear();
@@ -1238,6 +1241,18 @@ impl Gui {
         self.hits.clear();
         self.world_batches.clear();
         super::note_text_pass(ctx);
+        let retry_epoch = inp.store.retry_epoch();
+        if retry_epoch != self.last_retry_epoch {
+            self.last_retry_epoch = retry_epoch;
+            let prev_img = self.images.len();
+            self.images.retain(|_, v| !matches!(v, Img::Failed));
+            self.fx_images.retain(|_, v| !matches!(v, FxImg::Failed));
+            if self.images.len() != prev_img {
+                self.memo.clear();
+                self.cache.clear();
+                self.clear_billboard_canvases();
+            }
+        }
         self.poll_images(ctx);
         self.cache_check(ctx, inp.doc, inp.render_state);
         self.wake_image_waiters(inp.doc, &mut *inp.store, inp.doc_dir);

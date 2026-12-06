@@ -308,10 +308,45 @@ pub fn asset_ref(content: &str) -> Option<AssetRef> {
     if !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()) {
         return s.parse().ok().map(|id| AssetRef { id, version: None });
     }
-    if let Some(rest) = s.strip_prefix("rbxasset://") {
+    if let Some(rest) = strip_rbxasset_prefix(s) {
         return legacy_content(rest).map(|id| AssetRef { id, version: None });
     }
     None
+}
+
+fn strip_rbxasset_prefix(s: &str) -> Option<&str> {
+    if s.len() >= 11 && s[..11].eq_ignore_ascii_case("rbxasset://") {
+        Some(&s[11..])
+    } else {
+        None
+    }
+}
+
+/// Resolves `rel` under `base` case-insensitively segment by segment (needed on
+/// Linux/Android where Roblox's classic `rbxasset://Textures/...` paths mix case
+/// against Studio's lowercase `content/textures/...`).
+fn resolve_case_insensitive(base: &Path, rel: &str) -> Option<PathBuf> {
+    if !base.is_dir() {
+        return None;
+    }
+    let mut cur = base.to_path_buf();
+    for seg in rel.split(['/', '\\']).filter(|s| !s.is_empty() && *s != ".") {
+        if seg == ".." {
+            return None;
+        }
+        let exact = cur.join(seg);
+        if exact.exists() {
+            cur = exact;
+            continue;
+        }
+        let found = std::fs::read_dir(&cur).ok()?.flatten().find(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(seg))
+        })?;
+        cur = found.path();
+    }
+    cur.is_file().then_some(cur)
 }
 
 /// The asset id Studio loads for an old built-in file that content/ no
@@ -366,7 +401,7 @@ fn legacy_lookup(table: &HashMap<String, u64>, rest: &str) -> Option<u64> {
 /// A local file for a non-cloud content id.
 pub fn resolve(id: &str, doc_dir: Option<&Path>) -> Option<PathBuf> {
     let id = id.trim();
-    if let Some(rest) = id.strip_prefix("rbxasset://") {
+    if let Some(rest) = strip_rbxasset_prefix(id) {
         let rest_norm = normalize_rbxasset(rest);
         let rest = rest_norm.as_str();
         // rbxasset:// names a file in the content folder, nothing outside it.
@@ -381,6 +416,9 @@ pub fn resolve(id: &str, doc_dir: Option<&Path>) -> Option<PathBuf> {
         // plugin & DeveloperFramework UI textures), PlatformContent/pc (default
         // skybox, terrain), or ExtraContent beside it.
         if !p.exists() {
+            if let Some(ci) = resolve_case_insensitive(&content_dir(), rest) {
+                return Some(ci);
+            }
             if let Some(alt) = content_dir()
                 .canonicalize()
                 .ok()
@@ -390,12 +428,19 @@ pub fn resolve(id: &str, doc_dir: Option<&Path>) -> Option<PathBuf> {
                 .chain(crate::paths::installed_studio())
                 .chain(crate::paths::windows_studio_install())
                 .flat_map(|s| [
-                    s.join("content").join(rest),
-                    s.join("StudioContent").join(rest),
-                    s.join("PlatformContent/pc").join(rest),
-                    s.join("ExtraContent").join(rest),
+                    s.join("content"),
+                    s.join("StudioContent"),
+                    s.join("PlatformContent/pc"),
+                    s.join("ExtraContent"),
                 ])
-                .find(|a| a.is_file())
+                .find_map(|root| {
+                    let exact = root.join(rest);
+                    if exact.is_file() {
+                        Some(exact)
+                    } else {
+                        resolve_case_insensitive(&root, rest)
+                    }
+                })
             {
                 return Some(alt);
             }
@@ -794,6 +839,10 @@ pub struct AssetStore {
     deferred: Vec<AssetRef>,
     /// Results `wait_pending` took off the channel, for the next `poll`.
     early: Vec<(AssetRef, Result<(), String>)>,
+    /// Incremented whenever previously failed downloads become retryable
+    /// (sign-in completes, `retry_ids` clears failures, etc.) so downstream
+    /// image caches (Gui) drop stale `Img::Failed` entries.
+    retry_epoch: u64,
 }
 
 impl Default for AssetStore {
@@ -813,6 +862,7 @@ impl Default for AssetStore {
             auth_told: false,
             deferred: Vec::new(),
             early: Vec::new(),
+            retry_epoch: 0,
         }
     }
 }
@@ -2462,7 +2512,13 @@ impl AssetStore {
             forget_refusals();
             self.deferred.extend(self.failed.drain().map(|(a, _)| a));
             self.auth_told = false;
+            self.retry_epoch = self.retry_epoch.wrapping_add(1);
         }
+    }
+
+    /// Monotonic counter bumped whenever previously failed assets may now succeed.
+    pub fn retry_epoch(&self) -> u64 {
+        self.retry_epoch
     }
 
     /// The bytes of a cloud asset: from memory, the disk cache, or a
@@ -2494,7 +2550,11 @@ impl AssetStore {
         self.texture_resolver
             .aliases
             .retain(|src, dst| !all.contains(&src.id) && !all.contains(&dst.id));
-        self.failed.len() != before || forgot_refusal
+        let changed = self.failed.len() != before || forgot_refusal;
+        if changed {
+            self.retry_epoch = self.retry_epoch.wrapping_add(1);
+        }
+        changed
     }
 
     /// True if `id` (or its resolved Decal target) is currently cached as failed or refused.
@@ -4594,6 +4654,30 @@ mod tests {
         });
         assert_eq!(result.unwrap_err(), TextureResolveError::Refused("HTTP 403".into()));
         assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn rbxasset_case_insensitive_and_retry_epoch() {
+        // Mixed-case rbxasset:// scheme and asset path resolve via case-insensitive fallback.
+        assert_eq!(strip_rbxasset_prefix("RBXASSET://Textures/foo.png"), Some("Textures/foo.png"));
+        assert_eq!(strip_rbxasset_prefix("rbxasset://textures/foo.png"), Some("textures/foo.png"));
+        assert!(asset_ref("RBXASSET://Textures/foo.png").is_none());
+
+        let tmp = std::env::temp_dir().join(format!("rustudio_test_ci_{}", std::process::id()));
+        let sub = tmp.join("textures").join("tools");
+        let _ = std::fs::create_dir_all(&sub);
+        let file = sub.join("Hammer.png");
+        std::fs::write(&file, b"png").unwrap();
+        let found = resolve_case_insensitive(&tmp, "Textures/Tools/hammer.PNG");
+        assert_eq!(found.as_deref(), Some(file.as_path()));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // retry_ids bumps retry_epoch so UI caches drop stale Img::Failed entries.
+        let mut store = AssetStore::default();
+        store.failed.insert(asset_ref("rbxassetid://12345").unwrap(), "HTTP 500".into());
+        let e0 = store.retry_epoch();
+        assert!(store.retry_ids(&[12345]));
+        assert!(store.retry_epoch() > e0);
     }
 
     #[test]

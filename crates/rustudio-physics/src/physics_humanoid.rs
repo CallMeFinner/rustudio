@@ -1889,7 +1889,20 @@ impl Physics {
             // one world tick. An adaptive body may integrate it over several
             // ticks at once, so a rigid correction can overshoot and grow.
             // Use the same solver rows as for server-created constraints.
-            if self.studio.is_some() && matches!(m.law, Law::LinearVelocity { .. } | Law::AlignOrientation { .. }) {
+            if self.studio.is_some()
+                && matches!(
+                    m.law,
+                    Law::LinearVelocity { .. }
+                        | Law::AlignOrientation { .. }
+                        | Law::AlignPosition { .. }
+                        | Law::BodyVelocity { .. }
+                        | Law::BodyGyro { .. }
+                        | Law::BodyPosition { .. }
+                        | Law::BodyAngularVelocity { .. }
+                        | Law::Force { .. }
+                )
+            {
+                self.hums.desc_remap.insert(m.part, sp);
                 let parts = [m.att0, m.att1].into_iter().flatten()
                     .filter_map(|a| rustudio_core::body::attachment_part(cd, a));
                 self.hums.desc_remap.extend(parts.filter_map(|p| c2s.get(&p).map(|s| (p, *s))));

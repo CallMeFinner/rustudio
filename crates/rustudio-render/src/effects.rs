@@ -34,12 +34,13 @@ use crate::world_gui::{FxFrame, FxLook, FxParticle, FxVertex};
 #[path = "effects_constraints.rs"]
 mod constraints;
 
-const CLASSES: [&str; 11] = [
+const CLASSES: [&str; 12] = [
     "ParticleEmitter",
     "Fire",
     "Smoke",
     "Sparkles",
     "ForceField",
+    "Explosion",
     "Beam",
     "Trail",
     "RopeConstraint",
@@ -1142,6 +1143,127 @@ fn smoke_cfg(d: &Document, r: Ref) -> EmitterCfg {
     smoke
 }
 
+/// 3D `Explosion` particle burst (3 layers: glowing fireball core, flying fiery
+/// sparks, and billowing lit smoke cloud) using Studio's explosion particle
+/// textures (falling back to default soft quads if Studio content is absent).
+fn explosion_cfgs(d: &Document, r: Ref) -> ([EmitterCfg; 3], Xform, f32, bool) {
+    let base = emitter_cfg(d, r);
+    let pos = vec3_of(d.prop(r, "Position")).unwrap_or(Vec3::ZERO);
+    let radius = num(d, r, "BlastRadius", 4.0).clamp(1.0, 40.0);
+    let visible = flag(d, r, "Visible", true);
+    let scale = (radius / 4.0).clamp(0.6, 3.0);
+
+    let xf = Xform { pos, rot: glam::Mat3::IDENTITY };
+
+    // Layer 1: Glowing fireball core (bright yellow-white -> fiery orange -> deep red).
+    let mut core = base.clone();
+    core.enabled = false;
+    core.rate = 0.0;
+    core.shader = ParticleShader::CurveGlow;
+    core.modulate = Vec3::new(1.0, 0.72, 0.25) * 3.2;
+    core.soft = true;
+    core.spawn_box = Some(Vec3::splat(0.45 * scale));
+    core.local_offset = Vec3::ZERO;
+    core.life = (0.35, 0.65);
+    core.speed = (3.5 * scale, 9.0 * scale);
+    core.spread = Vec2::new(180.0, 180.0);
+    core.dir = 1;
+    core.shape = 1;
+    core.drag = 4.5;
+    core.accel = Vec3::new(0.0, 4.0, 0.0);
+    core.local_accel = Vec3::ZERO;
+    core.world_accel = Vec3::ZERO;
+    core.wind = false;
+    core.locked = false;
+    core.inherit = 0.0;
+    core.size = Seq(vec![
+        (0.0, 1.4 * scale, 0.2 * scale),
+        (0.25, 3.6 * scale, 0.5 * scale),
+        (1.0, 4.8 * scale, 0.6 * scale),
+    ]);
+    core.size_growth = None;
+    core.size_y = None;
+    core.color = CSeq(vec![
+        (0.0, Vec3::new(1.0, 0.98, 0.85)),
+        (0.35, Vec3::new(1.0, 0.62, 0.16)),
+        (0.75, Vec3::new(0.85, 0.22, 0.04)),
+        (1.0, Vec3::new(0.25, 0.05, 0.02)),
+    ]);
+    core.transparency = Seq(vec![
+        (0.0, 0.0, 0.0),
+        (0.45, 0.1, 0.0),
+        (1.0, 1.0, 0.0),
+    ]);
+    core.squash = Seq(vec![(0.0, 0.0, 0.0)]);
+    core.rotation = (-180.0, 180.0);
+    core.rot_speed = (-90.0, 90.0);
+    core.texture = Some("rbxasset://textures/particles/explosion01_core_main.dds".into());
+    core.grid = (1, 1);
+    core.orientation = 0;
+    core.zoffset = 0.5;
+    core.look = Look { influence: 0.0, brightness: 1.4, emission: 0.85, alpha: 1.0 };
+
+    // Layer 2: Fast fiery sparks shooting outward.
+    let mut sparks = core.clone();
+    sparks.shader = ParticleShader::CurveAddOne;
+    sparks.modulate = Vec3::new(1.0, 0.82, 0.35);
+    sparks.spawn_box = Some(Vec3::splat(0.3 * scale));
+    sparks.life = (0.45, 1.05);
+    sparks.speed = (10.0 * scale, 22.0 * scale);
+    sparks.drag = 2.2;
+    sparks.accel = Vec3::new(0.0, -18.0, 0.0);
+    sparks.size = Seq(vec![
+        (0.0, 0.55 * scale, 0.15 * scale),
+        (0.6, 0.35 * scale, 0.1 * scale),
+        (1.0, 0.05 * scale, 0.0),
+    ]);
+    sparks.color = CSeq(vec![
+        (0.0, Vec3::new(1.0, 1.0, 0.85)),
+        (0.5, Vec3::new(1.0, 0.55, 0.12)),
+        (1.0, Vec3::new(0.6, 0.15, 0.02)),
+    ]);
+    sparks.transparency = Seq(vec![
+        (0.0, 0.0, 0.0),
+        (0.7, 0.15, 0.0),
+        (1.0, 1.0, 0.0),
+    ]);
+    sparks.texture = Some("rbxasset://textures/particles/fire_sparks_main.dds".into());
+    sparks.zoffset = 0.8;
+    sparks.look = Look { influence: 0.0, brightness: 1.5, emission: 1.0, alpha: 1.0 };
+
+    // Layer 3: Expanding dark billowing smoke cloud.
+    let mut smoke = core.clone();
+    smoke.shader = ParticleShader::CurveModulate;
+    smoke.modulate = Vec3::new(0.32, 0.30, 0.28);
+    smoke.spawn_box = Some(Vec3::splat(0.7 * scale));
+    smoke.life = (0.9, 1.8);
+    smoke.speed = (4.0 * scale, 11.0 * scale);
+    smoke.drag = 3.2;
+    smoke.accel = Vec3::new(0.0, 5.5, 0.0);
+    smoke.size = Seq(vec![
+        (0.0, 1.8 * scale, 0.3 * scale),
+        (0.4, 4.2 * scale, 0.6 * scale),
+        (1.0, 6.2 * scale, 0.8 * scale),
+    ]);
+    smoke.color = CSeq(vec![
+        (0.0, Vec3::new(0.65, 0.48, 0.35)),
+        (0.35, Vec3::new(0.30, 0.28, 0.27)),
+        (1.0, Vec3::new(0.20, 0.20, 0.20)),
+    ]);
+    smoke.transparency = Seq(vec![
+        (0.0, 0.55, 0.0),
+        (0.22, 0.28, 0.0),
+        (0.75, 0.55, 0.0),
+        (1.0, 1.0, 0.0),
+    ]);
+    smoke.rot_speed = (-45.0, 45.0);
+    smoke.texture = Some("rbxasset://textures/particles/explosion01_smoke_main.dds".into());
+    smoke.zoffset = -0.2;
+    smoke.look = Look { influence: 0.85, brightness: 1.0, emission: 0.0, alpha: 0.9 };
+
+    ([core, sparks, smoke], xf, radius, visible)
+}
+
 /// Authentic Roblox Studio `ForceField` particle emitters (`ForceFieldStyle::Studio`).
 ///
 /// Builds the three `LockedToPart` particle layers anchored on the ForceField's
@@ -1396,6 +1518,7 @@ enum Cfg {
     Fire(Box<[EmitterCfg; 2]>),
     Sparkles(Box<[EmitterCfg; 2]>),
     ForceField(Box<[EmitterCfg; 3]>),
+    Explosion(Box<([EmitterCfg; 3], Xform, f32, bool)>),
     Beam(Box<BeamCfg>),
     Trail(Box<TrailCfg>),
 }
@@ -2412,6 +2535,11 @@ pub struct Effects {
     emitters: FxHashMap<Ref, EmitterState>,
     sparkles_extra: FxHashMap<Ref, EmitterState>,
     forcefield_states: FxHashMap<Ref, [EmitterState; 3]>,
+    /// Explosions whose one-shot 3D particle burst has already been spawned.
+    fired_explosions: FxHashSet<Ref>,
+    /// Active 3-layer Explosion bursts kept alive until their particles finish
+    /// even if the `Explosion` instance is destroyed immediately by scripts.
+    explosion_bursts: Vec<(Ref, Xform, Vec3, [EmitterCfg; 3], [EmitterState; 3])>,
     trails: FxHashMap<Ref, TrailState>,
     /// Beam:SetTextureOffset: (offset, effects time it was set).
     beam_phase: FxHashMap<Ref, (f32, f64)>,
@@ -2638,6 +2766,7 @@ impl Effects {
                 }
                 return pose;
             }
+            Cfg::Explosion(data) => Pose::Host(Some((data.1, Vec3::splat(data.2 * 0.25))), None),
             Cfg::Constraint(_) => Pose::Ends(None, None),
         };
         for dep in deps {
@@ -2688,6 +2817,7 @@ impl Effects {
                     self.emitters.retain(|r, _| set.contains(r));
                     self.sparkles_extra.retain(|r, _| set.contains(r));
                     self.forcefield_states.retain(|r, _| set.contains(r));
+                    self.fired_explosions.retain(|r| set.contains(r));
                     self.trails.retain(|r, _| set.contains(r));
                     self.poses.retain(|r, _| set.contains(r));
                     self.beam_phase.retain(|r, _| set.contains(r));
@@ -2718,6 +2848,8 @@ impl Effects {
         self.emitters.clear();
         self.sparkles_extra.clear();
         self.forcefield_states.clear();
+        self.fired_explosions.clear();
+        self.explosion_bursts.clear();
         self.trails.clear();
     }
 
@@ -2842,6 +2974,7 @@ impl Effects {
                     Some("Smoke") => Cfg::Emitter(Box::new(smoke_cfg(d, r))),
                     Some("Sparkles") => Cfg::Sparkles(Box::new(sparkles_cfgs(d, r))),
                     Some("ForceField") => Cfg::ForceField(Box::new(forcefield_cfgs(d, r))),
+                    Some("Explosion") => Cfg::Explosion(Box::new(explosion_cfgs(d, r))),
                     Some("Beam") => Cfg::Beam(Box::new(beam_cfg(d, r))),
                     Some("RopeConstraint" | "RodConstraint" | "SpringConstraint" | "TorsionSpringConstraint") => Cfg::Constraint(r),
                     _ => Cfg::Trail(Box::new(trail_cfg(d, r))),
@@ -2961,6 +3094,22 @@ impl Effects {
                     live = true;
                     if any {
                         emitters.push((dist, index, r, xf, size));
+                    }
+                }
+                Cfg::Explosion(data) => {
+                    let (layers, xf, radius, visible) = &**data;
+                    if *visible && self.fired_explosions.insert(r) {
+                        let size = Vec3::splat((*radius * 0.25).max(0.5));
+                        let counts = [14u32, 26u32, 16u32];
+                        let mut states: [EmitterState; 3] = std::array::from_fn(|layer| EmitterState {
+                            rng: fixed_clock.then(|| Rng::seeded((index, layer))),
+                            ..Default::default()
+                        });
+                        for ((c, st), count) in layers.iter().zip(states.iter_mut()).zip(counts) {
+                            st.step(c, r, xf, size, 0.0, count, None, Vec3::ZERO);
+                        }
+                        self.explosion_bursts.push((r, *xf, size, layers.clone(), states));
+                        live = true;
                     }
                 }
                 Cfg::Beam(c) => {
@@ -3113,6 +3262,34 @@ impl Effects {
                 }
                 _ => continue,
             }
+        }
+        // Step and draw active 3D Explosion particle bursts (surviving early Destroy()).
+        let base_order = self.list.len().saturating_mul(4);
+        let mut burst_idx = 0usize;
+        self.explosion_bursts.retain_mut(|(r, xf, size, layers, states)| {
+            let mut any = false;
+            let dist = (xf.pos - view.pos).length();
+            for (sub, (c, st)) in layers.iter().zip(states.iter_mut()).enumerate() {
+                st.step(c, *r, xf, *size, dt, 0, None, wind);
+                if st.particles.is_empty() {
+                    continue;
+                }
+                any = true;
+                n_particles += st.particles.len();
+                if dist < mech::FX_MAX_DIST {
+                    let Some(tex) = texture_id(&c.texture, &mut texture) else { continue };
+                    if let Some(mut dr) = particles_draw(c, st, xf, &view, tex, &mut budget) {
+                        dr.source = *r;
+                        dr.order = base_order + burst_idx * 4 + sub;
+                        draws.push(dr);
+                    }
+                }
+            }
+            burst_idx += 1;
+            any
+        });
+        if !self.explosion_bursts.is_empty() {
+            live = true;
         }
         rustudio_core::bench::add("fx_particles", 0.0, n_particles as u64);
         if std::env::var_os("RUSTUDIO_FX_TRACE").is_some() && (now / 5.0).floor() != ((now - dt as f64) / 5.0).floor() {
@@ -4335,5 +4512,72 @@ mod texture_tests {
         let drawn = fx.drawn().expect("expected FxFrame after FastForward");
         assert!(drawn.particle_sources.contains(&fire), "Fire:FastForward should populate particles at TimeScale 0");
         assert!(drawn.particle_sources.contains(&smoke), "Smoke:FastForward should populate particles at TimeScale 0");
+    }
+
+    #[test]
+    fn explosion_emits_3d_particles_and_survives_destroy() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let pos = rbx_dom_weak::types::Vector3::new(0.0, 2.0, 0.0);
+        let exp_visible = d.dom.insert(
+            ws,
+            InstanceBuilder::new("Explosion")
+                .with_property("Position", Variant::Vector3(pos))
+                .with_property("BlastRadius", Variant::Float32(6.0))
+                .with_property("Visible", Variant::Bool(true)),
+        );
+        let exp_hidden = d.dom.insert(
+            ws,
+            InstanceBuilder::new("Explosion")
+                .with_property("Position", Variant::Vector3(pos))
+                .with_property("BlastRadius", Variant::Float32(6.0))
+                .with_property("Visible", Variant::Bool(false)),
+        );
+
+        let cam = test_cam_looking_at(Vec3::new(0.0, 4.0, 14.0), Vec3::new(0.0, 2.0, 0.0));
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+        let light = SceneLight::default();
+        let mut fx = Effects::default();
+        let mut tex_fn = |id: &str| match id {
+            "rbxasset://textures/particles/explosion01_core_main.dds" => Some(TextureId::User(40)),
+            "rbxasset://textures/particles/fire_sparks_main.dds" => Some(TextureId::User(41)),
+            "rbxasset://textures/particles/explosion01_smoke_main.dds" => Some(TextureId::User(42)),
+            _ => Some(TextureId::User(99)),
+        };
+
+        fx.frame(FrameIn {
+            quality: None,
+            doc: &mut d,
+            cam: &cam,
+            rect,
+            dt: 1.0 / 60.0,
+            texture: &mut tex_fn,
+            light: &light,
+            glass: &[],
+            server: None,
+        });
+        let drawn = fx.drawn().expect("expected FxFrame with Explosion burst");
+        assert!(drawn.draws.iter().any(|dr| dr.texture == TextureId::User(40)), "missing explosion core draw");
+        assert!(drawn.draws.iter().any(|dr| dr.texture == TextureId::User(41)), "missing explosion sparks draw");
+        assert!(drawn.draws.iter().any(|dr| dr.texture == TextureId::User(42)), "missing explosion smoke draw");
+        assert_eq!(fx.explosion_bursts.len(), 1, "Visible=false explosion must not spawn a burst");
+        let _ = exp_hidden;
+
+        d.dom.destroy(exp_visible);
+        for _ in 0..10 {
+            fx.frame(FrameIn {
+                quality: None,
+                doc: &mut d,
+                cam: &cam,
+                rect,
+                dt: 1.0 / 30.0,
+                texture: &mut tex_fn,
+                light: &light,
+                glass: &[],
+                server: None,
+            });
+        }
+        let drawn_after = fx.drawn().expect("explosion burst should continue rendering after Destroy()");
+        assert!(!drawn_after.draws.is_empty(), "explosion particles disappeared immediately on Destroy()");
     }
 }

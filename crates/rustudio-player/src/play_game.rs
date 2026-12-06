@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use egui::{Color32, Rect, Stroke};
+use egui::{Color32, Rect};
 
 use super::*;
 use rustudio_engine::audio::Audio;
@@ -903,6 +903,10 @@ impl Game {
         let player = s.player;
         let now = s.time;
         let me = self.player_name();
+        // Sync current frame's pointer hit/ray into the client Mouse before
+        // Tool.Activated and Mouse.Button1Down fire so click handlers read
+        // this frame's Mouse.Target / Mouse.Hit instead of the previous frame's.
+        self.sync_client_pointer();
 
         for msg in input.chat {
             // TextChatService chat: the line goes out through the target
@@ -1075,6 +1079,10 @@ impl Game {
     pub(super) fn game_client_inputs(&mut self) {
         self.sync_view_size();
         self.tell_client_equipped();
+        self.sync_client_pointer();
+    }
+
+    fn sync_client_pointer(&mut self) {
         let Some(p) = self.play.as_ref().and_then(|s| s.game.last_pointer) else {
             return;
         };
@@ -1603,7 +1611,7 @@ impl Game {
             s.physics.refresh(parts);
         }
         if let Some(bp) = self.backpack() {
-            if self.doc.exists(e.tool) {
+            if self.doc.dom.get_by_ref(e.tool).is_some_and(|i| !i.parent().is_none()) {
                 self.with_side(Side::Server, |rt, _, _| rt.apply_parent(e.tool, bp));
             }
         }
@@ -1626,26 +1634,50 @@ impl Game {
         let Some(hand_xf) = pose.iter().find(|(r, _)| *r == hand).map(|(_, x)| *x) else {
             return Vec::new();
         };
-        // RightGrip: hand * grip attachment (turned to point forward) * Tool.Grip⁻¹.
-        let att =
-            d.find_named(hand, "RightGripAttachment")
+        // Prefer the live RightGrip Weld's C0/C1 when present so scripts that
+        // edit Tool.Grip* or RightGrip directly drive the visual pose immediately.
+        let right_grip = d.find_named(hand, "RightGrip").filter(|g| {
+            d.class_of(*g).as_deref() == Some("Weld")
+                && matches!(d.prop(*g, "Part1"), Some(Variant::Ref(p1)) if e.offsets.iter().any(|(r, _)| *r == p1))
+        });
+        let (c0, grip) = if let Some(rg) = right_grip {
+            let c0 = match d.prop(rg, "C0") {
+                Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+                _ => Xform {
+                    pos: Vec3::new(0.0, -1.0, 0.0),
+                    rot: Mat3::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+                },
+            };
+            let c1 = match d.prop(rg, "C1") {
+                Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+                _ => Xform {
+                    pos: Vec3::ZERO,
+                    rot: Mat3::IDENTITY,
+                },
+            };
+            (c0, c1)
+        } else {
+            let att = d
+                .find_named(hand, "RightGripAttachment")
                 .and_then(|a| match d.prop(a, "CFrame") {
                     Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf)),
                     _ => None,
                 });
-        let mut c0 = att.unwrap_or(Xform {
-            pos: Vec3::new(0.0, -1.0, 0.0),
-            rot: Mat3::IDENTITY,
-        });
-        if c0.rot.abs_diff_eq(Mat3::IDENTITY, 1e-4) {
-            c0.rot = Mat3::from_rotation_x(-std::f32::consts::FRAC_PI_2);
-        }
-        let grip = match d.prop(e.tool, "Grip") {
-            Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
-            _ => Xform {
-                pos: Vec3::ZERO,
+            let mut c0 = att.unwrap_or(Xform {
+                pos: Vec3::new(0.0, -1.0, 0.0),
                 rot: Mat3::IDENTITY,
-            },
+            });
+            if c0.rot.abs_diff_eq(Mat3::IDENTITY, 1e-4) {
+                c0.rot = Mat3::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+            }
+            let grip = match d.prop(e.tool, "Grip") {
+                Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+                _ => Xform {
+                    pos: Vec3::ZERO,
+                    rot: Mat3::IDENTITY,
+                },
+            };
+            (c0, grip)
         };
         use rustudio_engine::ltypes::{cf_inv, cf_mul};
         let handle_xf = cf_mul(&cf_mul(&hand_xf, &c0), &cf_inv(&grip));
@@ -1706,44 +1738,74 @@ impl Game {
                 hits.push((r, dist, xf.pos));
             }
         }
-        let now = self.play.as_ref().map(|s| s.time).unwrap_or(0.0);
-        if let Some(s) = self.play.as_mut() {
-            s.game.flashes.push(Flash {
-                pos,
-                radius,
-                born: now,
-            });
-        }
-        // Hit events, a push outward, broken joints and dead humanoids.
+        // ForceField immunity: characters carrying a ForceField child are
+        // protected from explosion joint breakage, knockback, and lethal damage.
+        let has_forcefield = |doc: &Document, model: Ref| -> bool {
+            doc.dom.get_by_ref(model).is_some_and(|m| {
+                m.children()
+                    .iter()
+                    .any(|c| doc.class_of(*c).is_some_and(|k| k == "ForceField"))
+            })
+        };
+        // Hit events, distance-attenuated push outward, broken joints, and dead humanoids.
         let mut humanoids: HashSet<Ref> = HashSet::new();
         let mut break_parts: HashSet<Ref> = HashSet::new();
+        let mut pushed_models: HashSet<Ref> = HashSet::new();
         for (r, dist, at) in &hits {
             let (r, dist, at) = (*r, *dist, *at);
             self.with_side(Side::Server, |rt, _, _| {
                 rt.fire(e, "Hit", vec![rt.inst(r), Value::Number(dist as f64)])
             });
+            let parent_model = self.doc.dom.get_by_ref(r).map(|i| i.parent());
+            let char_hum = parent_model.and_then(|m| self.doc.find_child(m, "Humanoid"));
+            let shielded = parent_model
+                .filter(|_| char_hum.is_some())
+                .is_some_and(|m| has_forcefield(&self.doc, m));
             let anchored = matches!(self.doc.prop(r, "Anchored"), Some(Variant::Bool(true)));
-            if !anchored {
+            if !anchored && pressure > 0.0 && radius > 0.0 {
+                let falloff = (1.0 - (dist / radius).clamp(0.0, 1.0)).max(0.15);
                 let size = vec3_of(self.doc.prop(r, "Size")).unwrap_or(Vec3::ONE);
-                let mass = (size.x * size.y * size.z * mech::PART_DENSITY).max(0.1);
-                let dir = (at - pos).normalize_or(Vec3::Y);
-                let dv = (pressure * mech::EXPLOSION_PUSH / mass).min(mech::EXPLOSION_MAX_SPEED);
-                if let Some(s) = self.play.as_mut() {
-                    let v = s
-                        .physics
-                        .velocities()
-                        .get(&r)
-                        .copied()
-                        .unwrap_or(Vec3::ZERO);
-                    s.physics.set_velocity(r, v + dir * dv);
+                let mass = (size.x * size.y * size.z * mech::PART_DENSITY).max(0.2);
+                let mut dir = (at - pos).normalize_or(Vec3::Y);
+                if dir.y < 0.25 {
+                    dir = (dir + Vec3::Y * 0.35).normalize_or(Vec3::Y);
+                }
+                // Apply impulse once to a live character's root part with character
+                // mass rather than summing all limb impulses.
+                if let (Some(m), Some(_)) = (parent_model, char_hum) {
+                    if !shielded && pushed_models.insert(m) {
+                        if let Some(root) = self
+                            .doc
+                            .find_named(m, "HumanoidRootPart")
+                            .or_else(|| self.doc.find_named(m, "Torso"))
+                        {
+                            let char_mass = 18.0_f32;
+                            let dv = (pressure * mech::EXPLOSION_PUSH * falloff / char_mass)
+                                .min(mech::EXPLOSION_MAX_SPEED * 0.65);
+                            if let Some(s) = self.play.as_mut() {
+                                let v = s.physics.velocities().get(&root).copied().unwrap_or(Vec3::ZERO);
+                                s.physics.set_velocity(root, v + dir * dv);
+                            }
+                        }
+                    }
+                } else {
+                    let dv = (pressure * mech::EXPLOSION_PUSH * falloff / mass)
+                        .min(mech::EXPLOSION_MAX_SPEED);
+                    if let Some(s) = self.play.as_mut() {
+                        let v = s
+                            .physics
+                            .velocities()
+                            .get(&r)
+                            .copied()
+                            .unwrap_or(Vec3::ZERO);
+                        s.physics.set_velocity(r, v + dir * dv);
+                    }
                 }
             }
-            if dist <= joint_radius {
+            if dist <= joint_radius && !shielded {
                 break_parts.insert(r);
-                if let Some(model) = self.doc.dom.get_by_ref(r).map(|i| i.parent()) {
-                    if let Some(h) = self.doc.find_child(model, "Humanoid") {
-                        humanoids.insert(h);
-                    }
+                if let Some(h) = char_hum {
+                    humanoids.insert(h);
                 }
             }
         }
@@ -2788,40 +2850,6 @@ impl Game {
             });
         }
         let painter = ui.painter_at(rect);
-        let now = self.play.as_ref().map(|s| s.time).unwrap_or(0.0);
-
-        // Explosion flashes.
-        let flashes: Vec<(Vec3, f32, f64)> = self
-            .play
-            .as_ref()
-            .map(|s| {
-                s.game
-                    .flashes
-                    .iter()
-                    .map(|f| (f.pos, f.radius, f.born))
-                    .collect()
-            })
-            .unwrap_or_default();
-        for (pos, radius, born) in flashes {
-            let age = ((now - born) as f32 / mech::EXPLOSION_FLASH_S).clamp(0.0, 1.0);
-            if let (Some(c), Some(edge)) = (
-                self.cam.project(rect, pos),
-                self.cam
-                    .project(rect, pos + self.cam.right() * radius.max(1.0) * (0.6 + age)),
-            ) {
-                let a = ((1.0 - age) * 200.0) as u8;
-                painter.circle_filled(
-                    c,
-                    (edge - c).length(),
-                    Color32::from_rgba_unmultiplied(255, 150, 40, a / 2),
-                );
-                painter.circle_stroke(
-                    c,
-                    (edge - c).length(),
-                    Stroke::new(3.0, Color32::from_rgba_unmultiplied(255, 220, 120, a)),
-                );
-            }
-        }
 
         // Hotbar (native fallback only when CoreScripts aren't running).
         let info = self.play_hotbar();

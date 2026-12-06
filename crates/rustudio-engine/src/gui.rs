@@ -526,6 +526,8 @@ pub struct Gui {
     vram_frame: u64,
     /// Last `gpu_health::oom_epoch()` reacted to by reclaiming optional VRAM.
     last_oom_epoch: u64,
+    /// Last `AssetStore::retry_epoch()` observed; advancing clears stale `Img::Failed` / `FxImg::Failed`.
+    last_retry_epoch: u64,
     /// EditableImage textures (runtime/editable.rs) by id without the
     /// generation: the generation shown (updated in place when it moves on).
     editable_gens: HashMap<String, u64>,

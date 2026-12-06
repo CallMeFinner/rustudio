@@ -3107,6 +3107,50 @@ fn prop_get_special(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<O
         };
         return Ok(Some(LVector3(v).into_value()));
     }
+    if doc::is_a(class, "GuiBase3d") {
+        match key {
+            "Color" => {
+                let rgb = match world(lua)?.d().prop(r, "Color3") {
+                    Some(Variant::Color3(c)) => {
+                        let c = Color3uint8::from(c);
+                        [c.r, c.g, c.b]
+                    }
+                    Some(Variant::Color3uint8(c)) => [c.r, c.g, c.b],
+                    _ => match world(lua)?.d().prop(r, "Color") {
+                        Some(Variant::BrickColor(b)) => {
+                            let c = b.to_color3uint8();
+                            [c.r, c.g, c.b]
+                        }
+                        _ => [13, 105, 172],
+                    },
+                };
+                return Ok(Some(Value::UserData(
+                    lua.create_userdata(LBrickColor(nearest_brick(rgb)))?,
+                )));
+            }
+            "Color3" => {
+                let c = match world(lua)?.d().prop(r, "Color3") {
+                    Some(Variant::Color3(c)) => Some([c.r, c.g, c.b]),
+                    Some(Variant::Color3uint8(c)) => {
+                        Some([c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0])
+                    }
+                    _ => match world(lua)?.d().prop(r, "Color") {
+                        Some(Variant::BrickColor(b)) => {
+                            let u = b.to_color3uint8();
+                            Some([u.r as f32 / 255.0, u.g as f32 / 255.0, u.b as f32 / 255.0])
+                        }
+                        _ => None,
+                    },
+                };
+                if let Some([cr, cg, cb]) = c {
+                    return Ok(Some(Value::UserData(
+                        lua.create_userdata(LColor3([cr, cg, cb]))?,
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
     if doc::is_a(class, "BasePart") {
         match key {
             "Position" | "Orientation" | "Rotation" => {
@@ -4075,6 +4119,15 @@ fn store_prop_in_world(
         if w.side == Side::Server && w.has_peer {
             w.record(RepOp::Prop(r, name.to_string()));
         }
+        // Updating Tool.Grip (or GripPos / GripForward / GripRight / GripUp)
+        // while a Tool is equipped updates its live RightGrip Weld's C1 so
+        // physics, client_joints, and remote clients see the new grip pose
+        // (Pizza eating, Bloxy Cola drinking, Sword lunge, Magic Carpet).
+        let right_grip = if name == "Grip" && w.d().class_of(r).is_some_and(|c| doc::is_a(&c, "Tool")) {
+            crate::tool_grip::right_grip_of(w.d(), r)
+        } else {
+            None
+        };
         if matches!(name, "Part0" | "Part1" | "Enabled") && w.d().class_of(r).is_some_and(|c| c == "WeldConstraint") {
             weld_rejoined(&mut w, r);
         }
@@ -4097,11 +4150,17 @@ fn store_prop_in_world(
         // Nobody listening to this instance or to game.ItemChanged
         // (services' on_fire), telemetry off: both fires below would do nothing.
         if !w.listening.contains(&r) && !w.item_changed && !rustudio_core::telemetry::on() {
+            if let Some(rg) = right_grip {
+                store_prop_in_world(lua, w, rg, ustr("C1"), v, pose_joints)?;
+            }
             return Ok(());
         }
         // Changed's argument: the property name, or a ValueBase's new value.
         let value_changed = name == "Value" && class.is_some_and(|c| doc::is_a(&c, "ValueBase"));
         drop(w);
+        if let Some(rg) = right_grip {
+            store_prop_in_world(lua, world(lua)?, rg, ustr("C1"), v.clone(), pose_joints)?;
+        }
         let pname = if value_changed {
             variant_to_lua(lua, &v, None)?
         } else {
@@ -4724,6 +4783,18 @@ fn newindex_routed(
             }
             _ => {}
         }
+    }
+    if doc::is_a(class, "GuiBase3d") && key == "Color" {
+        let b = opt_ud::<LBrickColor>(&value)
+            .ok_or_else(|| bad_assign(key, "BrickColor", &value))?;
+        let u = b.0.to_color3uint8();
+        let c3 = rbx_dom_weak::types::Color3::new(
+            u.r as f32 / 255.0,
+            u.g as f32 / 255.0,
+            u.b as f32 / 255.0,
+        );
+        store_prop(lua, r, "Color", Variant::BrickColor(b.0))?;
+        return store_prop(lua, r, "Color3", Variant::Color3(c3));
     }
     let Some(info) = rt.set else {
         if let Some(cap) = capitalized(key)
