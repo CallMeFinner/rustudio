@@ -1874,6 +1874,33 @@ impl Drop for TerrainChunk {
     }
 }
 
+/// One solid terrain chunk's GPU buffer and bounds (None: out of memory).
+fn terrain_chunk_buffer(device: &wgpu::Device, verts: &[rustudio_core::terrain::TerrainVertex]) -> Option<TerrainChunk> {
+    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    for v in verts {
+        lo = lo.min(Vec3::from(v.pos));
+        hi = hi.max(Vec3::from(v.pos));
+    }
+    let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("terrain chunk"),
+        contents: bytemuck::cast_slice(verts),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
+        crate::gpu_health::mark_oom("terrain chunk", &err.to_string());
+        return None;
+    }
+    Some(TerrainChunk {
+        grass_ranges: Vec::new(),
+        diagnostic_positions: if std::env::var_os("RUSTUDIO_CULL_EXPORT").is_some() { verts.iter().map(|v| v.pos).collect() } else { Vec::new() },
+        vbuf,
+        count: verts.len() as u32,
+        lo,
+        hi,
+    })
+}
+
 /// One streamed 32^3 terrain water chunk, drawn directly in world space with
 /// `terrain_water_instance_buf` and dropped cleanly on eviction (no leak in `meshes`).
 struct WaterChunk {
@@ -1889,6 +1916,54 @@ impl Drop for WaterChunk {
     fn drop(&mut self) {
         self.vbuf.destroy();
     }
+}
+
+/// One terrain water chunk's GPU buffer and bounds (None: no triangles, or
+/// out of memory).
+///
+/// Expects `m.positions` to already have `WATER_RAY_DROP` applied (as
+/// `terrain::chunk_water_mesh` produces) and writes them in world space
+/// without an extra drop or whole-map normalization.
+fn water_chunk_buffer(device: &wgpu::Device, m: &rustudio_core::terrain::MaterialMesh) -> Option<WaterChunk> {
+    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    let mut verts = Vec::with_capacity(m.indices.len());
+    // Per triangle: pack its three corners' random bytes and barycentric
+    // corner flags into the UVs (fs_water: x = 4*(r0 + 256*r1) + [c0],
+    // y = 4*r2 + [c1]).
+    for t in m.indices.chunks_exact(3) {
+        let r = [t[0], t[1], t[2]].map(|i| m.rand.get(i as usize).copied().unwrap_or(0) as f32);
+        let base = glam::Vec2::new(4.0 * (r[0] + 256.0 * r[1]), 4.0 * r[2]);
+        let tri_uvs = [base + glam::Vec2::X, base + glam::Vec2::Y, base];
+        for k in 0..3 {
+            let idx = t[k] as usize;
+            let p = m.positions[idx];
+            let n = m.normals[idx];
+            lo = lo.min(Vec3::from(p));
+            hi = hi.max(Vec3::from(p));
+            verts.push(Vertex {
+                pos: p,
+                normal: n,
+                projection: [0.0; 4],
+                uv: tri_uvs[k].to_array(),
+                color: [0.0; 4],
+            });
+        }
+    }
+    if verts.is_empty() {
+        return None;
+    }
+    let bytes = std::mem::size_of_val(verts.as_slice());
+    let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("terrain water chunk"),
+        contents: bytemuck::cast_slice(&verts),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
+        crate::gpu_health::mark_oom("terrain water chunk", &err.to_string());
+        return None;
+    }
+    Some(WaterChunk { vbuf, count: verts.len() as u32, lo, hi, bytes })
 }
 
 /// Layers with their own Studio material constants in `MaterialArrays::params`.
@@ -3548,10 +3623,16 @@ pub struct Renderer {
     terrain_params_buf: wgpu::Buffer,
     terrain_bg: wgpu::BindGroup,
     terrain_chunks: HashMap<[i32; 3], TerrainChunk>,
+    /// Coarse terrain levels' chunks by (level, chunk of cells): distant
+    /// terrain, drawn with `terrain_chunks`.
+    terrain_lod_chunks: HashMap<(u8, [i32; 3]), TerrainChunk>,
     /// Decoration grass blades by chunk (color and sun shadow passes).
     terrain_grass: HashMap<[i32; 3], TerrainChunk>,
     /// Streamed terrain water chunks (world-space `Vertex` buffers, dropped on eviction).
     terrain_water_chunks: HashMap<[i32; 3], WaterChunk>,
+    /// Coarse terrain levels' water by (level, chunk of cells), drawn with
+    /// `terrain_water_chunks`.
+    terrain_lod_water: HashMap<(u8, [i32; 3]), WaterChunk>,
     /// Single identity `InstanceRaw` carrying Terrain's WaterColor/Transparency/Reflectance.
     terrain_water_instance_buf: wgpu::Buffer,
     /// Camera-nearest streaming & memory budget state for solid terrain and water.
@@ -4497,8 +4578,10 @@ impl Renderer {
             terrain_params_buf,
             terrain_bg,
             terrain_chunks: HashMap::new(),
+            terrain_lod_chunks: HashMap::new(),
             terrain_grass: HashMap::new(),
             terrain_water_chunks: HashMap::new(),
+            terrain_lod_water: HashMap::new(),
             terrain_water_instance_buf: {
                 let raw = terrain_water_instance_raw(
                     rustudio_core::mech::WATER_COLOR_DEFAULT,
@@ -5557,35 +5640,40 @@ impl Renderer {
         // (the sun's cascades and the lights' shadow maps hold the terrain)
         self.static_gen += 1;
         self.caster_gen += 1;
-        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-        for v in verts {
-            lo = lo.min(Vec3::from(v.pos));
-            hi = hi.max(Vec3::from(v.pos));
+        match terrain_chunk_buffer(device, verts) {
+            Some(chunk) => {
+                self.terrain_chunks.insert(key, chunk);
+                std::mem::size_of_val(verts)
+            }
+            None => {
+                self.terrain_chunks.remove(&key);
+                0
+            }
         }
-        let bytes = std::mem::size_of_val(verts);
-        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("terrain chunk"),
-            contents: bytemuck::cast_slice(verts),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
-            crate::gpu_health::mark_oom("terrain chunk", &err.to_string());
-            self.terrain_chunks.remove(&key);
-            return 0;
+    }
+
+    /// Replaces one chunk of a coarse terrain level's triangles (none = the
+    /// chunk goes): distant terrain, drawn and shadowed with the solid
+    /// terrain (`rustudio_core::terrain::LodTerrain`).
+    pub fn set_terrain_lod_chunk(
+        &mut self,
+        device: &wgpu::Device,
+        level: u8,
+        key: [i32; 3],
+        verts: &[rustudio_core::terrain::TerrainVertex],
+    ) {
+        let chunk = if verts.is_empty() { None } else { terrain_chunk_buffer(device, verts) };
+        let changed = match chunk {
+            Some(chunk) => {
+                self.terrain_lod_chunks.insert((level, key), chunk);
+                true
+            }
+            None => self.terrain_lod_chunks.remove(&(level, key)).is_some(),
+        };
+        if changed {
+            self.static_gen += 1;
+            self.caster_gen += 1;
         }
-        self.terrain_chunks.insert(
-            key,
-            TerrainChunk {
-                grass_ranges: Vec::new(),
-                diagnostic_positions: if std::env::var_os("RUSTUDIO_CULL_EXPORT").is_some() { verts.iter().map(|v| v.pos).collect() } else { Vec::new() },
-                vbuf,
-                count: verts.len() as u32,
-                lo,
-                hi,
-            },
-        );
-        bytes
     }
 
     /// Updates the uniform instance parameters (color, transparency, reflectance)
@@ -5613,61 +5701,36 @@ impl Renderer {
         key: [i32; 3],
         mesh: Option<&rustudio_core::terrain::MaterialMesh>,
     ) -> usize {
-        let Some(m) = mesh.filter(|m| !m.indices.is_empty()) else {
-            self.terrain_water_chunks.remove(&key);
-            return 0;
-        };
-        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-        let mut verts = Vec::with_capacity(m.indices.len());
-        // Per triangle: pack its three corners' random bytes and barycentric
-        // corner flags into the UVs (fs_water: x = 4*(r0 + 256*r1) + [c0],
-        // y = 4*r2 + [c1]).
-        for t in m.indices.chunks_exact(3) {
-            let r = [t[0], t[1], t[2]].map(|i| m.rand.get(i as usize).copied().unwrap_or(0) as f32);
-            let base = glam::Vec2::new(4.0 * (r[0] + 256.0 * r[1]), 4.0 * r[2]);
-            let tri_uvs = [base + glam::Vec2::X, base + glam::Vec2::Y, base];
-            for k in 0..3 {
-                let idx = t[k] as usize;
-                let p = m.positions[idx];
-                let n = m.normals[idx];
-                lo = lo.min(Vec3::from(p));
-                hi = hi.max(Vec3::from(p));
-                verts.push(Vertex {
-                    pos: p,
-                    normal: n,
-                    projection: [0.0; 4],
-                    uv: tri_uvs[k].to_array(),
-                    color: [0.0; 4],
-                });
+        match mesh.and_then(|m| water_chunk_buffer(device, m)) {
+            Some(chunk) => {
+                let bytes = chunk.bytes;
+                self.terrain_water_chunks.insert(key, chunk);
+                bytes
+            }
+            None => {
+                self.terrain_water_chunks.remove(&key);
+                0
             }
         }
-        if verts.is_empty() {
-            self.terrain_water_chunks.remove(&key);
-            return 0;
+    }
+
+    /// Replaces one chunk of a coarse terrain level's water (none = it
+    /// goes), drawn with the streamed water (`set_terrain_lod_chunk`).
+    pub fn set_terrain_lod_water_chunk(
+        &mut self,
+        device: &wgpu::Device,
+        level: u8,
+        key: [i32; 3],
+        mesh: Option<&rustudio_core::terrain::MaterialMesh>,
+    ) {
+        match mesh.and_then(|m| water_chunk_buffer(device, m)) {
+            Some(chunk) => {
+                self.terrain_lod_water.insert((level, key), chunk);
+            }
+            None => {
+                self.terrain_lod_water.remove(&(level, key));
+            }
         }
-        let bytes = std::mem::size_of_val(verts.as_slice());
-        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("terrain water chunk"),
-            contents: bytemuck::cast_slice(&verts),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
-            crate::gpu_health::mark_oom("terrain water chunk", &err.to_string());
-            self.terrain_water_chunks.remove(&key);
-            return 0;
-        }
-        self.terrain_water_chunks.insert(
-            key,
-            WaterChunk {
-                vbuf,
-                count: verts.len() as u32,
-                lo,
-                hi,
-                bytes,
-            },
-        );
-        bytes
     }
 
     /// Number of currently resident solid terrain chunks on the GPU.
@@ -5705,8 +5768,10 @@ impl Renderer {
     /// Drops every terrain chunk (another place, or no terrain).
     pub fn clear_terrain(&mut self) {
         self.terrain_chunks.clear();
+        self.terrain_lod_chunks.clear();
         self.terrain_grass.clear();
         self.terrain_water_chunks.clear();
+        self.terrain_lod_water.clear();
         self.terrain_stream.clear();
         self.static_gen += 1;
         self.caster_gen += 1;
@@ -7359,12 +7424,12 @@ impl Renderer {
                 if !solid && (!grass_shadows || ci > 1 || self.terrain_grass.is_empty()) {
                     return;
                 }
-                if solid && self.terrain_chunks.is_empty() {
+                if solid && self.terrain_chunks.is_empty() && self.terrain_lod_chunks.is_empty() {
                     return;
                 }
                 pass.set_pipeline(if solid && diagnostic_back { &self.terrain_shadow_back } else { &self.terrain_shadow });
                 let chunks: Box<dyn Iterator<Item = &TerrainChunk>> = if solid {
-                    Box::new(self.terrain_chunks.values())
+                    Box::new(self.terrain_chunks.values().chain(self.terrain_lod_chunks.values()))
                 } else {
                     Box::new(self.terrain_grass.values())
                 };
@@ -7975,6 +8040,7 @@ impl Renderer {
         let mut visible_water_chunks: Vec<(f32, &WaterChunk)> = self
             .terrain_water_chunks
             .values()
+            .chain(self.terrain_lod_water.values())
             .filter_map(|c| {
                 let lo = c.lo - wave_pad;
                 let hi = c.hi + wave_pad;
@@ -8120,10 +8186,10 @@ impl Renderer {
                             pass.set_pipeline(if self.culls_back(r.0.0) { &pv.linear_cutout } else { &pv.linear_cutout_two_sided });
                             draw_uncounted(&mut pass, r.0, r.1..r.2, 0);
                         }
-                        if !self.terrain_chunks.is_empty() {
+                        if !self.terrain_chunks.is_empty() || !self.terrain_lod_chunks.is_empty() {
                             pass.set_pipeline(&pv.linear_terrain);
                             pass.set_bind_group(1, &self.terrain_bg, &[]);
-                            for c in self.terrain_chunks.values() {
+                            for c in self.terrain_chunks.values().chain(self.terrain_lod_chunks.values()) {
                                 if box_visible(&face_planes, c.lo, c.hi) {
                                     pass.set_vertex_buffer(0, c.vbuf.slice(..));
                                     pass.draw(0..c.count, 0..1);
@@ -8333,10 +8399,10 @@ impl Renderer {
                 draw_scene_dynamic(&mut pass, r.0, r.1..r.2, &mut calls);
             }
             // Terrain chunks (front-to-back for early-Z) and decoration grass in view.
-            if !self.terrain_chunks.is_empty() || !self.terrain_grass.is_empty() {
+            if !self.terrain_chunks.is_empty() || !self.terrain_lod_chunks.is_empty() || !self.terrain_grass.is_empty() {
                 let use_low = globals.perf[3] > 0.5 && globals.perf[0] < 1.5;
                 pass.set_bind_group(1, &self.terrain_bg, &[]);
-                if !self.terrain_chunks.is_empty() {
+                if !self.terrain_chunks.is_empty() || !self.terrain_lod_chunks.is_empty() {
                     let terrain = if use_low {
                         viewport.terrain_low.as_ref().unwrap_or(&viewport.terrain)
                     } else {
@@ -8346,6 +8412,7 @@ impl Renderer {
                     let mut terrain_order: Vec<(f32, &TerrainChunk)> = self
                         .terrain_chunks
                         .values()
+                        .chain(self.terrain_lod_chunks.values())
                         .filter_map(|c| {
                             if !box_visible(&planes, c.lo, c.hi) {
                                 return None;

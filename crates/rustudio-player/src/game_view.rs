@@ -2238,6 +2238,9 @@ impl Game {
         let queue = rs.queue.clone();
         let (Some(terrain), Some(voxels)) = (terrain, voxels) else {
             renderer.clear_terrain();
+            // (no terrain, no distant terrain: its levels go with the rest)
+            self.terrain_lod = Default::default();
+            self.terrain_lod_meshes.clear();
             if let Some((_, old, _)) = self.terrain_drawn.take() {
                 renderer.remove_item(old);
             }
@@ -2623,6 +2626,33 @@ impl Game {
         self.terrain_params_gen = generation;
     }
 
+    /// The coarse terrain levels' changed chunks, meshed (`Game::terrain_lod`).
+    pub(crate) fn mesh_terrain_lod(&mut self) -> Vec<rustudio_core::terrain::LodMesh> {
+        if self.terrain_lod.dirty.is_empty() {
+            return Vec::new();
+        }
+        let _p = rustudio_core::bench::scope("terrain_lod_mesh");
+        let use2022 = scene::use_2022_materials(&self.doc);
+        rustudio_core::terrain::set_use2022(use2022);
+        let cube = |m: u8| rustudio_core::terrain_mat::material(m, use2022).is_some_and(|t| t.cube);
+        self.terrain_lod.take_meshes(&cube)
+    }
+
+    /// Hands the coarse terrain levels' changed chunks to the renderer: this
+    /// Game's, and those the gameplay worker meshed.
+    fn sync_terrain_lod(&mut self) {
+        let mut meshes = std::mem::take(&mut self.terrain_lod_meshes);
+        meshes.extend(self.mesh_terrain_lod());
+        let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) else {
+            self.terrain_lod_meshes = meshes;
+            return;
+        };
+        for m in meshes {
+            renderer.set_terrain_lod_chunk(&rs.device, m.level, m.key, &m.solid);
+            renderer.set_terrain_lod_water_chunk(&rs.device, m.level, m.key, m.water.as_ref());
+        }
+    }
+
     /// The part (resolved to its top-level Model unless Alt is held) under a point.
 
     pub fn sync_view_draws(&mut self, ctx: &egui::Context) {
@@ -2638,6 +2668,7 @@ impl Game {
             self.sync_terrain();
         }
         let terrain_more = self.sync_terrain_stream();
+        self.sync_terrain_lod();
         self.sync_terrain_params();
         let grass_more = self.sync_terrain_grass();
         if terrain_more || grass_more {

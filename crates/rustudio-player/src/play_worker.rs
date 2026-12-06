@@ -492,6 +492,9 @@ struct Publication {
     scopes: Vec<(&'static str, f64, u64)>,
     follow_local_input: bool,
     publish_ui: Option<Box<dyn FnOnce() + Send>>,
+    /// The coarse terrain levels' chunks the step changed, meshed on the
+    /// worker (`Game::terrain_lod`).
+    terrain_lod: Vec<rustudio_core::terrain::LodMesh>,
 }
 
 pub(crate) struct ThreadedPlay {
@@ -826,11 +829,13 @@ impl Publication {
             scopes: rustudio_core::bench::take_sections(),
             follow_local_input: std::mem::take(&mut game.play_input_pose_due),
             publish_ui,
+            terrain_lod: game.mesh_terrain_lod(),
         }
     }
 
     fn apply(self, game: &mut Game, receiver: &mut SnapshotReceiver, host: &mut dyn GameHost) {
         game.append_play_output(self.log);
+        game.terrain_lod_meshes.extend(self.terrain_lod);
         for (name, amount, calls) in self.scopes {
             rustudio_core::bench::add(name, amount, calls);
         }

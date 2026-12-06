@@ -173,6 +173,13 @@ pub struct Game {
     /// A brush stroke's voxels, the chunks it touched and whether water may
     /// have changed: drawn next frame without decoding the grid.
     pub terrain_brushed: Option<(rustudio_core::terrain::Voxels, Vec<[i32; 3]>, bool)>,
+    /// Coarse terrain levels (a streaming game's distant terrain), drawn
+    /// beyond the voxels and never collided with; their changed chunks are
+    /// meshed each frame.
+    pub terrain_lod: rustudio_core::terrain::LodTerrain,
+    /// Coarse terrain chunks meshed elsewhere (the gameplay worker's Game),
+    /// to hand to the renderer.
+    pub terrain_lod_meshes: Vec<rustudio_core::terrain::LodMesh>,
     /// Local lights, sky faces and the sky-visibility map.
     pub lighting: crate::game_view::LightingState,
     /// The 3D view rendered at this many pixels instead of its panel's
@@ -468,6 +475,8 @@ impl Game {
             water_waves: Default::default(),
             env_probe: Default::default(),
             terrain_brushed: None,
+            terrain_lod: Default::default(),
+            terrain_lod_meshes: Vec::new(),
             lighting: Default::default(),
             view_render_size: None,
             extra_adorn: Vec::new(),
