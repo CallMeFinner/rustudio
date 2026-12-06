@@ -34,11 +34,18 @@ pub mod paths;
 pub mod platform;
 #[cfg(target_os = "ios")]
 pub mod ios_ffi;
-#[cfg(target_os = "ios")]
+#[cfg(target_os = "android")]
+pub mod android_ffi;
+#[cfg(target_os = "android")]
+pub mod android_telemetry;
+#[cfg(any(target_os = "ios", target_os = "android"))]
 pub mod ios_dialog;
+#[cfg(target_os = "android")]
+pub use ios_dialog as android_dialog;
 pub mod time;
 pub mod task;
 pub mod assets;
+pub mod asset_import;
 pub mod asset_work;
 pub mod bench;
 pub mod profiler;
@@ -56,10 +63,12 @@ pub mod engine_flags;
 pub type RefMap = std::collections::HashMap<rbx_dom_weak::types::Ref, rbx_dom_weak::types::Ref, rustc_hash::FxBuildHasher>;
 pub mod editable_source;
 pub mod attachment;
+pub mod authority;
 pub mod game_settings;
 pub mod mobile_layout;
 pub mod rustudio_settings;
 pub mod fbx;
+pub mod fixed_sim;
 pub mod fbx_anim;
 pub mod api;
 pub mod api_stubs;

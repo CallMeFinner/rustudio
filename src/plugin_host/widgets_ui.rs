@@ -512,6 +512,11 @@ pub struct PluginUi {
     /// active plugin's mouse): its release is not the editor's click, even
     /// when the plugin hands the tool back in between (Model Reflect).
     pub press_taken: bool,
+    /// True while the active touch/pointer drag started on a plugin's 3D
+    /// `Handles`/`ArcHandles` adorn or a `CoreGui` interactive control (locks
+    /// mobile camera orbit while dragging Eclipse Animator / plugin handles,
+    /// without blocking empty-sky orbit when a plugin has `PluginMouse` active).
+    pub adorn_or_gui_taken: bool,
     /// `plugin-widget:…` actions waiting for a freshly awakened deferred plugin
     /// to finish creating its DockWidgetPluginGui slot.
     pending_widget_actions: Vec<(String, u8)>,
@@ -582,10 +587,12 @@ impl PluginUi {
     }
 }
 
-/// A Gui for plugin GUIs (no top bar inset).
+/// A Gui for plugin GUIs (no top bar inset; programmatic CaptureFocus never
+/// pops the mobile soft keyboard).
 fn plugin_gui() -> Gui {
     let mut g = Gui::default();
     g.input_inset = Some(0.0);
+    g.suppress_script_ime = true;
     g
 }
 
@@ -1345,6 +1352,7 @@ impl Editor {
                 },
             );
         }
+        plugin_ui.core.suppress_script_ime = true;
         let gui_took = plugin_ui.core.input(ctx, resp, rect);
         plugin_ui.core.keyboard(ctx, doc);
         let events = std::mem::take(&mut plugin_ui.core.events);
@@ -1360,6 +1368,15 @@ impl Editor {
             (s.adorn_hot, s.adorn_handles)
         };
         let mut took = gui_took || (adorn_hot && pointer.is_some());
+        let (primary_pressed, primary_down) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down()));
+        let direct_plugin_control = gui_took || (adorn_hot && pointer.is_some()) || adorn_handles || self.plugin_ui.handle_press;
+        if primary_pressed {
+            self.plugin_ui.adorn_or_gui_taken = direct_plugin_control;
+        } else if !primary_down {
+            self.plugin_ui.adorn_or_gui_taken = false;
+        } else if direct_plugin_control {
+            self.plugin_ui.adorn_or_gui_taken = true;
+        }
         if active && pointer.is_some() && !over_gui {
             let q = &mut self.plugin_ui.queue;
             let (presses, moved) = ctx.input(|i| {
@@ -2218,7 +2235,7 @@ impl Editor {
             if oc.length_squared() - along * along > b.w * b.w || along < -b.w {
                 continue;
             }
-            if let Some(t) = ray.hit_obb(&sp.xf, sp.size) {
+            if let Some((t, _)) = self.ray_part(ray, sp) {
                 if t > 0.0 && best.is_none_or(|(bt, _)| t < bt) {
                     best = Some((t, sp.r));
                 }

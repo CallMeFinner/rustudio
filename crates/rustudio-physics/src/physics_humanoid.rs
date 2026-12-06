@@ -361,7 +361,7 @@ pub struct Hums {
     /// (`set_owned_movers`): under RUSTUDIO_SOLVER=studio they push through
     /// `apply_movers` (the solver's force item is built from the server's copy).
     pub(super) owned_movers: HashSet<Ref>,
-    /// The assemblies `set_owned_movers` found this player's client simulates
+    /// The assemblies the last `add_owned_movers` found its client simulates
     /// (`owned_joint_edits` reposes their parts from the client's joints).
     pub(super) owned_asms: Vec<u32>,
     /// RUSTUDIO_SOLVER=studio: those movers' connector descriptions read from the client
@@ -938,10 +938,24 @@ impl Physics {
     /// with the server bodies' stand-ins and they with its stand-in
     /// (`OwnerHooks`), never with each other directly.
     pub fn set_ownership_split(&mut self, client: Option<Ref>, server: &[Ref]) {
+        let slice: &[Ref] = match &client {
+            Some(c) => std::slice::from_ref(c),
+            None => &[],
+        };
+        self.set_ownership_split_multi(slice, server);
+    }
+
+    pub fn set_ownership_split_multi(&mut self, clients: &[Ref], server: &[Ref]) {
         let mut want: HashMap<rp::RigidBodyHandle, OwnRole> = HashMap::default();
-        if !server.is_empty() {
-            if let Some(h) = client.and_then(|m| self.hums.by_model.get(&m)) {
-                want.insert(h.body, OwnRole::GhostOfClient);
+        if !server.is_empty() && !clients.is_empty() {
+            let mut any_client = false;
+            for c in clients {
+                if let Some(h) = self.hums.by_model.get(c) {
+                    want.insert(h.body, OwnRole::GhostOfClient);
+                    any_client = true;
+                }
+            }
+            if any_client {
                 for m in server {
                     if let Some(h) = self.hums.by_model.get(m) {
                         want.insert(h.body, OwnRole::GhostOfServer);
@@ -1911,17 +1925,31 @@ impl Physics {
         }
     }
 
+    /// Clears all per-frame client-owned / foreign movers before populating
+    /// movers from one or more clients (`add_owned_movers` + `set_client_movers`).
+    pub fn clear_client_movers(&mut self) {
+        self.hums.owned_movers.clear();
+        self.hums.owned_descs.clear();
+        self.hums.foreign.clear();
+        self.hums.foreign_descs.clear();
+        self.hums.foreign_att.clear();
+        self.hums.owned_asms.clear();
+    }
+
     /// Assemblies the player's client simulates (SetNetworkOwner(player),
     /// the vehicle it sits in): their movers act with the values the client
     /// has, as in Studio, where the owner's own DataModel drives them (probe
     /// T13: the LocalScript sets the vehicle's VectorForce.Force; the server
     /// never sees it, and the vehicle accelerates at F / m all the same).
     pub fn set_owned_movers(&mut self, cd: &Document, s2c: &rustudio_core::RefMap, c2s: &rustudio_core::RefMap, owned: &[Ref]) {
-        self.hums.owned_movers.clear();
-        self.hums.owned_descs.clear();
-        self.hums.foreign.clear();
-        self.hums.foreign_descs.clear();
-        self.hums.foreign_att.clear();
+        self.clear_client_movers();
+        self.add_owned_movers(cd, s2c, c2s, owned);
+    }
+
+    /// Appends one client's owned-assembly movers without clearing earlier
+    /// clients' movers (used in multi-client Play after `clear_client_movers`).
+    /// `owned_joint_edits` then reposes this client's assemblies.
+    pub fn add_owned_movers(&mut self, cd: &Document, s2c: &rustudio_core::RefMap, c2s: &rustudio_core::RefMap, owned: &[Ref]) {
         self.hums.owned_asms.clear();
         if owned.is_empty() {
             return;
@@ -1976,6 +2004,7 @@ impl Physics {
             .filter(|(_, m)| self.parts.get(&m.part).and_then(|p| p.asm).is_some_and(|a| asms.contains(&a)))
             .map(|(r, _)| *r)
             .collect();
+        let mut added: Vec<Ref> = Vec::new();
         for r in list {
             let Some(cr) = s2c.get(&r) else { continue };
             let Some(mut m) = read_mover(cd, cws, *cr) else { continue };
@@ -1993,12 +2022,12 @@ impl Physics {
             if ok {
                 self.movers.insert(r, m);
                 self.hums.owned_movers.insert(r);
+                added.push(r);
             }
         }
         // The solver's connector for each, from the client's values (studio_constraints).
         if self.studio.is_some() {
-            let owned: Vec<Ref> = self.hums.owned_movers.iter().copied().collect();
-            for r in owned {
+            for r in added {
                 let Some(cr) = s2c.get(&r).copied() else { continue };
                 self.hums.desc_remap.clear();
                 let parts = ["Attachment0", "Attachment1"]
@@ -2109,7 +2138,7 @@ impl Physics {
     /// turning its car's front wheels by a weld's C1 (a steering knuckle) turns
     /// the wheels' constraint frames for everyone, though the server's weld never
     /// changes [inferred: the owner simulates from its own values, as with the
-    /// movers and joint constraints above]. Called after `set_owned_movers`.
+    /// movers and joint constraints above]. Called after that client's `add_owned_movers`.
     pub fn owned_joint_edits(&mut self, server: &Document, cd: &Document, s2c: &rustudio_core::RefMap, c2s: &rustudio_core::RefMap) {
         let asms = self.hums.owned_asms.clone();
         for asm in asms {

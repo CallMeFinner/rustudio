@@ -178,7 +178,15 @@ impl Editor {
         let project: Option<String> = None;
         ToolResult::json(&json!({
             "pid": me,
-            "platform": if cfg!(target_arch = "wasm32") { "web" } else { "desktop" },
+            "platform": if cfg!(target_arch = "wasm32") {
+                "web"
+            } else if cfg!(target_os = "ios") {
+                "ios"
+            } else if cfg!(target_os = "android") {
+                "android"
+            } else {
+                "desktop"
+            },
             "title": doc.title,
             "file": doc.path.as_ref().map(|p| p.display().to_string()),
             "roblox_place": doc.cloud.as_ref().map(|o| {
@@ -940,7 +948,13 @@ impl Editor {
         let t = match s(a, "mode").unwrap_or("play") {
             "play" => RunType::Test,
             "run" => RunType::Run,
-            m => return Err(format!("mode must be play or run (not {m:?})")),
+            "server_clients" => {
+                if let Some(n) = a.get("clients").and_then(|v| v.as_u64()) {
+                    self.ui.server_client_count = n.min(8) as u8;
+                }
+                RunType::ServerClients
+            }
+            m => return Err(format!("mode must be play, run, or server_clients (not {m:?})")),
         };
         self.start_run(t);
         Ok(Step::Wait(Op::Play { want: true }, Duration::from_secs(120)))
