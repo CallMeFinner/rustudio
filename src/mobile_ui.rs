@@ -8567,6 +8567,11 @@ impl Editor {
                                                 action = Some("debug_report");
                                                 close = true;
                                             }
+                                            ui.add_space(3.0);
+                                            if menu_tile(ui, inner_w, 32.0, "sparkles", "Setup Wizard…") {
+                                                action = Some("setup_screen");
+                                                close = true;
+                                            }
                                         }
 
                                         ui.add_space(5.0);

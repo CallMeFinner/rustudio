@@ -47,6 +47,7 @@ unsafe extern "C" {
     ) -> *mut c_char;
 
     fn rustudio_ios_alert(title: *const c_char, body: *const c_char);
+    fn rustudio_ios_is_ipad() -> bool;
 }
 
 fn take_owned_string(ptr: *mut c_char) -> Option<String> {
@@ -160,4 +161,10 @@ pub fn alert(title: &str, body: &str) {
     let t = to_cstring(title);
     let b = to_cstring(body);
     unsafe { rustudio_ios_alert(t.as_ptr(), b.as_ptr()) };
+}
+
+/// True when running on an iPad (`UIDevice.current.userInterfaceIdiom == .pad`).
+pub fn is_ipad() -> bool {
+    static IS_IPAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS_IPAD.get_or_init(|| unsafe { rustudio_ios_is_ipad() })
 }

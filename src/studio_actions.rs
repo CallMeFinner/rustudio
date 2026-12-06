@@ -189,7 +189,7 @@ impl Editor {
                 self.native_tool_loaded(crate::plugin_host::builtin_suite::RIG_BUILDER_ID),
                 None,
             ),
-            "about" | "exit" | "studio_settings" | "debug_report" => (true, None),
+            "about" | "exit" | "studio_settings" | "debug_report" | "setup_screen" => (true, None),
             "debug_logging" => (true, Some(crate::debug_report::is_debug_logging_enabled())),
             "logs_folder" => (!cfg!(target_arch = "wasm32"), None),
             "customize_shortcuts" => (true, Some(self.plugin_bar.shortcuts.open)),
@@ -590,6 +590,7 @@ impl Editor {
             a if a.starts_with("toolbox:") => self.toolbox_action(a),
             "about" => self.ui.about = true,
             "debug_report" => self.ui.debug_report.open_dialog(false),
+            "setup_screen" => self.ui.setup_open = true,
             "debug_logging" => {
                 let next = !crate::debug_report::is_debug_logging_enabled();
                 let tag = (!self.ui.debug_report.tag.is_empty()).then_some(self.ui.debug_report.tag.as_str());

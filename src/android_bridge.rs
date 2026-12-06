@@ -408,8 +408,10 @@ pub fn is_touch_browser() -> bool {
     false
 }
 
-/// Detects whether the current browser should boot into Mobile UI (a touch
-/// phone/tablet, or explicitly requested via `?mobile=1` / suppressed via `?mobile=0`).
+/// Detects whether the current browser should default to Mobile UI (a touch
+/// phone, or explicitly requested via `?mobile=1` / suppressed via `?mobile=0`).
+/// iPads and >=600dp Android tablets default to Desktop Studio layout while
+/// keeping `is_touch_browser() == true`.
 pub fn detect_mobile_browser() -> bool {
     #[cfg(target_arch = "wasm32")]
     {
@@ -424,6 +426,34 @@ pub fn detect_mobile_browser() -> bool {
                     }
                 }
             }
+            if !is_touch_browser() {
+                return false;
+            }
+            let nav = win.navigator();
+            let ua = nav.user_agent().unwrap_or_default();
+            let is_ipad = ua.contains("iPad")
+                || (ua.contains("Macintosh") && nav.max_touch_points() > 1);
+            if is_ipad {
+                return false;
+            }
+            if ua.contains("Android") {
+                let sw = js_sys::Reflect::get(&win, &"screen".into())
+                    .ok()
+                    .and_then(|s| {
+                        let w = js_sys::Reflect::get(&s, &"width".into()).ok()?.as_f64()? as f32;
+                        let h = js_sys::Reflect::get(&s, &"height".into()).ok()?.as_f64()? as f32;
+                        (w > 0.0 && h > 0.0).then(|| w.min(h))
+                    })
+                    .unwrap_or_else(|| {
+                        let w = win.inner_width().ok().and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                        let h = win.inner_height().ok().and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                        w.min(h)
+                    });
+                if rustudio_core::rustudio_settings::android_prefers_desktop_ui(sw) {
+                    return false;
+                }
+            }
+            return true;
         }
     }
     is_touch_browser()

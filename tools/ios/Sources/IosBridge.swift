@@ -683,3 +683,9 @@ public func rustudio_ios_alert(
     let b = body.map { String(cString: $0) } ?? ""
     RustudioIosBridge.shared.presentAlert(title: t, body: b)
 }
+
+@_cdecl("rustudio_ios_is_ipad")
+public func rustudio_ios_is_ipad() -> Bool {
+    let check: () -> Bool = { UIDevice.current.userInterfaceIdiom == .pad }
+    return Thread.isMainThread ? check() : DispatchQueue.main.sync(execute: check)
+}

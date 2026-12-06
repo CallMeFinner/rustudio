@@ -600,8 +600,18 @@ pub fn init(persist: bool) {
         })
         .unwrap_or_default();
     let mut s = STORE.write().unwrap();
+    sync_cached_ui_flags(&vals);
     s.vals = Some(vals);
     s.file = Some(f);
+    }
+}
+
+fn sync_cached_ui_flags(vals: &serde_json::Map<String, Value>) {
+    if let Some(b) = vals.get("mobile_ui").and_then(Value::as_bool) {
+        MOBILE_UI_OVERRIDE.store(if b { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(b) = vals.get("desktop_fly_pad").and_then(Value::as_bool) {
+        DESKTOP_FLY_PAD_OVERRIDE.store(if b { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -810,6 +820,19 @@ pub fn resolve_local_assets(env: Option<&str>, saved: Option<&Value>) -> Option<
         None => saved.and_then(Value::as_str).unwrap_or("").trim().to_string(),
     };
     (!p.is_empty()).then(|| PathBuf::from(p))
+}
+
+/// Whether the user has completed or skipped the first-run Setup Screen.
+pub fn setup_done() -> bool {
+    if std::env::var_os("RUSTUDIO_SKIP_SETUP").is_some() {
+        return true;
+    }
+    resolve_bool_off_default(None, saved("setup_done").as_ref())
+}
+
+pub fn set_setup_done(done: bool) {
+    set_bool("setup_done", done);
+    flush();
 }
 
 pub fn solver_now() -> SolverKind {
@@ -1401,17 +1424,75 @@ pub fn set_addon_enabled(addon_id: &str, enabled: bool, default_enabled: bool) {
 }
 
 static MOBILE_UI_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // 0=unset, 1=false, 2=true
+static MOBILE_UI_DEFAULT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // 0=platform, 1=false, 2=true
 
-/// Opt-in touch-first Mobile Studio UI.
+/// Minimum Android `smallestScreenWidthDp` (`sw600dp` tablet breakpoint) that
+/// defaults to Desktop Studio layout instead of Mobile Touch layout.
+pub const ANDROID_DESKTOP_MIN_SW_DP: f32 = 600.0;
+
+/// Returns `true` when an Android device's smallest screen width in dp should
+/// default to Desktop Studio layout.
+#[inline]
+pub fn android_prefers_desktop_ui(smallest_width_dp: f32) -> bool {
+    smallest_width_dp >= ANDROID_DESKTOP_MIN_SW_DP
+}
+
+/// Default UI layout for this host device before any user override:
+/// - iPhones and Android phones (< 600dp smallest width): Mobile Touch (`true`)
+/// - iPads, Android tablets (>= 600dp smallest width), and desktops: Desktop Studio (`false`)
+/// - Web browsers: follows `set_default_mobile_ui(...)` when set during boot.
+pub fn default_mobile_ui() -> bool {
+    match MOBILE_UI_DEFAULT.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            #[cfg(target_os = "ios")]
+            {
+                !crate::ios_ffi::is_ipad()
+            }
+            #[cfg(target_os = "android")]
+            {
+                true
+            }
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                false
+            }
+        }
+    }
+}
+
+/// Overrides the detected default Mobile vs Desktop layout for this session
+/// (used on web after inspecting browser touch/tablet heuristics) without
+/// overwriting any saved user preference.
+pub fn set_default_mobile_ui(enabled: bool) {
+    MOBILE_UI_DEFAULT.store(if enabled { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Opt-in touch-first Mobile Studio UI (persisted in `settings.json`).
 pub fn mobile_ui() -> bool {
     match MOBILE_UI_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
         1 => false,
         2 => true,
-        _ => cfg!(any(target_os = "android", target_os = "ios")),
+        _ => default_mobile_ui(),
     }
 }
 
+/// True when the user has an explicitly saved/selected Mobile vs Desktop UI mode.
+pub fn has_mobile_ui_override() -> bool {
+    MOBILE_UI_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
+/// Sets and persists the Mobile vs Desktop Studio UI mode.
 pub fn set_mobile_ui(enabled: bool) {
+    MOBILE_UI_OVERRIDE.store(if enabled { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    set("mobile_ui", Some(Value::Bool(enabled)));
+    flush();
+}
+
+/// Sets the Mobile UI mode for the current session only (without overwriting
+/// the user's saved preference — used for automatic browser detection).
+pub fn set_mobile_ui_session(enabled: bool) {
     MOBILE_UI_OVERRIDE.store(if enabled { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -1447,6 +1528,8 @@ pub fn desktop_fly_pad() -> bool {
 
 pub fn set_desktop_fly_pad(enabled: bool) {
     DESKTOP_FLY_PAD_OVERRIDE.store(if enabled { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    set("desktop_fly_pad", Some(Value::Bool(enabled)));
+    flush();
 }
 
 static POINTER_LOCK_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -1762,5 +1845,54 @@ mod tests {
         set_addon_enabled("rustudio.luau-snippets", false, false);
         assert!(!addon_enabled("rustudio.luau-snippets", false));
         assert_eq!(saved("addons_enabled"), None);
+    }
+
+    #[test]
+    fn mobile_ui_state_persists_and_restores() {
+        use std::sync::atomic::Ordering;
+        let prev_mob = MOBILE_UI_OVERRIDE.load(Ordering::Relaxed);
+        let prev_fly = DESKTOP_FLY_PAD_OVERRIDE.load(Ordering::Relaxed);
+        set_mobile_ui(true);
+        assert!(mobile_ui());
+        assert_eq!(saved("mobile_ui"), Some(json!(true)));
+        set_mobile_ui(false);
+        assert!(!mobile_ui());
+        assert_eq!(saved("mobile_ui"), Some(json!(false)));
+
+        MOBILE_UI_OVERRIDE.store(0, Ordering::Relaxed);
+        let mut map = serde_json::Map::new();
+        map.insert("mobile_ui".into(), json!(true));
+        map.insert("desktop_fly_pad".into(), json!(false));
+        sync_cached_ui_flags(&map);
+        assert!(mobile_ui());
+        assert!(!desktop_fly_pad());
+
+        MOBILE_UI_OVERRIDE.store(prev_mob, Ordering::Relaxed);
+        DESKTOP_FLY_PAD_OVERRIDE.store(prev_fly, Ordering::Relaxed);
+        set("mobile_ui", None);
+        set("desktop_fly_pad", None);
+    }
+
+    #[test]
+    fn android_tablet_width_threshold_defaults_to_desktop() {
+        use std::sync::atomic::Ordering;
+        assert!(!android_prefers_desktop_ui(0.0));
+        assert!(!android_prefers_desktop_ui(412.0));
+        assert!(!android_prefers_desktop_ui(599.0));
+        assert!(android_prefers_desktop_ui(600.0));
+        assert!(android_prefers_desktop_ui(768.0));
+        assert!(android_prefers_desktop_ui(840.0));
+
+        let prev_def = MOBILE_UI_DEFAULT.load(Ordering::Relaxed);
+        let prev_ov = MOBILE_UI_OVERRIDE.load(Ordering::Relaxed);
+        MOBILE_UI_OVERRIDE.store(0, Ordering::Relaxed);
+        set_default_mobile_ui(true);
+        assert!(default_mobile_ui());
+        assert!(mobile_ui());
+        set_default_mobile_ui(false);
+        assert!(!default_mobile_ui());
+        assert!(!mobile_ui());
+        MOBILE_UI_DEFAULT.store(prev_def, Ordering::Relaxed);
+        MOBILE_UI_OVERRIDE.store(prev_ov, Ordering::Relaxed);
     }
 }

@@ -21,6 +21,7 @@ pub mod addons;
 pub mod android_bridge;
 pub mod anim_editor;
 pub mod mobile_ui;
+pub mod setup_screen;
 pub mod command_bar;
 pub mod asset_manager;
 pub mod plugin_store;

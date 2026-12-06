@@ -716,8 +716,10 @@ impl RustudioApp {
     pub fn new_web(cc: &eframe::CreationContext<'_>, demo: bool) -> Self {
         crate::wayland_dnd::init_web_canvas();
         rustudio_core::rustudio_settings::set_touch_device(crate::android_bridge::is_touch_browser());
-        if crate::android_bridge::detect_mobile_browser() {
-            rustudio_core::rustudio_settings::set_mobile_ui(true);
+        let web_mobile_default = crate::android_bridge::detect_mobile_browser();
+        rustudio_core::rustudio_settings::set_default_mobile_ui(web_mobile_default);
+        if !rustudio_core::rustudio_settings::has_mobile_ui_override() && web_mobile_default {
+            rustudio_core::rustudio_settings::set_mobile_ui_session(true);
         }
         crate::addons::init(rustudio_addons::DiscoveryConfig::web());
         let harness = Harness {
@@ -1013,6 +1015,10 @@ impl RustudioApp {
             ed.show_start_page();
             let page = std::env::var("RUSTUDIO_START_PAGE").unwrap_or_default();
             ed.start.open_page(&page);
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            if !forced && !rustudio_core::rustudio_settings::setup_done() {
+                ed.ui.setup_open = true;
+            }
         }
         // The last session's layout and view settings (plain runs only).
         let mut dock = default_dock_for(ed.builtin_tools);
@@ -4657,6 +4663,14 @@ impl RustudioApp {
         let ed = &mut self.ed;
         if (ctx.zoom_factor() - ed.ui.zoom).abs() > 1e-3 {
             ctx.set_zoom_factor(ed.ui.zoom);
+        }
+        // First-run / quick Setup Screen (theme, layout, perf, haptics).
+        if ed.setup_screen_ui(ui) {
+            ed.account_window(&ctx);
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            flush_mobile_clipboard_commands(&ctx);
+            self.watchdog.complete();
+            return;
         }
         // The Start Page replaces the editor's chrome until something opens.
         if ed.start_page_ui(ui) {
