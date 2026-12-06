@@ -2914,6 +2914,78 @@ pub fn dirty_box(lo: [i32; 3], hi: [i32; 3]) -> Vec<[i32; 3]> {
     v
 }
 
+/// Terrain at coarser levels of detail, drawn where the full-detail voxels
+/// aren't there (a streaming game's distant terrain) and never collided
+/// with: Roblox builds terrain collision from level 0 only, and a level's
+/// read never falls back to a coarser one [verified: matches Roblox; a
+/// level's missing cells are filled from the finer level, downsampled].
+///
+/// Each level is a grid of cells 2^level voxels a side, stored as voxels
+/// (cell `c` covers voxels `c << level ..`), and meshed as one: its
+/// triangles scaled by 2^level.
+#[derive(Default)]
+pub struct LodTerrain {
+    pub levels: std::collections::BTreeMap<u8, Voxels>,
+    /// Each level's chunks (of cells) to mesh again.
+    pub dirty: std::collections::BTreeSet<(u8, [i32; 3])>,
+}
+
+impl LodTerrain {
+    /// Writes cells of `level` as `Voxels::set_raw_many` does, marking the
+    /// chunks of the cells that change and those beside them (whose
+    /// surfaces read them) to be meshed again.
+    pub fn write(&mut self, level: u8, cells: Vec<([i32; 3], (u8, u8, u16))>) {
+        let grid = self.levels.entry(level).or_insert_with(Voxels::empty);
+        let air = |(m, o, w): (u8, u8, u16)| if m == 0 { (0, 0, 0) } else { (m, o, w) };
+        let mut keys: Vec<[i32; 3]> =
+            cells.iter().filter(|(c, v)| grid.get_raw(*c) != air(*v)).map(|(c, _)| chunk_key(*c)).collect();
+        if keys.is_empty() {
+            return;
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        for k in keys {
+            for d in 0..27 {
+                self.dirty.insert((level, [k[0] + d % 3 - 1, k[1] + d / 3 % 3 - 1, k[2] + d / 9 - 1]));
+            }
+        }
+        grid.set_raw_many(cells);
+    }
+
+    /// The dirty chunks' surfaces in world studs, each with its level; the
+    /// dirty set empties.
+    pub fn take_meshes(&mut self, cube: &(dyn Fn(u8) -> bool + Sync)) -> Vec<LodMesh> {
+        let mut out = Vec::new();
+        let dirty = std::mem::take(&mut self.dirty);
+        for (&level, grid) in &self.levels {
+            let keys: Vec<[i32; 3]> = dirty.iter().filter(|(l, _)| *l == level).map(|(_, k)| *k).collect();
+            let scale = (1u32 << level) as f32;
+            let solids = chunk_triangles_many(grid, &keys, cube);
+            let waters = chunk_water_meshes_many(grid, &keys);
+            for ((key, mut solid), mut water) in keys.iter().zip(solids).zip(waters) {
+                for v in &mut solid {
+                    v.pos = v.pos.map(|p| p * scale);
+                }
+                for p in water.iter_mut().flat_map(|m| m.positions.iter_mut()) {
+                    // (the surface sits WATER_RAY_DROP below its cells at any scale)
+                    *p = [p[0] * scale, (p[1] + WATER_RAY_DROP) * scale - WATER_RAY_DROP, p[2] * scale];
+                }
+                out.push(LodMesh { level, key: *key, solid, water });
+            }
+        }
+        out
+    }
+}
+
+/// One chunk of a coarse terrain level, meshed (`LodTerrain::take_meshes`):
+/// empty and None where it has no surface.
+pub struct LodMesh {
+    pub level: u8,
+    pub key: [i32; 3],
+    pub solid: Vec<TerrainVertex>,
+    pub water: Option<MaterialMesh>,
+}
+
 pub fn dirty_chunks(old: Option<&Voxels>, new: &Voxels) -> Vec<[i32; 3]> {
     let mut changed: Vec<[i32; 3]> = Vec::new();
     match old {
@@ -4097,6 +4169,46 @@ mod tests {
             v.count(),
             bytes.len()
         );
+    }
+
+    #[test]
+    fn coarse_levels_mesh_scaled_and_mark_their_neighbours() {
+        let rock = material_index("Rock").unwrap();
+        let cells: Vec<_> = (0..27).map(|i| ([i % 3, i / 3 % 3, i / 9], (rock, 255, 0))).collect();
+        let cube = |_: u8| false;
+        let mut fine = LodTerrain::default();
+        fine.write(0, cells.clone());
+        let mut coarse = LodTerrain::default();
+        coarse.write(3, cells);
+        // The chunk of cell (0, 0, 0) and the 26 around it.
+        assert_eq!(coarse.dirty.len(), 27);
+        assert!(coarse.dirty.contains(&(3, [-1, -1, -1])) && coarse.dirty.contains(&(3, [1, 1, 1])));
+        let mesh = |t: &mut LodTerrain| t.take_meshes(&cube).into_iter().find(|m| m.key == [0, 0, 0]).unwrap().solid;
+        let (a, b) = (mesh(&mut fine), mesh(&mut coarse));
+        assert!(!a.is_empty());
+        assert!(coarse.dirty.is_empty());
+        // The same surface, eight times the size: a cell of level 3 is 8 voxels.
+        assert_eq!(a.len(), b.len());
+        for (a, b) in a.iter().zip(&b) {
+            assert_eq!(a.pos.map(|p| p * 8.0), b.pos);
+        }
+    }
+
+    #[test]
+    fn coarse_water_keeps_its_drop_below_the_surface() {
+        let cells: Vec<_> = (0..9).map(|i| ([i % 3, 0, i / 3], (WATER, 255, 0))).collect();
+        let water = |level: u8| {
+            let mut t = LodTerrain::default();
+            t.write(level, cells.clone());
+            let m = t.take_meshes(&|_| false).into_iter().find(|m| m.key == [0, 0, 0]).unwrap();
+            assert!(m.solid.is_empty());
+            m.water.expect("a water surface").positions
+        };
+        let (a, b) = (water(0), water(3));
+        assert_eq!(a.len(), b.len());
+        for (a, b) in a.iter().zip(&b) {
+            assert_eq!([a[0] * 8.0, (a[1] + WATER_RAY_DROP) * 8.0 - WATER_RAY_DROP, a[2] * 8.0], *b);
+        }
     }
 
     #[test]

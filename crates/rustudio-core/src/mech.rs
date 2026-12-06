@@ -484,6 +484,8 @@ pub const EXPLOSION_PUSH: f32 = 0.0004; // legacy fallback constant
 pub const EXPLOSION_MAX_SPEED: f32 = 150.0; // legacy fallback constant
 pub const EXPLOSION_FLASH_S: f32 = 0.6; // legacy fallback constant
 pub const CHAT_SHOW_S: f32 = 30.0; // chat lines stay over the viewport this long (estimated)
+pub const THUMB_PENDING_RETRIES: u32 = 5; // an rbxthumb:// thumbnail the API reports Pending is asked for again this many times (Roblox retries Pending items; the count is estimated)
+pub const THUMB_PENDING_WAIT_S: f32 = 1.0; // first wait before asking again, doubling each time (estimated)
 pub const JOURNAL_READER_LAG: usize = 200_000; // journal entries a reader may fall behind before it must rebuild
 pub const WATER_COLOR_DEFAULT: [u8; 3] = [12, 84, 92]; // Terrain.WaterColor default
 pub const WATER_TRANSPARENCY_DEFAULT: f32 = 0.3; // Terrain.WaterTransparency default
@@ -1261,6 +1263,8 @@ pub const PANEL_WINDOW_MAX_FAILS: u32 = 30;
 pub const ASSET_WORK_THREADS: usize = 4; // most asset worker threads (half the cores, at least one; estimated)
 pub const MESH_UPLOAD_BUDGET_BYTES: usize = 8 << 20; // parsed mesh bytes uploaded per frame before the rest wait a frame (estimated: an R15 body part is ~0.1 MB; Roblox's render thread allows 128 MiB / 500 ms per call, DFInt::RenderMeshBulkUpload*, but there it doesn't stall the frame's gameplay)
 pub const MESH_UPLOAD_BUDGET_MS: f32 = 3.0; // mesh upload time per frame before the rest wait a frame (estimated; textures keep their 6 ms, Roblox's FInt::RenderTextureProcessingBudgetMilliseconds is 4)
+pub const AUDIO_SYNC_DECODE_BYTES: usize = 64 << 10; // compressed audio decoded on the game thread per frame, so a cached AudioPlayer asset is ready in the frame it's parented; the rest decode on the workers (estimated: mp3s decoded here at 5-14 MB/s, so at most ~12 ms a frame; Roblox hands every AudioPlayer load off)
+pub const GUI_UNDRAWN_READS_PER_PASS: usize = 100; // listened, undrawn GUI objects whose box (and TextBounds) a layout-change pass works out; the rest wait for the next passes, their Changed that many frames late (estimated: a first read is ~50 µs, plus ~45 µs for its TextBounds; a game's ~2,200 at its start took 75-135 ms in one pass)
 pub const GPU_WORKER_EXIT_WAIT_S: f32 = 2.0; // most time an exit waits for worker threads still using the GPU device (light grid, pipelines, GUI mips) before going on anyway (estimated: a full light-grid build is ~0.1–0.5 s)
 pub const APP_THROTTLE_FPS: f32 = 30.0; // frame rate while RunService:setThrottleFramerateEnabled(true) (a CoreScript page out of focus) (estimated: the RobloxPlayer 0.747 binary names an "Is30FpsThrottleEnabled" setting)
 

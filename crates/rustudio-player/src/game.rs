@@ -107,6 +107,10 @@ pub struct Game {
     pub look_grab: Option<crate::game_view::LookGrab>,
     /// Locked grab failed once (e.g. X11): use Confined from then on.
     pub grab_use_confined: bool,
+    /// The engine's right-mouse pan is on: a right press the GUI didn't
+    /// take holds the mouse until the button comes up (game_view
+    /// `update_game_mouse`).
+    pub right_pan: bool,
     pub render_state: Option<egui_wgpu::RenderState>,
     pub renderer: Option<Renderer>,
     pub(crate) automatic_quality: rustudio_render::quality::Automatic,
@@ -177,6 +181,13 @@ pub struct Game {
     /// A brush stroke's voxels, the chunks it touched and whether water may
     /// have changed: drawn next frame without decoding the grid.
     pub terrain_brushed: Option<(rustudio_core::terrain::Voxels, Vec<[i32; 3]>, bool)>,
+    /// Coarse terrain levels (a streaming game's distant terrain), drawn
+    /// beyond the voxels and never collided with; their changed chunks are
+    /// meshed each frame.
+    pub terrain_lod: rustudio_core::terrain::LodTerrain,
+    /// Coarse terrain chunks meshed elsewhere (the gameplay worker's Game),
+    /// to hand to the renderer.
+    pub terrain_lod_meshes: Vec<rustudio_core::terrain::LodMesh>,
     /// Local lights, sky faces and the sky-visibility map.
     pub lighting: crate::game_view::LightingState,
     /// The 3D view rendered at this many pixels instead of its panel's
@@ -435,6 +446,7 @@ impl Game {
             game_grab: None,
             look_grab: None,
             grab_use_confined: !rustudio_engine::mouse_lock::platform_locks(),
+            right_pan: false,
             render_state,
             renderer,
             automatic_quality: Default::default(),
@@ -475,6 +487,8 @@ impl Game {
             water_waves: Default::default(),
             env_probe: Default::default(),
             terrain_brushed: None,
+            terrain_lod: Default::default(),
+            terrain_lod_meshes: Vec::new(),
             lighting: Default::default(),
             view_render_size: None,
             extra_adorn: Vec::new(),

@@ -419,6 +419,23 @@ impl Game {
         let core_menu = self.show_core_gui && rustudio_engine::gui::share().core_menu_open;
         let menu = (self.show_core_gui && menu) || core_menu || ctx.memory(|m| m.top_modal_layer()).is_some();
         let (behavior, icon) = if menu { (0, true) } else { (behavior, icon) };
+        // The engine's right-mouse pan: a right press over the game view
+        // that no GUI took holds the mouse (its motion reported as Delta)
+        // until the button comes up, whatever MouseBehavior says, unless the
+        // camera is Scriptable. Cameras that keep MouseBehavior at Default
+        // while they turn (older PlayerModule copies) rely on it [verified:
+        // matches Roblox; the right-button lock is read ahead of
+        // MouseBehavior and of a shown Modal button].
+        let (rmb_pressed, rmb_down) =
+            ctx.input(|i| (i.pointer.button_pressed(egui::PointerButton::Secondary), i.pointer.secondary_down()));
+        let scriptable = self.play.as_ref().is_some_and(|s| s.camera_scriptable);
+        if !rmb_down || menu {
+            self.right_pan = false;
+        }
+        if rmb_pressed && rmb_down && !menu && !scriptable && resp.hovered() && !self.gui.pointer_over_sink() {
+            self.right_pan = true;
+        }
+        let behavior = if behavior == 0 && self.right_pan { 2 } else { behavior };
         // A simulated touch device never takes the cursor (the bar and the
         // frame stay reachable): touch has no mouse lock.
         let touch = self.touch_mode();
@@ -972,6 +989,7 @@ impl Game {
                 draw_cache.deferred.push(r);
                 draw_cache.deferred.extend(todo);
                 rustudio_core::bench::add("count: sd_deferred", draw_cache.deferred.len() as f64, 1);
+                draw_cache.follow_deferred(scene, renderer);
                 break;
             }
             let Some(sp) = scene.get(r) else { continue };
@@ -2297,6 +2315,9 @@ impl Game {
         let queue = rs.queue.clone();
         let (Some(terrain), Some(voxels)) = (terrain, voxels) else {
             renderer.clear_terrain();
+            // (no terrain, no distant terrain: its levels go with the rest)
+            self.terrain_lod = Default::default();
+            self.terrain_lod_meshes.clear();
             if let Some((_, old, _)) = self.terrain_drawn.take() {
                 renderer.remove_item(old);
             }
@@ -2682,6 +2703,33 @@ impl Game {
         self.terrain_params_gen = generation;
     }
 
+    /// The coarse terrain levels' changed chunks, meshed (`Game::terrain_lod`).
+    pub(crate) fn mesh_terrain_lod(&mut self) -> Vec<rustudio_core::terrain::LodMesh> {
+        if self.terrain_lod.dirty.is_empty() {
+            return Vec::new();
+        }
+        let _p = rustudio_core::bench::scope("terrain_lod_mesh");
+        let use2022 = scene::use_2022_materials(&self.doc);
+        rustudio_core::terrain::set_use2022(use2022);
+        let cube = |m: u8| rustudio_core::terrain_mat::material(m, use2022).is_some_and(|t| t.cube);
+        self.terrain_lod.take_meshes(&cube)
+    }
+
+    /// Hands the coarse terrain levels' changed chunks to the renderer: this
+    /// Game's, and those the gameplay worker meshed.
+    fn sync_terrain_lod(&mut self) {
+        let mut meshes = std::mem::take(&mut self.terrain_lod_meshes);
+        meshes.extend(self.mesh_terrain_lod());
+        let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) else {
+            self.terrain_lod_meshes = meshes;
+            return;
+        };
+        for m in meshes {
+            renderer.set_terrain_lod_chunk(&rs.device, m.level, m.key, &m.solid);
+            renderer.set_terrain_lod_water_chunk(&rs.device, m.level, m.key, m.water.as_ref());
+        }
+    }
+
     /// The part (resolved to its top-level Model unless Alt is held) under a point.
 
     pub fn sync_view_draws(&mut self, ctx: &egui::Context) {
@@ -2698,6 +2746,7 @@ impl Game {
             self.sync_terrain();
         }
         let terrain_more = self.sync_terrain_stream();
+        self.sync_terrain_lod();
         self.sync_terrain_params();
         let grass_more = self.sync_terrain_grass();
         if terrain_more || grass_more {
@@ -4539,6 +4588,20 @@ fn repose(
 }
 
 impl DrawCache {
+    /// What waits for the next frame's budget keeps its last draws until
+    /// then, but where its part is now: a part re-read as it moved (an
+    /// animated limb) was otherwise drawn where it last was, apart from the
+    /// parts moved beside it, for as long as the budget kept it waiting.
+    fn follow_deferred(&mut self, scene: &rustudio_render::scene::Scene, renderer: &mut rustudio_render::render::Renderer) {
+        for &r in &self.deferred {
+            let (Some(sp), Some(old)) = (scene.get(r), self.xf.get(&r).copied()) else { continue };
+            if (sp.xf.pos.abs_diff_eq(old.pos, 1e-5) && sp.xf.rot.abs_diff_eq(old.rot, 1e-6)) || !renderer.move_item(r, old, sp.xf) {
+                continue;
+            }
+            self.xf.insert(r, sp.xf);
+        }
+    }
+
     fn set(&mut self, r: Ref, xf: Xform, flags: [u32; 4], waiting: bool) {
         if let Some(old) = self.flags.insert(r, flags) {
             for i in 0..4 {
@@ -5762,6 +5825,72 @@ mod sky_turn_tests {
             "terrain water must survive a full scene rebuild on the same document"
         );
         assert_water_height(&game);
+    }
+
+    /// A part whose redraw the frame's draw budget put off
+    /// (`DrawCache::deferred`) is drawn where its part is now: a walking
+    /// character's limbs, re-read as they moved, were drawn where they had
+    /// been while the rest of the body went on.
+    #[test]
+    fn a_part_waiting_for_its_redraw_is_drawn_where_it_is() {
+        let instance = egui_wgpu::wgpu::Instance::default();
+        let Some(adapter) = rustudio_render::gpu_caps::block_on(
+            instance.request_adapter(&egui_wgpu::wgpu::RequestAdapterOptions::default()),
+        )
+        .ok() else {
+            return;
+        };
+        let limits = rustudio_render::gpu_caps::required_limits(&adapter.limits());
+        let desc = egui_wgpu::wgpu::DeviceDescriptor {
+            required_limits: limits,
+            required_features: adapter.features()
+                & egui_wgpu::wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+            ..Default::default()
+        };
+        let (device, queue) =
+            rustudio_render::gpu_caps::block_on(adapter.request_device(&desc)).expect("gpu device");
+        let caps = rustudio_render::gpu_caps::GpuCaps::of_adapter(&adapter, &device);
+        let renderer = rustudio_render::render::Renderer::with_caps(&device, &queue, &caps);
+        let rs = egui_wgpu::RenderState {
+            adapter,
+            available_adapters: Vec::new(),
+            instance,
+            device: device.clone(),
+            queue,
+            target_format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            renderer: std::sync::Arc::new(egui::mutex::RwLock::new(egui_wgpu::Renderer::new(
+                &device,
+                egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+                Default::default(),
+            ))),
+            surface_config: egui_wgpu::SurfaceConfig::LOW_LATENCY,
+        };
+        let at = |x: f32| {
+            Variant::CFrame(Xform { pos: glam::Vec3::new(x, 5.0, 0.0), rot: glam::Mat3::IDENTITY }.to_cframe())
+        };
+        let mut doc = rustudio_core::doc::Document::new_place();
+        let ws = doc.workspace().expect("Workspace");
+        let limb = doc.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("Part").with_name("LeftLowerLeg").with_property("CFrame", at(0.0)));
+        let mut game = Game::new(Some(rs));
+        game.doc = doc;
+        game.renderer = Some(renderer);
+        let ctx = egui::Context::default();
+        game.scene.sync(&mut game.doc);
+        game.sync_view_draws(&ctx);
+        let drawn_x = |game: &Game| {
+            game.renderer.as_ref().unwrap().item_draws(limb).and_then(|d| d.first()).map(|d| d.xf.pos.x).expect("drawn")
+        };
+        assert!(drawn_x(&game).abs() < 1e-4);
+
+        // A frame re-reads the limb (a property besides its CFrame changed)
+        // as it moves 4 studs, and the budget puts its redraw off.
+        game.doc.set_prop_live(limb, rbx_dom_weak::ustr("Size"), Variant::Vector3(rbx_dom_weak::types::Vector3::new(1.0, 2.0, 1.0)));
+        game.doc.set_prop_live(limb, rbx_dom_weak::ustr("CFrame"), at(4.0));
+        game.scene.sync(&mut game.doc);
+        assert!(game.scene.take_changes().changed.contains(&limb));
+        game.draw_cache.deferred.push(limb);
+        game.draw_cache.follow_deferred(&game.scene, game.renderer.as_mut().unwrap());
+        assert!((drawn_x(&game) - 4.0).abs() < 1e-4, "drawn at x {}", drawn_x(&game));
     }
 
     /// Solid terrain and water chunks must stream only the chunks nearest to the

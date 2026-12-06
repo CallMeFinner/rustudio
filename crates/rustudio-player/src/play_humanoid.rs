@@ -61,6 +61,9 @@ pub(crate) struct HumDyn {
     /// The seat this character left last (it alone is refused during the
     /// re-sit cooldown).
     pub seat_left: Option<Ref>,
+    /// Seated by a SeatWeld made elsewhere (`update_seat`): a Disabled seat
+    /// keeps it, as Roblox ejects only when Disabled is set.
+    pub seat_by_weld: bool,
     /// The root's CFrame on the server and on the client as the world's step
     /// starts (`hum_roots_seen`): a side that differs at the publish (`hum_post`)
     /// had a script move it while the world stepped.
@@ -81,7 +84,7 @@ impl Default for HumDyn {
     /// A new character is in the air (it spawns above its SpawnLocation).
     fn default() -> Self {
         let hum = Humanoid { state: State::Freefall, bal_p: rustudio_physics::humanoid::BAL_P_FREEFALL, ..Default::default() };
-        HumDyn { hum, had_floor: false, floor_part: None, transforms: HashMap::new(), seat_wait: None, seat_left: None, roots_seen: None, script_root: None }
+        HumDyn { hum, had_floor: false, floor_part: None, transforms: HashMap::new(), seat_wait: None, seat_left: None, seat_by_weld: false, roots_seen: None, script_root: None }
     }
 }
 
@@ -256,12 +259,18 @@ impl Game {
         }
         // Movers on assemblies owned by THIS player and on THIS player's character
         // (both client-created and client-edited replicated movers like
-        // VectorForce on HumanoidRootPart). Callers clear movers once per frame
+        // VectorForce on HumanoidRootPart). Client-owned: a server script's
+        // SetNetworkOwner(player), the seat it sits in, and every part a
+        // networked server gave this client (NetworkOwnerV3: a seated
+        // driver's whole car, whose motors and servos it steps from its own
+        // values). Callers clear movers once per frame
         // (`clear_client_movers`) when stepping multiple clients.
         if let (Some(cd), Some(mc)) = (s.other_doc.as_ref(), model_c) {
             let mut owned = rustudio_engine::runtime::domains::world::part::player_owned_roots_of(self.doc.id, s.player);
             owned.extend(s.character.as_ref().and_then(|c| c.seat));
+            owned.extend(s.physics.owned().iter().copied());
             s.physics.add_owned_movers(cd, &s.map.s2c, &s.map.c2s, &owned);
+            s.physics.owned_joint_edits(&self.doc, cd, &s.map.s2c, &s.map.c2s);
             s.physics.set_client_movers(cd, &s.map.c2s, mc);
         }
     }
@@ -698,6 +707,11 @@ impl Game {
                 )
             })
             .unwrap_or((None, false, Vec3::ZERO));
+        // The client's Humanoid Jump goes to the server (JumpReplicate) with
+        // each set: this step's request stands for it (`replicate_owner_props`).
+        if let Some(ch) = self.play.as_mut().and_then(|s| s.character.as_mut()) {
+            ch.jump_request = jump_req;
+        }
         // MoveDirection (H), else Humanoid:MoveTo's (H).
         let mut dir = move_dir;
         let mut mag = move_dir.length().min(1.0);
@@ -880,9 +894,13 @@ impl Game {
         out.active_input = !anchored && health > 0.0 && (mag > 0.0 || jump_req);
         let controller = rustudio_core::bench::scope("hum_controller");
         // A forced state (ChangeState) replaces this frame's transition.
+        // Dead too: Roblox queues any state for the state machine, whose
+        // next step enters it, and entering Dead is where the owner resets
+        // the character [verified: matches Roblox]. A game's reset button
+        // calls ChangeState(Dead).
         let forced = forced_req.filter(|n| !states_off.contains(n)).and_then(|n| State::from_name(&n));
         let change = match forced {
-            Some(State::Dead) => None,
+            Some(State::Dead) => Some((hd.hum.state, State::Dead)),
             Some(st) => {
                 // ChangeState swaps the state when it is called; the frame's
                 // step then runs on the new state (its update, Studio).
@@ -2099,6 +2117,72 @@ mod script_moves_player_character_tests {
                 assert(not _G.err, _G.err)
                 assert(_G.fast > 30, "the character didn't walk: " .. _G.fast .. " of " .. _G.calls .. " moved " .. tostring(game.Players.LocalPlayer.Character.HumanoidRootPart.Position - _G.start))
                 assert(_G.worst < 0.02, string.format("Left Leg %.3f studs off its hip while walking", _G.worst))
+            "#),
+            None
+        );
+    }
+
+    /// Slow frames (1/15 s: the world catches up several ticks at once)
+    /// while the character walks and its joints animate: in every frame
+    /// the client publishes, each limb is where its joint puts it
+    /// (Part0 · C0 · Transform · C1⁻¹).
+    #[test]
+    fn limbs_stay_on_their_joints_through_catch_up_frames() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        tick(&mut game, &ctx, 30);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local plr = game:GetService("Players"):GetPlayers()[1]
+                if not plr.Character then plr:LoadCharacter() end
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 120);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local ch = game.Players.LocalPlayer.Character
+                _G.start = ch.HumanoidRootPart.Position
+                _G.worst = 0
+                -- (Motor6D rigs, and R15 rigs of AnimationConstraints)
+                local joints = {}
+                for _, d in ch:GetDescendants() do
+                    if d:IsA("Motor6D") or d:IsA("AnimationConstraint") then table.insert(joints, d) end
+                end
+                _G.joints = joints
+                -- An Animator's pose, every frame.
+                game:GetService("RunService").PreAnimation:Connect(function()
+                    local a = math.sin(os.clock() * 9) * 0.7
+                    for _, j in joints do j.Transform = CFrame.Angles(a, 0, 0) end
+                end)
+                ch.Humanoid:MoveTo(ch.HumanoidRootPart.Position + Vector3.new(0, 0, -200))
+            "#),
+            None
+        );
+        for _ in 0..40 {
+            game.play_tick(&ctx, 1.0 / 15.0, &mut (), true, false);
+            assert_eq!(
+                game.run_luau(Side::Client, r#"
+                    for _, j in _G.joints do
+                        local want, part1
+                        if j:IsA("Motor6D") then
+                            want, part1 = j.Part0.CFrame * j.C0 * j.Transform * j.C1:Inverse(), j.Part1
+                        else
+                            want, part1 = j.Attachment0.WorldCFrame * j.Transform * j.Attachment1.CFrame:Inverse(), j.Attachment1.Parent
+                        end
+                        _G.worst = math.max(_G.worst, (want.Position - part1.Position).Magnitude)
+                    end
+                "#),
+                None
+            );
+        }
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local moved = (game.Players.LocalPlayer.Character.HumanoidRootPart.Position - _G.start).Magnitude
+                assert(#_G.joints >= 6, "joints " .. #_G.joints)
+                assert(moved > 8, "the character didn't walk: " .. moved)
+                assert(_G.worst < 1e-3, string.format("a limb %.4f studs off its joint", _G.worst))
             "#),
             None
         );

@@ -5359,11 +5359,18 @@ fn layout_props() -> &'static rustc_hash::FxHashSet<rbx_dom_weak::Ustr> {
 }
 
 /// Non-GUI properties with overlapping names (such as Part.Size and
-/// Attachment.Position) cannot change a screen layout.
+/// Attachment.Position) cannot change a screen layout. A Name changes one
+/// only through `name_sorts_siblings`.
 fn mark_layout_roots(d: &Document, marks: &[doc::Mark], roots: &mut rustc_hash::FxHashSet<Ref>) {
     let props = layout_props();
     for mark in marks {
         let (r, tree) = match *mark {
+            doc::Mark::Prop(r, name) if name.as_str() == "Name" => {
+                if let Some(p) = name_sorts_siblings(d, r) {
+                    roots.insert(p);
+                }
+                continue;
+            }
             doc::Mark::Prop(r, name) if props.contains(&name) => (r, false),
             doc::Mark::Tree(r) => (r, true),
             _ => continue,
@@ -5382,6 +5389,24 @@ fn mark_layout_roots(d: &Document, marks: &[doc::Mark], roots: &mut rustc_hash::
             roots.insert(r);
         }
     }
+}
+
+/// The parent whose children a renamed GUI object `r` moves among: one
+/// whose UIListLayout / UIGridLayout / UIPageLayout / UITableLayout sorts
+/// them by Name (SortOrder Name; the walk's `place_children` reads Name for
+/// nothing else). A game renaming its hidden inventory items every few
+/// seconds re-read ~1,500 undrawn boxes under them each time (~20 ms).
+fn name_sorts_siblings(d: &Document, r: Ref) -> Option<Ref> {
+    let i = d.dom.get_by_ref(r)?;
+    if !doc::is_a(&i.class, "GuiBase2d") {
+        return None;
+    }
+    let p = i.parent();
+    let sorted = d.dom.get_by_ref(p)?.children().iter().any(|&k| {
+        d.dom.get_by_ref(k).is_some_and(|k| doc::is_a(&k.class, "UIGridStyleLayout"))
+            && rustudio_render::scene::enum_u32(d.prop(k, "SortOrder")).unwrap_or(2) == 0
+    });
+    sorted.then_some(p)
 }
 
 fn layout_ancestor_dirty(d: &Document, roots: &rustc_hash::FxHashSet<Ref>, mut r: Ref) -> bool {
@@ -5795,6 +5820,7 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
     let mut view_fire = None;
     let topbar_due;
     {
+        let _s = rustudio_core::bench::scope("lc_scan");
         let mut w = world(lua)?;
         let view = w.input.view_size;
         topbar_due = view[0] > 0.0;
@@ -5822,6 +5848,7 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
             // Every box scaled from the screen may have moved.
             all = true;
         }
+        let scope = rustudio_core::bench::scope("lc_marks");
         let mut layout_marks = Vec::new();
         let need_marks = !all && !(w.gui_listening.is_empty() && w.layout_listening.is_empty());
         let props = layout_props();
@@ -5855,6 +5882,7 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         if !all && !layout_marks.is_empty() {
             mark_layout_roots(w.d(), &layout_marks, &mut roots);
         }
+        drop(scope);
         // When the player tracks `gui_layout_gen` (>0), an idle frame with no
         // new drawn layout, no layout-relevant marks, and no new listeners has
         // nothing to check. Tests that insert into `gui_layout` directly leave
@@ -5877,12 +5905,22 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         // walking up from each GUI read every one of its ancestors from the
         // tree (13 % of that game's gameplay thread). Roots too large to walk
         // within that many refs fall back to shared upward walks.
+        let scope = rustudio_core::bench::scope("lc_under");
         let under = if all || roots.is_empty() {
             None
         } else {
             under_roots(w.d(), &roots, w.gui_listening.len())
         };
+        drop(scope);
         let mut dirty_memo = AncestorDirty::default();
+        // Undrawn boxes are worked out one by one (`abs_now`, and TextBounds
+        // measured in them): at most GUI_UNDRAWN_READS_PER_PASS a pass, the
+        // rest in the next passes (`listen_new`), their Changed as many
+        // frames late. A game's ~2,200 listened GUIs at its start, every one
+        // new, took 75-135 ms in one pass.
+        let mut undrawn_left = mech::GUI_UNDRAWN_READS_PER_PASS;
+        let mut deferred = Vec::new();
+        let scope = rustudio_core::bench::scope("lc_listening");
         rustudio_core::bench::add("count: abs_listening", w.gui_listening.len() as f64, 1);
         for &r in &w.gui_listening {
             if let Some(now) = drawn_box(&w, r) {
@@ -5903,6 +5941,11 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                         None => dirty_memo.check(w.d(), &roots, r),
                     }
                 {
+                    if undrawn_left == 0 {
+                        deferred.push(r);
+                        continue;
+                    }
+                    undrawn_left -= 1;
                     boxes.push((r, None));
                     if w.text_listening.contains(&r) {
                         texts.push(r);
@@ -5910,7 +5953,11 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 }
             }
         }
+        drop(scope);
+        rustudio_core::bench::add("count: lc_deferred", deferred.len() as f64, 1);
         w.abs_laid = laid;
+        w.listen_new.extend(deferred);
+        let scope = rustudio_core::bench::scope("lc_boxes");
         let mut changed_boxes: rustc_hash::FxHashSet<Ref> = Default::default();
         for (r, drawn) in boxes {
             // A seeded zero box waits until it is inside a LayerCollector.
@@ -5937,6 +5984,8 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 changed_boxes.insert(r);
             }
         }
+        drop(scope);
+        let scope = rustudio_core::bench::scope("lc_texts");
         // TextBounds: Roblox fires its Changed / GetPropertyChangedSignal when
         // the text, font or box re-measures it (a pill sized from TextBounds
         // after a Text change stayed at its first width).
@@ -5950,6 +5999,7 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 fires.push((r, "TextBounds"));
             }
         }
+        drop(scope);
 
         // ScrollingFrame.AbsoluteCanvasSize / AbsoluteWindowSize: Studio fires
         // Changed / GetPropertyChangedSignal when CanvasSize, AutomaticCanvasSize,
@@ -5959,6 +6009,7 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         // Strict ancestors of every layout root and changed box, built at most
         // once (testing each ScrollingFrame against each of them walked
         // ancestor chains per pair: scroll frames × changed boxes).
+        let scope = rustudio_core::bench::scope("lc_scroll");
         let mut above: Option<rustc_hash::FxHashSet<Ref>> = None;
         let scroll_frames: Vec<Ref> = w.gui_listening.iter().copied()
             .filter(|r| {
@@ -6005,6 +6056,8 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 }
             }
         }
+        drop(scope);
+        let scope = rustudio_core::bench::scope("lc_layouts");
         let layouts: Vec<Ref> = w.layout_listening.iter().copied().filter(|r| {
             let (parent, children) = layout_parent_and_children(w.d(), *r);
             all || roots.contains(r) || w.layout_content.get(r)
@@ -6022,6 +6075,7 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 fires.push((r, "AbsoluteContentSize"));
             }
         }
+        drop(scope);
         // (nothing kept for instances gone or no longer listened to)
         if w.abs_seen.len() > w.listening.len() {
             let World { abs_seen, listening, .. } = &mut *w;
@@ -6044,8 +6098,10 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         }
     }
     if topbar_due {
+        let _s = rustudio_core::bench::scope("lc_topbar");
         crate::runtime::domains::gui_input::step_topbar(lua);
     }
+    rustudio_core::bench::add("count: lc_fires", fires.len() as f64, 1);
     let mut w = world(lua)?;
     for (r, name) in &fires {
         let pname = Value::String(lua.create_string(name)?);
@@ -7161,6 +7217,15 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                             return none();
                         }
                     }
+                    // With Roblox's CoreScripts running, every SetCore name is
+                    // one a CoreScript registers; until it has, SetCore fails
+                    // (games retry it in a pcall loop until it succeeds)
+                    // [verified: matches Roblox's error "SetCore: %s has
+                    // not been registered by the CoreScripts"]. Without them
+                    // the engine answers the names it knows itself.
+                    if !world(lua)?.core_scripts.scripts.is_empty() {
+                        return Err(rt_err(format!("SetCore: {ks} has not been registered by the CoreScripts")));
+                    }
                     if ks == "TopbarEnabled" {
                         let on = matches!(arg(args, 2), Value::Boolean(true));
                         if let Ok(f) = lua.globals().get::<Function>("__rs_pc_set_core") {
@@ -8113,14 +8178,15 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             one(Value::Table(list(lua, kids)?))
         }
         "GetPlayers" => {
-            // Team:GetPlayers(): players whose Team is this one.
+            // Team:GetPlayers(): the players on its TeamColor, not Neutral
+            // [verified: matches Roblox].
             let found: Vec<Ref> = {
                 let w = world(lua)?;
                 let d = w.d();
                 let players = d.find_child(d.dom.root_ref(), "Players");
                 players
                     .and_then(|p| d.dom.get_by_ref(p))
-                    .map(|i| i.children().iter().copied().filter(|p| matches!(d.prop(*p, "Team"), Some(Variant::Ref(t)) if t == this)).collect())
+                    .map(|i| i.children().iter().copied().filter(|p| domains::players_chat::on_team(d, *p, this)).collect())
                     .unwrap_or_default()
             };
             one(Value::Table(list(lua, found)?))
@@ -9654,6 +9720,106 @@ mod tests {
         "#);
         pass();
         exec(r#"assert(table.concat(contents, ",") == "10,40,0")"#);
+    }
+
+    /// A renamed GUI object moves only among siblings a layout sorts by
+    /// Name: renaming one of many listened items in a LayoutOrder list
+    /// re-reads none of their boxes; in a Name-sorted list its siblings
+    /// move and fire.
+    #[test]
+    fn renaming_moves_only_name_sorted_siblings() {
+        let rt = crate::runtime::Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.side = crate::runtime::Side::Client;
+        w.input.view_size = [1000.0, 600.0];
+        // (a host-numbered drawn layout, as Play hands over: reads are kept)
+        w.input.gui_layout_gen = 1;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        let lua = &rt.lua;
+        let exec = |source: &str| lua.load(source).exec().unwrap();
+        let pass = || {
+            world(lua).unwrap().input.gui_layout_gen += 1;
+            fire_layout_changes(lua).unwrap();
+            rt.dispatch();
+        };
+        let worked_out = || ABS_WORKED_OUT.with(|n| n.replace(0));
+        exec(r#"
+            local screen = Instance.new("ScreenGui", workspace)
+            list = Instance.new("Frame", screen)
+            list.Size = UDim2.fromOffset(200, 600)
+            layout = Instance.new("UIListLayout", list)
+            layout.SortOrder = Enum.SortOrder.LayoutOrder
+            items, moved = {}, 0
+            for i = 1, 40 do
+                local item = Instance.new("Frame")
+                item.Name = string.format("Item%02d", i)
+                item.Size = UDim2.fromOffset(200, 10)
+                item.LayoutOrder = i
+                item.Parent = list
+                local icon = Instance.new("ImageLabel", item)
+                icon.Size = UDim2.fromScale(1, 1)
+                icon:GetPropertyChangedSignal("AbsolutePosition"):Connect(function() moved += 1 end)
+                items[i] = item
+            end
+        "#);
+        pass();
+        pass();
+        exec("moved = 0");
+        worked_out();
+        exec(r#"items[5].Name = "Renamed""#);
+        pass();
+        assert_eq!(worked_out(), 0, "a rename in a LayoutOrder list re-reads no box");
+        exec("assert(moved == 0, moved)");
+        exec("layout.SortOrder = Enum.SortOrder.Name");
+        pass();
+        exec(r#"
+            moved = 0
+            items[1].Name = "Last"
+        "#);
+        pass();
+        // (Item02..Item40 move up a slot, Item01 moves down to before "Renamed")
+        exec("assert(moved == 39, moved)");
+    }
+
+    /// A pass works out at most GUI_UNDRAWN_READS_PER_PASS undrawn listened
+    /// boxes; the rest are worked out in the next passes, and each fires its
+    /// first layout once.
+    #[test]
+    fn undrawn_reads_spread_over_passes() {
+        let per_pass = mech::GUI_UNDRAWN_READS_PER_PASS;
+        let rt = crate::runtime::Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.side = crate::runtime::Side::Client;
+        w.input.view_size = [1000.0, 600.0];
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        let lua = &rt.lua;
+        let pass = || {
+            fire_layout_changes(lua).unwrap();
+            rt.dispatch();
+        };
+        let fired = || -> (i64, i64) { lua.load("return count, twice").eval().unwrap() };
+        lua.load(format!(r#"
+            local screen = Instance.new("ScreenGui", workspace)
+            count, twice = 0, 0
+            local seen = {{}}
+            for i = 1, {} do
+                local f = Instance.new("Frame", screen)
+                f.Size = UDim2.fromOffset(10, 10)
+                f:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+                    if seen[f] then twice += 1 end
+                    seen[f] = true
+                    count += 1
+                end)
+            end
+        "#, per_pass + 50)).exec().unwrap();
+        pass();
+        assert_eq!(fired(), (per_pass as i64, 0), "the first pass");
+        pass();
+        assert_eq!(fired(), (per_pass as i64 + 50, 0), "the rest in the next");
+        pass();
+        assert_eq!(fired(), (per_pass as i64 + 50, 0), "each once");
     }
 
     /// Terrain's chunk triangle index answers rays and swept boxes exactly

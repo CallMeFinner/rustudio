@@ -367,6 +367,34 @@ fn root_priority(doc: &Document, r: Ref) -> i32 {
     }
 }
 
+/// How strongly a part claims its assembly's root once Anchored, Massless
+/// and RootPriority tie: its largest face (the product of its two largest
+/// dimensions, each at least 0.05) times 20 for a Seat, VehicleSeat or
+/// SkateboardPlatform, 10 for a part named HumanoidRootPart, 5 for one
+/// named Torso, 1 otherwise. So a car's 2×1×2 VehicleSeat (80) roots it
+/// over its 6×1×10 chassis (60), and a server takes the car's states only
+/// for the seat [verified: matches Roblox; the creator docs' Assemblies
+/// page states the same order].
+pub fn root_weight(doc: &Document, r: Ref) -> f32 {
+    let Some(inst) = doc.dom.get_by_ref(r) else { return 0.0 };
+    let s = match inst.properties.get(&ustr("Size")) {
+        Some(Variant::Vector3(s)) => Vec3::new(s.x, s.y, s.z).max(Vec3::splat(0.05)),
+        _ => Vec3::ONE,
+    };
+    let mut d = s.to_array();
+    d.sort_by(f32::total_cmp);
+    let multiplier = if matches!(inst.class.as_str(), "Seat" | "VehicleSeat" | "SkateboardPlatform") {
+        20.0
+    } else if inst.name == "HumanoidRootPart" {
+        10.0
+    } else if inst.name == "Torso" {
+        5.0
+    } else {
+        1.0
+    };
+    d[2] * d[1] * multiplier
+}
+
 /// Lightweight pose + size read for `follow_client`: avoids `part_sig`'s
 /// MeshId String allocation and shape/collision reads when only CFrame and Size
 /// are compared.
@@ -1486,8 +1514,15 @@ pub struct Physics {
     pub all_external: bool,
     /// Parts the server gave this client to simulate (network ownership:
     /// `BasePart.NetworkOwnerV3` = its peer id): dynamic here even when
-    /// `all_external`, and their state goes back to the server.
+    /// `all_external`, and their state goes back to the server. Each part
+    /// the server names brings its whole ownership unit (`owned_given`,
+    /// `ownership_unit`).
     owned: HashSet<Ref>,
+    /// The parts the server named (`set_owned`).
+    owned_given: HashSet<Ref>,
+    /// The client's streaming integrity pause (`set_stream_pause`): None, or
+    /// whether only the focus (the character's mechanism) is held.
+    stream_pause: Option<bool>,
     /// Bumped whenever a dynamic body is added or removed.
     dyn_version: u64,
     /// RUSTUDIO_SOLVER=studio: the connector descriptions of the last frame and what
@@ -1655,21 +1690,57 @@ const ENV_OWED_MAX: u32 = (mech::MAX_FRAME_DT * mech::PHYSICS_HZ) as u32;
 /// (throttle.rs).
 const ENV_STARVE_MAX: u32 = 15;
 
-/// The bodies of the Humanoid assemblies (the throttle's exempt set, throttle.rs): each
-/// Humanoid's body and, seated on a loose seat, the seat's body (the SeatWeld makes the
-/// vehicle part of the character's assembly in Studio; here they are two bodies joined).
-fn humanoid_assemblies<'a>(
-    hums: &'a hum_body::Hums,
-    parts: &'a rustc_hash::FxHashMap<Ref, PartBody>,
-    asms: &'a HashMap<u32, Assembly>,
-) -> impl Iterator<Item = rp::RigidBodyHandle> + 'a {
-    hums.by_model.values().flat_map(move |hb| {
-        let seat = match hb.seat {
-            Some((part, Some(_))) => parts.get(&part).and_then(|pb| pb.asm).and_then(|id| asms.get(&id)).map(|a| a.body),
-            _ => None,
-        };
-        std::iter::once(hb.body).chain(seat)
-    })
+/// The bodies a throttled tick still steps (the throttle's exempt set, throttle.rs):
+/// each Humanoid's body and, seated on a loose seat, the seat's body (the SeatWeld makes
+/// the vehicle part of the character's assembly in Studio; here they are two bodies
+/// joined), with every dynamic body the solver's constraints join to those, through
+/// any number of constraints. Studio keeps a Humanoid's assembly at full rate
+/// and a joint throttles only when both its assemblies may [verified: matches
+/// Roblox]. That the
+/// whole constraint-joined mechanism steps with it is an inference: a car's wheel held
+/// still on its hinge while the seated driver's chassis drove on pulled the joint apart,
+/// and its kept impulses flung the car (thousands of studs a second on a networked
+/// session, a test place with the throttle forced to Skip4; the same fling on a streamed-in batch's slow
+/// frames unforced).
+fn throttle_exempt_bodies(
+    hums: &hum_body::Hums,
+    parts: &rustc_hash::FxHashMap<Ref, PartBody>,
+    asms: &HashMap<u32, Assembly>,
+    joints: &crate::solver::joints::JointList,
+    bodies: &rp::RigidBodySet,
+) -> HashSet<rp::RigidBodyHandle> {
+    let mut out: HashSet<rp::RigidBodyHandle> = hums
+        .by_model
+        .values()
+        .flat_map(|hb| {
+            let seat = match hb.seat {
+                Some((part, Some(_))) => parts.get(&part).and_then(|pb| pb.asm).and_then(|id| asms.get(&id)).map(|a| a.body),
+                _ => None,
+            };
+            std::iter::once(hb.body).chain(seat)
+        })
+        .collect();
+    if out.is_empty() {
+        return out;
+    }
+    let mut adj: HashMap<rp::RigidBodyHandle, Vec<rp::RigidBodyHandle>> = HashMap::default();
+    for inst in joints.insts.iter().flatten().filter(|i| i.in_world) {
+        if let (Some(a), Some(b)) = (inst.a.body, inst.b.body) {
+            if a != b {
+                adj.entry(a).or_default().push(b);
+                adj.entry(b).or_default().push(a);
+            }
+        }
+    }
+    let mut stack: Vec<rp::RigidBodyHandle> = out.iter().copied().collect();
+    while let Some(h) = stack.pop() {
+        for &n in adj.get(&h).into_iter().flatten() {
+            if bodies.get(n).is_some_and(|b| b.is_dynamic()) && out.insert(n) {
+                stack.push(n);
+            }
+        }
+    }
+    out
 }
 
 /// RUSTUDIO_PHYSICS_HURRY=0: a publication waits for the whole world's batch (A/B).
@@ -1801,6 +1872,8 @@ impl Physics {
             external: HashSet::default(),
             all_external: false,
             owned: HashSet::default(),
+            owned_given: HashSet::default(),
+            stream_pause: None,
             dyn_version: 0,
             sj_cache: None,
             joint_reads: Default::default(),
@@ -1868,12 +1941,112 @@ impl Physics {
         self.reconcile(doc);
     }
 
-    /// The parts this client owns now; the ones that changed are
-    /// rebuilt (dynamic, or back to following their CFrame) on the next sync.
-    pub fn set_owned(&mut self, owned: HashSet<Ref>) {
+    /// The parts the server says this client owns now, each with its
+    /// ownership unit (`ownership_unit`); the ones that changed are rebuilt
+    /// (dynamic, or back to following their CFrame) on the next sync.
+    pub fn set_owned(&mut self, doc: &Document, owned: HashSet<Ref>) {
+        self.owned_given = owned;
+        let changed = self.update_owned_units(doc);
+        self.refresh(changed);
+    }
+
+    /// `owned` from `owned_given` again; returns the parts that changed
+    /// (to rebuild).
+    fn update_owned_units(&mut self, doc: &Document) -> Vec<Ref> {
+        let owned = self.ownership_unit(doc, &self.owned_given);
         let changed: Vec<Ref> = self.owned.symmetric_difference(&owned).copied().collect();
         self.owned = owned;
-        self.refresh(changed);
+        changed
+    }
+
+    /// `given` with the rest of each part's ownership unit: the unanchored
+    /// parts its rigid joints and its constraints join (a car's chassis
+    /// with its seat and body, the wheels on its hinges, the knuckles its
+    /// servos turn), up to anchored parts and this client's own character.
+    /// A server names one part of a unit when the unit changes owner: a
+    /// seated driver's client got `NetworkOwnerChanged` for the chassis
+    /// alone, while the server's `GetNetworkOwner` reported the player
+    /// owning the chassis and a knuckle hinged to it [verified: a networked
+    /// session on a test place]; Roblox gives a whole network ownership unit
+    /// one owner [verified: matches Roblox; the unit's extent, rigid joints
+    /// plus constraints, is an inference].
+    fn ownership_unit(&self, doc: &Document, given: &HashSet<Ref>) -> HashSet<Ref> {
+        if given.is_empty() {
+            return HashSet::default();
+        }
+        // Each part's constraint neighbours (the parts of its constraints'
+        // other attachments). A NoCollisionConstraint joins nothing.
+        let mut linked: HashMap<Ref, Vec<Ref>> = HashMap::default();
+        for &c in self.joint_cons.iter().chain(self.ropes.iter()) {
+            if doc.class_of(c).is_some_and(|k| k == "NoCollisionConstraint") {
+                continue;
+            }
+            let ends: Vec<Ref> = ["Attachment0", "Attachment1"]
+                .iter()
+                .filter_map(|n| match doc.prop(c, n) {
+                    Some(Variant::Ref(a)) if !a.is_none() => attachment_part(doc, a),
+                    _ => None,
+                })
+                .collect();
+            if let [a, b] = ends[..] {
+                if a != b {
+                    linked.entry(a).or_default().push(b);
+                    linked.entry(b).or_default().push(a);
+                }
+            }
+        }
+        let mine = |r: &Ref| self.skip.contains(r) || self.hums.of_part.contains_key(r);
+        let anchored = |r: Ref| matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true)));
+        let mut unit: HashSet<Ref> = HashSet::default();
+        let mut stack: Vec<Ref> = given.iter().copied().collect();
+        while let Some(r) = stack.pop() {
+            if mine(&r) || !unit.insert(r) || anchored(r) {
+                continue;
+            }
+            stack.extend(self.neighbours(r).filter(|n| !unit.contains(n)));
+            stack.extend(linked.get(&r).into_iter().flatten().copied().filter(|n| !unit.contains(n)));
+        }
+        // A named part stays this client's even if anchored; the anchored
+        // parts reached through it were only walls of the walk.
+        unit.retain(|r| given.contains(r) || !anchored(*r));
+        unit
+    }
+
+    /// Holds this client's simulation still while streaming integrity pauses
+    /// it, `Some(focus_only)`: Workspace.StreamingIntegrityMode
+    /// MinimumRadiusPause stops all client physics, PauseOutsideLoadedArea
+    /// only the replication focus's assembly [verified: matches Roblox].
+    /// Here the focus's is
+    /// the character's mechanism (`throttle_exempt_bodies`). The held bodies
+    /// keep their velocity and go on with it.
+    pub fn set_stream_pause(&mut self, pause: Option<bool>) {
+        self.stream_pause = pause;
+        if pause.is_none() {
+            if let Some(sv) = self.studio.as_mut() {
+                sv.paused.clear();
+            }
+        }
+    }
+
+    /// The streaming integrity pause (`set_stream_pause`).
+    pub fn stream_pause(&self) -> Option<bool> {
+        self.stream_pause
+    }
+
+    /// The bodies `stream_pause` holds this frame.
+    fn update_stream_paused(&mut self) {
+        let Some(focus_only) = self.stream_pause else { return };
+        let Some(sv) = self.studio.as_mut() else { return };
+        sv.paused = if focus_only {
+            throttle_exempt_bodies(&self.hums, &self.parts, &self.asms, &sv.joints, &self.world.bodies)
+        } else {
+            self.world.bodies.iter().filter(|(_, b)| b.is_dynamic()).map(|(h, _)| h).collect()
+        };
+    }
+
+    /// The parts the server gave this client to simulate (`set_owned`).
+    pub fn owned(&self) -> &HashSet<Ref> {
+        &self.owned
     }
 
     /// Whether this client simulates `r` though `all_external`: a part the
@@ -1885,18 +2058,21 @@ impl Physics {
     }
 
     /// The moving assemblies holding an owned part: (root part, linear
-    /// velocity, angular velocity). Root priority order matches Studio:
-    /// Anchored > non-Massless > RootPriority > bounding volume.
+    /// velocity, angular velocity). The root is Studio's: Anchored >
+    /// non-Massless > RootPriority > `root_weight`. A server moves a
+    /// remotely owned assembly by its root's states only, so another
+    /// part's state (a car's chassis, where its seat is the root) moves
+    /// nothing [verified: matches Roblox, which interpolates assembly
+    /// roots; on a networked session, a test place's
+    /// three VehicleSeat cars: their server positions stayed at the start
+    /// while the chassis' states were sent, and followed the driver once
+    /// the seat's were].
     pub fn owned_assemblies(&self, doc: &Document) -> Vec<(Ref, Vec3, Vec3)> {
         let root_key = |r: Ref| {
             let anchored = matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true)));
             let massless = matches!(doc.prop(r, "Massless"), Some(Variant::Bool(true)));
             let prio = root_priority(doc, r);
-            let vol = match doc.prop(r, "Size") {
-                Some(Variant::Vector3(s)) => s.x * s.y * s.z,
-                _ => 0.0,
-            };
-            ((anchored, !massless, prio), vol)
+            ((anchored, !massless, prio), root_weight(doc, r))
         };
         self.asms
             .values()
@@ -1986,6 +2162,8 @@ impl Physics {
             dead_parts: HashSet::default(),
             all_external: false,
             owned: HashSet::default(),
+            owned_given: HashSet::default(),
+            stream_pause: None,
             external: HashSet::default(),
             dyn_version: 0,
             sj_cache: None,
@@ -2172,6 +2350,8 @@ impl Physics {
             return;
         };
         let mut seeds = HashSet::default();
+        // Every BasePart in tree order, for the solver's part serials.
+        let mut parts: Vec<Ref> = Vec::new();
         for i in doc.dom.descendants_of(ws) {
             let r = i.referent();
             if i.class == "RopeConstraint" || i.class == "RodConstraint" {
@@ -2185,11 +2365,11 @@ impl Physics {
                 if let Some(m) = read_mover(doc, ws, r) {
                     self.movers.insert(r, m);
                 }
-            } else if i.class != "Terrain"
-                && doc::is_a(&i.class, "BasePart")
-                && !self.skip.contains(&r)
-            {
-                seeds.insert(r);
+            } else if doc::is_a(&i.class, "BasePart") {
+                parts.push(r);
+                if i.class != "Terrain" && !self.skip.contains(&r) {
+                    seeds.insert(r);
+                }
             }
         }
         if let Some(sv) = self.studio.as_mut() {
@@ -2203,11 +2383,14 @@ impl Physics {
             } else {
                 crate::solver::Config::default().max_level
             };
-            // Part serials for the solver's pair order (narrow.rs `first_is_a`).
-            sv.number_parts(doc.dom.descendants_of(ws).map(|i| i.referent()));
+            // Part serials for the solver's pair order (narrow.rs `first_is_a`):
+            // only parts' are compared, so only parts are numbered, in the
+            // same order (numbering every instance under Workspace in a second
+            // walk was 31 ms of a large game's client world being made).
+            sv.number_parts(parts.into_iter());
         }
         self.query_live = false;
-        self.build(doc, ws, seeds);
+        self.build(doc, ws, seeds, &HashSet::default());
         self.build_terrain(doc);
         self.prime();
         self.query_live = true;
@@ -2279,26 +2462,34 @@ impl Physics {
         })
     }
 
-    /// Removes a part's collider (and its assembly's body once empty).
-    fn drop_part(&mut self, r: Ref) {
-        let Some(pb) = self.parts.remove(&r) else {
-            return;
-        };
-        self.by_collider.remove(&pb.collider);
-        self.union_offsets.remove(&pb.collider);
-        if let Some(sv) = self.studio.as_mut() {
-            sv.support_changed(pb.collider);
-        }
-        self.world.remove_collider(pb.collider);
-        if let Some(id) = pb.asm {
-            self.dyn_version += 1;
-            if let Some(a) = self.asms.get_mut(&id) {
-                a.parts.retain(|x| *x != r);
-                if a.parts.is_empty() {
-                    let body = a.body;
-                    self.asms.remove(&id);
-                    self.world.remove_body(body);
+    /// Removes the colliders of `parts` and the bodies of the assemblies they
+    /// were in, each body whole with its colliders. Every part of each of
+    /// those assemblies must be in `parts` (`build` closes over them). Part
+    /// by part, each removal searched its assembly's part list and its
+    /// body's collider list: quadratic in the assembly's size.
+    fn drop_parts(&mut self, parts: &[Ref]) {
+        let mut asms: Vec<u32> = Vec::new();
+        for r in parts {
+            let Some(pb) = self.parts.remove(r) else { continue };
+            self.by_collider.remove(&pb.collider);
+            self.union_offsets.remove(&pb.collider);
+            if let Some(sv) = self.studio.as_mut() {
+                sv.support_changed(pb.collider);
+            }
+            match pb.asm {
+                Some(id) => asms.push(id),
+                None => {
+                    self.world.remove_collider(pb.collider);
                 }
+            }
+        }
+        asms.sort_unstable();
+        asms.dedup();
+        for id in asms {
+            if let Some(a) = self.asms.remove(&id) {
+                debug_assert!(a.parts.iter().all(|p| !self.parts.contains_key(p)), "an assembly dropped in part");
+                self.dyn_version += 1;
+                self.world.remove_body(a.body);
             }
         }
     }
@@ -2311,8 +2502,9 @@ impl Physics {
     }
 
     /// Rebuilds the assemblies around `seeds`: everything welded to them and
-    /// everything that shared an assembly with them.
-    fn build(&mut self, doc: &Document, ws: Ref, seeds: HashSet<Ref>) {
+    /// everything that shared an assembly with them. `ends`: the seeds that
+    /// are only there as ends of a joint that changed.
+    fn build(&mut self, doc: &Document, ws: Ref, seeds: HashSet<Ref>, ends: &HashSet<Ref>) {
         // 1. Close over welds and old assemblies.
         let b1 = rustudio_core::bench::scope("pb_close");
         let mut all: HashSet<Ref> = HashSet::default();
@@ -2324,6 +2516,10 @@ impl Physics {
         // Each old assembly's parts go on the stack once, not once per part
         // reached (a 300-part welded model pushed 90 000 refs).
         let mut asms_seen: HashSet<u32> = HashSet::default();
+        // The fixed parts reached that hold the rebuilt groups in place. They
+        // keep their colliders: nothing about them changed, and a fixed
+        // part's collider doesn't depend on what is welded to it.
+        let mut support: HashSet<Ref> = HashSet::default();
         while let Some(r) = stack.pop() {
             if !all.insert(r) {
                 continue;
@@ -2341,15 +2537,17 @@ impl Physics {
             // Keep the existing fixed part as support in the rebuilt group
             // without walking its other welds (a part anchored itself, or one
             // another simulation moves: a networked client's `all_external`
-            // parts it doesn't own). A classic place's map is one web of
-            // Snaps and Welds through its Baseplate; MakeJoints on a
-            // regenerated model joins it to that web.
-            if !seeds.contains(&r)
+            // parts it doesn't own), also when a joint to it is what changed.
+            // A classic place's map is one web of Snaps and Welds through its
+            // Baseplate; MakeJoints on a regenerated model joins it to that
+            // web, and a streamed model welds itself to the map.
+            if (!seeds.contains(&r) || ends.contains(&r))
                 && self.parts.get(&r).is_some_and(|p| p.asm.is_none())
                 && self.wanted(doc, ws, r)
                 && (((self.external.contains(&r) || self.all_external) && !self.simulates(&r))
                     || matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true))))
             {
+                support.insert(r);
                 continue;
             }
             stack.extend(self.neighbours(r));
@@ -2359,7 +2557,7 @@ impl Physics {
         let b2 = rustudio_core::bench::scope("pb_drop");
         // 2. Drop what's there now (remembering dynamic bodies' velocity so
         //    rebuilding an assembly, e.g. adding a Weld, preserves motion).
-        let mut all: Vec<Ref> = all.into_iter().collect();
+        let mut all: Vec<Ref> = all.into_iter().filter(|r| !support.contains(r)).collect();
         all.sort_unstable_by_key(|r| rbx_dom_weak::ref_order(*r));
         let mut prev_vel: HashMap<Ref, (Vec3, Vec3)> = HashMap::default();
         for r in &all {
@@ -2373,9 +2571,7 @@ impl Physics {
                 }
             }
         }
-        for r in &all {
-            self.drop_part(*r);
-        }
+        self.drop_parts(&all);
         drop(b2);
         let b3 = rustudio_core::bench::scope("pb_sig");
         // 3. Group the parts that should exist into assemblies.
@@ -2409,8 +2605,13 @@ impl Physics {
                 continue;
             }
             let mut group = Vec::new();
+            let mut held = false;
             let mut stack = vec![start];
             while let Some(r) = stack.pop() {
+                if support.contains(&r) {
+                    held = true;
+                    continue;
+                }
                 if !info.contains_key(&r) || !done.insert(r) {
                     continue;
                 }
@@ -2418,10 +2619,13 @@ impl Physics {
                 stack.extend(self.neighbours(r));
             }
             group.sort_unstable_by_key(|r| rbx_dom_weak::ref_order(*r));
-            let terrain_grounded = group
-                .iter()
-                .any(|&r| self.neighbours(r).any(|n| Self::is_terrain(doc, ws, n)));
-            self.add_assembly(doc, &group, &info, &prev_vel, terrain_grounded);
+            // Held by a kept fixed part, or welded to Terrain: fixed. (A
+            // neighbour being rebuilt is no Terrain.)
+            let held = held
+                || group
+                    .iter()
+                    .any(|&r| self.neighbours(r).any(|n| !info.contains_key(&n) && Self::is_terrain(doc, ws, n)));
+            self.add_assembly(doc, &group, &info, &prev_vel, held);
             self.rebuilt += 1;
         }
     }
@@ -2432,13 +2636,13 @@ impl Physics {
         group: &[Ref],
         info: &HashMap<Ref, (Xform, Sig)>,
         prev_vel: &HashMap<Ref, (Vec3, Vec3)>,
-        terrain_grounded: bool,
+        held: bool,
     ) {
         let filtered_out = self
             .step_filter
             .as_ref()
             .is_some_and(|allowed| !group.iter().any(|r| allowed.contains(r)));
-        let anchored = filtered_out || terrain_grounded || group.iter().any(|r| info[r].1.anchored);
+        let anchored = filtered_out || held || group.iter().any(|r| info[r].1.anchored);
         if anchored {
             // Anchored assembly: plain fixed colliders, never simulated.
             for r in group {
@@ -2480,7 +2684,7 @@ impl Physics {
             }
             return;
         }
-        // Studio assembly root priority: Anchored > non-Massless > RootPriority > bounding volume.
+        // Studio assembly root priority: Anchored > non-Massless > RootPriority > `root_weight`.
         let root = *group
             .iter()
             .max_by(|a, b| {
@@ -2488,10 +2692,7 @@ impl Physics {
                 let sb = &info[*b].1;
                 (sa.anchored, !sa.massless, sa.root_priority)
                     .cmp(&(sb.anchored, !sb.massless, sb.root_priority))
-                    .then_with(|| {
-                        (sa.size.x * sa.size.y * sa.size.z)
-                            .total_cmp(&(sb.size.x * sb.size.y * sb.size.z))
-                    })
+                    .then_with(|| root_weight(doc, **a).total_cmp(&root_weight(doc, **b)))
             })
             .expect("non-empty assembly");
         let root_pose = pose(&info[&root].0);
@@ -2823,7 +3024,7 @@ impl Physics {
         }
         if !resized.is_empty() {
             if let Some(ws) = Self::workspace_of(server) {
-                self.build(server, ws, resized);
+                self.build(server, ws, resized, &HashSet::default());
             }
         }
     }
@@ -2916,6 +3117,7 @@ impl Physics {
             }
         }
         let mut seeds: HashSet<Ref> = std::mem::take(&mut self.queued);
+        let mut ends: HashSet<Ref> = HashSet::default();
         let mut moved: Vec<Ref> = Vec::new();
         let cframe = ustr("CFrame");
         let structural = |n: &str| {
@@ -2988,7 +3190,7 @@ impl Physics {
                         if self.joints.contains_key(&r)
                             || doc.class_of(r).is_some_and(|c| is_rigid_joint(&c))
                         {
-                            seeds.extend(self.read_joint(doc, ws, r));
+                            ends.extend(self.read_joint(doc, ws, r));
                         } else {
                             seeds.insert(r);
                         }
@@ -3007,7 +3209,7 @@ impl Physics {
                         if self.joints.contains_key(&d)
                             || doc.class_of(d).is_some_and(|c| is_rigid_joint(&c))
                         {
-                            seeds.extend(self.read_joint(doc, ws, d));
+                            ends.extend(self.read_joint(doc, ws, d));
                         } else {
                             seeds.insert(d);
                         }
@@ -3016,6 +3218,10 @@ impl Physics {
             }
         }
         drop(marks_scope);
+        // The parts reached only as ends of a joint that changed: a fixed one
+        // among them keeps its collider (`build`).
+        let ends_only: HashSet<Ref> = ends.iter().filter(|r| !seeds.contains(r)).copied().collect();
+        seeds.extend(ends);
         if !attachments.is_empty() {
             for (r, m) in &self.movers {
                 if m.att0.is_some_and(|a| attachments.contains(&a))
@@ -3049,6 +3255,12 @@ impl Physics {
             let _p = rustudio_core::bench::scope("ps_terrain");
             self.build_terrain(doc);
         }
+        // A part joining or leaving an owned unit (a wheel streamed in after
+        // its car changed owner, a joint made or broken) goes with the unit.
+        if !self.owned_given.is_empty() && !seeds.is_empty() {
+            let changed = self.update_owned_units(doc);
+            seeds.extend(changed);
+        }
         seeds.retain(|r| {
             self.parts.contains_key(r)
                 || doc.class_of(*r).is_some_and(|c| doc::is_a(&c, "BasePart"))
@@ -3056,7 +3268,7 @@ impl Physics {
         if !seeds.is_empty() {
             let _p = rustudio_core::bench::scope("ps_build");
             rustudio_core::bench::add("ps_seeds", 0.0, seeds.len() as u64);
-            self.build(doc, ws, seeds.clone());
+            self.build(doc, ws, seeds.clone(), &ends_only);
         }
         let mut reposed_asms: HashSet<u32> = HashSet::default();
         if !joint_moved.is_empty() {
@@ -3103,6 +3315,12 @@ impl Physics {
     /// one or more of its rigid joints changed `C0`, `C1`, `Transform`, or `CurrentAngle`,
     /// preserving the rigid body and its velocity without rebuilding or teleporting it.
     fn repose_assembly(&mut self, doc: &Document, asm_id: u32, edited: &HashSet<Ref>) {
+        self.repose_assembly_with(doc, asm_id, edited, &HashMap::default());
+    }
+
+    /// `repose_assembly` with some joints' Part0 → Part1 edges given (`edges`,
+    /// the client's values for an assembly it simulates: `owned_joint_edits`).
+    fn repose_assembly_with(&mut self, doc: &Document, asm_id: u32, edited: &HashSet<Ref>, edges: &HashMap<Ref, rp::Pose>) {
         let Some((body, root, parts)) = self
             .asms
             .get(&asm_id)
@@ -3138,7 +3356,9 @@ impl Physics {
                 else {
                     continue;
                 };
-                let rel = if edited.contains(&j) {
+                let rel = if let Some(edge) = edges.get(&j) {
+                    if forward { *edge } else { edge.inverse() }
+                } else if edited.contains(&j) {
                     if let Some((jp0, jp1, c0, c1)) = joint_frames(doc, j) {
                         if jp0 == p0 && jp1 == p1 {
                             let tf = joint_transform_pose(doc, j);
@@ -5289,13 +5509,14 @@ impl Physics {
         // lost: `catch_up_environment` steps them while no frame is waiting.
         let can_hurry = studio && frame.adaptive && doc.is_none() && hurry_enabled();
         if let Some(sv) = self.studio.as_mut().filter(|sv| sv.throttled && sv.throttle_exempt.is_empty()) {
-            sv.throttle_exempt.extend(humanoid_assemblies(&self.hums, &self.parts, &self.asms));
+            sv.throttle_exempt = throttle_exempt_bodies(&self.hums, &self.parts, &self.asms, &sv.joints, &self.world.bodies);
         }
         let mut hurried_frames = 0u64;
         // The environmental throttle decides per 60 Hz frame (a group of
         // maxLevel ticks); an unthrottled frame's wall time feeds its level
         // (its ticks may span two batches).
         let ticks_before = self.steps;
+        self.update_stream_paused();
         for _ in 0..max_steps {
             if self.accum <= due {
                 break;
@@ -5326,8 +5547,7 @@ impl Physics {
                     hurried_frames += 1;
                 }
                 if sv.throttled && (sv.ticks % 4 == 0 || !was_throttled) {
-                    sv.throttle_exempt.clear();
-                    sv.throttle_exempt.extend(humanoid_assemblies(&self.hums, &self.parts, &self.asms));
+                    sv.throttle_exempt = throttle_exempt_bodies(&self.hums, &self.parts, &self.asms, &sv.joints, &self.world.bodies);
                 }
                 if self.env_hurried {
                     self.env_owed += 1;
@@ -5411,7 +5631,7 @@ impl Physics {
         let Some(sv) = self.studio.as_mut() else { return };
         let saved = std::mem::take(&mut sv.throttle_exempt);
         let was_throttled = std::mem::replace(&mut sv.throttled, false);
-        sv.throttle_exempt.extend(humanoid_assemblies(&self.hums, &self.parts, &self.asms));
+        sv.throttle_exempt = throttle_exempt_bodies(&self.hums, &self.parts, &self.asms, &sv.joints, &self.world.bodies);
         sv.throttle_exempt.extend(self.link.proxy_bodies());
         let mut ticks = 0u64;
         let mut catchup_ms = 0.0f32;
@@ -5527,11 +5747,14 @@ impl Physics {
 
     /// A part's interaction groups from its CollisionGroup.
     fn part_groups(&self, doc: &Document, r: Ref) -> rp::InteractionGroups {
-        let name = match doc.prop(r, "CollisionGroup") {
-            Some(Variant::String(s)) if !s.is_empty() => s,
-            _ => rustudio_core::collision_groups::DEFAULT.to_string(),
+        // (read in place: a copy of the name for every collider made was a
+        // tenth of a streamed batch's collider building)
+        let props = doc.dom.get_by_ref(r).map(|i| &i.properties);
+        let name = match props.and_then(|p| p.get(&rustudio_core::ukey!("CollisionGroup"))) {
+            Some(Variant::String(s)) if !s.is_empty() => s.as_str(),
+            _ => rustudio_core::collision_groups::DEFAULT,
         };
-        self.interaction(&name)
+        self.interaction(name)
     }
 
     fn interaction(&self, group: &str) -> rp::InteractionGroups {
@@ -7122,6 +7345,89 @@ mod tests {
         assert_eq!(collider(&p, chain[10]), far, "the map still untouched");
     }
 
+    /// A streamed batch costs the same per part whatever its size, and
+    /// leaves alone what was there, as Studio inserts each primitive on its
+    /// own. 2,000 welded
+    /// models of five parts (10,000 parts), every other one welded to the
+    /// map's anchored baseplate, against 400 of them; then a 2,000-part
+    /// welded assembly rebuilt against a 400-part one.
+    #[test]
+    fn building_costs_the_same_per_part_at_any_batch_size() {
+        fn model(doc: &mut Document, ws: Ref, i: usize, base: Option<Ref>) -> Ref {
+            let m = doc.dom.insert(ws, InstanceBuilder::new("Model"));
+            let x = (i % 100) as f32 * 12.0;
+            let z = (i / 100) as f32 * 12.0;
+            let parts: Vec<Ref> = (0..5)
+                .map(|k| doc.dom.insert(m, part(&format!("P{k}"), Vec3::new(x, 3.0 + 2.0 * k as f32, z), false)))
+                .collect();
+            for w in parts.windows(2) {
+                doc.dom.insert(m, InstanceBuilder::new("WeldConstraint").with_property("Part0", w[0]).with_property("Part1", w[1]));
+            }
+            if let Some(b) = base.filter(|_| i % 2 == 0) {
+                doc.dom.insert(m, InstanceBuilder::new("WeldConstraint").with_property("Part0", b).with_property("Part1", parts[0]));
+            }
+            m
+        }
+        let per_part_us = |n: usize| -> f64 {
+            (0..3)
+                .map(|_| {
+                    let mut doc = Document::new_place();
+                    let ws = doc.workspace().unwrap();
+                    let base = doc.dom.insert(
+                        ws,
+                        part("Baseplate", Vec3::ZERO, true).with_property("Size", Vector3::new(2048.0, 1.0, 2048.0)),
+                    );
+                    let old: Vec<Ref> = (0..50).map(|i| model(&mut doc, ws, 5000 + i, Some(base))).collect();
+                    let mut p = Physics::new(&mut doc);
+                    p.sync(&mut doc);
+                    let base_collider = p.parts[&base].collider;
+                    let old_part = doc.dom.get_by_ref(old[1]).unwrap().children()[0];
+                    let old_collider = p.parts[&old_part].collider;
+                    let rebuilt = p.rebuilt;
+                    let batch: Vec<Ref> = (0..n).map(|i| model(&mut doc, ws, i, Some(base))).collect();
+                    for m in &batch {
+                        doc.mark_tree(*m);
+                    }
+                    let t = std::time::Instant::now();
+                    p.sync(&mut doc);
+                    let us = t.elapsed().as_secs_f64() * 1e6 / (n * 5) as f64;
+                    assert_eq!(p.rebuilt - rebuilt, n as u64, "one assembly a model, nothing else rebuilt");
+                    assert_eq!(p.parts[&base].collider, base_collider, "the baseplate holding them is untouched");
+                    assert_eq!(p.parts[&old_part].collider, old_collider, "so is what was there");
+                    us
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let (small, big) = (per_part_us(400), per_part_us(2000));
+        assert!(big < 2.0 * small, "a 10,000-part batch: {big:.1} µs a part, 2,000 parts: {small:.1}");
+        // One welded assembly rebuilt whole (a part welded on).
+        let rebuild_us = |n: usize| -> f64 {
+            (0..3)
+                .map(|_| {
+                    let mut doc = Document::new_place();
+                    let ws = doc.workspace().unwrap();
+                    let chain: Vec<Ref> = (0..n).map(|i| doc.dom.insert(ws, part(&format!("C{i}"), Vec3::new(2.0 * i as f32, 30.0, 0.0), false))).collect();
+                    for w in chain.windows(2) {
+                        doc.dom.insert(w[0], InstanceBuilder::new("WeldConstraint").with_property("Part0", w[0]).with_property("Part1", w[1]));
+                    }
+                    let mut p = Physics::new(&mut doc);
+                    p.sync(&mut doc);
+                    let extra = doc.dom.insert(ws, part("Extra", Vec3::new(-2.0, 30.0, 0.0), false));
+                    let w = doc.dom.insert(extra, InstanceBuilder::new("WeldConstraint").with_property("Part0", extra).with_property("Part1", chain[0]));
+                    doc.mark_tree(extra);
+                    doc.mark_tree(w);
+                    let t = std::time::Instant::now();
+                    p.sync(&mut doc);
+                    let us = t.elapsed().as_secs_f64() * 1e6 / (n + 1) as f64;
+                    assert_eq!(p.counts().0, 1, "one assembly");
+                    us
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let (small, big) = (rebuild_us(400), rebuild_us(2000));
+        assert!(big < 2.0 * small, "a 2,000-part assembly: {big:.1} µs a part, 400 parts: {small:.1}");
+    }
+
     #[test]
     fn part_added_under_a_standing_humanoid_holds_it_at_once() {
         // A map regen parents fresh ground under the character.
@@ -7549,6 +7855,91 @@ mod tests {
         assert!(parts.iter().all(|(r, _)| sent.contains(r)), "each loose part's state goes to the server: {sent:?}");
     }
 
+    /// A networked client the server names as the owner of one part of a
+    /// car (`NetworkOwnerChanged` for the chassis alone) simulates the
+    /// car's whole ownership unit: the seat welded to the chassis and the
+    /// wheel on its hinge fall with it, and each assembly's root state goes
+    /// back to the server; a loose part nothing joins to the car, and an
+    /// anchored part a constraint joins it to, stay the server's. Before, only the
+    /// chassis was this client's: its welded seat kept the assembly fixed and
+    /// the wheel stayed a fixed collider, so nothing moved or was sent.
+    #[test]
+    fn owned_part_brings_its_ownership_unit() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let chassis = doc.dom.insert(ws, part("Chassis", Vec3::new(0.0, 20.0, 0.0), false).with_property("Size", Vector3::new(6.0, 1.0, 10.0)));
+        let seat = doc.dom.insert(ws, part("Seat", Vec3::new(0.0, 21.5, 0.0), false));
+        doc.dom.insert(seat, InstanceBuilder::new("WeldConstraint").with_property("Part0", seat).with_property("Part1", chassis));
+        let wheel = doc.dom.insert(ws, part("Wheel", Vec3::new(4.0, 20.0, 0.0), false));
+        let at = |x: f32| CFrame::new(Vector3::new(x, 0.0, 0.0), CFrame::identity().orientation);
+        let axle = doc.dom.insert(chassis, InstanceBuilder::new("Attachment").with_property("CFrame", at(4.0)));
+        let hub = doc.dom.insert(wheel, InstanceBuilder::new("Attachment"));
+        doc.dom.insert(chassis, InstanceBuilder::new("HingeConstraint").with_property("Attachment0", axle).with_property("Attachment1", hub));
+        // An anchored post a (disabled) spring joins to the wheel: the walk
+        // stops there.
+        let post = doc.dom.insert(ws, part("Post", Vec3::new(30.0, 20.0, 0.0), true));
+        let post_att = doc.dom.insert(post, InstanceBuilder::new("Attachment"));
+        let wheel_att = doc.dom.insert(wheel, InstanceBuilder::new("Attachment"));
+        doc.dom.insert(post, InstanceBuilder::new("SpringConstraint").with_property("Attachment0", post_att).with_property("Attachment1", wheel_att).with_property("Enabled", false));
+        let crate_part = doc.dom.insert(ws, part("Crate", Vec3::new(-30.0, 20.0, 0.0), false));
+        let start: Vec<(Ref, f32)> = [chassis, seat, wheel, crate_part].iter().map(|r| (*r, xform_of(&doc, *r).unwrap().pos.y)).collect();
+        let mut p = Physics::new(&mut doc);
+        p.make_all_external(&mut doc);
+        p.set_owned(&doc, [chassis].into_iter().collect());
+        assert!(p.owned().contains(&seat) && p.owned().contains(&wheel), "the unit: {:?}", p.owned());
+        assert!(!p.owned().contains(&post) && !p.owned().contains(&crate_part), "not the unit: {:?}", p.owned());
+        run(&mut p, &mut doc, 30);
+        for (r, y0) in &start {
+            let y = xform_of(&doc, *r).unwrap().pos.y;
+            assert_eq!(y < y0 - 1.0, *r != crate_part, "{r:?} from {y0} to {y}");
+        }
+        let sent: HashSet<Ref> = p.owned_assemblies(&doc).into_iter().map(|(r, _, _)| r).collect();
+        assert_eq!(sent, [chassis, wheel].into_iter().collect(), "the unit's roots go to the server");
+    }
+
+    /// The root a client sends a car's state for is the one its server
+    /// applies states to: the VehicleSeat (2 × 2 face × 20) over the
+    /// 6 × 10 chassis (× 1). Before, the client picked the chassis by its
+    /// volume, and the server never moved the car (on a networked session
+    /// the demo cars' server positions stayed where they started).
+    #[test]
+    fn a_vehicle_seat_roots_its_car_like_studio() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let chassis = doc.dom.insert(ws, part("Chassis", Vec3::new(0.0, 20.0, 0.0), false).with_property("Size", Vector3::new(6.0, 1.0, 10.0)));
+        let seat = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("VehicleSeat")
+                .with_name("VehicleSeat")
+                .with_property("Size", Vector3::new(2.0, 1.0, 2.0))
+                .with_property("CFrame", CFrame::new(Vector3::new(0.0, 21.0, 1.0), CFrame::identity().orientation)),
+        );
+        doc.dom.insert(seat, InstanceBuilder::new("WeldConstraint").with_property("Part0", seat).with_property("Part1", chassis));
+        let mut p = Physics::new(&mut doc);
+        p.make_all_external(&mut doc);
+        p.set_owned(&doc, [chassis].into_iter().collect());
+        run(&mut p, &mut doc, 2);
+        let sent: Vec<Ref> = p.owned_assemblies(&doc).into_iter().map(|(r, _, _)| r).collect();
+        assert_eq!(sent, vec![seat], "the seat roots the car");
+    }
+
+    /// `root_weight`'s multipliers: a HumanoidRootPart outweighs a Torso of
+    /// the same size, and a plain part needs ten times its face to match it.
+    #[test]
+    fn root_weight_follows_studio_multipliers() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let sized = |name: &str, x: f32, y: f32, z: f32| part(name, Vec3::ZERO, false).with_property("Size", Vector3::new(x, y, z));
+        let hrp = doc.dom.insert(ws, sized("HumanoidRootPart", 2.0, 2.0, 1.0));
+        let torso = doc.dom.insert(ws, sized("Torso", 2.0, 2.0, 1.0));
+        let plate = doc.dom.insert(ws, sized("Plate", 8.0, 0.01, 5.0));
+        let seat = doc.dom.insert(ws, InstanceBuilder::new("Seat").with_property("Size", Vector3::new(2.0, 1.0, 2.0)));
+        assert_eq!(root_weight(&doc, hrp), 40.0);
+        assert_eq!(root_weight(&doc, torso), 20.0);
+        assert_eq!(root_weight(&doc, plate), 40.0, "largest face 8 × 5, thickness ignored");
+        assert_eq!(root_weight(&doc, seat), 80.0);
+    }
+
     /// A networked client's character holding a balloon gear: the server's
     /// BodyForce in the Tool's Handle (the server
     /// sizes it from the character's mass) lifts the whole character, whose
@@ -7591,6 +7982,56 @@ mod tests {
         let (held, _) = fall(0.8);
         assert!((free + g_t).abs() < 0.05 * g_t, "falls freely without lift: {free} vs {}", -g_t);
         assert!((held + 0.2 * g_t).abs() < 0.05 * g_t, "the balloon holds 0.8 of the weight: {held} vs {}", -0.2 * g_t);
+    }
+
+    /// A throttled tick (Workspace.PhysicsEnvironmentalThrottle Always: the environment
+    /// never steps) still steps what a Humanoid's assembly is constrained to: a wheel on
+    /// a hinge to the falling character falls with it, its hinge holding, while a loose
+    /// block stays. Before, the wheel was held still with the environment while the
+    /// character fell away from it, and the stretched joint's kept impulses flung the
+    /// pair when it next stepped (a networked session: a seated driver's car, flung on a streamed
+    /// batch's slow frames).
+    #[test]
+    fn throttled_ticks_step_what_a_humanoid_is_constrained_to() {
+        if crate::solver::kind() == crate::solver::SolverKind::Rapier {
+            return; // the legacy solver steps everything (no throttle)
+        }
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        for name in ["SpawnLocation", "Baseplate"] {
+            if let Some(r) = doc.find_named(ws, name) {
+                doc.dom.destroy(r);
+            }
+        }
+        doc.dom.get_by_ref_mut(ws).unwrap().properties.insert(
+            ustr("PhysicsEnvironmentalThrottle"),
+            Variant::Enum(rbx_dom_weak::types::Enum::from_u32(2)),
+        );
+        let model = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Character"));
+        doc.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let root = doc.dom.insert(model, part("HumanoidRootPart", Vec3::new(0.0, 200.0, 0.0), false).with_property("Size", Vector3::new(2.0, 2.0, 1.0)));
+        doc.dom.insert(model, part("UpperTorso", Vec3::new(0.0, 201.0, 0.0), false).with_property("Size", Vector3::new(2.0, 1.6, 1.0)));
+        let wheel = doc.dom.insert(ws, part("Wheel", Vec3::new(4.0, 200.0, 0.0), false));
+        let at = |x: f32| CFrame::new(Vector3::new(x, 0.0, 0.0), CFrame::identity().orientation);
+        let axle = doc.dom.insert(root, InstanceBuilder::new("Attachment").with_property("CFrame", at(4.0)));
+        let hub = doc.dom.insert(wheel, InstanceBuilder::new("Attachment"));
+        doc.dom.insert(root, InstanceBuilder::new("HingeConstraint").with_property("Attachment0", axle).with_property("Attachment1", hub));
+        let block = doc.dom.insert(ws, part("Block", Vec3::new(40.0, 200.0, 0.0), false));
+        let parts: Vec<(Ref, Xform)> =
+            doc.dom.descendants_of(model).filter(|i| doc::is_a(&i.class, "BasePart")).filter_map(|i| Some((i.referent(), xform_of(&doc, i.referent())?))).collect();
+        let mut p = Physics::new(&mut doc);
+        p.skip.extend(parts.iter().map(|(r, _)| *r));
+        p.reconcile(&doc);
+        p.add_humanoid(&doc, model, root, &parts);
+        run(&mut p, &mut doc, 30);
+        let fell = 200.0 - p.humanoid_root(model).unwrap().0.pos.y;
+        let g_t = p.gravity * 0.5;
+        assert!(fell > 0.25 * g_t * 0.5, "the character falls: {fell}");
+        let wheel_at = pos_of(&doc, wheel);
+        let axle_at = p.humanoid_root(model).unwrap().0.pos + Vec3::new(4.0, 0.0, 0.0);
+        assert!(wheel_at.distance(axle_at) < 0.5, "the hinge holds the wheel at the axle: {wheel_at} vs {axle_at}");
+        assert!(vel_of(&p, wheel).length() < 1.5 * g_t, "no fling: {}", vel_of(&p, wheel));
+        assert_eq!(pos_of(&doc, block).y, 200.0, "the environment is held");
     }
 
     /// A Plane LinearVelocity's walk (Place A's pmove) goes up a ramp at exactly
