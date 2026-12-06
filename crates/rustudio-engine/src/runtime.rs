@@ -8651,6 +8651,7 @@ impl Runtime {
             }
             drop(_sc);
             let _sc = rustudio_core::bench::scope("dis_events");
+            rustudio_core::bench::add("count: dis_events_n", events.len() as f64, 1);
             for (r, name, args, seq, depth) in events {
                 if name.starts_with('\0') {
                     domains::anim::run_hook(lua, &name, &args);

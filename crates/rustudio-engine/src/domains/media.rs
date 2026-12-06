@@ -2020,8 +2020,12 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         (m.nodes.clone(), m.lists.clone())
     };
     // Players found in the DataModel load their assets; pending loads poll.
-    for r in &lists.players {
-        ensure_player(lua, *r)?;
+    {
+        let _scope = rustudio_core::bench::scope("media_ensure_players");
+        rustudio_core::bench::add("count: media_players", lists.players.len() as f64, 1);
+        for r in &lists.players {
+            ensure_player(lua, *r)?;
+        }
     }
     let pending: Vec<(Ref, String, Load)> = {
         let mut m = media(lua)?;
@@ -2030,15 +2034,21 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
             .filter_map(|(r, p)| p.loading.take().map(|l| (*r, p.asset.clone(), l)))
             .collect()
     };
-    for (r, id, l) in pending {
-        let got = poll_load(&id, l);
-        finish_load(lua, r, got)?;
+    {
+        let _scope = rustudio_core::bench::scope("media_player_loads");
+        for (r, id, l) in pending {
+            let got = poll_load(&id, l);
+            finish_load(lua, r, got)?;
+        }
     }
     {
         let _scope = rustudio_core::bench::scope("media_sound_loads");
         sound_loads(lua)?;
     }
-    misc::step(lua, dt)?;
+    {
+        let _scope = rustudio_core::bench::scope("media_misc");
+        misc::step(lua, dt)?;
+    }
 
     // Render the graph for this frame. The side that plays it (a client, or
     // a session with no peer) runs on the device's clock like Studio's mixer
@@ -2059,6 +2069,7 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         }
     };
     if n > 0 {
+        let _scope = rustudio_core::bench::scope("media_render");
         render(lua, &nodes, &lists, n, drop, demand.is_some())?;
     }
     // Players advance by exactly what was rendered, so TimePosition, Ended

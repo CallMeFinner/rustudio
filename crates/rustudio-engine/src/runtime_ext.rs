@@ -5539,6 +5539,7 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
     let mut view_fire = None;
     let topbar_due;
     {
+        let _s = rustudio_core::bench::scope("lc_scan");
         let mut w = world(lua)?;
         let view = w.input.view_size;
         topbar_due = view[0] > 0.0;
@@ -5788,8 +5789,10 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         }
     }
     if topbar_due {
+        let _s = rustudio_core::bench::scope("lc_topbar");
         crate::runtime::domains::gui_input::step_topbar(lua);
     }
+    rustudio_core::bench::add("count: lc_fires", fires.len() as f64, 1);
     let mut w = world(lua)?;
     for (r, name) in &fires {
         let pname = Value::String(lua.create_string(name)?);
