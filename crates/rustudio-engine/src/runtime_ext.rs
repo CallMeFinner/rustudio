@@ -5592,6 +5592,7 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
             // Every box scaled from the screen may have moved.
             all = true;
         }
+        let scope = rustudio_core::bench::scope("lc_marks");
         let mut layout_marks = Vec::new();
         let need_marks = !all && !(w.gui_listening.is_empty() && w.layout_listening.is_empty());
         let props = layout_props();
@@ -5625,6 +5626,7 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         if !all && !layout_marks.is_empty() {
             mark_layout_roots(w.d(), &layout_marks, &mut roots);
         }
+        drop(scope);
         // When the player tracks `gui_layout_gen` (>0), an idle frame with no
         // new drawn layout, no layout-relevant marks, and no new listeners has
         // nothing to check. Tests that insert into `gui_layout` directly leave
@@ -5647,12 +5649,22 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         // walking up from each GUI read every one of its ancestors from the
         // tree (13 % of that game's gameplay thread). Roots too large to walk
         // within that many refs fall back to shared upward walks.
+        let scope = rustudio_core::bench::scope("lc_under");
         let under = if all || roots.is_empty() {
             None
         } else {
             under_roots(w.d(), &roots, w.gui_listening.len())
         };
+        drop(scope);
         let mut dirty_memo = AncestorDirty::default();
+        // Undrawn boxes are worked out one by one (`abs_now`, and TextBounds
+        // measured in them): at most GUI_UNDRAWN_READS_PER_PASS a pass, the
+        // rest in the next passes (`listen_new`), their Changed as many
+        // frames late. A game's ~2,200 listened GUIs at its start, every one
+        // new, took 75-135 ms in one pass.
+        let mut undrawn_left = mech::GUI_UNDRAWN_READS_PER_PASS;
+        let mut deferred = Vec::new();
+        let scope = rustudio_core::bench::scope("lc_listening");
         rustudio_core::bench::add("count: abs_listening", w.gui_listening.len() as f64, 1);
         for &r in &w.gui_listening {
             if let Some(now) = drawn_box(&w, r) {
@@ -5673,6 +5685,11 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                         None => dirty_memo.check(w.d(), &roots, r),
                     }
                 {
+                    if undrawn_left == 0 {
+                        deferred.push(r);
+                        continue;
+                    }
+                    undrawn_left -= 1;
                     boxes.push((r, None));
                     if w.text_listening.contains(&r) {
                         texts.push(r);
@@ -5680,7 +5697,11 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 }
             }
         }
+        drop(scope);
+        rustudio_core::bench::add("count: lc_deferred", deferred.len() as f64, 1);
         w.abs_laid = laid;
+        w.listen_new.extend(deferred);
+        let scope = rustudio_core::bench::scope("lc_boxes");
         let mut changed_boxes: rustc_hash::FxHashSet<Ref> = Default::default();
         for (r, drawn) in boxes {
             // A seeded zero box waits until it is inside a LayerCollector.
@@ -5707,6 +5728,8 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 changed_boxes.insert(r);
             }
         }
+        drop(scope);
+        let scope = rustudio_core::bench::scope("lc_texts");
         // TextBounds: Roblox fires its Changed / GetPropertyChangedSignal when
         // the text, font or box re-measures it (a pill sized from TextBounds
         // after a Text change stayed at its first width).
@@ -5720,6 +5743,7 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 fires.push((r, "TextBounds"));
             }
         }
+        drop(scope);
 
         // ScrollingFrame.AbsoluteCanvasSize / AbsoluteWindowSize: Studio fires
         // Changed / GetPropertyChangedSignal when CanvasSize, AutomaticCanvasSize,
@@ -5729,6 +5753,7 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         // Strict ancestors of every layout root and changed box, built at most
         // once (testing each ScrollingFrame against each of them walked
         // ancestor chains per pair: scroll frames × changed boxes).
+        let scope = rustudio_core::bench::scope("lc_scroll");
         let mut above: Option<rustc_hash::FxHashSet<Ref>> = None;
         let scroll_frames: Vec<Ref> = w.gui_listening.iter().copied()
             .filter(|r| {
@@ -5775,6 +5800,8 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 }
             }
         }
+        drop(scope);
+        let scope = rustudio_core::bench::scope("lc_layouts");
         let layouts: Vec<Ref> = w.layout_listening.iter().copied().filter(|r| {
             let (parent, children) = layout_parent_and_children(w.d(), *r);
             all || roots.contains(r) || w.layout_content.get(r)
@@ -5792,6 +5819,7 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 fires.push((r, "AbsoluteContentSize"));
             }
         }
+        drop(scope);
         // (nothing kept for instances gone or no longer listened to)
         if w.abs_seen.len() > w.listening.len() {
             let World { abs_seen, listening, .. } = &mut *w;
@@ -9360,6 +9388,46 @@ mod tests {
         pass();
         // (Item02..Item40 move up a slot, Item01 moves down to before "Renamed")
         exec("assert(moved == 39, moved)");
+    }
+
+    /// A pass works out at most GUI_UNDRAWN_READS_PER_PASS undrawn listened
+    /// boxes; the rest are worked out in the next passes, and each fires its
+    /// first layout once.
+    #[test]
+    fn undrawn_reads_spread_over_passes() {
+        let per_pass = mech::GUI_UNDRAWN_READS_PER_PASS;
+        let rt = crate::runtime::Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.side = crate::runtime::Side::Client;
+        w.input.view_size = [1000.0, 600.0];
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        let lua = &rt.lua;
+        let pass = || {
+            fire_layout_changes(lua).unwrap();
+            rt.dispatch();
+        };
+        let fired = || -> (i64, i64) { lua.load("return count, twice").eval().unwrap() };
+        lua.load(format!(r#"
+            local screen = Instance.new("ScreenGui", workspace)
+            count, twice = 0, 0
+            local seen = {{}}
+            for i = 1, {} do
+                local f = Instance.new("Frame", screen)
+                f.Size = UDim2.fromOffset(10, 10)
+                f:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+                    if seen[f] then twice += 1 end
+                    seen[f] = true
+                    count += 1
+                end)
+            end
+        "#, per_pass + 50)).exec().unwrap();
+        pass();
+        assert_eq!(fired(), (per_pass as i64, 0), "the first pass");
+        pass();
+        assert_eq!(fired(), (per_pass as i64 + 50, 0), "the rest in the next");
+        pass();
+        assert_eq!(fired(), (per_pass as i64 + 50, 0), "each once");
     }
 
     /// Terrain's chunk triangle index answers rays and swept boxes exactly
