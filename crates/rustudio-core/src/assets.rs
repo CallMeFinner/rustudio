@@ -781,6 +781,7 @@ pub struct AssetStore {
     pending: HashSet<AssetRef>,
     failed: HashMap<AssetRef, String>,
     memory: HashMap<AssetRef, Arc<Vec<u8>>>,
+    memory_bytes: usize,
     texture_resolver: TextureResolver,
     tx: Sender<(AssetRef, Result<(), String>)>,
     rx: Receiver<(AssetRef, Result<(), String>)>,
@@ -804,6 +805,7 @@ impl Default for AssetStore {
             pending: HashSet::new(),
             failed: HashMap::new(),
             memory: HashMap::new(),
+            memory_bytes: 0,
             texture_resolver: TextureResolver::default(),
             tx,
             rx,
@@ -2484,6 +2486,26 @@ impl AssetStore {
     /// memory pressure (re-fetched or read from `studio_vfs` on demand).
     pub fn trim_memory(&mut self) {
         self.memory.clear();
+        self.memory_bytes = 0;
+    }
+
+    fn insert_memory(&mut self, a: AssetRef, b: Arc<Vec<u8>>) {
+        #[cfg(target_os = "ios")]
+        {
+            const IOS_ASSET_MEMORY_CAP: usize = 32 << 20;
+            const IOS_ASSET_ENTRY_CAP: usize = 2 << 20;
+            if b.len() > IOS_ASSET_ENTRY_CAP {
+                return;
+            }
+            if self.memory_bytes.saturating_add(b.len()) > IOS_ASSET_MEMORY_CAP {
+                self.trim_memory();
+            }
+        }
+        let added = b.len();
+        if let Some(prev) = self.memory.insert(a, b) {
+            self.memory_bytes = self.memory_bytes.saturating_sub(prev.len());
+        }
+        self.memory_bytes = self.memory_bytes.saturating_add(added);
     }
 
     fn fetch_inner(&mut self, a: AssetRef) -> Fetch {
@@ -2495,7 +2517,7 @@ impl AssetStore {
             if crate::rustudio_settings::mobile_ui() {
                 return Fetch::Ready(b);
             }
-            self.memory.insert(a, b.clone());
+            self.insert_memory(a, b.clone());
             return Fetch::Ready(b);
         }
         // Downloading: its bytes reach the disk cache only when it's done.
@@ -2507,14 +2529,14 @@ impl AssetStore {
         }
         if let Some(b) = read_cache_file(&cache_path(a)) {
             let b = Arc::new(b);
-            self.memory.insert(a, b.clone());
+            self.insert_memory(a, b.clone());
             return Fetch::Ready(b);
         }
         // The person's own upload's source file; the local store only once
         // Roblox's copy failed (`poll`, `local_store_path`).
         if let Some(b) = ledger_path(a.id).and_then(|p| std::fs::read(p).ok()) {
             let b = Arc::new(b);
-            self.memory.insert(a, b.clone());
+            self.insert_memory(a, b.clone());
             return Fetch::Ready(b);
         }
         if let Some(why) = self.failed.get(&a) {
@@ -2526,7 +2548,7 @@ impl AssetStore {
             if a.version.is_none() {
                 if let Some(bytes) = local_store_path(a.id).and_then(|p| std::fs::read(p).ok()) {
                     let b = Arc::new(bytes);
-                    self.memory.insert(a, b.clone());
+                    self.insert_memory(a, b.clone());
                     return Fetch::Ready(b);
                 }
             }
@@ -2644,7 +2666,7 @@ impl AssetStore {
                         .then(|| local_store_path(a.id).and_then(|p| std::fs::read(p).ok()))
                         .flatten()
                     {
-                        self.memory.insert(a, Arc::new(b));
+                        self.insert_memory(a, Arc::new(b));
                         done.push(a);
                         continue;
                     }
@@ -3239,6 +3261,11 @@ fn loose_pixels_limit() -> usize {
     if crate::rustudio_settings::mobile_ui() {
         return 8 << 20;
     }
+    #[cfg(target_os = "ios")]
+    {
+        return 16 << 20;
+    }
+    #[cfg(not(target_os = "ios"))]
     LOOSE_PIXELS_BYTES
 }
 
@@ -3316,6 +3343,11 @@ fn max_inflight_decodes() -> usize {
     if crate::rustudio_settings::mobile_ui() {
         return 4;
     }
+    #[cfg(target_os = "ios")]
+    {
+        return 6;
+    }
+    #[cfg(not(target_os = "ios"))]
     MAX_INFLIGHT_DECODES
 }
 

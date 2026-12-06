@@ -2083,10 +2083,14 @@ pub(crate) struct Slab {
     free: std::sync::Mutex<[Vec<(u64, u64)>; 2]>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 const SLAB_VERTEX_BYTES: u64 = 32 << 20;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 const SLAB_INDEX_BYTES: u64 = 16 << 20;
+#[cfg(target_os = "ios")]
+const SLAB_VERTEX_BYTES: u64 = 8 << 20;
+#[cfg(target_os = "ios")]
+const SLAB_INDEX_BYTES: u64 = 4 << 20;
 #[cfg(target_arch = "wasm32")]
 const SLAB_VERTEX_BYTES: u64 = 4 << 20;
 #[cfg(target_arch = "wasm32")]
@@ -4291,6 +4295,10 @@ impl Renderer {
         {
             shadow_side = shadow_side.min(if rustudio_core::rustudio_settings::mobile_ui() { 512 } else { 1024 });
         }
+        #[cfg(target_os = "ios")]
+        {
+            shadow_side = shadow_side.min(1024);
+        }
         let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("sun shadow map"),
             size: wgpu::Extent3d {
@@ -4400,7 +4408,9 @@ impl Renderer {
         });
         let lshadow = LightShadows::new(
             device,
-            reduced || (cfg!(target_arch = "wasm32") && rustudio_core::rustudio_settings::mobile_ui()),
+            reduced
+                || cfg!(target_os = "ios")
+                || (cfg!(target_arch = "wasm32") && rustudio_core::rustudio_settings::mobile_ui()),
             storage_lights,
         );
         let sun = crate::sun_shadow::SunShadows::new(device, &shadow_view);
@@ -6196,7 +6206,7 @@ impl Renderer {
         };
         if layer >= self.materials.capacity || self.materials.size != target_size {
             let need = layer + 1;
-            let cap = if low_vram && need > 16 {
+            let cap = if (low_vram || cfg!(target_os = "ios")) && need > 16 {
                 need.div_ceil(8) * 8
             } else {
                 need.next_power_of_two().max(4)

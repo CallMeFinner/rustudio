@@ -59,8 +59,10 @@ pub const PART_BASE_MATERIAL_4K: bool = true;
 /// TEXCOORD0 = studs / 8); the pre-2022 table's are per material (`consts`).
 pub const STUDS_PER_TILE: f32 = 8.0;
 /// Every map is resized to this square layer size for the texture arrays.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 pub const LAYER_SIZE: u32 = 1024;
+#[cfg(target_os = "ios")]
+pub const LAYER_SIZE: u32 = 256;
 #[cfg(target_arch = "wasm32")]
 pub const LAYER_SIZE: u32 = 128;
 
@@ -360,6 +362,9 @@ pub struct Pixels {
 /// HELD_LIMIT packs (a long first frame otherwise had every pack of the
 /// place built and waiting for its upload, most of a GB).
 static HELD: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+const HELD_LIMIT: u64 = 4;
+#[cfg(not(target_os = "ios"))]
 const HELD_LIMIT: u64 = 8;
 
 struct Held;

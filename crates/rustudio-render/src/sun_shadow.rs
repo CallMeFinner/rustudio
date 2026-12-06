@@ -348,6 +348,11 @@ impl SunShadows {
                 scale = scale.max(2);
             }
         }
+        #[cfg(target_os = "ios")]
+        {
+            // 1/4th VRAM (~20 MB instead of ~86 MB) to stay comfortably within iOS Jetsam limits.
+            scale = scale.max(2);
+        }
         let tex = |label: &str, [w, h]: [u32; 2]| {
             device
                 .create_texture(&wgpu::TextureDescriptor {

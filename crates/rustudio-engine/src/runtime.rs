@@ -7205,9 +7205,9 @@ impl Runtime {
         domains::plugin_api::freeze();
         luau_flags();
         let lua = Lua::new();
-        // On mobile browsers (iOS Safari ~1 GB Jetsam cap), tighten Luau's GC
-        // goal so the heap collects early instead of doubling before sweeping.
-        #[cfg(target_arch = "wasm32")]
+        // On mobile (iOS/wasm32 Jetsam caps), tighten Luau's GC goal so the
+        // heap collects early instead of doubling before sweeping.
+        #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
         if rustudio_core::rustudio_settings::mobile_ui() {
             let _ = unsafe {
                 lua.exec_raw::<()>((), |state| {
@@ -9074,9 +9074,9 @@ impl Runtime {
     /// browsers, where incremental GC keeps transient Luau heap growth flat).
     pub fn gc_step(&self, dt: f64) {
         let lua = &self.lua;
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
         let mobile = rustudio_core::rustudio_settings::mobile_ui();
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
         let mobile = false;
         let Some(busy) = lua
             .app_data_ref::<World>()

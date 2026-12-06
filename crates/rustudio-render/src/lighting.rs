@@ -945,7 +945,10 @@ impl LightCache {
         // Future clustered lights). Sorting by effective distance to the light's
         // influence sphere ensures large-range SurfaceLights reaching the view
         // aren't starved by distant small-range lights.
-        if !soft && !(cfg!(target_arch = "wasm32") && rustudio_core::rustudio_settings::mobile_ui()) {
+        if !soft
+            && !cfg!(target_os = "ios")
+            && !(cfg!(target_arch = "wasm32") && rustudio_core::rustudio_settings::mobile_ui())
+        {
             let mut order: Vec<(f32, f32, usize)> = out
                 .iter()
                 .enumerate()

@@ -2789,11 +2789,12 @@ impl Gui {
 
     fn gui_image_limits(&self) -> (u32, usize) {
         let low = rustudio_render::gpu_caps::is_low_vram_global();
-        let mobile = cfg!(target_arch = "wasm32") && rustudio_core::rustudio_settings::mobile_ui();
+        let mobile = cfg!(any(target_arch = "wasm32", target_os = "ios"))
+            && rustudio_core::rustudio_settings::mobile_ui();
         let oom = rustudio_render::gpu_health::oom_seen();
         let budget = rustudio_render::gpu_caps::gui_vram_budget();
         let (mut max_dim, mut max_mips) = if mobile {
-            (256u32, 1usize)
+            (if cfg!(target_os = "ios") { 512u32 } else { 256u32 }, 1usize)
         } else if low {
             (512u32, 2usize)
         } else {
@@ -2821,7 +2822,8 @@ impl Gui {
 
     fn fx_image_max_dim(&self) -> u32 {
         let low = rustudio_render::gpu_caps::is_low_vram_global();
-        let mobile = cfg!(target_arch = "wasm32") && rustudio_core::rustudio_settings::mobile_ui();
+        let mobile = cfg!(any(target_arch = "wasm32", target_os = "ios"))
+            && rustudio_core::rustudio_settings::mobile_ui();
         let oom = rustudio_render::gpu_health::oom_seen();
         let budget = rustudio_render::gpu_caps::gui_vram_budget();
         let mut max_dim = if low || mobile { 256u32 } else { u32::MAX };
