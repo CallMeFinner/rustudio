@@ -71,7 +71,13 @@ pub struct TerrainChunk {
     pub size_log2: u8,
     pub lod: u8,
     pub runs: Vec<TerrainRun>,
-    /// Offset and extent within the chunk, in voxels.
+    /// The boxes the chunk writes (all of it when there are none), each its
+    /// lowest voxel and the one past its highest, within the chunk: a byte
+    /// an axis, the low nibble the start and the high one the end − 1
+    /// [verified: matches Roblox; a networked server's 12×24×12 FillBlock
+    /// at (24, 12, 0) came as x 4..8, y 0..6, z 14..16 and 0..2 of the
+    /// chunks at z −16 and 0]. Studio checks neither against the chunk's
+    /// size.
     pub boxes: Vec<([u8; 3], [u8; 3])>,
 }
 
@@ -1201,7 +1207,6 @@ fn terrain_packet(body: &[u8], streaming: bool) -> R<RepOp> {
             return bad("unsupported terrain chunk size");
         }
         let shift = u32::from(size_log2 + lod);
-        let chunk_voxels = 1usize << shift;
         let mut origin = [0; 3];
         for (pos, prev) in origin.iter_mut().zip(&mut previous) {
             let delta = match header & 0x30 {
@@ -1247,12 +1252,7 @@ fn terrain_packet(body: &[u8], streaming: bool) -> R<RepOp> {
         let mut boxes = Vec::new();
         for _ in 0..count {
             let axes: [u8; 3] = c.take(3)?.try_into().unwrap();
-            let offset = axes.map(|b| b & 15);
-            let extent = axes.map(|b| (b >> 4) + 1);
-            if (0..3).any(|axis| usize::from(offset[axis]) + usize::from(extent[axis]) > chunk_voxels) {
-                return bad("terrain update box exceeds chunk");
-            }
-            boxes.push((offset, extent));
+            boxes.push((axes.map(|b| b & 15), axes.map(|b| (b >> 4) + 1)));
         }
         chunks.push(TerrainChunk { mode, origin, size_log2, lod, runs, boxes });
     }
