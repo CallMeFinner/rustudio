@@ -74,6 +74,7 @@ const GLOBALS: &[&str] = &[
     "time",
     "coroutine",
     "buffer",
+    "vector",
     "bit32",
     "utf8",
     "os",
@@ -86,6 +87,146 @@ const GLOBALS: &[&str] = &[
     "rawequal",
     "unpack",
 ];
+
+fn prev_sig_tok<'a>(src: &'a str, out: &[(std::ops::Range<usize>, Tok)]) -> Option<(&'a str, Tok)> {
+    for (r, t) in out.iter().rev() {
+        if *t == Tok::Comment {
+            continue;
+        }
+        let s = &src[r.clone()];
+        if *t == Tok::Plain && s.trim().is_empty() {
+            continue;
+        }
+        return Some((s, *t));
+    }
+    None
+}
+
+/// Returns `true` when `const` at `..end` is used as Luau's contextual
+/// declaration keyword (`const x = ...`, `const function f()`, `export const ...`,
+/// `if const x = ...`, `while const x = ...`) rather than as an identifier.
+fn is_const_keyword(src: &str, out: &[(std::ops::Range<usize>, Tok)], end: usize) -> bool {
+    if let Some((prev, _)) = prev_sig_tok(src, out) {
+        if matches!(
+            prev,
+            "." | ":" | "=" | "," | "(" | "[" | "{" | "+" | "-" | "*" | "/" | "%" | "^" | "#"
+                | "~" | "<" | ">" | "return" | "not" | "and" | "or" | "local" | "function"
+                | "for" | "until" | "in" | "const"
+        ) {
+            return false;
+        }
+    }
+    let b = src.as_bytes();
+    let mut n = end;
+    while n < b.len() && matches!(b[n], b' ' | b'\t') {
+        n += 1;
+    }
+    if n >= b.len() || !(b[n].is_ascii_alphabetic() || b[n] == b'_') {
+        return false;
+    }
+    let ns = n;
+    while n < b.len() && (b[n].is_ascii_alphanumeric() || b[n] == b'_') {
+        n += 1;
+    }
+    let next_word = &src[ns..n];
+    if next_word == "function" {
+        return true;
+    }
+    !matches!(
+        next_word,
+        "and" | "break" | "do" | "else" | "elseif" | "end" | "false" | "for"
+            | "if" | "in" | "local" | "nil" | "not" | "or" | "repeat" | "return"
+            | "then" | "true" | "until" | "while"
+    )
+}
+
+fn scan_backtick_coarse(
+    src: &str,
+    mut i: usize,
+    seg_start: usize,
+    out: &mut Vec<(std::ops::Range<usize>, Tok)>,
+    interp_depths: &mut Vec<usize>,
+) -> usize {
+    let b = src.as_bytes();
+    while i < b.len() && b[i] != b'`' && b[i] != b'\n' {
+        if b[i] == b'\\' && i + 1 < b.len() && b[i + 1] != b'\n' {
+            let next_len = src[i + 1..].chars().next().map_or(0, char::len_utf8);
+            i += 1 + next_len;
+        } else if b[i] == b'{' {
+            if i > seg_start {
+                out.push((seg_start..i, Tok::Str));
+            }
+            out.push((i..i + 1, Tok::Op));
+            interp_depths.push(0);
+            return i + 1;
+        } else {
+            i += 1;
+        }
+    }
+    if i < b.len() && b[i] == b'`' {
+        i += 1;
+    }
+    if i > seg_start {
+        out.push((seg_start..i, Tok::Str));
+    }
+    i
+}
+
+fn scan_backtick_highlight(
+    src: &str,
+    mut i: usize,
+    mut seg_start: usize,
+    out: &mut Vec<(std::ops::Range<usize>, Tok)>,
+    interp_depths: &mut Vec<usize>,
+) -> usize {
+    let b = src.as_bytes();
+    while i < b.len() && b[i] != b'`' && b[i] != b'\n' {
+        if b[i] == b'\\' && i + 1 < b.len() && b[i + 1] != b'\n' {
+            if i > seg_start {
+                out.push((seg_start..i, Tok::Str));
+            }
+            let esc_start = i;
+            let esc_end = match b[i + 1] {
+                b'x' => (i + 4).min(b.len()),
+                b'u' if b.get(i + 2) == Some(&b'{') => src[i + 3..]
+                    .find('}')
+                    .map(|p| (i + 3 + p + 1).min(b.len()))
+                    .unwrap_or((i + 2).min(b.len())),
+                d if d.is_ascii_digit() => {
+                    let mut k = i + 2;
+                    while k < b.len() && k < i + 4 && b[k].is_ascii_digit() {
+                        k += 1;
+                    }
+                    k
+                }
+                _ => {
+                    let next_len = src[i + 1..].chars().next().map_or(1, char::len_utf8);
+                    (i + 1 + next_len).min(b.len())
+                }
+            };
+            let esc_end = snap_char_boundary(src, esc_end);
+            out.push((esc_start..esc_end, Tok::StringEscape));
+            i = esc_end;
+            seg_start = i;
+        } else if b[i] == b'{' {
+            if i > seg_start {
+                out.push((seg_start..i, Tok::Str));
+            }
+            out.push((i..i + 1, Tok::Bracket));
+            interp_depths.push(0);
+            return i + 1;
+        } else {
+            i += 1;
+        }
+    }
+    if i < b.len() && b[i] == b'`' {
+        i += 1;
+    }
+    if i > seg_start {
+        out.push((seg_start..i, Tok::Str));
+    }
+    i
+}
 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,11 +250,14 @@ enum Tok {
 }
 
 /// Coarse syntactic tokenizer for `indent`, `pairs`, `decor`, `autocomplete`, and `analysis`.
-/// Keeps string literals intact as single `Tok::Str` spans and uses coarse `Keyword`/`Op`/`Plain`/`Global`.
+/// Keeps string literals intact as single `Tok::Str` spans (splitting backtick
+/// interpolated strings around `{...}` expressions) and uses coarse
+/// `Keyword`/`Op`/`Plain`/`Global`.
 fn tokenize(src: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
     let b = src.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
+    let mut interp_depths: Vec<usize> = Vec::new();
     let long_bracket = |at: usize| -> Option<usize> {
         if b.get(at) != Some(&b'[') {
             return None;
@@ -142,7 +286,9 @@ fn tokenize(src: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
             i = long_bracket(i + 2)
                 .unwrap_or_else(|| src[i..].find('\n').map(|p| i + p).unwrap_or(src.len()));
             out.push((start..i, Tok::Comment));
-        } else if c == b'"' || c == b'\'' || c == b'`' {
+        } else if c == b'`' {
+            i = scan_backtick_coarse(src, i + 1, start, &mut out, &mut interp_depths);
+        } else if c == b'"' || c == b'\'' {
             i += 1;
             while i < b.len() && b[i] != c && b[i] != b'\n' {
                 i += if b[i] == b'\\' { 2 } else { 1 };
@@ -165,7 +311,21 @@ fn tokenize(src: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
             }
             let word = &src[start..i];
             let after_dot = start > 0 && (b[start - 1] == b'.' || b[start - 1] == b':');
-            let t = if KEYWORDS.contains(&word) || BOOL_NIL.contains(&word) || TYPE_KEYWORDS.contains(&word) {
+            let is_contextual_kw = matches!(word, "continue" | "type" | "export");
+            let next_non_ws = {
+                let mut k = i;
+                while k < b.len() && matches!(b[k], b' ' | b'\t') {
+                    k += 1;
+                }
+                b.get(k).copied()
+            };
+            let t = if word == "const" && !after_dot && is_const_keyword(src, &out, i) {
+                Tok::Keyword
+            } else if word == "type" && !after_dot && next_non_ws == Some(b'(') {
+                Tok::Global
+            } else if is_contextual_kw && after_dot {
+                Tok::Plain
+            } else if KEYWORDS.contains(&word) || BOOL_NIL.contains(&word) || TYPE_KEYWORDS.contains(&word) {
                 Tok::Keyword
             } else if GLOBALS.contains(&word) && !after_dot {
                 Tok::Global
@@ -173,6 +333,23 @@ fn tokenize(src: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
                 Tok::Plain
             };
             out.push((start..i, t));
+        } else if c == b'{' {
+            if let Some(d) = interp_depths.last_mut() {
+                *d += 1;
+            }
+            i += 1;
+            out.push((start..i, Tok::Op));
+        } else if c == b'}' {
+            i += 1;
+            out.push((start..i, Tok::Op));
+            if let Some(d) = interp_depths.last_mut() {
+                if *d > 0 {
+                    *d -= 1;
+                } else {
+                    interp_depths.pop();
+                    i = scan_backtick_coarse(src, i, i, &mut out, &mut interp_depths);
+                }
+            }
         } else if c.is_ascii_punctuation() {
             i += 1;
             out.push((start..i, Tok::Op));
@@ -194,6 +371,7 @@ fn tokenize_highlight(src: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
     let b = src.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
+    let mut interp_depths: Vec<usize> = Vec::new();
     // `[[ ... ]]` / `[==[ ... ]==]` long brackets; returns the end index.
     let long_bracket = |at: usize| -> Option<usize> {
         if b.get(at) != Some(&b'[') {
@@ -236,7 +414,9 @@ fn tokenize_highlight(src: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
             i = long_bracket(i + 2)
                 .unwrap_or_else(|| src[i..].find('\n').map(|p| i + p).unwrap_or(src.len()));
             out.push((start..i, Tok::Comment));
-        } else if c == b'"' || c == b'\'' || c == b'`' {
+        } else if c == b'`' {
+            i = scan_backtick_highlight(src, i + 1, start, &mut out, &mut interp_depths);
+        } else if c == b'"' || c == b'\'' {
             let quote = c;
             let mut seg_start = i;
             i += 1;
@@ -294,6 +474,7 @@ fn tokenize_highlight(src: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
             let after_dot = prev_byte == Some(b'.');
             let after_colon_direct = prev_byte == Some(b':');
             let after_dot_or_colon = after_dot || after_colon_direct;
+            let after_at = prev_byte == Some(b'@');
             let next_b = next_non_ws(i);
             let is_call = matches!(next_b, Some(b'('));
             let is_lua_call = matches!(next_b, Some(b'(' | b'{' | b'"' | b'\''));
@@ -302,7 +483,11 @@ fn tokenize_highlight(src: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
                     || (b[p] == b'>' && p > 0 && b[p - 1] == b'-')
             });
 
-            let t = if KEYWORDS.contains(&word) {
+            let t = if after_at {
+                Tok::TypeKeyword
+            } else if word == "const" && !after_dot_or_colon && is_const_keyword(src, &out, i) {
+                Tok::Keyword
+            } else if KEYWORDS.contains(&word) && !(word == "continue" && after_dot_or_colon) {
                 Tok::Keyword
             } else if BOOL_NIL.contains(&word) && !after_dot_or_colon {
                 Tok::BoolNil
@@ -328,7 +513,24 @@ fn tokenize_highlight(src: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
                 Tok::Plain
             };
             out.push((start..i, t));
-        } else if matches!(c, b'(' | b')' | b'[' | b']' | b'{' | b'}') {
+        } else if c == b'{' {
+            if let Some(d) = interp_depths.last_mut() {
+                *d += 1;
+            }
+            i += 1;
+            out.push((start..i, Tok::Bracket));
+        } else if c == b'}' {
+            i += 1;
+            out.push((start..i, Tok::Bracket));
+            if let Some(d) = interp_depths.last_mut() {
+                if *d > 0 {
+                    *d -= 1;
+                } else {
+                    interp_depths.pop();
+                    i = scan_backtick_highlight(src, i, i, &mut out, &mut interp_depths);
+                }
+            }
+        } else if matches!(c, b'(' | b')' | b'[' | b']') {
             i += 1;
             out.push((start..i, Tok::Bracket));
         } else if c.is_ascii_punctuation() {
@@ -3613,6 +3815,31 @@ mod tests {
         assert!(toks.contains(&("foo", Tok::FunctionCall)));
         assert!(toks.contains(&("(", Tok::Bracket)));
         assert!(toks.contains(&(")", Tok::Bracket)));
+    }
+
+    #[test]
+    fn highlight_tokenizer_handles_const_attributes_and_interpolated_strings() {
+        let src = "@native\nconst TAG = `f\\0{foo(1)}`\nlocal const = 1\nif const then print(t.const) end";
+        let raw = tokenize_highlight(src);
+        // Contiguous byte coverage with no gaps or overlaps.
+        let mut cursor = 0usize;
+        for (r, _) in &raw {
+            assert_eq!(r.start, cursor, "gap or overlap in highlight tokens: {raw:?}");
+            cursor = r.end;
+        }
+        assert_eq!(cursor, src.len());
+
+        let toks: Vec<(&str, Tok)> = raw
+            .into_iter()
+            .filter(|(r, t)| !(*t == Tok::Plain && src[r.clone()].trim().is_empty()))
+            .map(|(r, t)| (&src[r], t))
+            .collect();
+        assert!(toks.contains(&("native", Tok::TypeKeyword)), "{toks:?}");
+        assert!(toks.contains(&("const", Tok::Keyword)), "{toks:?}");
+        assert!(toks.contains(&("\\0", Tok::StringEscape)), "{toks:?}");
+        assert!(toks.contains(&("foo", Tok::FunctionCall)), "{toks:?}");
+        assert!(toks.contains(&("const", Tok::Plain)), "{toks:?}");
+        assert!(toks.contains(&("const", Tok::Property)), "{toks:?}");
     }
 
     #[test]
