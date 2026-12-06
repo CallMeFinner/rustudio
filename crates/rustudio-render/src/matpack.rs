@@ -59,9 +59,9 @@ pub const PART_BASE_MATERIAL_4K: bool = true;
 /// TEXCOORD0 = studs / 8); the pre-2022 table's are per material (`consts`).
 pub const STUDS_PER_TILE: f32 = 8.0;
 /// Every map is resized to this square layer size for the texture arrays.
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub const LAYER_SIZE: u32 = 1024;
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 pub const LAYER_SIZE: u32 = 512;
 #[cfg(target_arch = "wasm32")]
 pub const LAYER_SIZE: u32 = 128;
@@ -362,7 +362,7 @@ pub struct Pixels {
 /// HELD_LIMIT packs (a long first frame otherwise had every pack of the
 /// place built and waiting for its upload, most of a GB).
 static HELD: AtomicU64 = AtomicU64::new(0);
-const HELD_LIMIT: u64 = if cfg!(target_os = "ios") { 3 } else { 8 };
+const HELD_LIMIT: u64 = if cfg!(any(target_os = "ios", target_os = "android")) { 3 } else { 8 };
 
 /// Number of built material packs currently retaining CPU pixel buffers awaiting GPU upload.
 pub fn held_count() -> u64 {
@@ -644,7 +644,7 @@ fn store() -> &'static Store {
     static S: OnceLock<Store> = OnceLock::new();
     S.get_or_init(|| {
         #[cfg(not(target_arch = "wasm32"))]
-        for _ in 0..if cfg!(target_os = "ios") { 1 } else { 2 } {
+        for _ in 0..if cfg!(any(target_os = "ios", target_os = "android")) { 1 } else { 2 } {
             std::thread::Builder::new()
                 .name("material packs".into())
                 .spawn(|| loop {
@@ -724,18 +724,87 @@ pub fn surface_appearance_maps(pack: u64) -> Lookup {
     lookup(pack | SURFACE_APPEARANCE_BIT, 0xffff_ffff, true)
 }
 
-/// Clears a cached failure for a SurfaceAppearance TexturePack so re-inserting
-/// a newly uploaded model after moderation/propagation retries fetching it.
-pub fn retry_surface_appearance_pack(pack: u64) -> bool {
+/// True if a SurfaceAppearance TexturePack is currently in a failed (or
+/// missing-color) state.
+pub fn is_surface_appearance_pack_failed(pack: u64) -> bool {
     if pack == 0 {
         return false;
     }
     let key = pack | SURFACE_APPEARANCE_BIT;
     let s = store();
+    let states = s.states.lock().expect("material states");
+    match states.get(&key) {
+        Some(State::Failed(_)) => true,
+        Some(State::Ready(maps)) => {
+            maps.source_maps.is_some_and(|sm| sm[0].is_some()) && !maps.found[0]
+        }
+        _ => false,
+    }
+}
+
+/// True if a SurfaceAppearance TexturePack is currently downloading/building.
+pub fn is_surface_appearance_pack_pending(pack: u64) -> bool {
+    if pack == 0 {
+        return false;
+    }
+    let key = pack | SURFACE_APPEARANCE_BIT;
+    let s = store();
+    let states = s.states.lock().expect("material states");
+    matches!(states.get(&key), Some(State::Pending))
+}
+
+/// Clears a cached failure (or incomplete missing-color entry) for a
+/// SurfaceAppearance TexturePack — along with process-wide refusals for the
+/// pack itself and any sub-map IDs named inside its XML — so re-inserting or
+/// auto-retrying a newly uploaded model after moderation/propagation reloads it.
+pub fn retry_surface_appearance_pack(pack: u64) -> bool {
+    if pack == 0 {
+        return false;
+    }
+    let key = pack | SURFACE_APPEARANCE_BIT;
+    let mut ids = vec![pack];
+    if let Some(xml) = rustudio_core::assets::cached_bytes(&format!("rbxassetid://{pack}"), None)
+        .or_else(|| rustudio_core::studio_vfs::read_rbx_asset(pack).map(|b| (*b).clone()))
+    {
+        if let Ok(parsed) = rustudio_core::texture_pack::parse_pack(&String::from_utf8_lossy(&xml)) {
+            for id in [
+                parsed.color,
+                parsed.normal,
+                parsed.roughness,
+                parsed.metalness,
+                parsed.emissive,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if id != 0 && !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+    }
+    let s = store();
     let mut states = s.states.lock().expect("material states");
-    if matches!(states.get(&key), Some(State::Failed(_))) {
+    let remove = match states.get(&key) {
+        Some(State::Failed(_)) => true,
+        Some(State::Ready(maps)) => {
+            if let Some(sm) = maps.source_maps {
+                for id in sm.into_iter().flatten() {
+                    if id != 0 && !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+            maps.source_maps.is_some_and(|sm| sm[0].is_some()) && !maps.found[0]
+        }
+        _ => false,
+    };
+    let cleared_refusal = rustudio_core::assets::forget_refusal_ids(&ids);
+    if remove {
         states.remove(&key);
-        drop(states);
+    }
+    drop(states);
+    if remove || cleared_refusal {
         s.generation.fetch_add(1, Ordering::Relaxed);
         return true;
     }
@@ -1567,6 +1636,12 @@ fn build_surface_appearance_loose(source: &rustudio_core::texture_pack::Pack) ->
     let normal = fetch(source.normal);
     let rough = fetch(source.roughness);
     let metal = fetch(source.metalness);
+    // If the pack explicitly declares a ColorMap and it failed to download or
+    // decode (e.g. still moderating right after mesh upload), fail the pack so
+    // it isn't permanently cached as Ready with an all-zero transparent albedo.
+    if source.color.is_some() && color.is_none() {
+        return Err("SurfaceAppearance pack color map unavailable".into());
+    }
     if color.is_none() && normal.is_none() && rough.is_none() && metal.is_none() {
         return Err("SurfaceAppearance pack has no decodable loose maps".into());
     }
@@ -1760,5 +1835,48 @@ mod ktx2_tests {
         assert_eq!(levels[0].2.len(), 8 * 4 * 4);
         assert_eq!(&levels[0].2[0..4], &[255, 255, 255, 255]);
         assert_eq!(&levels[0].2[4 * 4..5 * 4], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn surface_appearance_loose_rejects_missing_color_map_and_retry_clears_state() {
+        let pack_id = 9_999_999_881u64;
+        let color_id = 9_999_999_882u64;
+        let normal_id = 9_999_999_883u64;
+        // Normal map is present in VFS, but the declared color map is missing
+        // (e.g. still moderating right after mesh upload).
+        let png_1x1: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        rustudio_core::studio_vfs::insert_rbx_asset(normal_id, Arc::new(png_1x1));
+        let xml = format!(
+            "<roblox><texturepack_version>2</texturepack_version><color>{color_id}</color><normal>{normal_id}</normal></roblox>"
+        );
+        rustudio_core::studio_vfs::insert_rbx_asset(pack_id, Arc::new(xml.into_bytes()));
+        let pack = rustudio_core::texture_pack::Pack {
+            tiling: 1.0,
+            color: Some(color_id),
+            normal: Some(normal_id),
+            ..Default::default()
+        };
+        // Missing color map must fail instead of returning Ok with transparent zeros.
+        assert!(build_surface_appearance_loose(&pack).is_err());
+
+        // Mark the pack failed in the global store and verify retry clears it.
+        let key = pack_id | SURFACE_APPEARANCE_BIT;
+        store()
+            .states
+            .lock()
+            .expect("material states")
+            .insert(key, State::Failed("still moderating".into()));
+        assert!(is_surface_appearance_pack_failed(pack_id));
+        assert!(retry_surface_appearance_pack(pack_id));
+        assert!(!is_surface_appearance_pack_failed(pack_id));
+
+        rustudio_core::studio_vfs::remove_rbx_asset(pack_id);
+        rustudio_core::studio_vfs::remove_rbx_asset(normal_id);
     }
 }

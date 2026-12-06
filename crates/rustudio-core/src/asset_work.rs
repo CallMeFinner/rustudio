@@ -19,7 +19,7 @@ type Job = Box<dyn FnOnce() + Send>;
 static POOL: LazyLock<Mutex<mpsc::Sender<Job>>> = LazyLock::new(|| {
     let (tx, rx) = mpsc::channel::<Job>();
     let rx = Arc::new(Mutex::new(rx));
-    let n = if cfg!(target_os = "ios") {
+    let n = if cfg!(any(target_os = "ios", target_os = "android")) {
         1
     } else {
         (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) / 2)

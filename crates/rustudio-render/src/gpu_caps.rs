@@ -208,9 +208,9 @@ impl GpuCaps {
     /// (as Studio does through quality level 16), which also leaves out the
     /// 4x-only HBAO.
     pub fn sampled_msaa(&self) -> bool {
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         {
-            // Mobile TBDR + 3x Retina displays stay crisp at 1x while avoiding
+            // Mobile TBDR + high-DPI displays stay crisp at 1x while avoiding
             // 4x MSAA render-target memory & resolve bandwidth bottlenecks.
             return false;
         }
@@ -218,7 +218,7 @@ impl GpuCaps {
         if self.weak_reason().is_some() {
             return false;
         }
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         {
             self.backend != wgpu::Backend::Gl
         }
@@ -233,14 +233,14 @@ impl GpuCaps {
     }
 
 
-    /// True for discrete GPUs with tight dedicated VRAM (<= 3 GiB), or iOS
-    /// where CPU + GPU share a strict ~3 GiB Jetsam process memory limit.
+    /// True for discrete GPUs with tight dedicated VRAM (<= 3 GiB), or iOS/Android
+    /// where CPU + GPU share a tight mobile unified memory budget.
     pub fn is_low_vram(&self) -> bool {
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             return true;
         }
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         {
             self.device_type == wgpu::DeviceType::DiscreteGpu
                 && self.vram_bytes.is_some_and(|b| b <= LOW_VRAM_BYTES)
@@ -256,7 +256,7 @@ impl GpuCaps {
                 return if mb == 0 { usize::MAX } else { (mb as usize).saturating_mul(1024 * 1024) };
             }
         }
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             return 160 * 1024 * 1024;
         }
@@ -264,14 +264,14 @@ impl GpuCaps {
         if rustudio_core::rustudio_settings::mobile_ui() {
             return 32 * 1024 * 1024;
         }
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         texture_vram_budget_for(self.device_type, self.vram_bytes, self.weak_reason().is_some())
     }
 
     /// Starting maximum dimension for uploaded part textures before budget
     /// pressure steps it down further. Capable > 3 GiB GPUs upload full size.
     pub fn initial_texture_max_dim(&self) -> u32 {
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             return 512;
         }
@@ -283,7 +283,7 @@ impl GpuCaps {
         if web_constrained_gpu() {
             return 512;
         }
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         if self.is_low_vram() {
             512
         } else {
@@ -298,7 +298,11 @@ impl GpuCaps {
         {
             return Some("iOS unified memory budget".into());
         }
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(target_os = "android")]
+        {
+            return Some(format!("Android mobile GPU ({})", self.name));
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         {
             #[cfg(target_arch = "wasm32")]
             if rustudio_core::rustudio_settings::mobile_ui() {
@@ -407,7 +411,7 @@ pub fn gui_vram_budget() -> usize {
             return if mb == 0 { usize::MAX } else { (mb as usize).saturating_mul(1024 * 1024) };
         }
     }
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     {
         return 96 * 1024 * 1024;
     }
@@ -415,7 +419,7 @@ pub fn gui_vram_budget() -> usize {
     if rustudio_core::rustudio_settings::mobile_ui() {
         return 24 * 1024 * 1024;
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     {
         let raw = GLOBAL_VRAM_BYTES.load(Ordering::Relaxed);
         let vram = (raw > 0).then_some(raw);
@@ -430,10 +434,10 @@ pub fn gui_vram_budget() -> usize {
 
 /// Process-wide GPU memory budget (bytes) for `WorldGuiPass` mipmap copies.
 pub fn world_gui_mips_budget() -> usize {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     {
-        // iOS shares CPU + GPU RAM under a strict Jetsam limit; sample base
-        // textures directly instead of holding duplicate mipmapped copies.
+        // Mobile shares CPU + GPU RAM; sample base textures directly instead of
+        // holding duplicate mipmapped copies.
         return 0;
     }
     #[cfg(target_arch = "wasm32")]
@@ -443,7 +447,7 @@ pub fn world_gui_mips_budget() -> usize {
         // particle textures and sample the base textures directly instead.
         return 0;
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     {
         let b = gui_vram_budget();
         if b == usize::MAX { usize::MAX } else { (b / 2).max(64 * 1024 * 1024) }

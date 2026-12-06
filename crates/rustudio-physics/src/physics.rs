@@ -537,7 +537,7 @@ fn mesh_shape(sig: &Sig) -> Option<(rp::SharedShape, bool)> {
     if let Some(b) = &built {
         MESH_SHAPES.with(|m| {
             let mut m = m.borrow_mut();
-            let cap = if cfg!(target_os = "ios") { 256 } else { 50_000 };
+            let cap = if cfg!(any(target_os = "ios", target_os = "android")) { 256 } else { 50_000 };
             if m.len() > cap {
                 m.clear();
             }
@@ -573,9 +573,9 @@ fn mesh_shape_uncached(sig: &Sig, id: &str) -> Option<(rp::SharedShape, bool)> {
             Lookup::Unavailable => None,
         };
     }
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     {
-        // On iOS (3 GiB Jetsam cap), never run V-HACD on top of interim
+        // On mobile (tight RAM caps), never run V-HACD on top of interim
         // trimeshes: anchored Default/Precise MeshParts keep exact concave
         // trimesh collision directly, while Hull or unanchored MeshParts use a
         // single convex hull.
@@ -587,7 +587,7 @@ fn mesh_shape_uncached(sig: &Sig, id: &str) -> Option<(rp::SharedShape, bool)> {
             Lookup::Pending | Lookup::Unavailable => None,
         };
     }
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     {
     // RUSTUDIO_DETERMINISTIC=1 (test runs): wait for the decomposition, so the part has
     // its final shape from its first tick on every run (the workers finish on wall time).
@@ -643,7 +643,7 @@ fn collider(sig: &Sig) -> (rp::ColliderBuilder, rp::Pose, bool) {
     // On iOS, CanCollide=false decorative MeshParts (foliage, props, fog
     // planes) stay plain cuboid sensors so cloning tens of thousands of
     // non-colliding meshes into Workspace never builds trimeshes or convex hulls.
-    let mesh = if cfg!(target_os = "ios") && !sig.collide {
+    let mesh = if cfg!(any(target_os = "ios", target_os = "android")) && !sig.collide {
         None
     } else {
         let stored = (sig.pieces != 0 && sig.mesh.is_some() && sig.fidelity != crate::collision::FIDELITY_BOX)

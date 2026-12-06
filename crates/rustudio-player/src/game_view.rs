@@ -1148,6 +1148,7 @@ impl Game {
             let sa_maps = rustudio_render::scene::surface_maps(&self.doc, r);
             // (the pack's composite being made: not made again from the loose maps)
             let mut pack_composing = false;
+            let mut pack_pending = false;
             if let Some(pack) = (d.surface_tint.is_some() && sp.emissive.is_none())
                 .then(|| rustudio_render::scene::surface_appearance_pack(&self.doc, r))
                 .flatten()
@@ -1178,6 +1179,7 @@ impl Game {
                             };
                             if color_pending {
                                 waiting = true;
+                                pack_pending = true;
                             } else if let Some(pixels) = maps.pixels() {
                                 let (pw, ph) = (pixels.size, pixels.size_y);
                                 let inputs: Vec<&str> = color.into_iter().filter(|_| base.is_some()).collect();
@@ -1233,9 +1235,13 @@ impl Game {
                             } else {
                                 rustudio_render::matpack::request_pixels(&maps);
                                 waiting = true;
+                                pack_pending = true;
                             }
                         }
-                        Lookup::Pending => waiting = true,
+                        Lookup::Pending => {
+                            waiting = true;
+                            pack_pending = true;
+                        }
                         Lookup::Unavailable(_) => {}
                     }
                 }
@@ -1383,7 +1389,12 @@ impl Game {
                         }
                     }
                 }
-            } else if sp.texture_id.is_none() && (sa_maps.is_some() || sp.emissive.is_some()) {
+            } else if d.texture.is_none()
+                && !pack_composing
+                && !pack_pending
+                && sp.texture_id.is_none()
+                && (sa_maps.is_some() || sp.emissive.is_some())
+            {
                 // SurfaceAppearance with empty ColorMap but NormalMap / RoughnessMap /
                 // MetalnessMap / EmissiveMask: Studio's SurfaceAppearanceFS binds a
                 // transparent diffuse texel (Overlay -> keeps part Color) while still
@@ -2744,7 +2755,7 @@ impl Game {
         // materials, per-pixel local lights, sun shadows, and bloom while
         // preventing volumetric clouds [L11+], 6-face CPU-raycast env probes
         // [L15+], DoF/SunRays [L16+], MSAA [L17+], and 5-pass SSAO [L20+]).
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         if let Some(p) = prof {
             prof = Some(rustudio_render::quality::Profile::at(p.level().min(10)));
         }
@@ -2835,7 +2846,7 @@ impl Game {
         // cap the 3D scene target at 1.75x DPR (~1620x749 = 1.21M pixels, ~3x
         // lower fragment fillrate & ~130 MiB less HDR/depth Metal VRAM) while
         // keeping all egui UI, HUD, and text crisp at native 3x DPR.
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         if ppp > 1.75 {
             ppp = 1.75;
         }
@@ -2865,7 +2876,7 @@ impl Game {
         // technologies' 128 px indoor reflection cube. Skipped on wasm32/iOS
         // where 6-face probe rendering + CPU raycasts stall frame times.
         let probe = (!bg_server
-            && !cfg!(any(target_arch = "wasm32", target_os = "ios"))
+            && !cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
             && quality.is_none_or(|p| p.detail() >= 2.0)
             && globals.env_spec[2] > 0.5
             && std::env::var_os("RUSTUDIO_NO_ENV_PROBE").is_none())

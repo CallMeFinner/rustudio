@@ -879,19 +879,29 @@ pub fn forget_refusals() {
     }
 }
 
+/// True if `id` is currently recorded in the process-wide refusal cache.
+pub fn is_refused_id(id: u64) -> bool {
+    refused(id).is_some()
+}
+
 /// Forgets cached refusals for specific asset IDs (e.g. when a newly uploaded
-/// asset is re-inserted after Roblox moderation finishes).
-pub fn forget_refusal_ids(ids: &[u64]) {
+/// asset is re-inserted after Roblox moderation finishes). Returns `true` if
+/// any refusal entry was removed.
+pub fn forget_refusal_ids(ids: &[u64]) -> bool {
     if ids.is_empty() {
-        return;
+        return false;
     }
+    let mut removed = false;
     if let Ok(mut g) = REFUSED.lock() {
         if let Some(map) = g.as_mut() {
             for id in ids {
-                map.remove(id);
+                if map.remove(id).is_some() {
+                    removed = true;
+                }
             }
         }
     }
+    removed
 }
 
 /// Notes a refusal and gives the error back as text.
@@ -976,9 +986,9 @@ pub enum Priority {
 
 /// Preloads downloading at once, out of [`MAX_ASSET_DOWNLOADS`]: the rest
 /// of the slots stay free for what is needed now.
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 pub const MAX_PRELOAD_DOWNLOADS: usize = 3;
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub const MAX_PRELOAD_DOWNLOADS: usize = 8;
 
 struct Scheduler {
@@ -1506,9 +1516,9 @@ fn write_cache(a: AssetRef, bytes: &[u8]) {
     let _ = write_cache_file(&cache_path(a), bytes);
 }
 
-#[cfg(all(not(target_arch = "wasm32"), target_os = "ios"))]
+#[cfg(all(not(target_arch = "wasm32"), any(target_os = "ios", target_os = "android")))]
 const MAX_ASSET_DOWNLOADS: usize = 8;
-#[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
+#[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "ios", target_os = "android"))))]
 const MAX_ASSET_DOWNLOADS: usize = 32;
 #[cfg(not(target_arch = "wasm32"))]
 const ASSET_BACKOFF: [Duration; 4] = [
@@ -2478,13 +2488,35 @@ impl AssetStore {
             }
         }
         let all_vec: Vec<u64> = all.iter().copied().collect();
-        forget_refusal_ids(&all_vec);
+        let forgot_refusal = forget_refusal_ids(&all_vec);
         let before = self.failed.len();
         self.failed.retain(|a, _| !all.contains(&a.id));
         self.texture_resolver
             .aliases
             .retain(|src, dst| !all.contains(&src.id) && !all.contains(&dst.id));
-        self.failed.len() != before
+        self.failed.len() != before || forgot_refusal
+    }
+
+    /// True if `id` (or its resolved Decal target) is currently cached as failed or refused.
+    pub fn is_failed_id(&self, id: u64) -> bool {
+        if self.failed.keys().any(|a| a.id == id) || refused(id).is_some() {
+            return true;
+        }
+        self.texture_resolver.aliases.iter().any(|(src, dst)| {
+            src.id == id && (self.failed.keys().any(|a| a.id == dst.id) || refused(dst.id).is_some())
+        })
+    }
+
+    /// True if `id` (or its resolved Decal target) currently has an in-flight download.
+    pub fn is_pending_id(&self, id: u64) -> bool {
+        if self.pending.iter().any(|a| a.id == id) || self.deferred.iter().any(|a| a.id == id) {
+            return true;
+        }
+        self.texture_resolver.aliases.iter().any(|(src, dst)| {
+            src.id == id
+                && (self.pending.iter().any(|a| a.id == dst.id)
+                    || self.deferred.iter().any(|a| a.id == dst.id))
+        })
     }
 
     /// Drops in-memory raw asset bytes so caches can be trimmed under mobile
@@ -2500,7 +2532,7 @@ impl AssetStore {
     }
 
     fn insert_memory(&mut self, a: AssetRef, b: Arc<Vec<u8>>) {
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             const IOS_ASSET_MEMORY_CAP: usize = 32 << 20;
             const IOS_ASSET_ENTRY_CAP: usize = 2 << 20;
@@ -3276,11 +3308,11 @@ fn loose_pixels_limit() -> usize {
     if crate::rustudio_settings::mobile_ui() {
         return 8 << 20;
     }
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     {
         return 16 << 20;
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     LOOSE_PIXELS_BYTES
 }
 
@@ -3358,11 +3390,11 @@ fn max_inflight_decodes() -> usize {
     if crate::rustudio_settings::mobile_ui() {
         return 4;
     }
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     {
         return 6;
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     MAX_INFLIGHT_DECODES
 }
 
@@ -3908,7 +3940,36 @@ impl TextureCache {
         });
         let had_failed_comp = !self.composite_failed.is_empty();
         self.composite_failed.clear();
-        self.entries.len() != before || had_failed_comp
+        let stale_keys: Vec<String> = self
+            .composites
+            .keys()
+            .filter(|k| {
+                self.composite_inputs
+                    .get(*k)
+                    .is_some_and(|ins| ins.iter().any(|a| set.contains(&a.id)))
+                    || k.strip_prefix("surface-pack|")
+                        .and_then(|rest| rest.split('|').next())
+                        .and_then(|p| p.parse::<u64>().ok())
+                        .is_some_and(|p| set.contains(&p))
+            })
+            .cloned()
+            .collect();
+        let mut comp_removed = false;
+        for key in stale_keys {
+            if let Some(slot) = self.composites.remove(&key) {
+                self.stale.insert(key.clone(), slot);
+                comp_removed = true;
+            }
+            self.composing.forget(&key);
+        }
+        self.entries.len() != before || had_failed_comp || comp_removed
+    }
+
+    /// True if any cached texture entry for cloud asset `id` is currently failed.
+    pub fn is_failed_id(&self, id: u64) -> bool {
+        self.entries
+            .iter()
+            .any(|(uri, v)| v.is_none() && asset_ref(uri).is_some_and(|a| a.id == id))
     }
 
     /// Forgets failed `rbxasset://` / `rbxlocaltheme://` entries once new files
@@ -5474,7 +5535,7 @@ pub fn mesh_triangles(id: &str) -> Option<Arc<Vec<[Vec3; 3]>>> {
     if tris.is_some() {
         if let Ok(mut g) = MESH_TRIANGLES_CACHE.lock() {
             let map = g.get_or_insert_with(HashMap::new);
-            #[cfg(target_os = "ios")]
+            #[cfg(any(target_os = "ios", target_os = "android"))]
             {
                 const IOS_TRIS_CAP: usize = 16 << 20;
                 let cur: usize = map

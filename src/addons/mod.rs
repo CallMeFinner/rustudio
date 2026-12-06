@@ -993,17 +993,8 @@ pub fn open_addons_folder() -> Result<PathBuf, String> {
     let dir = state().read().unwrap().registry.addons_dir().to_path_buf();
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-    let opener = if cfg!(windows) {
-        "explorer"
-    } else if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
     if std::env::var_os("RUSTUDIO_NO_OPEN").is_none() {
-        std::process::Command::new(opener)
-            .arg(&dir)
-            .spawn()
+        rustudio_core::platform::open_path(&dir)
             .map_err(|e| format!("could not open {}: {e}", dir.display()))?;
     }
     Ok(dir)

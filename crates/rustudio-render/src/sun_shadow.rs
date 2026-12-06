@@ -348,9 +348,9 @@ impl SunShadows {
                 scale = scale.max(2);
             }
         }
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         {
-            // 1/4th VRAM (1600x1024 + 1024x1024 = ~20 MB instead of ~86 MB) on iOS unified memory.
+            // 1/4th VRAM (1600x1024 + 1024x1024 = ~20 MB instead of ~86 MB) on mobile unified memory.
             scale = scale.max(2);
         }
         let tex = |label: &str, [w, h]: [u32; 2]| {

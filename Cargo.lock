@@ -142,6 +142,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc7eb209b1518d6bb87b283c20095f5228ecda460da70b44f0802523dea6da04"
 
 [[package]]
+name = "android_log-sys"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84521a3cf562bc62942e294181d9eef17eb38ceb8c68677bc49f144e4c3d4f8d"
+
+[[package]]
 name = "android_system_properties"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4546,6 +4552,7 @@ dependencies = [
 name = "rustudio"
 version = "0.10.0"
 dependencies = [
+ "android-activity",
  "blake2",
  "blake3",
  "bytemuck",
@@ -4645,9 +4652,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustudio-android"
+version = "0.10.0"
+dependencies = [
+ "android-activity",
+ "log",
+ "rustudio",
+ "rustudio-core",
+]
+
+[[package]]
 name = "rustudio-core"
 version = "0.10.0"
 dependencies = [
+ "android_log-sys",
  "bytemuck",
  "chrono",
  "dirs",
@@ -4657,6 +4675,7 @@ dependencies = [
  "getrandom 0.3.4",
  "glam 0.30.10",
  "image",
+ "jni-sys 0.3.1",
  "js-sys",
  "libc",
  "log",
@@ -5766,6 +5785,7 @@ dependencies = [
  "rustls-pki-types",
  "sha1 0.11.0",
  "thiserror 2.0.21",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -5857,7 +5877,7 @@ dependencies = [
  "serde_json",
  "ureq-proto",
  "utf8-zero",
- "webpki-roots",
+ "webpki-roots 1.0.11",
 ]
 
 [[package]]
@@ -6224,6 +6244,15 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "url",
  "web-sys",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "0.26.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
+dependencies = [
+ "webpki-roots 1.0.11",
 ]
 
 [[package]]

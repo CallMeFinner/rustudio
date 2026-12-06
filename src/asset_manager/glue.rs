@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use rustudio_core::time::{Duration, Instant};
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 use rustudio_core::ios_dialog as rfd;
 
 use crate::app::Editor;
@@ -335,10 +335,7 @@ impl Editor {
             }
             return;
         }
-        let target_group = match self.asset_manager.persist.scope {
-            Scope::Group { group_id, .. } => Some(group_id),
-            _ => None,
-        };
+        let target_group = self.asset_manager_default_upload_group();
         let target_folder = self.asset_manager.persist.scope.folder_id().map(str::to_string);
         self.asset_manager.import_modal = Some(ImportModal {
             items,
@@ -346,6 +343,26 @@ impl Editor {
             target_folder,
             uploading: false,
         });
+    }
+
+    /// Picks the default upload destination group: explicit Group scope, else
+    /// `None` for explicit My Inventory scope, else the open experience's group
+    /// when editing a group-owned cloud place.
+    fn asset_manager_default_upload_group(&self) -> Option<u64> {
+        match self.asset_manager.persist.scope {
+            Scope::Group { group_id, .. } => Some(group_id),
+            Scope::MyInventory { .. } => None,
+            _ => self
+                .game
+                .doc
+                .cloud
+                .as_ref()
+                .filter(|c| {
+                    c.creator_type == rustudio_account::cloud::CreatorKind::Group
+                        && c.creator_id > 0
+                })
+                .map(|c| c.creator_id),
+        }
     }
 
     /// Opens the Bulk Import modal for browser-picked `(filename, bytes)` files.
@@ -362,10 +379,7 @@ impl Editor {
             }
             return;
         }
-        let target_group = match self.asset_manager.persist.scope {
-            Scope::Group { group_id, .. } => Some(group_id),
-            _ => None,
-        };
+        let target_group = self.asset_manager_default_upload_group();
         let target_folder = self.asset_manager.persist.scope.folder_id().map(str::to_string);
         self.asset_manager.import_modal = Some(ImportModal {
             items,

@@ -1,10 +1,19 @@
 import AVFoundation
+import CoreText
 import Darwin
 import Foundation
 import Metal
+import ObjectiveC
 import os
 import UIKit
 import UniformTypeIdentifiers
+
+private let iosTextTraitNone: @convention(c) (UnsafeRawPointer, Selector) -> Int = { _, _ in
+    UITextAutocapitalizationType.none.rawValue
+}
+private let iosTextTraitNo: @convention(c) (UnsafeRawPointer, Selector) -> Int = { _, _ in
+    UITextAutocorrectionType.no.rawValue
+}
 
 /// Native UIKit/AVFoundation bridge called from Rust (`crates/rustudio-core/src/ios_ffi.rs`).
 private final class RustudioIosBridge: NSObject {
@@ -15,6 +24,7 @@ private final class RustudioIosBridge: NSObject {
     private var imeHeightDp: Float = 0.0
     private var imeWasVisible = false
     private var inputBlurred = false
+    private var textTraitsInstalled = false
     private var lastMemoryWarning: Date?
     private var pendingOpenPaths: [String] = []
     private var activeScopedURLs: [URL] = []
@@ -112,7 +122,29 @@ private final class RustudioIosBridge: NSObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
+            self?.configureTextInputTraitsIfNeeded()
             self?.scanInbox()
+        }
+    }
+
+    /// Disables iOS autocorrect, auto-capitalization, spellcheck, smart quotes,
+    /// smart dashes, and smart insert/delete on winit's `WinitView` so Luau
+    /// scripts, identifiers, and chat inputs aren't mangled by the OS keyboard.
+    func configureTextInputTraitsIfNeeded() {
+        guard Thread.isMainThread, !textTraitsInstalled else { return }
+        guard let root = activeWindow()?.rootViewController?.view else { return }
+        textTraitsInstalled = true
+        let cls: AnyClass = type(of: root)
+        let noneImp = unsafeBitCast(iosTextTraitNone, to: IMP.self)
+        let noImp = unsafeBitCast(iosTextTraitNo, to: IMP.self)
+        class_replaceMethod(cls, Selector(("autocapitalizationType")), noneImp, "q@:")
+        class_replaceMethod(cls, Selector(("autocorrectionType")), noImp, "q@:")
+        class_replaceMethod(cls, Selector(("spellCheckingType")), noImp, "q@:")
+        class_replaceMethod(cls, Selector(("smartQuotesType")), noImp, "q@:")
+        class_replaceMethod(cls, Selector(("smartDashesType")), noImp, "q@:")
+        class_replaceMethod(cls, Selector(("smartInsertDeleteType")), noImp, "q@:")
+        if root.isFirstResponder {
+            root.reloadInputViews()
         }
     }
 
@@ -170,6 +202,7 @@ private final class RustudioIosBridge: NSObject {
 
     func safeInsets() -> (Float, Float, Float, Float) {
         if Thread.isMainThread {
+            configureTextInputTraitsIfNeeded()
             if let win = activeWindow() {
                 let insets = win.safeAreaInsets
                 var l = Float(insets.left)
@@ -271,6 +304,7 @@ private final class RustudioIosBridge: NSObject {
         inputBlurred = false
         lock.unlock()
         DispatchQueue.main.async {
+            self.configureTextInputTraitsIfNeeded()
             if let root = self.activeWindow()?.rootViewController?.view {
                 root.becomeFirstResponder()
             }
@@ -682,6 +716,43 @@ public func rustudio_ios_alert(
     let t = title.map { String(cString: $0) } ?? "Rustudio"
     let b = body.map { String(cString: $0) } ?? ""
     RustudioIosBridge.shared.presentAlert(title: t, body: b)
+}
+
+@_cdecl("rustudio_ios_fallback_fonts")
+public func rustudio_ios_fallback_fonts() -> UnsafeMutablePointer<CChar>? {
+    let fontNames = [
+        "AppleSymbols",
+        "STIXGeneral-Regular",
+        "PingFangSC-Regular",
+        "PingFangTC-Regular",
+        "HiraginoSans-W3",
+        "AppleSDGothicNeo-Regular",
+        "GeezaPro",
+        "Thonburi",
+        "DevanagariSangamMN",
+        "KohinoorBangla-Regular",
+        "ArialHebrew",
+    ]
+    var found: [String] = []
+    for name in fontNames {
+        let wanted = CTFontDescriptorCreateWithNameAndSize(name as CFString, 12.0)
+        guard let matched = CTFontDescriptorCreateMatchingFontDescriptor(wanted, nil),
+              let urlObj = CTFontDescriptorCopyAttribute(matched, kCTFontURLAttribute),
+              let url = urlObj as? URL
+        else {
+            continue
+        }
+        let path = url.path
+        if !path.isEmpty && !found.contains(path) {
+            found.append(path)
+        }
+    }
+    for fallback in ["/System/Library/Fonts/Core/AppleSymbols.ttf", "/System/Library/Fonts/Core/SFUI.ttf"] {
+        if FileManager.default.fileExists(atPath: fallback) && !found.contains(fallback) {
+            found.append(fallback)
+        }
+    }
+    return found.isEmpty ? nil : dupCString(found.joined(separator: "\n"))
 }
 
 @_cdecl("rustudio_ios_is_ipad")

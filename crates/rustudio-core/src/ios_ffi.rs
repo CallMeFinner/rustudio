@@ -47,6 +47,7 @@ unsafe extern "C" {
     ) -> *mut c_char;
 
     fn rustudio_ios_alert(title: *const c_char, body: *const c_char);
+    fn rustudio_ios_fallback_fonts() -> *mut c_char;
     fn rustudio_ios_is_ipad() -> bool;
 }
 
@@ -161,6 +162,16 @@ pub fn alert(title: &str, body: &str) {
     let t = to_cstring(title);
     let b = to_cstring(body);
     unsafe { rustudio_ios_alert(t.as_ptr(), b.as_ptr()) };
+}
+
+pub fn fallback_font_files() -> Vec<String> {
+    let Some(raw) = take_owned_string(unsafe { rustudio_ios_fallback_fonts() }) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// True when running on an iPad (`UIDevice.current.userInterfaceIdiom == .pad`).

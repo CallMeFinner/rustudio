@@ -50,13 +50,13 @@ pub mod snapshot;
 /// `shader.wgsl`.
 pub const SHADER_STACK_SIZE: usize = 8 * 1024 * 1024;
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 std::thread_local! {
     static IN_SHADER_STACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Runs `f` on an 8 MiB stack on iOS (inline on other targets).
-#[cfg(target_os = "ios")]
+/// Runs `f` on an 8 MiB stack on iOS/Android (inline on other targets).
+#[cfg(any(target_os = "ios", target_os = "android"))]
 pub(crate) fn with_shader_stack<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     if IN_SHADER_STACK.with(|c| c.get()) {
         return f();
@@ -75,7 +75,7 @@ pub(crate) fn with_shader_stack<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     })
 }
 
-#[cfg(all(not(target_os = "ios"), not(target_arch = "wasm32")))]
+#[cfg(all(not(any(target_os = "ios", target_os = "android")), not(target_arch = "wasm32")))]
 #[inline(always)]
 pub(crate) fn with_shader_stack<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     f()

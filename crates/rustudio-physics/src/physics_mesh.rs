@@ -572,7 +572,7 @@ pub fn shapes(id: u32, scale: Vec3, size: Vec3) -> Option<Arc<Vec<rapier3d::prel
     out.extend(p.tris.iter().map(|t| SharedShape::triangle(v(t[0]), v(t[1]), v(t[2]))));
     let out = Arc::new(out);
     let mut reg = registry().lock().ok()?;
-    let cap = if cfg!(target_os = "ios") { 256 } else { 4096 };
+    let cap = if cfg!(any(target_os = "ios", target_os = "android")) { 256 } else { 4096 };
     if reg.shapes.len() > cap {
         reg.shapes.clear();
     }
@@ -638,7 +638,7 @@ pub fn overlap_hull_shapes(
         .collect();
     let out = Arc::new(out);
     let mut reg = registry().lock().ok()?;
-    let cap = if cfg!(target_os = "ios") { 256 } else { 4096 };
+    let cap = if cfg!(any(target_os = "ios", target_os = "android")) { 256 } else { 4096 };
     if reg.overlap_hulls.len() > cap {
         reg.overlap_hulls.clear();
     }
@@ -819,7 +819,7 @@ pub fn collider_shape(id: u32, scale: Vec3, touch_only: bool, fixed: bool) -> Op
         }
     };
     if let Ok(mut c) = cache.lock() {
-        let cap = if cfg!(target_os = "ios") { 256 } else { 4096 };
+        let cap = if cfg!(any(target_os = "ios", target_os = "android")) { 256 } else { 4096 };
         if c.len() > cap {
             c.clear();
         }

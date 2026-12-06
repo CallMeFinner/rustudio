@@ -3485,6 +3485,15 @@ impl Editor {
                 self.game.snap_move = true;
                 self.ui.layout_dirty = true;
             }
+            MobileAction::LocalSpace => {
+                android_bridge::haptic(HapticKind::Tick);
+                if self.mobile_ui.open_drawer == Some(MobileDrawer::Anim) {
+                    self.toggle_anim_world_space();
+                } else {
+                    self.game.local_space = !self.game.local_space;
+                    self.ui.layout_dirty = true;
+                }
+            }
             MobileAction::Focus => {
                 android_bridge::haptic(HapticKind::Click);
                 if self.mobile_ui.open_drawer == Some(MobileDrawer::Anim) {
@@ -3642,7 +3651,7 @@ impl Editor {
             MobileAction::SwitchDesktopUi => {
                 android_bridge::haptic(HapticKind::Click);
                 ctx.options_mut(|o| {
-                    o.input_options.max_click_dist = 6.0;
+                    o.input_options.max_click_dist = if cfg!(any(target_os = "ios", target_os = "android")) { 14.0 } else { 6.0 };
                 });
                 rustudio_core::rustudio_settings::set_mobile_ui(false);
             }
@@ -3675,6 +3684,13 @@ impl Editor {
             MobileAction::BoxSelect => self.mobile_ui.box_select_mode,
             MobileAction::MultiSelectAdd => self.mobile_ui.multi_select_add,
             MobileAction::GridSnap => self.game.snap_move,
+            MobileAction::LocalSpace => {
+                if self.mobile_ui.open_drawer == Some(MobileDrawer::Anim) {
+                    !self.anim_dragger_state().1
+                } else {
+                    self.game.local_space
+                }
+            }
             MobileAction::Focus => {
                 self.game.cam.mode == rustudio_render::camera::CameraMode::Orbit
             }
@@ -3728,6 +3744,58 @@ impl Editor {
             MobileAction::Negate => Some("Part"),
             MobileAction::Separate => Some("Union"),
             _ => None,
+        }
+    }
+
+    fn mobile_action_icon(&self, action: MobileAction) -> &'static str {
+        match action {
+            MobileAction::LocalSpace => {
+                if self.is_mobile_action_active(action) {
+                    "cube"
+                } else {
+                    "world"
+                }
+            }
+            _ => action.icon(),
+        }
+    }
+
+    fn mobile_action_label(&self, action: MobileAction) -> &'static str {
+        match action {
+            MobileAction::LocalSpace => {
+                if self.is_mobile_action_active(action) {
+                    "Space: Local"
+                } else {
+                    "Space: World"
+                }
+            }
+            _ => action.label(),
+        }
+    }
+
+    fn mobile_action_short_label(&self, action: MobileAction) -> &'static str {
+        match action {
+            MobileAction::LocalSpace => {
+                if self.is_mobile_action_active(action) {
+                    "Local"
+                } else {
+                    "World"
+                }
+            }
+            _ => action.short_label(),
+        }
+    }
+
+    fn mobile_action_tooltip(&self, action: MobileAction) -> &'static str {
+        match action {
+            MobileAction::LocalSpace => {
+                if self.is_mobile_action_active(action) {
+                    "Transform Space: Local (tap for World)"
+                } else {
+                    "Transform Space: World (tap for Local)"
+                }
+            }
+            _ => action.label(),
         }
     }
 
@@ -4173,29 +4241,32 @@ impl Editor {
                                             }
                                             MenuItem::Action { action } => {
                                                 let active = self.is_mobile_action_active(*action);
+                                                let act_icon = self.mobile_action_icon(*action);
+                                                let act_short = self.mobile_action_short_label(*action);
+                                                let act_tip = self.mobile_action_tooltip(*action);
                                                 if use_scrollable_dock {
                                                     let enabled = self.is_mobile_action_enabled(*action);
                                                     let tint = Self::mobile_action_tint(*action, enabled);
                                                     let clicked = if dock_show_labels {
                                                         portrait_dock_tab(
                                                             ui,
-                                                            action.icon(),
-                                                            action.short_label(),
+                                                            act_icon,
+                                                            act_short,
                                                             dock_tab_w,
                                                             dock_tab_h,
                                                             active && enabled,
                                                             tint,
-                                                            action.label(),
+                                                            act_tip,
                                                         )
                                                         .clicked()
                                                     } else {
                                                         icon_pill(
                                                             ui,
-                                                            action.icon(),
+                                                            act_icon,
                                                             btn_sz,
                                                             active && enabled,
                                                             tint,
-                                                            action.label(),
+                                                            act_tip,
                                                         )
                                                         .clicked()
                                                     };
@@ -4207,7 +4278,7 @@ impl Editor {
                                                     let font_sz = if tab_w < 46.0 { 9.5 } else if tab_w < 54.0 { 10.5 } else { 11.5 };
                                                     let bg = if active { theme::accent() } else { Color32::TRANSPARENT };
                                                     let btn = egui::Button::new(
-                                                        RichText::new(action.short_label())
+                                                        RichText::new(act_short)
                                                             .size(font_sz)
                                                             .color(if active { Color32::WHITE } else { theme::text() }),
                                                     )
@@ -4263,17 +4334,17 @@ impl Editor {
                                                     let clicked = if use_icon_labels {
                                                         icon_labeled_pill(
                                                             ui,
-                                                            action.icon(),
-                                                            action.short_label(),
+                                                            act_icon,
+                                                            act_short,
                                                             tile_w,
                                                             tile_h,
                                                             active && enabled,
                                                             tint,
-                                                            action.label(),
+                                                            act_tip,
                                                         )
                                                         .clicked()
                                                     } else {
-                                                        icon_pill(ui, action.icon(), btn_sz, active && enabled, tint, action.label()).clicked()
+                                                        icon_pill(ui, act_icon, btn_sz, active && enabled, tint, act_tip).clicked()
                                                     };
                                                     if clicked && enabled {
                                                         pending_action = Some(*action);
@@ -4918,7 +4989,7 @@ impl Editor {
                             } else {
                                 Self::mobile_action_tint(*act, enabled)
                             };
-                            rustudio_engine::ti::paint(ui.painter(), icon_r, act.icon(), icon_col);
+                            rustudio_engine::ti::paint(ui.painter(), icon_r, self.mobile_action_icon(*act), icon_col);
                             let text_col = if enabled {
                                 Color32::WHITE
                             } else {
@@ -4927,7 +4998,7 @@ impl Editor {
                             ui.painter().text(
                                 Pos2::new(r.min.x + 30.0, r.center().y),
                                 Align2::LEFT_CENTER,
-                                act.label(),
+                                self.mobile_action_label(*act),
                                 FontId::proportional(12.5),
                                 text_col,
                             );
@@ -4973,7 +5044,7 @@ impl Editor {
             return;
         }
         let w = 236.0;
-        let est_h = 160.0;
+        let est_h = if pop.hit_part.is_some() { 200.0 } else { 196.0 };
         // Position safely ABOVE the thumb so the user's finger doesn't occlude the menu.
         let x = (pop.screen_pos.x - w * 0.5)
             .clamp(screen.min.x + insets[0].max(8.0), (screen.max.x - insets[2].max(8.0) - w).max(screen.min.x + 8.0));
@@ -5017,8 +5088,8 @@ impl Editor {
                             MobileAction::Lock,
                             MobileAction::Group,
                             MobileAction::Ungroup,
+                            MobileAction::LocalSpace,
                             MobileAction::DrawerProps,
-                            MobileAction::Delete,
                         ];
                         egui::Grid::new("ctx_part_grid")
                             .num_columns(2)
@@ -5026,16 +5097,18 @@ impl Editor {
                             .show(ui, |ui| {
                                 for (i, act) in actions.iter().enumerate() {
                                     let active = self.is_mobile_action_active(*act);
-                                    let fill = if *act == MobileAction::Delete {
-                                        Color32::from_rgba_unmultiplied(210, 62, 58, 175)
-                                    } else if active {
+                                    let fill = if active {
                                         theme::accent()
                                     } else {
                                         glass_ink(16)
                                     };
-                                    let btn = egui::Button::new(RichText::new(act.label()).size(12.0).color(Color32::WHITE))
-                                        .fill(fill)
-                                        .corner_radius(9.0);
+                                    let btn = egui::Button::new(
+                                        RichText::new(self.mobile_action_label(*act))
+                                            .size(12.0)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(fill)
+                                    .corner_radius(9.0);
                                     if ui.add_sized([102.0, 30.0], btn).clicked() {
                                         run_act = Some(*act);
                                         close = true;
@@ -5045,6 +5118,18 @@ impl Editor {
                                     }
                                 }
                             });
+                        ui.add_space(6.0);
+                        let del_btn = egui::Button::new(
+                            RichText::new(MobileAction::Delete.label())
+                                .size(12.0)
+                                .color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_rgba_unmultiplied(210, 62, 58, 175))
+                        .corner_radius(9.0);
+                        if ui.add_sized([210.0, 30.0], del_btn).clicked() {
+                            run_act = Some(MobileAction::Delete);
+                            close = true;
+                        }
                         let csg_acts: Vec<MobileAction> = [
                             MobileAction::Union,
                             MobileAction::Intersect,
@@ -5116,6 +5201,29 @@ impl Editor {
                                     }
                                     if i % 2 == 1 {
                                         ui.end_row();
+                                    }
+                                }
+                            });
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(2.0);
+                        egui::Grid::new("ctx_empty_toggles_grid")
+                            .num_columns(2)
+                            .spacing(Vec2::new(6.0, 6.0))
+                            .show(ui, |ui| {
+                                for act in [MobileAction::LocalSpace, MobileAction::GridSnap] {
+                                    let active = self.is_mobile_action_active(act);
+                                    let fill = if active { theme::accent() } else { glass_ink(16) };
+                                    let btn = egui::Button::new(
+                                        RichText::new(self.mobile_action_label(act))
+                                            .size(12.0)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(fill)
+                                    .corner_radius(9.0);
+                                    if ui.add_sized([102.0, 28.0], btn).clicked() {
+                                        run_act = Some(act);
+                                        close = true;
                                     }
                                 }
                             });
@@ -8322,9 +8430,9 @@ impl Editor {
                                                     } else {
                                                         "manual"
                                                     };
-                                                    let sh_def = if cfg!(target_os = "ios") { "reduced" } else { "full" };
-                                                    let ssao_def = if cfg!(target_os = "ios") { "off" } else { "on" };
-                                                    let gr_def = if cfg!(target_os = "ios") { "reduced" } else { "full" };
+                                                    let sh_def = if cfg!(any(target_os = "ios", target_os = "android")) { "reduced" } else { "full" };
+                                                    let ssao_def = if cfg!(any(target_os = "ios", target_os = "android")) { "off" } else { "on" };
+                                                    let gr_def = if cfg!(any(target_os = "ios", target_os = "android")) { "reduced" } else { "full" };
                                                     match id {
                                                         "auto" => {
                                                             rustudio_core::rustudio_settings::set_choice("quality", "automatic", q_def);
@@ -8567,6 +8675,14 @@ impl Editor {
                                                 action = Some("debug_report");
                                                 close = true;
                                             }
+                                            #[cfg(not(target_os = "ios"))]
+                                            {
+                                                ui.add_space(3.0);
+                                                if menu_tile(ui, inner_w, 32.0, "download", "Check for Updates") {
+                                                    action = Some("check_updates");
+                                                    close = true;
+                                                }
+                                            }
                                             ui.add_space(3.0);
                                             if menu_tile(ui, inner_w, 32.0, "sparkles", "Setup Wizard…") {
                                                 action = Some("setup_screen");
@@ -8577,7 +8693,7 @@ impl Editor {
                                         ui.add_space(5.0);
                                         if menu_tile(ui, inner_w, 34.0, "device-desktop", "Switch to Desktop UI") {
                                             ctx.options_mut(|o| {
-                                                o.input_options.max_click_dist = 6.0;
+                                                o.input_options.max_click_dist = if cfg!(any(target_os = "ios", target_os = "android")) { 14.0 } else { 6.0 };
                                             });
                                             rustudio_core::rustudio_settings::set_mobile_ui(false);
                                             close = true;

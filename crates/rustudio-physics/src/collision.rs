@@ -59,7 +59,7 @@ fn store() -> &'static Store {
         // On wasm32 (single-threaded) and iOS (strict 3 GiB Jetsam cap), do not
         // spawn V-HACD worker threads: anchored meshes use exact trimeshes
         // directly and moving/Hull meshes compute a single convex hull.
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         {
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -106,7 +106,7 @@ fn store() -> &'static Store {
 /// the voxel grid is V-HACD's own default 64³ for Precise and half that for
 /// Default, which Roblox documents as the coarser of the two.
 pub fn params(fidelity: u32) -> VHACDParameters {
-    let resolution = if cfg!(target_os = "ios") {
+    let resolution = if cfg!(any(target_os = "ios", target_os = "android")) {
         // 24³ (~14k voxels vs 262k at 64³) avoids 100+ MiB per-mesh spikes on iOS.
         24
     } else if fidelity == FIDELITY_PRECISE {
@@ -378,12 +378,12 @@ pub fn is_pending(id: &str, fidelity: u32) -> bool {
             )
         });
     }
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     {
         let _ = (id, fidelity);
         false
     }
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     {
         matches!(hulls(id, fidelity), Lookup::Pending)
     }
@@ -410,7 +410,7 @@ pub fn hulls(id: &str, fidelity: u32) -> Lookup {
     // RAM by hundreds of MiB when thousands of MeshParts enter Workspace at
     // once). Anchored Default/Precise MeshParts use `col::trimesh` directly in
     // physics.rs, while Hull / unanchored callers get a fast single convex hull.
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     let fidelity = {
         let _ = fidelity;
         FIDELITY_HULL
@@ -433,7 +433,7 @@ pub fn hulls(id: &str, fidelity: u32) -> Lookup {
                 None if rustudio_core::assets::mesh_triangles(id).is_none() => State::Missing(rustudio_core::time::Instant::now()),
                 None => State::Failed,
             };
-            #[cfg(target_os = "ios")]
+            #[cfg(any(target_os = "ios", target_os = "android"))]
             if states.len() >= 256 {
                 states.clear();
             }
@@ -523,7 +523,7 @@ pub fn touch_hull(s: &rp::SharedShape) -> rp::SharedShape {
     let out = touch_hull_uncached(s);
     TOUCH_HULL_DONE.with(|m| {
         let mut m = m.borrow_mut();
-        let cap = if cfg!(target_os = "ios") { 256 } else { 4096 };
+        let cap = if cfg!(any(target_os = "ios", target_os = "android")) { 256 } else { 4096 };
         if m.len() >= cap {
             m.clear();
         }

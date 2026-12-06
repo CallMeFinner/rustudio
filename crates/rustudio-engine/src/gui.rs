@@ -588,6 +588,14 @@ pub struct Gui {
     /// `egui` input time (seconds) when the current `TextBox` or inline text edit
     /// gained focus (guards against stale browser blur events on the opening frames).
     tb_focus_at: f64,
+    /// True when the currently focused `TextBox` gained focus programmatically via
+    /// Lua `CaptureFocus()` rather than from a direct user tap/click.
+    tb_script_focus: bool,
+    /// When true (Edit mode / Plugin GUIs), programmatic `TextBox:CaptureFocus()`
+    /// never opens the OS virtual keyboard on touch devices — only direct user
+    /// taps on a visible `TextBox` do. Prevents plugins (e.g. Eclipse Animator)
+    /// from popping the Android/iOS keyboard on every limb/part click.
+    pub suppress_script_ime: bool,
     /// Internal clipboard mirror (synced alongside OS clipboard via `ctx.copy_text`,
     /// also enables headless Ctrl+C/X/V).
     tb_clipboard: String,
@@ -2802,7 +2810,7 @@ impl Gui {
 
     fn gui_image_limits(&self) -> (u32, usize) {
         let low = rustudio_render::gpu_caps::is_low_vram_global();
-        let mobile = cfg!(any(target_arch = "wasm32", target_os = "ios")) && rustudio_core::rustudio_settings::mobile_ui();
+        let mobile = cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android")) && rustudio_core::rustudio_settings::mobile_ui();
         let oom = rustudio_render::gpu_health::oom_seen();
         let budget = rustudio_render::gpu_caps::gui_vram_budget();
         let (mut max_dim, mut max_mips) = if mobile {
@@ -2834,7 +2842,7 @@ impl Gui {
 
     fn fx_image_max_dim(&self) -> u32 {
         let low = rustudio_render::gpu_caps::is_low_vram_global();
-        let mobile = cfg!(any(target_arch = "wasm32", target_os = "ios")) && rustudio_core::rustudio_settings::mobile_ui();
+        let mobile = cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android")) && rustudio_core::rustudio_settings::mobile_ui();
         let oom = rustudio_render::gpu_health::oom_seen();
         let budget = rustudio_render::gpu_caps::gui_vram_budget();
         let mut max_dim = if low || mobile { 256u32 } else { u32::MAX };

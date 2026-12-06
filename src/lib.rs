@@ -121,6 +121,7 @@ pub mod service_visibility;
 pub mod studio_panels;
 pub mod start_page;
 pub mod group_icons;
+pub mod touch_scroll;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ui_shots;
 pub mod viewport;
@@ -508,6 +509,23 @@ fn window_arg(argv: &[String]) -> Option<(u32, u32)> {
     Some((w.parse().ok()?, h.parse().ok()?))
 }
 
+#[cfg(target_os = "android")]
+static PENDING_ANDROID_APP: std::sync::Mutex<Option<android_activity::AndroidApp>> =
+    std::sync::Mutex::new(None);
+
+/// Android `NativeActivity` entry point called from `crates/rustudio-android`.
+#[cfg(target_os = "android")]
+pub fn run_android(android_app: android_activity::AndroidApp) -> eframe::Result<()> {
+    if let Ok(mut slot) = PENDING_ANDROID_APP.lock() {
+        *slot = Some(android_app);
+    }
+    let r = run();
+    if rustudio_core::android_ffi::is_test_loop() {
+        rustudio_core::android_ffi::finish_activity();
+    }
+    r
+}
+
 /// The whole program: parse the command line and run the editor, a tool
 /// command or a harness run (`src/main.rs` calls this).
 #[cfg(not(target_arch = "wasm32"))]
@@ -608,7 +626,18 @@ pub fn run() -> eframe::Result<()> {
         }
     }
     // `--write-corpus DIR`: the fidelity corpus's place files, then exit.
-    let argv: Vec<String> = std::env::args().collect();
+    #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
+    let mut argv: Vec<String> = std::env::args().collect();
+    #[cfg(target_os = "android")]
+    if rustudio_core::android_ffi::is_test_loop() {
+        if argv.is_empty() {
+            argv.push("rustudio".into());
+        }
+        let out = rustudio_core::paths::home().join("test_loop_result.json");
+        argv.push("--demo".into());
+        argv.push("--self-test".into());
+        argv.push(out.to_string_lossy().into_owned());
+    }
     if let Some(i) = argv.iter().position(|a| a == "--write-corpus") {
         let dir = argv.get(i + 1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
         match fidelity::write_corpus(&dir) {
@@ -1320,9 +1349,9 @@ pub fn run() -> eframe::Result<()> {
         .with_title("rustudio")
         .with_app_id("rustudio")
         .with_icon(icon);
-    // On iOS, leave inner_size unset so winit uses the full native UIScreen bounds
-    // instead of a fixed desktop window size (which letterboxes the app).
-    if !cfg!(target_os = "ios") {
+    // On iOS/Android, leave inner_size unset so winit uses the full native screen
+    // bounds instead of a fixed desktop window size (which letterboxes the app).
+    if !cfg!(any(target_os = "ios", target_os = "android")) {
         viewport = viewport.with_inner_size(size);
     }
     // (--no-ui: any size, the view is the whole window; mobile screens are smaller)
@@ -1336,7 +1365,7 @@ pub fn run() -> eframe::Result<()> {
     if cfg!(windows) && is_test_run(&argv) {
         viewport = viewport.with_clamp_size_to_monitor_size(false);
     }
-    if !cfg!(target_os = "ios") {
+    if !cfg!(any(target_os = "ios", target_os = "android")) {
         if let Some(l) = &saved_layout {
             viewport = l.window_builder(viewport);
         }
@@ -1371,6 +1400,14 @@ pub fn run() -> eframe::Result<()> {
         event_loop_builder: Some(Box::new(|b| {
             use winit::platform::macos::EventLoopBuilderExtMacOS;
             b.with_default_menu(false);
+        })),
+        // Android: hand the NativeActivity AndroidApp to winit's event loop.
+        #[cfg(target_os = "android")]
+        event_loop_builder: Some(Box::new(|b| {
+            use winit::platform::android::EventLoopBuilderExtAndroid;
+            if let Some(app) = PENDING_ANDROID_APP.lock().ok().and_then(|mut s| s.take()) {
+                b.with_android_app(app);
+            }
         })),
         ..Default::default()
     };

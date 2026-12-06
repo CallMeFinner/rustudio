@@ -57,7 +57,7 @@ pub(crate) fn spawn_io(job: impl FnOnce() + Send + 'static) {
     });
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
-        let workers = if cfg!(target_os = "ios") { 6 } else { 16 };
+        let workers = if cfg!(any(target_os = "ios", target_os = "android")) { 6 } else { 16 };
         for i in 0..workers {
             let _ = std::thread::Builder::new()
                 .name(format!("domain-io-{i}"))

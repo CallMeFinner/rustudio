@@ -1287,6 +1287,26 @@ impl Editor {
         })
     }
 
+    /// Returns true when `p` hits an unlocked part belonging to the current
+    /// selection (directly selected or inside a selected Model). Used by touch
+    /// mode so dragging a selected part free-drags it while locking camera
+    /// orbit, whereas dragging empty space or unselected parts orbits normally.
+    pub fn is_selected_draggable_at(&self, rect: Rect, p: Pos2) -> bool {
+        if !self.has_selected_parts() {
+            return false;
+        }
+        let Some(raw) = self.pick(rect, p, true) else {
+            return false;
+        };
+        if matches!(self.game.doc.prop(raw, "Locked"), Some(Variant::Bool(true))) {
+            return false;
+        }
+        let target = self.pick(rect, p, false).unwrap_or(raw);
+        self.game.doc.selection.contains(&raw)
+            || self.game.doc.selection.contains(&target)
+            || self.selected_parts().contains(&raw)
+    }
+
     /// Starts dragging the part under `p`; false when there is none (the
     /// caller starts a selection box instead).
     pub fn start_part_drag(&mut self, rect: Rect, p: Pos2, add: bool) -> bool {

@@ -103,7 +103,11 @@ pub fn cookie_file() -> PathBuf {
     let base = std::env::var_os("HOME")
         .map(|h| PathBuf::from(h).join("Library/Application Support"))
         .unwrap_or_else(|| PathBuf::from("."));
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(target_os = "android")]
+    let base = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join("config"))
+        .unwrap_or_else(|| PathBuf::from("."));
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
     base.join("rustudio").join("roblox-cookie")
 }
@@ -126,7 +130,7 @@ fn keyring_disabled() -> bool {
 /// rustudio key roblox-cookie`, plus `user <id>` for saved accounts). The
 /// keyring crate looks items up by `service` and `username`, so it doesn't
 /// see them. One is read once, moved into the keyring and then removed.
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios")), not(test)))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), not(test)))]
 mod legacy {
     use super::Cookie;
     use std::process::{Command, Stdio};
@@ -157,7 +161,7 @@ mod legacy {
 }
 
 /// Nothing was ever stored with `secret-tool` here.
-#[cfg(not(any(all(unix, not(any(target_os = "macos", target_os = "ios"))), test)))]
+#[cfg(not(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))), test)))]
 mod legacy {
     use super::Cookie;
 

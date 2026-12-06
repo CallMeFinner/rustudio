@@ -125,11 +125,12 @@ impl Editor {
         self.game.keep_game_settings = self.harness.keeps_game_settings();
         // Deterministic editor self-tests inspect intermediate VM state.
         let threaded = self.game.use_gameplay_worker() && self.harness.selftest.is_none();
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             self.game.textures.evict_all_loose();
             self.game.assets.trim_memory();
         }
+        self.flush_pending_asset_retries_for_play();
         self.release_anim_editor_for_play();
         self.plugins.stop_edit_audio_vm_state();
         self.with_game_host(|game, host| {
@@ -154,11 +155,12 @@ impl Editor {
         self.game.keep_game_settings = self.harness.keeps_game_settings();
         self.game.allow_multi_window = !self.harness.run.no_ui;
         let threaded = self.game.use_gameplay_worker() && self.harness.selftest.is_none();
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             self.game.textures.evict_all_loose();
             self.game.assets.trim_memory();
         }
+        self.flush_pending_asset_retries_for_play();
         self.release_anim_editor_for_play();
         self.plugins.stop_edit_audio_vm_state();
         let count = client_count.min(8);
@@ -234,10 +236,11 @@ impl Editor {
 
     pub fn stop_play(&mut self) {
         self.with_game_host(|game, host| game.stop_play(host));
+        self.flush_pending_asset_retries_for_play();
         self.release_anim_editor_for_play();
         self.plugins.stop_edit_audio_vm_state();
         self.finish_stopped_plugin_playtest();
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             self.game.textures.evict_all_loose();
             self.game.assets.trim_memory();

@@ -122,24 +122,24 @@ pub fn decode_with_orig_size(bytes: &[u8], mobile_max_dim: u32) -> Result<(Rgba,
         ));
     };
     let orig = [img.width, img.height];
-    #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     let img = if crate::rustudio_settings::mobile_ui() && mobile_max_dim > 0 {
         downsample_max(img, mobile_max_dim)
     } else {
         img
     };
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     let _ = mobile_max_dim;
     Ok((img, orig))
 }
 
 /// Decodes PNG, JPEG or DDS bytes, detected by magic number.
 pub fn decode(bytes: &[u8]) -> Result<Rgba, String> {
-    let max_dim = if cfg!(target_os = "ios") { 512 } else { 256 };
+    let max_dim = if cfg!(any(target_os = "ios", target_os = "android")) { 512 } else { 256 };
     decode_with_orig_size(bytes, max_dim).map(|(img, _)| img)
 }
 
-#[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 fn downsample_max(mut img: Rgba, max_dim: u32) -> Rgba {
     while img.width > max_dim || img.height > max_dim {
         let nw = (img.width / 2).max(1);
@@ -845,7 +845,7 @@ pub type Decoded = Result<(Rgba, Option<Vec<u8>>, Option<Waiting>), String>;
 /// load's hundreds of images (each with its mip chain, ~10 MB at 1024²)
 /// otherwise all sat in memory at once.
 static WAITING_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-const WAITING_LIMIT: usize = if cfg!(target_os = "ios") { 16 << 20 } else { 192 << 20 };
+const WAITING_LIMIT: usize = if cfg!(any(target_os = "ios", target_os = "android")) { 16 << 20 } else { 192 << 20 };
 
 /// A decoded image's share of WAITING_BYTES, given back when it is dropped
 /// (uploaded, or its cache gone).
@@ -933,7 +933,7 @@ pub fn decode_async(bytes: std::sync::Arc<Vec<u8>>, done: std::sync::mpsc::Sende
     let pool = POOL.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<Job>();
         let rx = std::sync::Arc::new(Mutex::new(rx));
-        let n = if cfg!(target_os = "ios") {
+        let n = if cfg!(any(target_os = "ios", target_os = "android")) {
             // Single async decode worker on iOS avoids multi-thread 4K image
             // spikes and extra libmalloc per-thread magazine arenas.
             1

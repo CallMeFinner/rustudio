@@ -3,9 +3,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use rustudio_core::time::Instant;
+use rustudio_core::time::{Duration, Instant};
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 use rustudio_core::ios_dialog as rfd;
 
 use egui::RichText;
@@ -241,6 +241,19 @@ use crate::run_harness::{RunHarness, frame_grid};
 pub use crate::run_harness::{EXIT_CODE, HarnessAction, save_png};
 use rustudio_render::{camera::Camera, scene::Scene};
 
+/// Bounded backoff retry entry for textures and TexturePacks inside a
+/// recently inserted model (whose child image assets may still be clearing
+/// Roblox moderation/propagation right after upload).
+#[derive(Debug, Clone)]
+pub struct PendingAssetRetry {
+    pub ids: Vec<u64>,
+    pub packs: Vec<u64>,
+    pub attempt: u8,
+    pub next_at: Instant,
+}
+
+const ASSET_RETRY_DELAYS_SECS: [u64; 5] = [2, 4, 8, 15, 30];
+
 pub struct Editor {
     pub game: Game,
     pub tool: Tool,
@@ -350,6 +363,9 @@ pub struct Editor {
     pub toolbox: crate::toolbox::Toolbox,
     /// The Asset Manager panel's state (src/asset_manager), kept while hidden.
     pub asset_manager: crate::asset_manager::AssetManager,
+    /// Bounded backoff retries for textures/packs inside recently inserted models
+    /// whose child image assets may still be moderating on Roblox.
+    pub pending_asset_retries: Vec<PendingAssetRetry>,
     /// The MicroProfiler window while its tab is open (recording runs while
     /// it exists; dropping it stops recording).
     pub profiler: Option<rustudio_profiler_ui::ProfilerWindow>,
@@ -482,6 +498,8 @@ pub struct RustudioApp {
     /// The window's egui context, for the ticks run between frames.
     egui_ctx: Option<egui::Context>,
     last_hidden_tick: Instant,
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    touch_scroll: crate::touch_scroll::TouchScroll,
     /// Last `rustudio_engine::theme::rev()` applied to `egui_ctx`.
     applied_theme_rev: u64,
     /// Last `crate::addons::font_config_rev()` applied to `egui_ctx`.
@@ -838,6 +856,7 @@ impl RustudioApp {
             terrain_ed: Default::default(),
             toolbox: Default::default(),
             asset_manager: Default::default(),
+            pending_asset_retries: Vec::new(),
             profiler: None,
             toolbox_vf: Default::default(),
             fly_held: 0.0,
@@ -1017,7 +1036,13 @@ impl RustudioApp {
             ed.start.open_page(&page);
             #[cfg(any(target_os = "android", target_os = "ios"))]
             if !forced && !rustudio_core::rustudio_settings::setup_done() {
-                ed.ui.setup_open = true;
+                #[cfg(target_os = "android")]
+                let is_test = rustudio_core::android_ffi::is_test_loop();
+                #[cfg(not(target_os = "android"))]
+                let is_test = false;
+                if !is_test {
+                    ed.ui.setup_open = true;
+                }
             }
         }
         // The last session's layout and view settings (plain runs only).
@@ -1063,6 +1088,8 @@ impl RustudioApp {
             plugins_ticked_between_frames: false,
             egui_ctx: None,
             last_hidden_tick: Instant::now(),
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            touch_scroll: Default::default(),
             applied_theme_rev: theme::rev(),
             applied_font_rev: crate::addons::font_config_rev(),
             dock,
@@ -1078,6 +1105,136 @@ impl RustudioApp {
 // ------------------------------------------------------------------ logging
 
 impl Editor {
+    pub fn schedule_inserted_asset_retries(&mut self, ids: Vec<u64>, packs: Vec<u64>) {
+        if ids.is_empty() && packs.is_empty() {
+            return;
+        }
+        let next_at = Instant::now() + Duration::from_secs(ASSET_RETRY_DELAYS_SECS[0]);
+        self.pending_asset_retries.push(PendingAssetRetry {
+            ids,
+            packs,
+            attempt: 0,
+            next_at,
+        });
+        if self.pending_asset_retries.len() > 64 {
+            let excess = self.pending_asset_retries.len() - 64;
+            self.pending_asset_retries.drain(0..excess);
+        }
+    }
+
+    /// Clears any currently failed IDs/packs in `pending_asset_retries` before
+    /// starting Play so Play mode retries freshly moderated mesh textures.
+    pub fn flush_pending_asset_retries_for_play(&mut self) {
+        if self.pending_asset_retries.is_empty() {
+            return;
+        }
+        let mut all_ids = Vec::new();
+        let mut all_packs = Vec::new();
+        for entry in &self.pending_asset_retries {
+            for &id in &entry.ids {
+                if (self.game.assets.is_failed_id(id) || self.game.textures.is_failed_id(id))
+                    && !all_ids.contains(&id)
+                {
+                    all_ids.push(id);
+                }
+            }
+            for &pack in &entry.packs {
+                if rustudio_render::matpack::is_surface_appearance_pack_failed(pack)
+                    && !all_packs.contains(&pack)
+                {
+                    all_packs.push(pack);
+                }
+            }
+        }
+        let mut cleared = self.game.assets.retry_ids(&all_ids);
+        cleared |= self.game.textures.retry_ids(&all_ids);
+        for &pack in &all_packs {
+            cleared |= rustudio_render::matpack::retry_surface_appearance_pack(pack);
+        }
+        if cleared {
+            self.game.asset_gen += 1;
+        }
+    }
+
+    pub fn tick_pending_asset_retries(&mut self, ctx: &egui::Context) {
+        if self.pending_asset_retries.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut any_cleared = false;
+        let mut earliest: Option<Instant> = None;
+        let mut i = 0;
+        while i < self.pending_asset_retries.len() {
+            if now < self.pending_asset_retries[i].next_at {
+                let t = self.pending_asset_retries[i].next_at;
+                earliest = Some(earliest.map_or(t, |e| e.min(t)));
+                i += 1;
+                continue;
+            }
+            let failed_ids: Vec<u64> = self.pending_asset_retries[i]
+                .ids
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    self.game.assets.is_failed_id(id) || self.game.textures.is_failed_id(id)
+                })
+                .collect();
+            let pending_ids = self.pending_asset_retries[i]
+                .ids
+                .iter()
+                .any(|&id| self.game.assets.is_pending_id(id));
+            let failed_packs: Vec<u64> = self.pending_asset_retries[i]
+                .packs
+                .iter()
+                .copied()
+                .filter(|&p| rustudio_render::matpack::is_surface_appearance_pack_failed(p))
+                .collect();
+            let pending_packs = self.pending_asset_retries[i]
+                .packs
+                .iter()
+                .any(|&p| rustudio_render::matpack::is_surface_appearance_pack_pending(p));
+
+            if failed_ids.is_empty() && failed_packs.is_empty() {
+                if pending_ids || pending_packs {
+                    let t = now + Duration::from_secs(1);
+                    self.pending_asset_retries[i].next_at = t;
+                    earliest = Some(earliest.map_or(t, |e| e.min(t)));
+                    i += 1;
+                } else {
+                    self.pending_asset_retries.remove(i);
+                }
+                continue;
+            }
+
+            let mut cleared = self.game.assets.retry_ids(&failed_ids);
+            cleared |= self.game.textures.retry_ids(&failed_ids);
+            for &pack in &failed_packs {
+                cleared |= rustudio_render::matpack::retry_surface_appearance_pack(pack);
+            }
+            any_cleared |= cleared;
+
+            let next_attempt = self.pending_asset_retries[i].attempt + 1;
+            if let Some(&delay_s) = ASSET_RETRY_DELAYS_SECS.get(next_attempt as usize) {
+                let t = now + Duration::from_secs(delay_s);
+                self.pending_asset_retries[i].attempt = next_attempt;
+                self.pending_asset_retries[i].next_at = t;
+                earliest = Some(earliest.map_or(t, |e| e.min(t)));
+                i += 1;
+            } else {
+                self.pending_asset_retries.remove(i);
+            }
+        }
+        if any_cleared {
+            self.game.asset_gen += 1;
+            ctx.request_repaint();
+        } else if let Some(t) = earliest {
+            ctx.request_repaint_after(
+                t.saturating_duration_since(now)
+                    .max(Duration::from_millis(250)),
+            );
+        }
+    }
+
     pub fn push_log(&mut self, level: Level, text: impl Into<String>) {
         let text = text.into();
         rustudio_core::log::record_output(level, &text);
@@ -4140,7 +4297,9 @@ impl eframe::App for RustudioApp {
                 }
             }
         }
-        #[cfg(target_os = "ios")]
+        #[cfg(target_os = "android")]
+        drain_android_ime_events(raw);
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             // egui-winit 0.36 populates `raw.safe_area_insets` from UIKit's
             // `UIWindow.safeAreaInsets`, which shrinks `ctx.content_rect()`.
@@ -4155,6 +4314,36 @@ impl eframe::App for RustudioApp {
             // 4096x2048), whereas clamping to 4096 on 3x Retina causes glyph
             // atlas repacks/resets that corrupt cached text UVs.
             raw.safe_area_insets = Some(egui::SafeAreaInsets::default());
+            raw.events.retain(|event| !matches!(event, egui::Event::PointerGone));
+            ctx.options_mut(|options| {
+                options.input_options.max_click_dist = options.input_options.max_click_dist.max(14.0);
+                options.input_options.max_click_duration = options.input_options.max_click_duration.max(1.2);
+            });
+            ctx.all_styles_mut(|style| style.interaction.tooltip_delay = 3600.0);
+            let viewport = self.ed.game.viewport_rect;
+            let viewport_layer = self.ed.hud.viewport_layer;
+            let ribbon = self.ed.hud.ribbon_rect;
+            let ribbon_layer = self.ed.hud.ribbon_layer;
+            let stick_zone = self.ed.mobile_ui.joystick_zone_rect;
+            let alt_zone = self.ed.mobile_ui.altitude_zone_rect;
+            let block_scroll = self.ed.mobile_ui.customize_mode || self.ed.mobile_ui.script_touch_select;
+            let scrolling = self.touch_scroll.process(raw, |pos| {
+                if block_scroll || stick_zone.contains(pos) || alt_zone.contains(pos) {
+                    return false;
+                }
+                let layer = ctx.layer_id_at(pos);
+                let on_ribbon = ribbon.is_some_and(|r| r.contains(pos))
+                    && (ribbon_layer.is_none() || layer == ribbon_layer);
+                if on_ribbon {
+                    return false;
+                }
+                let on_viewport = viewport.contains(pos)
+                    && (layer.is_none() || (viewport_layer.is_some() && layer == viewport_layer));
+                !on_viewport
+            });
+            if scrolling {
+                ctx.request_repaint();
+            }
         }
         // A scripted run's window on Windows sits on the real desktop: the
         // person's (or an idle session's) mouse pointer over it would hover
@@ -4253,6 +4442,19 @@ const HIDDEN_PLAY_INTERVAL: std::time::Duration = std::time::Duration::from_micr
 const HIDDEN_LIVE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
 impl RustudioApp {
+    /// Resets frame timing and pacing state when the OS brings the app back
+    /// to the foreground (e.g. after switching apps on iOS) to avoid a
+    /// post-resume delta/FPS spike.
+    pub fn on_resumed(&mut self) {
+        let now = Instant::now();
+        self.ed.last_frame = now;
+        self.last_hidden_tick = now;
+        self.ed.fps = 60.0;
+        if let Some(ctx) = &self.egui_ctx {
+            ctx.request_repaint();
+        }
+    }
+
     /// Work due between frames: plugin ticks, and while the compositor sends
     /// no redraws (`hidden`: another workspace, minimized) the playtest and
     /// Team Create, which Studio keeps running behind other windows.
@@ -4383,6 +4585,40 @@ impl RustudioApp {
         #[cfg(target_os = "macos")]
         for p in crate::macos::take_opened() {
             ed.request(PendingAction::Open(Some(p)));
+        }
+        // Files opened from Android intents / Open With + low-memory trimming.
+        #[cfg(target_os = "android")]
+        {
+            while let Some(p) = rustudio_core::android_ffi::take_pending_open_url() {
+                ed.request(PendingAction::Open(Some(p)));
+            }
+            static LAST_TRIM: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+            if rustudio_core::platform::low_memory() {
+                let should_trim = LAST_TRIM.lock().ok().is_some_and(|mut slot| {
+                    let due = slot.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(10));
+                    if due {
+                        *slot = Some(std::time::Instant::now());
+                    }
+                    due
+                });
+                if should_trim {
+                    log::warn!(
+                        target: "rustudio::mem",
+                        "[mem] Android low-memory trim | {}",
+                        ed.game.memory_detail()
+                    );
+                    ed.game.trim_play_memory();
+                    ed.game.assets.trim_memory();
+                    ed.game.textures.evict_all_loose();
+                    rustudio_core::assets::clear_mesh_triangles_cache();
+                    rustudio_core::mesh_bvh::clear_cache();
+                    rustudio_physics::physics::clear_caches();
+                    rustudio_engine::gui::clear_measured_cache();
+                    rustudio_engine::runtime::domains::media::clear_pcm_cache();
+                    rustudio_core::heap::trim();
+                    rustudio_core::android_telemetry::flush_now();
+                }
+            }
         }
         // Files opened from iOS Files / AirDrop / Share Sheet.
         #[cfg(target_os = "ios")]
@@ -4520,6 +4756,9 @@ impl RustudioApp {
                 }
             }
         }
+        if std::mem::take(&mut ed.ui.check_updates_requested) {
+            self.updater.check_now();
+        }
         if let crate::update::Action::Restart = self.updater.show(&ctx) {
             ed.request(PendingAction::Restart);
         }
@@ -4564,6 +4803,7 @@ impl RustudioApp {
         if ed.native_tool_loaded(crate::plugin_host::builtin_suite::ASSET_MANAGER_ID) {
             ed.asset_manager_tick(&ctx);
         }
+        ed.tick_pending_asset_retries(&ctx);
         if ed.native_tool_loaded(crate::plugin_host::builtin_suite::TOOLBOX_ID) {
             ed.toolbox_harness_tick();
         }
@@ -5400,6 +5640,10 @@ impl RustudioApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         ed.export_jobs.modal(&ctx, rustudio_core::rustudio_settings::mobile_ui());
+        #[cfg(target_os = "android")]
+        sync_android_keyboard(&ctx);
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        lift_for_keyboard(&ctx);
         #[cfg(any(target_os = "ios", target_os = "android"))]
         flush_mobile_clipboard_commands(&ctx);
         crate::christmas::paint_overlay(&ctx);
@@ -5413,6 +5657,26 @@ impl RustudioApp {
         ed.ui_shots_tick(&ctx);
         let work_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
         ed.last_work_ms = work_ms;
+        #[cfg(target_os = "android")]
+        {
+            rustudio_core::android_telemetry::record_frame(dt * 1000.0, work_ms);
+            let mode = if ed.game.is_playing() {
+                "play"
+            } else if ed.hud.viewport_drawn {
+                "edit"
+            } else {
+                "start"
+            };
+            let vp = ctx.content_rect();
+            let dpr = ctx.pixels_per_point();
+            rustudio_core::android_telemetry::maybe_emit_perf_heartbeat(
+                mode,
+                (vp.width() * dpr).round() as u32,
+                (vp.height() * dpr).round() as u32,
+                dpr,
+                || ed.game.memory_detail(),
+            );
+        }
         if rustudio_core::profiler::active() {
             rustudio_player::profiler_counters::sample(&ed.game);
             #[cfg(not(target_arch = "wasm32"))]
@@ -6072,6 +6336,176 @@ fn set_starter_gui_shown_in(doc: &mut Document, shown: bool) {
             vec![(sg, rbx_dom_weak::ustr("ShowDevelopmentGui"), rbx_dom_weak::types::Variant::Bool(shown))],
             None,
         );
+    }
+}
+
+/// Injects queued IME text/key events from Android's `ImeBridgeView` into `RawInput`.
+#[cfg(target_os = "android")]
+fn drain_android_ime_events(raw: &mut egui::RawInput) {
+    let push_key = |events: &mut Vec<egui::Event>, key: egui::Key| {
+        events.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        events.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+    };
+    for ev in rustudio_core::android_ffi::take_ime_events() {
+        if let Some(text) = ev.strip_prefix("T:") {
+            if !text.is_empty() {
+                raw.events.push(egui::Event::Text(text.to_string()));
+            }
+        } else if let Some(n_str) = ev.strip_prefix("B:") {
+            let count = n_str.parse::<usize>().unwrap_or(1).min(64);
+            for _ in 0..count {
+                push_key(&mut raw.events, egui::Key::Backspace);
+            }
+        } else if ev == "E" {
+            push_key(&mut raw.events, egui::Key::Enter);
+        } else if let Some(k) = ev.strip_prefix("K:") {
+            let key = match k {
+                "tab" => Some(egui::Key::Tab),
+                "left" => Some(egui::Key::ArrowLeft),
+                "right" => Some(egui::Key::ArrowRight),
+                "up" => Some(egui::Key::ArrowUp),
+                "down" => Some(egui::Key::ArrowDown),
+                "esc" => Some(egui::Key::Escape),
+                _ => None,
+            };
+            if let Some(k) = key {
+                push_key(&mut raw.events, k);
+            }
+        }
+    }
+}
+
+/// Edge-triggered, debounced Android soft-keyboard controller backed by
+/// `RustudioActivity`'s `ImeBridgeView`. Prevents close/reopen flicker during
+/// 1-frame focus transitions and syncs user-initiated keyboard dismissal back
+/// to egui focus.
+#[cfg(target_os = "android")]
+fn sync_android_keyboard(ctx: &egui::Context) {
+    use std::sync::Mutex;
+    struct State {
+        shown: bool,
+        shown_at: Option<std::time::Instant>,
+        hide_since: Option<std::time::Instant>,
+    }
+    static STATE: Mutex<State> = Mutex::new(State {
+        shown: false,
+        shown_at: None,
+        hide_since: None,
+    });
+
+    let wants_ime = ctx.output(|o| o.ime.is_some());
+    let blurred = rustudio_core::android_ffi::take_input_blurred();
+
+    let Ok(mut st) = STATE.lock() else { return };
+    if blurred && st.shown && st.shown_at.is_none_or(|t| t.elapsed() > std::time::Duration::from_millis(350)) {
+        st.shown = false;
+        st.shown_at = None;
+        st.hide_since = None;
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
+        return;
+    }
+
+    if wants_ime {
+        st.hide_since = None;
+        if !st.shown {
+            st.shown = true;
+            st.shown_at = Some(std::time::Instant::now());
+            rustudio_core::android_ffi::show_keyboard();
+        }
+        // Keep draining `ImeBridgeView` commits promptly even on static screens (e.g. Start Page).
+        ctx.request_repaint_after(std::time::Duration::from_millis(33));
+    } else if st.shown {
+        let now = std::time::Instant::now();
+        let since = *st.hide_since.get_or_insert(now);
+        if now.duration_since(since) >= std::time::Duration::from_millis(180) {
+            st.shown = false;
+            st.shown_at = None;
+            st.hide_since = None;
+            rustudio_core::android_ffi::hide_keyboard();
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        }
+    }
+}
+
+/// Global mobile keyboard-avoidance fallback: if the focused caret (or single-line
+/// input) still sits below the visible area above the virtual keyboard after
+/// per-panel Mobile UI layout, smoothly translates egui layers upward just
+/// enough to uncover it — without pushing tall editors (like Script Editor) off
+/// the top of the screen.
+#[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+fn lift_for_keyboard(ctx: &egui::Context) {
+    let ppp = ctx.pixels_per_point();
+    let keyboard = crate::android_bridge::ime_height_dp(ppp);
+    let mut target = 0.0f32;
+    if keyboard > 40.0 {
+        // Prefer the exact caret rectangle (`ime.cursor_rect`) over the full widget
+        // rect so tall multi-line editors (Script Editor) never lift the whole
+        // screen upward when the cursor is already visible near the top.
+        let ime_cursor = ctx.output(|output| {
+            output.ime.and_then(|ime| {
+                (ime.cursor_rect.height() > 0.0 && ime.cursor_rect.width() >= 0.0)
+                    .then_some(ime.cursor_rect)
+            })
+        });
+        let field = ime_cursor
+            .or_else(|| {
+                ctx.memory(|memory| memory.focused())
+                    .and_then(|id| ctx.read_response(id))
+                    .map(|response| response.rect)
+                    .filter(|r| r.height() <= 120.0)
+            })
+            .or_else(|| {
+                ctx.output(|output| output.ime.map(|ime| ime.rect))
+                    .filter(|r| r.height() <= 120.0)
+            });
+        if let Some(rect) = field {
+            let safe_top = ctx.content_rect().min.y
+                + crate::android_bridge::safe_insets_dp(ppp)[1]
+                + 8.0;
+            let visible = ctx.content_rect().max.y - keyboard - 16.0;
+            let max_lift = (rect.min.y - safe_top).max(0.0).min(keyboard);
+            target = (rect.max.y - visible).clamp(0.0, max_lift);
+        }
+    }
+    let id = egui::Id::new("ios_keyboard_lift");
+    let current = ctx.data(|data| data.get_temp::<f32>(id)).unwrap_or(0.0);
+    let next = if (target - current).abs() < 0.5 {
+        target
+    } else {
+        current + (target - current) * 0.35
+    };
+    if next != current {
+        ctx.data_mut(|data| data.insert_temp(id, next));
+        ctx.request_repaint();
+    }
+    if next == 0.0 && current == 0.0 {
+        return;
+    }
+    let transform = if next == 0.0 {
+        egui::emath::TSTransform::IDENTITY
+    } else {
+        egui::emath::TSTransform::from_translation(egui::vec2(0.0, -next))
+    };
+    let layers: Vec<egui::LayerId> = ctx.memory(|memory| memory.layer_ids().collect());
+    for layer in layers {
+        ctx.set_transform_layer(layer, transform);
     }
 }
 

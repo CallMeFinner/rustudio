@@ -1070,9 +1070,8 @@ pub fn open_plugins_folder(m: &mut PluginManager) {
     #[cfg(not(target_arch = "wasm32"))]
     match m.store.ensure_plugins_dir() {
         Ok(d) => {
-            let opener = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-            if !cfg!(any(target_os = "ios", target_os = "android")) && std::env::var_os("RUSTUDIO_NO_OPEN").is_none() {
-                let _ = std::process::Command::new(opener).arg(&d).spawn();
+            if !cfg!(target_os = "android") && std::env::var_os("RUSTUDIO_NO_OPEN").is_none() {
+                let _ = rustudio_core::platform::open_path(&d);
             }
             m.lines.push(super::manager::Line { level: super::watcher::Level::Info, text: format!("Plugins folder: {}", d.display()) });
         }

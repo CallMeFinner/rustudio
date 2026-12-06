@@ -517,7 +517,7 @@ fn pcm_cached(id: &str) -> Option<Arc<Pcm>> {
 fn pcm_store(id: &str, p: Arc<Pcm>) {
     if let Ok(mut g) = PCM.lock() {
         let map = g.get_or_insert_with(HashMap::new);
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             const MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
             const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
@@ -563,7 +563,7 @@ fn decode_jobs() -> &'static std::sync::mpsc::Sender<DecodeJob> {
     JOBS.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<DecodeJob>();
         let rx = Arc::new(Mutex::new(rx));
-        let workers = if cfg!(target_os = "ios") { 1 } else { 2 };
+        let workers = if cfg!(any(target_os = "ios", target_os = "android")) { 1 } else { 2 };
         // A place can load many SoundIds in one step. Bound the decoding
         // concurrency so a burst cannot spawn a worker per Sound.
         for _ in 0..workers {
@@ -591,7 +591,7 @@ fn probe_jobs() -> &'static std::sync::mpsc::Sender<ProbeJob> {
     JOBS.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<ProbeJob>();
         let rx = Arc::new(Mutex::new(rx));
-        let workers = if cfg!(target_os = "ios") { 1 } else { 2 };
+        let workers = if cfg!(any(target_os = "ios", target_os = "android")) { 1 } else { 2 };
         for _ in 0..workers {
             let rx = rx.clone();
             std::thread::spawn(move || loop {

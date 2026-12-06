@@ -34,8 +34,14 @@ pub mod paths;
 pub mod platform;
 #[cfg(target_os = "ios")]
 pub mod ios_ffi;
-#[cfg(target_os = "ios")]
+#[cfg(target_os = "android")]
+pub mod android_ffi;
+#[cfg(target_os = "android")]
+pub mod android_telemetry;
+#[cfg(any(target_os = "ios", target_os = "android"))]
 pub mod ios_dialog;
+#[cfg(target_os = "android")]
+pub use ios_dialog as android_dialog;
 pub mod time;
 pub mod task;
 pub mod assets;

@@ -222,7 +222,7 @@ impl AssetManager {
 
         // Modals (Folder Create/Rename & Bulk Import).
         self.draw_folder_dialog(ui.ctx());
-        self.draw_import_modal(ui.ctx());
+        self.draw_import_modal(ui.ctx(), dctx.universe_id);
     }
 
     // ------------------------------------------------------------------ toolbar
@@ -1716,7 +1716,7 @@ impl AssetManager {
         }
     }
 
-    fn draw_import_modal(&mut self, ctx: &egui::Context) {
+    fn draw_import_modal(&mut self, ctx: &egui::Context, universe_id: Option<u64>) {
         let Some(mut modal) = self.import_modal.take() else { return };
         let mut open = true;
         let mut close_clicked = false;
@@ -1846,12 +1846,15 @@ impl AssetManager {
                     let sess_clone = sess.downloader();
                     #[cfg(not(target_arch = "wasm32"))]
                     self.pool.spawn(move |_| {
-                        let result = super::api::upload_import_item(&sess_clone, &item_clone, gid);
+                        let result =
+                            super::api::upload_import_item(&sess_clone, &item_clone, gid, universe_id);
                         Some(super::Msg::UploadFinished { index, result })
                     });
                     #[cfg(target_arch = "wasm32")]
                     self.pool.spawn_web(move |_| async move {
-                        let result = super::api::upload_import_item_async(&sess_clone, &item_clone, gid).await;
+                        let result =
+                            super::api::upload_import_item_async(&sess_clone, &item_clone, gid, universe_id)
+                                .await;
                         Some(super::Msg::UploadFinished { index, result })
                     });
                 }

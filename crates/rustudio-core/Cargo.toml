@@ -45,6 +45,10 @@ windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_Foundatio
 # The Finder trash (platform.rs).
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSFileManager", "NSURL", "NSString", "NSError"] }
 
+[target.'cfg(target_os = "android")'.dependencies]
+jni-sys = "0.3"
+android_log-sys = "0.3"
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 web-time = "1"
 js-sys = "0.3"

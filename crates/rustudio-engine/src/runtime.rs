@@ -7207,7 +7207,7 @@ impl Runtime {
         let lua = Lua::new();
         // On mobile (iOS/wasm32 Jetsam caps), tighten Luau's GC goal so the
         // heap collects early instead of doubling before sweeping.
-        #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         if rustudio_core::rustudio_settings::mobile_ui() {
             let _ = unsafe {
                 lua.exec_raw::<()>((), |state| {
@@ -7220,11 +7220,11 @@ impl Runtime {
         // code, as in Roblox (vendor mlua state/raw.rs: other chunks are
         // interpreted). RUSTUDIO_NO_NATIVE=1: everything interpreted.
         let native_on = !std::env::var_os("RUSTUDIO_NO_NATIVE").is_some_and(|v| v != "0");
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         if !native_on {
             lua.enable_jit(false);
         }
-        #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         let _ = native_on;
         // Their native code is built in the frames after they load
         // (native_drain), not while Play starts. RUSTUDIO_NATIVE_NOW=1: at
@@ -9069,7 +9069,7 @@ impl Runtime {
     pub fn gc_collect(&self) {
         let _ = self.lua.gc_collect();
         // Second pass sweeps weak-table entries & userdata finalized by pass 1.
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         let _ = self.lua.gc_collect();
     }
 
@@ -9077,9 +9077,9 @@ impl Runtime {
     /// browsers, where incremental GC keeps transient Luau heap growth flat).
     pub fn gc_step(&self, dt: f64) {
         let lua = &self.lua;
-        #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         let mobile = rustudio_core::rustudio_settings::mobile_ui();
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         let mobile = false;
         let Some(busy) = lua
             .app_data_ref::<World>()
@@ -9096,7 +9096,7 @@ impl Runtime {
         } else {
             heap_kb * (dt / mech::GC_IDLE_CYCLE_S).clamp(0.0, 1.0)
         };
-        let frame_max_kb = if cfg!(target_os = "ios") && heap_kb > 150_000.0 {
+        let frame_max_kb = if cfg!(any(target_os = "ios", target_os = "android")) && heap_kb > 150_000.0 {
             // Allow up to 1 MiB/frame of incremental GC when a large iOS place's
             // Luau heap exceeds 150 MiB so GC keeps pace at 15–30 FPS.
             1024.0
@@ -9614,9 +9614,9 @@ fn native_drain(lua: &Lua) {
     let t0 = Instant::now();
     q.frames += 1;
     while let Some((f, bytes)) = q.items.pop() {
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         lua.compile_native(&f);
-        #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         let _ = &f;
         q.built += 1;
         q.bytes += bytes;
@@ -9672,7 +9672,7 @@ fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
     // (NativeQueue: a --!native script loads interpreted and is built in
     // the frames after)
     let defer = native && lua.app_data_ref::<NativeQueue>().is_some_and(|q| q.on);
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     if defer {
         lua.enable_jit(false);
     }
@@ -9687,7 +9687,7 @@ fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
             .into_function(),
     };
     if defer {
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         lua.enable_jit(true);
         if let (Ok(f), Some(mut q)) = (&f, lua.app_data_mut::<NativeQueue>()) {
             q.items.push((f.clone(), bytes));
@@ -10622,7 +10622,7 @@ fn collect_static_warnings(source: &str, out: &mut Vec<ScriptDiag>) {
             }
             let is_call = look < n && b[look] == b'(';
             let is_member_or_decl = matches!(prev_punct, Some(b'.' | b':'))
-                || matches!(prev_word.as_str(), "function" | "local");
+                || matches!(prev_word.as_str(), "function" | "local" | "const");
             if is_call && !is_member_or_decl {
                 let replacement = match word {
                     "wait" => Some("task.wait"),

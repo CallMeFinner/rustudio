@@ -1956,7 +1956,7 @@ impl Game {
         // On iOS, spill the paused edit document's heavy binary/script blobs to
         // NVMe immediately (before client_doc, Physics, and Luau VMs allocate)
         // while keeping every instance & Ref intact for Team Create.
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         let spilled_saved_blobs = {
             let spill_path = rustudio_core::paths::cache().join("play-saved-doc.spill");
             let doc_to_spill = edit_doc.as_mut().unwrap_or(&mut self.doc);
@@ -1976,7 +1976,7 @@ impl Game {
                 }
             }
         };
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         let spilled_saved_blobs: Option<rustudio_core::doc::SpilledBlobs> = None;
         rustudio_core::platform::log_memory("play: after server_doc + spill");
         // Roblox's default PlayerModule, PlayerScriptsLoader and
@@ -2295,7 +2295,7 @@ impl Game {
             }
         }
         self.start_autoplay_sounds();
-        #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         if rustudio_core::rustudio_settings::mobile_ui() {
             self.with_side(Side::Server, |rt, _, _| rt.gc_collect());
             for idx in 0..client_count {
@@ -2435,7 +2435,7 @@ impl Game {
         if self.play_shows_client && !self.is_multi_window() {
             self.show_play_side(Side::Client, host);
         }
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             self.trim_play_memory();
             rustudio_core::heap::trim();
@@ -2997,7 +2997,7 @@ impl Game {
         // Drop Play's Server/Client DataModels, Luau VMs, and Physics FIRST so
         // RAM is freed before restoring spilled edit blobs on iOS.
         drop(s);
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             rustudio_physics::physics::clear_all_caches();
             rustudio_core::mesh_bvh::clear_cache();
@@ -3401,7 +3401,7 @@ impl Game {
         // past 220 MiB (e.g. a zone streaming script creating/destroying
         // 40k-part zones during teleports) immediately rather than waiting for
         // a delayed OS memory warning cooldown while Lua bloats past 500 MiB.
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             static LAST_BURST_GC: std::sync::Mutex<Option<std::time::Instant>> =
                 std::sync::Mutex::new(None);

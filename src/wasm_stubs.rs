@@ -73,6 +73,7 @@ pub mod update {
         pub fn start() -> Self {
             Self
         }
+        pub fn check_now(&mut self) {}
         pub fn show(&mut self, _ctx: &egui::Context) -> Action {
             Action::None
         }
@@ -4442,6 +4443,7 @@ impl Editor {
             self.game.assets.trim_memory();
             rustudio_core::studio_vfs::trim_rbx_assets(8 * 1024 * 1024);
         }
+        self.flush_pending_asset_retries_for_play();
         self.release_anim_editor_for_play();
         self.plugins.stop_edit_audio_vm_state();
         self.with_web_game_host(|game, host| game.start_play(mode, host, clear_output, live_ids));
@@ -4457,6 +4459,7 @@ impl Editor {
             true,
         );
         let live_ids = self.live_team_create_ids();
+        self.flush_pending_asset_retries_for_play();
         self.release_anim_editor_for_play();
         self.plugins.stop_edit_audio_vm_state();
         let count = client_count.min(8);
@@ -4538,6 +4541,7 @@ impl Editor {
 
     pub fn stop_play(&mut self) {
         self.with_web_game_host(|game, host| game.stop_play(host));
+        self.flush_pending_asset_retries_for_play();
         self.release_anim_editor_for_play();
         self.plugins.stop_edit_audio_vm_state();
         self.finish_stopped_plugin_playtest();

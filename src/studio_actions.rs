@@ -6,7 +6,7 @@
 use egui::{Rect, RichText, Sense, Vec2};
 use rbx_dom_weak::types::{Ref, Variant};
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 use rustudio_core::ios_dialog as rfd;
 
 use crate::app::{Editor, PendingAction, Tab, Tool};
@@ -189,7 +189,7 @@ impl Editor {
                 self.native_tool_loaded(crate::plugin_host::builtin_suite::RIG_BUILDER_ID),
                 None,
             ),
-            "about" | "exit" | "studio_settings" | "debug_report" | "setup_screen" => (true, None),
+            "about" | "exit" | "studio_settings" | "debug_report" | "check_updates" | "setup_screen" => (true, None),
             "debug_logging" => (true, Some(crate::debug_report::is_debug_logging_enabled())),
             "logs_folder" => (!cfg!(target_arch = "wasm32"), None),
             "customize_shortcuts" => (true, Some(self.plugin_bar.shortcuts.open)),
@@ -590,6 +590,7 @@ impl Editor {
             a if a.starts_with("toolbox:") => self.toolbox_action(a),
             "about" => self.ui.about = true,
             "debug_report" => self.ui.debug_report.open_dialog(false),
+            "check_updates" => self.ui.check_updates_requested = true,
             "setup_screen" => self.ui.setup_open = true,
             "debug_logging" => {
                 let next = !crate::debug_report::is_debug_logging_enabled();

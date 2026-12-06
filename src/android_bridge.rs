@@ -28,23 +28,33 @@ pub fn safe_insets_dp(_ppp: f32) -> [f32; 4] {
     {
         return rustudio_core::ios_ffi::safe_insets_dp();
     }
+    #[cfg(target_os = "android")]
+    {
+        return rustudio_core::android_ffi::safe_insets_dp();
+    }
     #[cfg(target_arch = "wasm32")]
     {
         if let Some(insets) = read_js_insets("__rswSafeInsets") {
             return insets;
         }
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     [0.0; 4]
 }
 
 /// Returns `[left, top, right, bottom]` safe-area insets for Roblox Play mode
 /// (symmetrical horizontal notch insets and `bottom = 0` on iOS landscape,
 /// matching Roblox's native iOS client and Studio's Device Simulator).
-pub fn play_safe_insets_dp(ppp: f32) -> [f32; 4] {
+pub fn play_safe_insets_dp(_ppp: f32) -> [f32; 4] {
     #[cfg(target_os = "ios")]
     {
         let [l, t, r, b] = rustudio_core::ios_ffi::safe_insets_dp();
+        let horiz = l.max(r);
+        return if horiz > 0.0 { [horiz, t, horiz, 0.0] } else { [l, t, r, b] };
+    }
+    #[cfg(target_os = "android")]
+    {
+        let [l, t, r, b] = rustudio_core::android_ffi::safe_insets_dp();
         let horiz = l.max(r);
         return if horiz > 0.0 { [horiz, t, horiz, 0.0] } else { [l, t, r, b] };
     }
@@ -54,8 +64,8 @@ pub fn play_safe_insets_dp(ppp: f32) -> [f32; 4] {
             return insets;
         }
     }
-    #[cfg(not(target_os = "ios"))]
-    safe_insets_dp(ppp)
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    safe_insets_dp(_ppp)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -80,6 +90,10 @@ pub fn ime_height_dp(_ppp: f32) -> f32 {
     {
         return rustudio_core::ios_ffi::ime_height_dp();
     }
+    #[cfg(target_os = "android")]
+    {
+        return rustudio_core::android_ffi::ime_height_dp();
+    }
     #[cfg(target_arch = "wasm32")]
     {
         if let Some(win) = web_sys::window() {
@@ -92,7 +106,7 @@ pub fn ime_height_dp(_ppp: f32) -> f32 {
             }
         }
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     0.0
 }
 
@@ -107,6 +121,10 @@ pub fn take_input_blurred() -> bool {
     {
         return rustudio_core::ios_ffi::take_input_blurred();
     }
+    #[cfg(target_os = "android")]
+    {
+        return rustudio_core::android_ffi::take_input_blurred();
+    }
     #[cfg(target_arch = "wasm32")]
     {
         if let Some(win) = web_sys::window() {
@@ -119,7 +137,7 @@ pub fn take_input_blurred() -> bool {
             }
         }
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     false
 }
 
@@ -131,10 +149,14 @@ pub fn keep_keyboard_alive() {}
 pub fn show_keyboard_now() {
     #[cfg(target_os = "ios")]
     rustudio_core::ios_ffi::show_keyboard();
+    #[cfg(target_os = "android")]
+    rustudio_core::android_ffi::show_keyboard();
 }
 pub fn hide_keyboard_now() {
     #[cfg(target_os = "ios")]
     rustudio_core::ios_ffi::hide_keyboard();
+    #[cfg(target_os = "android")]
+    rustudio_core::android_ffi::hide_keyboard();
     #[cfg(target_arch = "wasm32")]
     {
         if let Some(win) = web_sys::window() {
@@ -216,6 +238,8 @@ pub fn set_orientation(mode: u8) {
     ORIENTATION_MODE.store(clamped, Ordering::Relaxed);
     #[cfg(target_os = "ios")]
     rustudio_core::ios_ffi::set_orientation(clamped);
+    #[cfg(target_os = "android")]
+    rustudio_core::android_ffi::set_orientation(clamped);
 }
 
 pub fn orientation_mode() -> u8 {
@@ -246,6 +270,10 @@ pub fn haptic(kind: HapticKind) {
     {
         rustudio_core::ios_ffi::haptic(kind as u8);
     }
+    #[cfg(target_os = "android")]
+    {
+        rustudio_core::android_ffi::haptic(kind as u8);
+    }
     #[cfg(target_arch = "wasm32")]
     {
         if let Some(win) = web_sys::window() {
@@ -256,7 +284,7 @@ pub fn haptic(kind: HapticKind) {
             }
         }
     }
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     let _ = kind;
 }
 
@@ -266,6 +294,8 @@ pub fn clipboard_set(text: &str) {
     }
     #[cfg(target_os = "ios")]
     rustudio_core::ios_ffi::clipboard_set(text);
+    #[cfg(target_os = "android")]
+    rustudio_core::android_ffi::clipboard_set(text);
     #[cfg(target_arch = "wasm32")]
     {
         if let Some(win) = web_sys::window() {
@@ -281,6 +311,13 @@ pub fn clipboard_set(text: &str) {
 pub fn clipboard_get() -> Option<String> {
     #[cfg(target_os = "ios")]
     if let Some(s) = rustudio_core::ios_ffi::clipboard_get() {
+        if let Ok(mut g) = LAST_CLIPBOARD.lock() {
+            *g = s.clone();
+        }
+        return Some(s);
+    }
+    #[cfg(target_os = "android")]
+    if let Some(s) = rustudio_core::android_ffi::clipboard_get() {
         if let Ok(mut g) = LAST_CLIPBOARD.lock() {
             *g = s.clone();
         }
@@ -311,6 +348,10 @@ pub fn share_text(title: &str, text: &str) -> bool {
     {
         return rustudio_core::ios_ffi::share_text(title, text);
     }
+    #[cfg(target_os = "android")]
+    {
+        return rustudio_core::android_ffi::share_text(title, text);
+    }
     #[cfg(target_arch = "wasm32")]
     {
         if let Some(win) = web_sys::window() {
@@ -327,22 +368,24 @@ pub fn share_text(title: &str, text: &str) -> bool {
             }
         }
     }
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     let _ = (title, text);
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     false
 }
 
 pub fn open_url(url: &str) {
     #[cfg(target_os = "ios")]
     rustudio_core::ios_ffi::open_url(url);
+    #[cfg(target_os = "android")]
+    rustudio_core::android_ffi::open_url(url);
     #[cfg(target_arch = "wasm32")]
     {
         if let Some(win) = web_sys::window() {
             let _ = win.open_with_url_and_target(url, "_blank");
         }
     }
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     {
         let _ = url;
     }

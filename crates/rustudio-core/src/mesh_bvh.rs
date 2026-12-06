@@ -233,7 +233,7 @@ pub fn for_mesh(id: &str) -> Option<Arc<MeshBvh>> {
     let bvh = Some(Arc::new(MeshBvh::build(tris)));
     if let Ok(mut g) = BVH_CACHE.lock() {
         let map = g.get_or_insert_with(HashMap::new);
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         if map.len() >= 128 {
             map.clear();
         }

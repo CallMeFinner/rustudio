@@ -1875,7 +1875,7 @@ struct TerrainChunk {
     hi: Vec3,
 }
 
-#[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 impl Drop for TerrainChunk {
     fn drop(&mut self) {
         self.vbuf.destroy();
@@ -1892,7 +1892,7 @@ struct WaterChunk {
     bytes: usize,
 }
 
-#[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 impl Drop for WaterChunk {
     fn drop(&mut self) {
         self.vbuf.destroy();
@@ -2083,13 +2083,13 @@ pub(crate) struct Slab {
     free: std::sync::Mutex<[Vec<(u64, u64)>; 2]>,
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 const SLAB_VERTEX_BYTES: u64 = 32 << 20;
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 const SLAB_INDEX_BYTES: u64 = 16 << 20;
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 const SLAB_VERTEX_BYTES: u64 = 8 << 20;
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 const SLAB_INDEX_BYTES: u64 = 4 << 20;
 #[cfg(target_arch = "wasm32")]
 const SLAB_VERTEX_BYTES: u64 = 4 << 20;
@@ -3667,12 +3667,12 @@ impl ViewportPipelines {
     /// The plain pipelines specialised to `mask`, once made; asks a worker
     /// to make them the first time (opaque_plain draws until then).
     fn plain_for(&self, device: &wgpu::Device, mask: u32) -> Option<[wgpu::RenderPipeline; 2]> {
-        #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         {
             let _ = (device, mask);
             return None;
         }
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         {
             // Compiling GLSL pipelines on a worker holds the shared GL context
             // lock, which times out and panics after 1 s on Windows WGL.
@@ -4295,7 +4295,7 @@ impl Renderer {
         {
             shadow_side = shadow_side.min(if rustudio_core::rustudio_settings::mobile_ui() { 512 } else { 1024 });
         }
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             shadow_side = shadow_side.min(1024);
         }
@@ -5472,7 +5472,7 @@ impl Renderer {
         }
 
         self.pending_upload_bytes += uploaded;
-        let upload_flush_limit = if cfg!(target_os = "ios") {
+        let upload_flush_limit = if cfg!(any(target_os = "ios", target_os = "android")) {
             8 * 1024 * 1024
         } else {
             32 * 1024 * 1024
@@ -5484,7 +5484,7 @@ impl Renderer {
             // the frame for as long as the GPU's queued frames took, 8-50 ms
             // on a lobby whose textures stream in (measured at 2560x1440).
             queue.submit(std::iter::empty());
-            if cfg!(target_os = "ios") || self.caps.is_low_vram() || crate::gpu_health::oom_seen() {
+            if cfg!(any(target_os = "ios", target_os = "android")) || self.caps.is_low_vram() || crate::gpu_health::oom_seen() {
                 let _ = device.poll(wgpu::PollType::wait_indefinitely());
             }
             self.pending_upload_bytes = 0;
@@ -6273,7 +6273,7 @@ impl Renderer {
         self.materials.cpu.push(maps.clone());
         self.materials.layers.insert(maps.pack, layer);
         let low_vram = crate::gpu_caps::is_low_vram_global();
-        let target_size = if cfg!(target_os = "ios") {
+        let target_size = if cfg!(any(target_os = "ios", target_os = "android")) {
             // iOS already sets matpack::LAYER_SIZE = 512 so CPU decode and GPU arrays match 1:1.
             crate::matpack::LAYER_SIZE
         } else if low_vram {
@@ -6285,7 +6285,7 @@ impl Renderer {
         };
         if layer >= self.materials.capacity || self.materials.size != target_size {
             let need = layer + 1;
-            let cap = if (low_vram || cfg!(target_os = "ios")) && need > 16 {
+            let cap = if (low_vram || cfg!(any(target_os = "ios", target_os = "android"))) && need > 16 {
                 need.div_ceil(8) * 8
             } else {
                 need.next_power_of_two().max(4)
@@ -6299,9 +6299,9 @@ impl Renderer {
             // are no longer in memory).
             grown.copy_layers(device, queue, &self.materials, layer);
             let old = std::mem::replace(&mut self.materials, grown);
-            #[cfg(target_os = "ios")]
+            #[cfg(any(target_os = "ios", target_os = "android"))]
             {
-                // Wait for copy_layers to finish and release the old Metal array textures immediately.
+                // Wait for copy_layers to finish and release the old array textures immediately.
                 let _ = device.poll(wgpu::PollType::wait_indefinitely());
                 old.albedo.destroy();
                 old.surface.destroy();
@@ -9752,7 +9752,7 @@ impl Renderer {
         let fallback = self.meshes[0].clone();
         let old = std::mem::replace(&mut self.meshes[idx], fallback);
         if old._pool_range.is_none() && old.bind_key != self.meshes[0].bind_key {
-            #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+            #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
             {
                 old.vbuf.destroy();
                 if let Some(ib) = &old.ibuf {

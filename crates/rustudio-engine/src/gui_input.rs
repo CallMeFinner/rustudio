@@ -172,6 +172,7 @@ impl Gui {
     /// would otherwise leave the editor's keys going to a box that's gone).
     pub fn drop_focus(&mut self) {
         self.focus = None;
+        self.tb_script_focus = false;
         self.tb_cursor = -1;
         self.tb_sel = -1;
         self.tb_selecting = None;
@@ -196,6 +197,33 @@ impl Gui {
             r = Rect::from_min_max(inv * r.min, inv * r.max);
         }
         r
+    }
+
+    /// Returns true when `r` is an actually rendered, visible, on-screen `TextBox`
+    /// (not a hidden/offscreen/0-size/fully-transparent plugin hotkey sink).
+    fn textbox_is_visible_on_screen(&self, doc: &Document, ctx: &egui::Context, r: Ref) -> bool {
+        if !boolp(doc, r, "Visible", true) {
+            return false;
+        }
+        let bg_t = num(doc, r, "BackgroundTransparency", 0.0);
+        let text_t = num(doc, r, "TextTransparency", 0.0);
+        if bg_t >= 0.99 && text_t >= 0.99 {
+            return false;
+        }
+        let Some(h) = self.hits.iter().rev().find(|h| h.r == r) else {
+            return false;
+        };
+        let sr = self.hit_screen_rect(h);
+        if sr.width() < 6.0 || sr.height() < 6.0 {
+            return false;
+        }
+        let cr = ctx.content_rect();
+        if cr.is_positive() {
+            let vis = sr.intersect(cr);
+            vis.width() >= 6.0 && vis.height() >= 6.0
+        } else {
+            true
+        }
     }
 
     fn ime_rect_for(&self, ctx: &egui::Context, r: Ref) -> Rect {
@@ -225,6 +253,8 @@ impl Gui {
             self.tb_focus_at = ui_time(ctx);
             #[cfg(target_os = "ios")]
             rustudio_core::ios_ffi::show_keyboard();
+            #[cfg(target_os = "android")]
+            rustudio_core::android_ffi::show_keyboard();
         }
         ctx.output_mut(|o| {
             o.mutable_text_under_cursor = true;
@@ -243,6 +273,8 @@ impl Gui {
         if self.tb_ime_last_focus.take().is_some() {
             #[cfg(target_os = "ios")]
             rustudio_core::ios_ffi::hide_keyboard();
+            #[cfg(target_os = "android")]
+            rustudio_core::android_ffi::hide_keyboard();
         }
     }
 
@@ -1074,7 +1106,7 @@ impl Gui {
         let was = std::mem::replace(&mut self.cache_with, now);
         // Skip speculative font-atlas prewarming on mobile (wasm32/iOS): pre-allocating
         // doubled atlas + mip textures burns 16-32 MB of GPU memory up front.
-        let skip_prewarm = cfg!(any(target_arch = "wasm32", target_os = "ios"))
+        let skip_prewarm = cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
             && rustudio_core::rustudio_settings::mobile_ui();
         if let Some(rs) = render_state.filter(|_| !skip_prewarm) {
             // Large first-use clears can hold wgpu's submission lock while
@@ -2571,6 +2603,7 @@ impl Gui {
                                 });
                                 if self.focus != Some(t.r) {
                                     self.focus = Some(t.r);
+                                    self.tb_script_focus = false;
                                     self.tb_focus_at = now_s;
                                     let pos = click_pos.unwrap_or(1);
                                     self.tb_cursor = pos as i32;
@@ -3008,6 +3041,7 @@ impl Gui {
                         });
                         if self.focus != Some(t.r) {
                             self.focus = Some(t.r);
+                            self.tb_script_focus = false;
                             self.tb_focus_at = now_s;
                             let pos = click_pos.unwrap_or(1);
                             self.tb_cursor = pos as i32;
@@ -3267,6 +3301,7 @@ impl Gui {
                 self.clear_ime_focus();
             }
             self.focus = req;
+            self.tb_script_focus = req.is_some();
         }
         for (r, cur, sel) in script_sels {
             if self.focus == Some(r) {
@@ -3469,13 +3504,22 @@ impl Gui {
             sh.tb_cursor.insert(f, -1);
             sh.tb_sel.insert(f, -1);
             self.focus = None;
+            self.tb_script_focus = false;
             self.tb_cursor = -1;
             self.tb_sel = -1;
             self.tb_selecting = None;
             self.tb_held_key = None;
             self.clear_ime_focus();
         } else if editable {
-            self.emit_ime_output(ctx, f);
+            let touch_device = cfg!(any(target_os = "android", target_os = "ios"))
+                || rustudio_core::rustudio_settings::touch_device();
+            let suppress_ime = (touch_device && self.tb_script_focus && self.suppress_script_ime)
+                || !self.textbox_is_visible_on_screen(doc, ctx, f);
+            if suppress_ime {
+                self.clear_ime_focus();
+            } else {
+                self.emit_ime_output(ctx, f);
+            }
         } else {
             self.clear_ime_focus();
         }
@@ -3707,6 +3751,7 @@ impl Gui {
             }
         });
         self.focus = Some(r);
+        self.tb_script_focus = false;
         self.tb_blink = now_s;
         self.tb_focus_at = now_s;
         self.tb_held_key = None;

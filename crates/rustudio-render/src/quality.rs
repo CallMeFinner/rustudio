@@ -237,7 +237,7 @@ impl Automatic {
         let row = usize::from(self.level - 1);
         let render_average = self.render_times.mean();
         let render_bound = render_average > average * 0.625;
-        let fast_drop_ms = if cfg!(target_os = "ios") { 38.0 } else { 60.0 };
+        let fast_drop_ms = if cfg!(any(target_os = "ios", target_os = "android")) { 38.0 } else { 60.0 };
         if self.level > 1 && average > fast_drop_ms && render_bound {
             self.over_budget = self.over_budget.saturating_add(1);
             if self.over_budget == 5 {
@@ -255,17 +255,17 @@ impl Automatic {
         }
         let max_level = if cfg!(target_arch = "wasm32") {
             if rustudio_core::rustudio_settings::mobile_ui() { 3 } else { 13 }
-        } else if cfg!(target_os = "ios") {
+        } else if cfg!(any(target_os = "ios", target_os = "android")) {
             10
         } else {
             MAX_LEVEL
         };
-        let target_ms = if cfg!(target_os = "ios") {
+        let target_ms = if cfg!(any(target_os = "ios", target_os = "android")) {
             TARGET_MS[row].min(20.0)
         } else {
             TARGET_MS[row]
         };
-        let next_target_ms = if cfg!(target_os = "ios") {
+        let next_target_ms = if cfg!(any(target_os = "ios", target_os = "android")) {
             TARGET_MS[(row + 1).min(MAX_LEVEL as usize - 1)].min(20.0)
         } else {
             TARGET_MS[(row + 1).min(MAX_LEVEL as usize - 1)]
@@ -278,7 +278,7 @@ impl Automatic {
             self.step(false, false);
         } else if self.up_delay == 0
             && self.level < max_level
-            && render_average < (next_target_ms * 0.8 - self.step_hill[row + 1]).max(if cfg!(target_os = "ios") { 14.5 } else { 17.5 })
+            && render_average < (next_target_ms * 0.8 - self.step_hill[row + 1]).max(if cfg!(any(target_os = "ios", target_os = "android")) { 14.5 } else { 17.5 })
         {
             self.step(true, false);
         }
@@ -298,7 +298,7 @@ impl Automatic {
         self.averages = History::default();
         self.render_times = History::default();
         self.over_budget = 0;
-        self.down_delay = if cfg!(target_os = "ios") { 30 } else { 100 };
+        self.down_delay = if cfg!(any(target_os = "ios", target_os = "android")) { 30 } else { 100 };
         self.up_delay = if up { 150 } else { 150 * self.backoff };
         if self.level > 1 {
             if up == self.last_up || self.backoff >= 10 {
