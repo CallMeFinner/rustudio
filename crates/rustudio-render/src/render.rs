@@ -9,6 +9,8 @@ pub mod env_probe_gpu;
 mod sky_env_filter;
 #[path = "vf_render.rs"]
 pub mod vf;
+#[path = "static_cells.rs"]
+mod static_cells;
 
 use std::collections::{HashMap, HashSet};
 use rustudio_core::time::Instant;
@@ -1488,7 +1490,7 @@ fn camera_inside(p: &PartDraw, cam: Vec3) -> bool {
 
 #[derive(Debug, Clone, PartialEq)]
 enum ItemState {
-    /// New: drawn per frame until the next static rebuild.
+    /// New: drawn per frame until its cell's static batches are rebuilt.
     Pending,
     /// In the static buffer: slot per draw (u32::MAX = not drawn).
     Static(Vec<u32>),
@@ -1504,7 +1506,13 @@ struct Item {
     /// Last time the part changed place or look (Dynamic parts quiet for
     /// DYNAMIC_SETTLE_S go back to the static batches).
     moved: Instant,
+    /// The static cell (`StaticLayout::cells`) a Pending or Static item
+    /// belongs to; `NO_CELL` otherwise.
+    cell: u32,
 }
+
+/// `Item::cell` of an item in no static cell.
+const NO_CELL: u32 = u32::MAX;
 
 /// Same place within float noise: a CFrame write of the same value comes
 /// back through the scene's transform maths with its low bits changed.
@@ -1519,25 +1527,32 @@ struct Batch {
     hi: Vec3,
     start: u32,
     count: u32,
-    has_hidden: bool,
+    /// The cell (`StaticLayout::cells`) whose region holds it.
+    cell: u32,
 }
 
-/// Anchored, opaque parts: uploaded once, sorted by (pass, mesh/texture,
-/// cell, size) so each cell is one instanced draw that can be culled and
-/// trimmed of its smallest parts with distance.
+/// Anchored, opaque parts: uploaded once and kept per RENDER_CELL cell
+/// (static_cells.rs). Each cell owns a region of the static buffer sorted
+/// by (pass, mesh/texture, size), so each (pass, mesh/texture) of a cell is
+/// one instanced draw that can be culled and trimmed of its smallest parts
+/// with distance; the batches are drawn in (pass, mesh/texture, cell) order.
+/// New and removed parts rebuild only their cell.
 #[derive(Default)]
 struct StaticLayout {
     raw: Vec<InstanceRaw>,
-    /// Pass and (mesh, texture) per slot, for the next rebuild's merge.
-    keys: Vec<(Pass, (usize, usize))>,
     /// Bounding radius per instance (descending within a batch).
     radii: Vec<f32>,
+    /// Every cell's batches, in (pass, mesh/texture, cell) order.
     batches: Vec<Batch>,
     /// Conservative solid occluder boxes extracted from opaque static parts,
-    /// grouped into 128-stud cells sorted by surface area descending.
+    /// grouped by cell, each cell's sorted by surface area descending.
     occluders: Vec<crate::occlusion::OccluderBox>,
     occluder_cells: Vec<crate::occlusion::OccluderCell>,
+    /// Slots in batches whose part left (drawn as nothing until its cell
+    /// is rebuilt).
     hidden: usize,
+    /// Slots in batches.
+    used: usize,
     /// Slots changed in place, uploaded next frame.
     writes: Vec<u32>,
     /// One of `writes` changed what the depth-only shadow passes read
@@ -1546,32 +1561,8 @@ struct StaticLayout {
     /// Bounding spheres (before and after) of in-place caster changes since
     /// the last frame: SunCache drops only the cascades they reach.
     caster_dirty: Vec<(Vec3, f32)>,
-}
-
-/// A prefix of identical slots already lives on the GPU. Any slots with
-/// pending writes are compared only after they have been uploaded, so the
-/// prefix ends at the first such slot even when the two CPU copies agree.
-fn static_upload_start(current: &StaticLayout, next: &[InstanceRaw]) -> usize {
-    const CHUNK: usize = 32;
-    let common = current.raw.len().min(next.len());
-    let clean = current.writes.iter().min().map_or(common, |&slot| common.min(slot as usize));
-    current.raw[..clean].chunks(CHUNK).zip(next[..clean].chunks(CHUNK))
-        .take_while(|(old, new)| bytemuck::cast_slice::<_, u8>(old) == bytemuck::cast_slice::<_, u8>(new))
-        .map(|(unchanged, _)| unchanged.len())
-        .sum()
-}
-
-#[cfg(test)]
-#[test]
-fn static_upload_prefix_respects_unflushed_writes_and_moved_slots() {
-    let mut current = StaticLayout { raw: vec![HIDDEN; 128], ..Default::default() };
-    let mut next = current.raw.clone();
-    assert_eq!(static_upload_start(&current, &next), 128);
-    current.writes.push(93);
-    assert_eq!(static_upload_start(&current, &next), 93);
-    next[65].size[0] = 1.0;
-    assert_eq!(static_upload_start(&current, &next), 64);
-    assert_eq!(static_upload_start(&current, &next[..31]), 31);
+    /// The cells, their regions and builds (static_cells.rs).
+    cells: static_cells::Cells,
 }
 
 /// Whether the shadow passes (vs_shadow: depth only) draw two instances
@@ -1702,14 +1693,6 @@ fn spread(v: u64) -> u64 {
 fn morton(c: [i32; 3]) -> u64 {
     let o = |v: i32| (v + (1 << 20)) as u64;
     spread(o(c[0])) | spread(o(c[1])) << 1 | spread(o(c[2])) << 2
-}
-
-/// World-space bounding box of a draw.
-fn aabb_of(p: &PartDraw) -> (Vec3, Vec3) {
-    let r = p.xf.rot;
-    let h = p.size * 0.5;
-    let ext = r.x_axis.abs() * h.x + r.y_axis.abs() * h.y + r.z_axis.abs() * h.z;
-    (p.xf.pos - ext, p.xf.pos + ext)
 }
 
 /// Culling stages switched off, for diagnosis: RUSTUDIO_CULL_OFF=LIST, and
@@ -4032,10 +4015,7 @@ pub struct Renderer {
     vf: vf::Layers,
     st: StaticLayout,
     occlusion: crate::occlusion::OcclusionBuffer,
-    pending: usize,
-    pending_at: Option<Instant>,
-    /// Last static rebuild / quiet-part scan (both rate-limited).
-    last_rebuild: Instant,
+    /// Last quiet-part scan (rate-limited).
     last_quiet_scan: Instant,
     pub stats: RenderStats,
     line_buf: wgpu::Buffer,
@@ -4076,9 +4056,6 @@ struct ExtraViewportScene {
     per_frame: RefSet,
     dyn_occluders: RefSet,
     st: StaticLayout,
-    pending: usize,
-    pending_at: Option<Instant>,
-    last_rebuild: Instant,
     last_quiet_scan: Instant,
 }
 
@@ -4086,20 +4063,13 @@ impl ExtraViewportScene {
     fn new(device: &wgpu::Device) -> Self {
         let cap = 1024;
         Self {
-            static_buf: Renderer::make_buf(
-                device,
-                "extra viewport static instances",
-                cap * std::mem::size_of::<InstanceRaw>(),
-            ),
+            static_buf: Renderer::make_static_buf(device, cap * std::mem::size_of::<InstanceRaw>()),
             static_cap: cap,
             items: RefMap::default(),
             items_generation: 0,
             per_frame: RefSet::default(),
             dyn_occluders: RefSet::default(),
             st: StaticLayout::default(),
-            pending: 0,
-            pending_at: None,
-            last_rebuild: Instant::now(),
             last_quiet_scan: Instant::now(),
         }
     }
@@ -5023,11 +4993,7 @@ impl Renderer {
                 instance_cap * std::mem::size_of::<InstanceRaw>(),
             ),
             instance_cap,
-            static_buf: Self::make_buf(
-                device,
-                "static instances",
-                instance_cap * std::mem::size_of::<InstanceRaw>(),
-            ),
+            static_buf: Self::make_static_buf(device, instance_cap * std::mem::size_of::<InstanceRaw>()),
             static_cap: instance_cap,
             items: RefMap::default(),
             items_generation: 0,
@@ -5036,9 +5002,6 @@ impl Renderer {
             vf: Default::default(),
             st: StaticLayout::default(),
             occlusion: crate::occlusion::OcclusionBuffer::new(),
-            pending: 0,
-            pending_at: None,
-            last_rebuild: Instant::now(),
             last_quiet_scan: Instant::now(),
             stats: RenderStats::default(),
             line_buf: Self::make_buf(
@@ -6677,6 +6640,16 @@ impl Renderer {
         })
     }
 
+    /// The static instance buffer (COPY_SRC: growing it copies it across).
+    fn make_static_buf(device: &wgpu::Device, size: usize) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("static instances"),
+            size: size.max(64) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        })
+    }
+
     fn pipelines(&self, samples: u32) -> &ViewportPipelines {
         self.pipelines[sample_slot(samples)].as_ref().expect("viewport pipelines made by ensure_pipelines")
     }
@@ -7070,9 +7043,6 @@ impl Renderer {
         std::mem::swap(&mut self.per_frame, &mut scene.per_frame);
         std::mem::swap(&mut self.dyn_occluders, &mut scene.dyn_occluders);
         std::mem::swap(&mut self.st, &mut scene.st);
-        std::mem::swap(&mut self.pending, &mut scene.pending);
-        std::mem::swap(&mut self.pending_at, &mut scene.pending_at);
-        std::mem::swap(&mut self.last_rebuild, &mut scene.last_rebuild);
         std::mem::swap(&mut self.last_quiet_scan, &mut scene.last_quiet_scan);
     }
 
@@ -7090,9 +7060,6 @@ impl Renderer {
                 std::mem::swap(&mut self.per_frame, &mut scene.per_frame);
                 std::mem::swap(&mut self.dyn_occluders, &mut scene.dyn_occluders);
                 std::mem::swap(&mut self.st, &mut scene.st);
-                std::mem::swap(&mut self.pending, &mut scene.pending);
-                std::mem::swap(&mut self.pending_at, &mut scene.pending_at);
-                std::mem::swap(&mut self.last_rebuild, &mut scene.last_rebuild);
                 std::mem::swap(&mut self.last_quiet_scan, &mut scene.last_quiet_scan);
             }
         }
@@ -7360,31 +7327,20 @@ impl Renderer {
         };
 
         self.requeue_quiet();
-        // New parts join the static batches once they've settled.
-        let settled = self
-            .pending_at
-            .is_none_or(|t| t.elapsed().as_secs_f32() >= rustudio_core::mech::STATIC_SETTLE_S);
-        let compact = self.st.hidden > 1024 && self.st.hidden * 4 > self.st.raw.len();
-        if (self.pending > 0
-            && (self.st.batches.is_empty()
-                || ((settled || self.pending > rustudio_core::mech::PENDING_MAX)
-                    && self.last_rebuild.elapsed().as_secs_f32() >= rustudio_core::mech::STATIC_REBUILD_MIN_S)))
-            || compact
-        {
-            self.last_rebuild = Instant::now();
-            let _p = rustudio_core::bench::scope("render_static_rebuild");
-            self.rebuild_static(device, queue);
-            stats.rebuilds += 1;
-        }
-        self.flush_static_writes(queue);
-        let dirty = std::mem::take(&mut self.st.caster_dirty);
-        self.sun_cache.invalidate(&dirty);
-
         let cam = Vec3::new(
             frame.globals.cam_pos[0],
             frame.globals.cam_pos[1],
             frame.globals.cam_pos[2],
         );
+        // New parts join their cells' static batches once they've settled.
+        {
+            let _p = rustudio_core::bench::scope("render_static_rebuild");
+            stats.rebuilds += self.update_static(device, queue, cam);
+        }
+        self.flush_static_writes(queue);
+        let dirty = std::mem::take(&mut self.st.caster_dirty);
+        self.sun_cache.invalidate(&dirty);
+
         let off = CullOff::now();
         let planes = if off.frustum { [glam::Vec4::W; 5] } else { frustum(frame.cull_view_proj) };
         let tan_half_fov = (frame.fov_y * 0.5).tan();
@@ -7484,7 +7440,8 @@ impl Renderer {
             };
             let tris_per_inst = self.meshes.get(b.key.0).map_or(0, |m| m.count / 3);
             let per_inst_occ = occ_vis == crate::occlusion::Visibility::Partial && tris_per_inst >= 2000;
-            if straddles_frustum || straddles_dist || per_inst_occ || b.has_hidden {
+            let has_hidden = self.st.cells.list[b.cell as usize].hidden > 0;
+            if straddles_frustum || straddles_dist || per_inst_occ || has_hidden {
                 let mut run_start = u32::MAX;
                 for slot in b.start..b.start + n {
                     let raw = &self.st.raw[slot as usize];
@@ -7760,7 +7717,7 @@ impl Renderer {
         let has_neon = blended[glass_count..].iter().any(|e| (e.2.extra[0] as u32 & 7) == 1);
         let raw_len = raw.len();
         stats.items = self.items.len();
-        stats.static_instances = self.st.raw.len() - self.st.hidden;
+        stats.static_instances = self.st.used - self.st.hidden;
         stats.batches = self.st.batches.len();
         stats.per_frame_items = self.per_frame.len();
         stats.drawn_instances = static_ranges
@@ -9934,7 +9891,7 @@ impl Renderer {
             let bias = bias_of(&draws);
             self.vf.touch(layer);
             self.vf.prepare(layer, r, &draws, bias);
-            self.items.insert(r, Item { draws, bias, state: ItemState::Dynamic, moved: Instant::now() });
+            self.items.insert(r, Item { draws, bias, state: ItemState::Dynamic, moved: Instant::now(), cell: NO_CELL });
             return;
         }
         let Renderer {
@@ -9942,8 +9899,6 @@ impl Renderer {
             st,
             per_frame,
             dyn_occluders,
-            pending,
-            pending_at,
             dynamic_caster_dirty,
             ..
         } = self;
@@ -9965,23 +9920,20 @@ impl Renderer {
         let Some(item) = items.get_mut(&r) else {
             push_caster_spheres(dynamic_caster_dirty, &draws);
             let bias = bias_of(&draws);
-            items.insert(
-                r,
-                Item {
-                    draws,
-                    bias,
-                    state: ItemState::Pending,
-                    moved: Instant::now(),
-                },
-            );
+            let item = items.entry(r).or_insert(Item {
+                draws,
+                bias,
+                state: ItemState::Pending,
+                moved: Instant::now(),
+                cell: NO_CELL,
+            });
+            // (its cell settles from its first waiting part: a game that
+            // spawns something every few frames would otherwise never settle)
+            st.join(r, item);
             per_frame.insert(r);
             if has_dyn_occ {
                 dyn_occluders.insert(r);
             }
-            *pending += 1;
-            // Settle time counts from the first waiting part: a game that
-            // spawns something every few frames would otherwise never settle.
-            pending_at.get_or_insert_with(Instant::now);
             return;
         };
         let same_place = item.draws.len() == draws.len()
@@ -9997,7 +9949,7 @@ impl Renderer {
             push_caster_spheres(dynamic_caster_dirty, &draws);
         }
         item.draws = draws;
-        update_item_slots(r, item, st, per_frame, pending, same_place, static_ok);
+        update_item_slots(r, item, st, per_frame, same_place, static_ok);
         if matches!(item.state, ItemState::Static(_)) || !has_dyn_occ {
             dyn_occluders.remove(&r);
         } else {
@@ -10041,9 +9993,7 @@ impl Renderer {
             same_place &= !moved_draw;
             draw.xf = xf;
         }
-        update_item_slots(
-            r, item, &mut self.st, &mut self.per_frame, &mut self.pending, same_place, true,
-        );
+        update_item_slots(r, item, &mut self.st, &mut self.per_frame, same_place, true);
         if !matches!(item.state, ItemState::Static(_))
             && item.draws.iter().any(|d| {
                 shows(d)
@@ -10058,9 +10008,9 @@ impl Renderer {
         true
     }
 
-    /// Dynamic parts that stopped changing go back to Pending, so the next
-    /// static rebuild batches them again (a part moved once by a script, or
-    /// whose mesh finished loading, is not per-frame for the session).
+    /// Dynamic parts that stopped changing go back to Pending, so their
+    /// cell's next build batches them again (a part moved once by a script,
+    /// or whose mesh finished loading, is not per-frame for the session).
     fn requeue_quiet(&mut self) {
         if self.last_quiet_scan.elapsed().as_secs_f32() < 1.0 {
             return;
@@ -10085,7 +10035,6 @@ impl Renderer {
             eprintln!("ITEMS per_frame={} dynamic={dynamic} pending={pending} moved_recently={recent} not_static_ok={blend} draws={}", self.per_frame.len(),
                 self.per_frame.iter().filter_map(|r| self.items.get(r)).map(|i| i.draws.len()).sum::<usize>());
         }
-        let mut n = 0;
         for r in &self.per_frame {
             let Some(item) = self.items.get_mut(r) else { continue };
             if item.state == ItemState::Dynamic
@@ -10093,12 +10042,8 @@ impl Renderer {
                 && item.draws.iter().all(|d| !shows(d) || pass_of(d).is_some())
             {
                 item.state = ItemState::Pending;
-                n += 1;
+                self.st.join(*r, item);
             }
-        }
-        if n > 0 {
-            self.pending += n;
-            self.pending_at.get_or_insert_with(Instant::now);
         }
     }
 
@@ -10108,28 +10053,14 @@ impl Renderer {
             self.set_layer(r, None);
             return;
         }
-        let Some(item) = self.items.remove(&r) else {
+        let Some(mut item) = self.items.remove(&r) else {
             return;
         };
+        self.st.hide(&item);
+        self.st.leave(r, &mut item);
         match item.state {
-            ItemState::Static(slots) => {
-                for s in slots {
-                    if s != u32::MAX {
-                        let old = raw_sphere(&self.st.raw[s as usize], self.st.radii[s as usize]);
-                        self.st.caster_dirty.push(old);
-                        self.st.raw[s as usize] = HIDDEN;
-                        let bi = self.st.batches.partition_point(|b| b.start + b.count <= s);
-                        if let Some(b) = self.st.batches.get_mut(bi) {
-                            b.has_hidden = true;
-                        }
-                        self.st.writes.push(s);
-                        self.st.caster_writes = true;
-                        self.st.hidden += 1;
-                    }
-                }
-            }
+            ItemState::Static(_) => {}
             ItemState::Pending => {
-                self.pending = self.pending.saturating_sub(1);
                 for d in &item.draws {
                     if d.cast_shadow && shows(d) && pass_of(d).is_some() {
                         self.dynamic_caster_dirty.push((d.xf.pos, radius_of(d)));
@@ -10160,6 +10091,7 @@ impl Renderer {
         if self.items.contains_key(&new) {
             self.remove_item(new);
         }
+        self.st.rename(old, new, &item);
         self.items.insert(new, item);
         if self.per_frame.remove(&old) {
             self.per_frame.insert(new);
@@ -10192,8 +10124,6 @@ impl Renderer {
         self.st = StaticLayout::default();
         self.static_gen += 1;
         self.caster_gen += 1;
-        self.pending = 0;
-        self.pending_at = None;
     }
 
     /// See `items_generation`.
@@ -10203,370 +10133,6 @@ impl Renderer {
 
     pub fn item_draws(&self, r: Ref) -> Option<&[PartDraw]> {
         self.items.get(&r).map(|i| i.draws.as_slice())
-    }
-
-    /// Re-sorts every settled part into the static buffer.
-    fn rebuild_static(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if std::env::var_os("RUSTUDIO_STATIC_CHECK").is_some() {
-            // (a check: the merge's layout against the full rebuild's)
-            let merged = self.static_merge();
-            self.rebuild_static_full(device, queue);
-            if let Some(m) = merged {
-                let st = &self.st;
-                let same = bytemuck::cast_slice::<_, u8>(&m.raw) == bytemuck::cast_slice::<_, u8>(&st.raw)
-                    && m.keys == st.keys
-                    && m.radii.iter().map(|r| r.to_bits()).eq(st.radii.iter().map(|r| r.to_bits()))
-                    && m.batches.len() == st.batches.len()
-                    && m.batches.iter().zip(&st.batches).all(|(a, b)| {
-                        a.pass == b.pass && a.key == b.key && a.start == b.start && a.count == b.count
-                            && a.lo.to_array().map(f32::to_bits) == b.lo.to_array().map(f32::to_bits)
-                            && a.hi.to_array().map(f32::to_bits) == b.hi.to_array().map(f32::to_bits)
-                    });
-                eprintln!("STATIC_CHECK merged={} instances={} batches={} {}", st.raw.len(), m.raw.len(), st.batches.len(), if same { "SAME" } else { "DIFFERENT" });
-            } else {
-                eprintln!("STATIC_CHECK merge declined, instances={}", self.st.raw.len());
-            }
-            return;
-        }
-        if !*FULL.get_or_init(|| std::env::var_os("RUSTUDIO_STATIC_FULL").is_some()) {
-            let scope = rustudio_core::bench::scope("rs_merge");
-            let merged = self.static_merge();
-            drop(scope);
-            if let Some(st) = merged {
-                rustudio_core::bench::add("rs_merged", 0.0, 1);
-                self.finish_static(device, queue, st);
-                return;
-            }
-        }
-        self.rebuild_static_full(device, queue);
-    }
-
-    /// The static layout a full rebuild would make, from the last one and
-    /// the parts that joined since: the full order is (pass, mesh/texture,
-    /// cell, radius descending) with ties in the item map's order, then draw
-    /// order. The map keeps its entries' order until it grows, so the last
-    /// layout is already in that order (checked; None to sort all instead),
-    /// and only the newcomers are sorted and merged in.
-    fn static_merge(&mut self) -> Option<StaticLayout> {
-        let n_old = self.st.raw.len();
-        if n_old == 0 || self.st.keys.len() != n_old || self.st.radii.len() != n_old {
-            return None;
-        }
-        struct New {
-            key: (Pass, (usize, usize), u64, u32, u32, u32),
-            radius: f32,
-            raw: InstanceRaw,
-        }
-        // Per old slot: (rank, draw index) of its item, rank = the order the
-        // map gives the static items in.
-        let mut slot_owner: Vec<(u32, u32)> = vec![(u32::MAX, 0); n_old];
-        let mut owners: Vec<&mut Item> = Vec::with_capacity(self.items.len());
-        let mut fresh: Vec<New> = Vec::new();
-        let vf = &self.vf;
-        let mut bail = false;
-        for (r, item) in self.items.iter_mut() {
-            if item.state == ItemState::Dynamic || (!vf.layer_of.is_empty() && vf.layer_of.contains_key(r)) {
-                continue;
-            }
-            let rank = owners.len() as u32;
-            match &item.state {
-                ItemState::Static(slots) => {
-                    for (i, &sl) in slots.iter().enumerate() {
-                        if sl == u32::MAX {
-                            continue;
-                        }
-                        if sl as usize >= n_old || slot_owner[sl as usize].0 != u32::MAX {
-                            bail = true;
-                        } else {
-                            slot_owner[sl as usize] = (rank, i as u32);
-                        }
-                    }
-                }
-                _ => {
-                    // Updates keep an existing static slot only while its
-                    // draw is still eligible. Validate draws arriving here
-                    // from the pending list before giving them a slot.
-                    if !item.draws.iter().all(|d| !shows(d) || pass_of(d).is_some()) {
-                        item.state = ItemState::Dynamic;
-                        continue;
-                    }
-                    item.state = ItemState::Static(vec![u32::MAX; item.draws.len()]);
-                    for (i, d) in item.draws.iter().enumerate() {
-                        let Some(pass) = pass_of(d).filter(|_| shows(d)) else { continue };
-                        let c = (d.xf.pos / CELL).floor();
-                        let radius = radius_of(d);
-                        fresh.push(New {
-                            key: (pass, draw_key(d), morton([c.x as i32, c.y as i32, c.z as i32]), !total_order_bits(radius), rank, i as u32),
-                            radius,
-                            raw: to_raw(d, item.bias),
-                        });
-                    }
-                }
-            }
-            owners.push(item);
-        }
-        if bail {
-            return None;
-        }
-        // The old instances still static, in slot order, with their keys
-        // from the instance itself (as a full rebuild computes them).
-        let key_of = |slot: usize, raw: &InstanceRaw| {
-            let c = (Vec3::new(raw.r0[3], raw.r1[3], raw.r2[3]) / CELL).floor();
-            let (pass, key) = self.st.keys[slot];
-            let (rank, draw) = slot_owner[slot];
-            (pass, key, morton([c.x as i32, c.y as i32, c.z as i32]), !total_order_bits(self.st.radii[slot]), rank, draw)
-        };
-        let mut old = slot_owner.iter().enumerate().filter_map(|(slot, &(rank, _))| {
-            (rank != u32::MAX).then(|| (slot, key_of(slot, &self.st.raw[slot])))
-        }).peekable();
-        fresh.sort_unstable_by(|a, b| a.key.cmp(&b.key));
-        rustudio_core::bench::add("rs_merge_new", 0.0, fresh.len() as u64);
-        let capacity = n_old.saturating_sub(self.st.hidden) + fresh.len();
-        let mut st = StaticLayout {
-            raw: Vec::with_capacity(capacity),
-            keys: Vec::with_capacity(capacity),
-            radii: Vec::with_capacity(capacity),
-            ..Default::default()
-        };
-        let mut fresh = fresh.into_iter().peekable();
-        let mut previous = None;
-        let mut cell_of_batch = u64::MAX;
-        loop {
-            let (key, raw, radius) = match (old.peek(), fresh.peek()) {
-                (Some((_, key)), next) if next.is_none_or(|entry| *key < entry.key) => {
-                    let (slot, key) = old.next().expect("peeked old slot");
-                    if previous.is_some_and(|p| p >= key) {
-                        // The full rebuild resets every item's slots, including
-                        // ones already assigned by this merge.
-                        return None;
-                    }
-                    previous = Some(key);
-                    (key, self.st.raw[slot], self.st.radii[slot])
-                }
-                (_, Some(_)) => {
-                    let entry = fresh.next().expect("peeked new slot");
-                    (entry.key, entry.raw, entry.radius)
-                }
-                (None, None) => break,
-                (Some(_), None) => unreachable!("the old slot wins when no new slot remains"),
-            };
-            let slot = st.raw.len() as u32;
-            let (lo, hi) = raw_aabb(&raw);
-            st.raw.push(raw);
-            st.keys.push((key.0, key.1));
-            st.radii.push(radius);
-            if let ItemState::Static(slots) = &mut owners[key.4 as usize].state {
-                slots[key.5 as usize] = slot;
-            }
-            match st.batches.last_mut() {
-                Some(b) if b.pass == key.0 && b.key == key.1 && cell_of_batch == key.2 => {
-                    b.count += 1;
-                    b.lo = b.lo.min(lo);
-                    b.hi = b.hi.max(hi);
-                }
-                _ => {
-                    cell_of_batch = key.2;
-                    st.batches.push(Batch { pass: key.0, key: key.1, lo, hi, start: slot, count: 1, has_hidden: false });
-                }
-            }
-        }
-        Some(st)
-    }
-
-    fn rebuild_static_full(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        // What a draw sorts by (small, so the sort moves little) and, by the
-        // same index, what it carries. A stable sort of the keys gives the
-        // order a stable sort of whole rows gave.
-        struct Key {
-            pass: Pass,
-            key: (usize, usize),
-            cell: u64,
-            radius: f32,
-            row: u32,
-        }
-        struct Row {
-            raw: InstanceRaw,
-            lo: Vec3,
-            hi: Vec3,
-            /// (index into `owners`, draw index)
-            owner: (u32, u32),
-        }
-        let scope = rustudio_core::bench::scope("rs_collect");
-        let mut keys: Vec<Key> = Vec::with_capacity(self.items.len());
-        let mut rows: Vec<Row> = Vec::with_capacity(self.items.len());
-        let mut owners: Vec<&mut Item> = Vec::with_capacity(self.items.len());
-        let vf = &self.vf;
-        for (r, item) in self.items.iter_mut() {
-            if item.state == ItemState::Dynamic || (!vf.layer_of.is_empty() && vf.layer_of.contains_key(r)) {
-                continue;
-            }
-            if !item.draws.iter().all(|d| !shows(d) || pass_of(d).is_some()) {
-                item.state = ItemState::Dynamic;
-                continue;
-            }
-            match &mut item.state {
-                ItemState::Static(slots) => {
-                    slots.clear();
-                    slots.resize(item.draws.len(), u32::MAX);
-                }
-                state => *state = ItemState::Static(vec![u32::MAX; item.draws.len()]),
-            }
-            let at = owners.len() as u32;
-            for (i, d) in item.draws.iter().enumerate() {
-                let Some(pass) = pass_of(d).filter(|_| shows(d)) else {
-                    continue;
-                };
-                let c = (d.xf.pos / CELL).floor();
-                let (lo, hi) = aabb_of(d);
-                keys.push(Key {
-                    pass,
-                    key: draw_key(d),
-                    cell: morton([c.x as i32, c.y as i32, c.z as i32]),
-                    radius: radius_of(d),
-                    row: rows.len() as u32,
-                });
-                rows.push(Row { raw: to_raw(d, item.bias), lo, hi, owner: (at, i as u32) });
-            }
-            owners.push(item);
-        }
-        drop(scope);
-        let scope = rustudio_core::bench::scope("rs_sort");
-        // (pass, mesh, texture, cell, radius descending) as integers in the
-        // same order: f32::total_cmp is the order of these bits.
-        // The row (the order the draws came in) last makes every key
-        // distinct, so an unstable sort of these gives the stable order.
-        let packable = keys.iter().all(|k| (k.key.0 as u64) < (1u64 << 31) && (k.key.1 as u64) < (1u64 << 32)) && (rows.len() as u64) < (1u64 << 32);
-        if packable {
-            let mut packed: Vec<(u64, u64, u64)> = keys
-                .iter()
-                .map(|k| {
-                    (
-                        (k.pass as u64) << 63 | (k.key.0 as u64) << 32 | k.key.1 as u64,
-                        k.cell,
-                        (!total_order_bits(k.radius) as u64) << 32 | k.row as u64,
-                    )
-                })
-                .collect();
-            packed.sort_unstable();
-            let mut sorted: Vec<Key> = Vec::with_capacity(keys.len());
-            for p in &packed {
-                let row = p.2 as u32;
-                // (keys[i].row == i: pushed in step with rows)
-                let k = &keys[row as usize];
-                sorted.push(Key { pass: k.pass, key: k.key, cell: k.cell, radius: k.radius, row });
-            }
-            keys = sorted;
-        } else {
-            keys.sort_by(|a, b| {
-                (a.pass, a.key, a.cell)
-                    .cmp(&(b.pass, b.key, b.cell))
-                    .then(b.radius.total_cmp(&a.radius))
-            });
-        }
-        drop(scope);
-        let scope = rustudio_core::bench::scope("rs_layout");
-        let mut st = StaticLayout {
-            raw: Vec::with_capacity(keys.len()),
-            radii: Vec::with_capacity(keys.len()),
-            ..Default::default()
-        };
-        let mut cell_of_batch = u64::MAX;
-        for (slot, k) in keys.iter().enumerate() {
-            let slot = slot as u32;
-            let row = &rows[k.row as usize];
-            st.raw.push(row.raw);
-            st.keys.push((k.pass, k.key));
-            st.radii.push(k.radius);
-            if let ItemState::Static(slots) = &mut owners[row.owner.0 as usize].state {
-                slots[row.owner.1 as usize] = slot;
-            }
-            match st.batches.last_mut() {
-                Some(b) if b.pass == k.pass && b.key == k.key && cell_of_batch == k.cell => {
-                    b.count += 1;
-                    b.lo = b.lo.min(row.lo);
-                    b.hi = b.hi.max(row.hi);
-                }
-                _ => {
-                    cell_of_batch = k.cell;
-                    st.batches.push(Batch {
-                        pass: k.pass,
-                        key: k.key,
-                        lo: row.lo,
-                        hi: row.hi,
-                        start: slot,
-                        count: 1,
-                        has_hidden: false,
-                    });
-                }
-            }
-        }
-        drop(owners);
-        drop(scope);
-        self.finish_static(device, queue, st);
-    }
-
-    /// Uploads a new static layout and makes it current.
-    fn finish_static(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mut st: StaticLayout) {
-        let scope = rustudio_core::bench::scope("rs_upload");
-        let resized = st.raw.len() > self.static_cap;
-        if resized {
-            self.static_cap = st.raw.len().next_power_of_two();
-            let old = std::mem::replace(
-                &mut self.static_buf,
-                Self::make_buf(
-                    device,
-                    "static instances",
-                    self.static_cap * std::mem::size_of::<InstanceRaw>(),
-                ),
-            );
-            #[cfg(target_arch = "wasm32")]
-            old.destroy();
-            #[cfg(not(target_arch = "wasm32"))]
-            drop(old);
-        }
-        let start = if resized { 0 } else { static_upload_start(&self.st, &st.raw) };
-        if start < st.raw.len() {
-            let bytes = bytemuck::cast_slice(&st.raw[start..]);
-            rustudio_core::bench::add("rs_upload_bytes", 0.0, bytes.len() as u64);
-            queue.write_buffer(&self.static_buf, (start * std::mem::size_of::<InstanceRaw>()) as u64, bytes);
-        }
-        drop(scope);
-        let scope = rustudio_core::bench::scope("rs_swap");
-        st.occluders.clear();
-        for (slot, (raw, &(pass, key))) in st.raw.iter().zip(&st.keys).enumerate() {
-            if pass != Pass::Opaque || !raw_is_solid_occluder(raw) {
-                continue;
-            }
-            let Some(m) = self.meshes.get(key.0) else { continue };
-            if m.storage || m.cull == Some(false) {
-                continue;
-            }
-            let Some((olo, ohi)) = m.occluder else { continue };
-            if let Some(ob) = crate::occlusion::OccluderBox::from_part(
-                slot as u32,
-                raw.r0,
-                raw.r1,
-                raw.r2,
-                [raw.size[0], raw.size[1], raw.size[2]],
-                olo,
-                ohi,
-            ) {
-                st.occluders.push(ob);
-            }
-        }
-        st.occluder_cells = crate::occlusion::build_occluder_cells(&mut st.occluders, CELL);
-        self.st = st;
-        self.static_gen += 1;
-        self.caster_gen += 1;
-        let items = &self.items;
-        self.per_frame
-            .retain(|r| items.get(r).is_some_and(|i| i.state == ItemState::Dynamic));
-        self.dyn_occluders
-            .retain(|r| items.get(r).is_some_and(|i| i.state == ItemState::Dynamic));
-        self.pending = 0;
-        self.pending_at = None;
-        drop(scope);
     }
 
     /// Uploads static slots changed in place (merged into contiguous runs).
@@ -10609,7 +10175,6 @@ fn update_item_slots(
     item: &mut Item,
     st: &mut StaticLayout,
     per_frame: &mut RefSet,
-    pending: &mut usize,
     same_place: bool,
     static_ok: bool,
 ) {
@@ -10628,26 +10193,15 @@ fn update_item_slots(
                 }
             }
         }
-        ItemState::Static(slots) => {
-            for &s in slots {
-                if s != u32::MAX {
-                    st.caster_dirty.push(raw_sphere(&st.raw[s as usize], st.radii[s as usize]));
-                    st.raw[s as usize] = HIDDEN;
-                    let bi = st.batches.partition_point(|b| b.start + b.count <= s);
-                    if let Some(b) = st.batches.get_mut(bi) {
-                        b.has_hidden = true;
-                    }
-                    st.writes.push(s);
-                    st.caster_writes = true;
-                    st.hidden += 1;
-                }
-            }
+        ItemState::Static(_) => {
+            st.hide(item);
+            st.leave(r, item);
             item.state = ItemState::Dynamic;
             per_frame.insert(r);
         }
         ItemState::Pending if !same_place => {
+            st.leave(r, item);
             item.state = ItemState::Dynamic;
-            *pending = pending.saturating_sub(1);
         }
         _ => {}
     }
