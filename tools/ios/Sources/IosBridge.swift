@@ -21,6 +21,7 @@ private final class RustudioIosBridge: NSObject {
 
     private let lock = NSLock()
     private var cachedSafeInsets: (Float, Float, Float, Float) = (0, 0, 0, 0)
+    private var cachedIsIpad: Bool?
     private var imeHeightDp: Float = 0.0
     private var imeWasVisible = false
     private var inputBlurred = false
@@ -31,10 +32,43 @@ private final class RustudioIosBridge: NSObject {
     private var activePickerDelegate: DocumentPickerCoordinator?
 
     func install() {
+        if Thread.isMainThread {
+            let pad = UIDevice.current.userInterfaceIdiom == .pad
+            lock.lock()
+            cachedIsIpad = pad
+            lock.unlock()
+        }
         configureAudioSession()
         installObservers()
         ensureDocumentsDir()
         scanInbox()
+    }
+
+    func isIpad() -> Bool {
+        lock.lock()
+        if let cached = cachedIsIpad {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+        if Thread.isMainThread {
+            let pad = UIDevice.current.userInterfaceIdiom == .pad
+            lock.lock()
+            cachedIsIpad = pad
+            lock.unlock()
+            return pad
+        }
+        // Never call DispatchQueue.main.sync here: the main thread may be
+        // blocked joining a worker thread (such as `ios-shader` during startup).
+        var size = 0
+        sysctlbyname("hw.machine", nil, &size, nil, 0)
+        if size > 0 {
+            var buf = [CChar](repeating: 0, count: size)
+            if sysctlbyname("hw.machine", &buf, &size, nil, 0) == 0 {
+                return String(cString: buf).hasPrefix("iPad")
+            }
+        }
+        return false
     }
 
     private func ensureDocumentsDir() {
@@ -757,6 +791,5 @@ public func rustudio_ios_fallback_fonts() -> UnsafeMutablePointer<CChar>? {
 
 @_cdecl("rustudio_ios_is_ipad")
 public func rustudio_ios_is_ipad() -> Bool {
-    let check: () -> Bool = { UIDevice.current.userInterfaceIdiom == .pad }
-    return Thread.isMainThread ? check() : DispatchQueue.main.sync(execute: check)
+    RustudioIosBridge.shared.isIpad()
 }
