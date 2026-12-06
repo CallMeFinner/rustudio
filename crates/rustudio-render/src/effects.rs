@@ -19,9 +19,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::{Arc, Mutex};
 
 use egui::{Rect, TextureId};
-use glam::{Mat4, Vec2, Vec3};
-#[cfg(test)]
-use glam::Mat3;
+use glam::{Mat3, Mat4, Vec2, Vec3};
 use rbx_dom_weak::types::{Ref, Variant};
 
 use crate::camera::Camera;
@@ -1143,125 +1141,197 @@ fn smoke_cfg(d: &Document, r: Ref) -> EmitterCfg {
     smoke
 }
 
-/// 3D `Explosion` particle burst (3 layers: glowing fireball core, flying fiery
-/// sparks, and billowing lit smoke cloud) using Studio's explosion particle
-/// textures (falling back to default soft quads if Studio content is absent).
-fn explosion_cfgs(d: &Document, r: Ref) -> ([EmitterCfg; 3], Xform, f32, bool) {
+/// Studio's `Explosion` particle emitter: builds FIVE one-shot burst emitters
+/// at `Explosion.Position` (independent of `BlastRadius`):
+/// 0. Core fireball (`explosion01_core_main.dds`, burst 100, `ParticleCurveCrazyFS_Soft`, BlendMode 4)
+/// 1. Fast outer fireballs (`explosion01_core_main.dds`, burst 50, `ParticleCurveCrazyFS_Soft`, BlendMode 4)
+/// 2. Shockwave ring (`explosion01_shockwave_main.dds`, burst 3, `ParticleCurveAddFS_Soft`, BlendMode 5)
+/// 3. Billowing dark smoke (`explosion01_core_main.dds`, burst 60, `ParticleCurveModulateFS_Soft`, BlendMode 3)
+/// 4. Implosion flash (`explosion01_implosion_main.dds`, burst 2, `ParticleCurveAddFS_Soft`, BlendMode 1)
+const EXPLOSION_BURST_COUNTS: [u32; 5] = [100, 50, 3, 60, 2];
+
+fn explosion_cfgs(d: &Document, r: Ref) -> ([EmitterCfg; 5], Xform, f32, bool) {
     let base = emitter_cfg(d, r);
     let pos = vec3_of(d.prop(r, "Position")).unwrap_or(Vec3::ZERO);
-    let radius = num(d, r, "BlastRadius", 4.0).clamp(1.0, 40.0);
+    let radius = num(d, r, "BlastRadius", 4.0).clamp(0.0, mech::EXPLOSION_BLAST_RADIUS_MAX);
     let visible = flag(d, r, "Visible", true);
-    let scale = (radius / 4.0).clamp(0.6, 3.0);
+    let time_scale = num(d, r, "TimeScale", 1.0).clamp(0.0, 1.0);
+    let xf = Xform { pos, rot: Mat3::IDENTITY };
 
-    let xf = Xform { pos, rot: glam::Mat3::IDENTITY };
+    // 16-keypoint transparency curve for Emitters 0, 1, 2, 4.
+    let core_transparency = Seq(vec![
+        (0.0 / 15.0, 0.084314, 0.013725),
+        (1.0 / 15.0, 0.278431, 0.184314),
+        (2.0 / 15.0, 0.382353, 0.264706),
+        (3.0 / 15.0, 0.386275, 0.249020),
+        (4.0 / 15.0, 0.394118, 0.245098),
+        (5.0 / 15.0, 0.407843, 0.250980),
+        (6.0 / 15.0, 0.431373, 0.270588),
+        (7.0 / 15.0, 0.458824, 0.298039),
+        (8.0 / 15.0, 0.498039, 0.325490),
+        (9.0 / 15.0, 0.560784, 0.337255),
+        (10.0 / 15.0, 0.643137, 0.313726),
+        (11.0 / 15.0, 0.743137, 0.249020),
+        (12.0 / 15.0, 0.850980, 0.149020),
+        (13.0 / 15.0, 0.939216, 0.060784),
+        (14.0 / 15.0, 0.984314, 0.015686),
+        (15.0 / 15.0, 0.998039, 0.001961),
+    ]);
 
-    // Layer 1: Glowing fireball core (bright yellow-white -> fiery orange -> deep red).
+    // 16-keypoint smoke transparency curve for Emitter 3.
+    let smoke_transparency = Seq(vec![
+        (0.0 / 15.0, 1.000000, 0.000000),
+        (1.0 / 15.0, 1.000000, 0.000000),
+        (2.0 / 15.0, 0.960784, 0.000000),
+        (3.0 / 15.0, 0.917647, 0.000000),
+        (4.0 / 15.0, 0.870588, 0.000000),
+        (5.0 / 15.0, 0.819608, 0.000000),
+        (6.0 / 15.0, 0.823529, 0.000000),
+        (8.0 / 15.0, 0.823529, 0.000000),
+        (9.0 / 15.0, 0.839216, 0.000000),
+        (10.0 / 15.0, 0.876471, 0.005882),
+        (11.0 / 15.0, 0.929412, 0.000000),
+        (12.0 / 15.0, 0.968627, 0.000000),
+        (13.0 / 15.0, 1.000000, 0.000000),
+        (15.0 / 15.0, 1.000000, 0.000000),
+    ]);
+
+    // 16-keypoint shockwave color curve (constant near-white).
+    let shockwave_color = CSeq(vec![(0.0, Vec3::splat(0.996078)), (1.0, Vec3::ONE)]);
+
+    // 16-keypoint smoke color curve (white -> black soot).
+    let smoke_color = CSeq(vec![
+        (0.0 / 15.0, Vec3::new(1.000000, 1.000000, 1.000000)),
+        (1.0 / 15.0, Vec3::new(0.994118, 0.994118, 0.994118)),
+        (2.0 / 15.0, Vec3::new(0.888235, 0.882353, 0.888235)),
+        (3.0 / 15.0, Vec3::new(0.776471, 0.772549, 0.776471)),
+        (4.0 / 15.0, Vec3::new(0.656863, 0.658824, 0.656863)),
+        (5.0 / 15.0, Vec3::new(0.543137, 0.549020, 0.543137)),
+        (6.0 / 15.0, Vec3::new(0.429412, 0.427451, 0.429412)),
+        (7.0 / 15.0, Vec3::new(0.305882, 0.309804, 0.305882)),
+        (8.0 / 15.0, Vec3::new(0.192157, 0.196078, 0.192157)),
+        (9.0 / 15.0, Vec3::new(0.078431, 0.086275, 0.078431)),
+        (10.0 / 15.0, Vec3::ZERO),
+        (15.0 / 15.0, Vec3::ZERO),
+    ]);
+
+    // 16-keypoint implosion flash color curve.
+    let implosion_color = CSeq(vec![
+        (0.0 / 15.0, Vec3::new(0.358824, 0.688235, 0.841177)),
+        (1.0 / 15.0, Vec3::new(0.290196, 0.621569, 0.774510)),
+        (2.0 / 15.0, Vec3::new(0.223529, 0.556863, 0.707843)),
+        (3.0 / 15.0, Vec3::new(0.162745, 0.496078, 0.647059)),
+        (4.0 / 15.0, Vec3::new(0.117647, 0.449020, 0.600000)),
+        (5.0 / 15.0, Vec3::new(0.090196, 0.421569, 0.572549)),
+        (6.0 / 15.0, Vec3::new(0.076471, 0.407843, 0.558824)),
+        (7.0 / 15.0, Vec3::new(0.072549, 0.403922, 0.554902)),
+        (8.0 / 15.0, Vec3::new(0.070588, 0.401961, 0.552941)),
+        (15.0 / 15.0, Vec3::new(0.070588, 0.401961, 0.552941)),
+    ]);
+
+    // Emitter 0 — Core Fireball (explosion01_core_main.dds, burst 100, CurveGlow).
     let mut core = base.clone();
+    core.host = Host::None;
     core.enabled = false;
     core.rate = 0.0;
+    core.time_scale = time_scale;
     core.shader = ParticleShader::CurveGlow;
-    core.modulate = Vec3::new(1.0, 0.72, 0.25) * 3.2;
+    core.modulate = Vec3::ONE;
     core.soft = true;
-    core.spawn_box = Some(Vec3::splat(0.45 * scale));
+    core.spawn_box = Some(Vec3::ONE);
     core.local_offset = Vec3::ZERO;
-    core.life = (0.35, 0.65);
-    core.speed = (3.5 * scale, 9.0 * scale);
+    core.life = (0.5, 0.7);
+    core.speed = (20.0, 20.0);
     core.spread = Vec2::new(180.0, 180.0);
     core.dir = 1;
-    core.shape = 1;
-    core.drag = 4.5;
-    core.accel = Vec3::new(0.0, 4.0, 0.0);
+    core.shape = 0;
+    core.drag = 4.0;
+    core.accel = Vec3::ZERO;
     core.local_accel = Vec3::ZERO;
     core.world_accel = Vec3::ZERO;
-    core.wind = false;
+    core.wind = true;
     core.locked = false;
     core.inherit = 0.0;
-    core.size = Seq(vec![
-        (0.0, 1.4 * scale, 0.2 * scale),
-        (0.25, 3.6 * scale, 0.5 * scale),
-        (1.0, 4.8 * scale, 0.6 * scale),
-    ]);
-    core.size_growth = None;
+    core.size = Seq(vec![(0.0, 5.0, 0.0)]);
+    core.size_growth = Some(2.0);
     core.size_y = None;
-    core.color = CSeq(vec![
-        (0.0, Vec3::new(1.0, 0.98, 0.85)),
-        (0.35, Vec3::new(1.0, 0.62, 0.16)),
-        (0.75, Vec3::new(0.85, 0.22, 0.04)),
-        (1.0, Vec3::new(0.25, 0.05, 0.02)),
-    ]);
-    core.transparency = Seq(vec![
-        (0.0, 0.0, 0.0),
-        (0.45, 0.1, 0.0),
-        (1.0, 1.0, 0.0),
-    ]);
+    core.color = CSeq(vec![(0.0, Vec3::ONE)]);
+    core.transparency = core_transparency.clone();
     core.squash = Seq(vec![(0.0, 0.0, 0.0)]);
-    core.rotation = (-180.0, 180.0);
+    core.rotation = (-400.0, 400.0);
     core.rot_speed = (-90.0, 90.0);
     core.texture = Some("rbxasset://textures/particles/explosion01_core_main.dds".into());
     core.grid = (1, 1);
     core.orientation = 0;
-    core.zoffset = 0.5;
-    core.look = Look { influence: 0.0, brightness: 1.4, emission: 0.85, alpha: 1.0 };
+    core.zoffset = 0.0;
+    core.look = Look { influence: 0.0, brightness: 1.0, emission: 0.8, alpha: base.look.alpha };
 
-    // Layer 2: Fast fiery sparks shooting outward.
-    let mut sparks = core.clone();
-    sparks.shader = ParticleShader::CurveAddOne;
-    sparks.modulate = Vec3::new(1.0, 0.82, 0.35);
-    sparks.spawn_box = Some(Vec3::splat(0.3 * scale));
-    sparks.life = (0.45, 1.05);
-    sparks.speed = (10.0 * scale, 22.0 * scale);
-    sparks.drag = 2.2;
-    sparks.accel = Vec3::new(0.0, -18.0, 0.0);
-    sparks.size = Seq(vec![
-        (0.0, 0.55 * scale, 0.15 * scale),
-        (0.6, 0.35 * scale, 0.1 * scale),
-        (1.0, 0.05 * scale, 0.0),
-    ]);
-    sparks.color = CSeq(vec![
-        (0.0, Vec3::new(1.0, 1.0, 0.85)),
-        (0.5, Vec3::new(1.0, 0.55, 0.12)),
-        (1.0, Vec3::new(0.6, 0.15, 0.02)),
-    ]);
-    sparks.transparency = Seq(vec![
-        (0.0, 0.0, 0.0),
-        (0.7, 0.15, 0.0),
-        (1.0, 1.0, 0.0),
-    ]);
-    sparks.texture = Some("rbxasset://textures/particles/fire_sparks_main.dds".into());
-    sparks.zoffset = 0.8;
-    sparks.look = Look { influence: 0.0, brightness: 1.5, emission: 1.0, alpha: 1.0 };
+    // Emitter 1 — Fast Outer Fireballs (explosion01_core_main.dds, burst 50, CurveGlow).
+    let mut outer = core.clone();
+    outer.life = (1.0, 1.0);
+    outer.speed = (60.0, 80.0);
+    outer.drag = 2.0;
+    outer.local_accel = Vec3::new(0.0, 23.0, 0.0);
+    outer.size = Seq(vec![(0.0, 1.3, 0.0)]);
+    outer.size_growth = Some(-2.0);
+    outer.rotation = (-100.0, 100.0);
+    outer.rot_speed = (0.0, 0.0);
+    outer.zoffset = 0.01;
+    outer.look = Look { influence: 0.0, brightness: 1.0, emission: 0.85, alpha: base.look.alpha };
 
-    // Layer 3: Expanding dark billowing smoke cloud.
+    // Emitter 2 — Shockwave Ring (explosion01_shockwave_main.dds, burst 3, CurveAdd BlendMode 5).
+    let mut shockwave = core.clone();
+    shockwave.shader = ParticleShader::CurveAdd;
+    shockwave.spawn_box = Some(Vec3::ZERO);
+    shockwave.life = (0.5, 0.7);
+    shockwave.speed = (0.0, 0.0);
+    shockwave.spread = Vec2::ZERO;
+    shockwave.drag = 0.0;
+    shockwave.size = Seq(vec![(0.0, 0.0, 0.0)]);
+    shockwave.size_growth = Some(200.0);
+    shockwave.color = shockwave_color;
+    shockwave.rotation = (-100.0, 100.0);
+    shockwave.rot_speed = (0.0, 0.0);
+    shockwave.texture = Some("rbxasset://textures/particles/explosion01_shockwave_main.dds".into());
+    shockwave.zoffset = 0.0;
+    shockwave.look = Look { influence: 0.0, brightness: 1.0, emission: 1.0, alpha: base.look.alpha };
+
+    // Emitter 3 — Billowing Dark Smoke (explosion01_core_main.dds, burst 60, CurveModulate BlendMode 3).
     let mut smoke = core.clone();
     smoke.shader = ParticleShader::CurveModulate;
-    smoke.modulate = Vec3::new(0.32, 0.30, 0.28);
-    smoke.spawn_box = Some(Vec3::splat(0.7 * scale));
-    smoke.life = (0.9, 1.8);
-    smoke.speed = (4.0 * scale, 11.0 * scale);
-    smoke.drag = 3.2;
-    smoke.accel = Vec3::new(0.0, 5.5, 0.0);
-    smoke.size = Seq(vec![
-        (0.0, 1.8 * scale, 0.3 * scale),
-        (0.4, 4.2 * scale, 0.6 * scale),
-        (1.0, 6.2 * scale, 0.8 * scale),
-    ]);
-    smoke.color = CSeq(vec![
-        (0.0, Vec3::new(0.65, 0.48, 0.35)),
-        (0.35, Vec3::new(0.30, 0.28, 0.27)),
-        (1.0, Vec3::new(0.20, 0.20, 0.20)),
-    ]);
-    smoke.transparency = Seq(vec![
-        (0.0, 0.55, 0.0),
-        (0.22, 0.28, 0.0),
-        (0.75, 0.55, 0.0),
-        (1.0, 1.0, 0.0),
-    ]);
-    smoke.rot_speed = (-45.0, 45.0);
-    smoke.texture = Some("rbxasset://textures/particles/explosion01_smoke_main.dds".into());
-    smoke.zoffset = -0.2;
-    smoke.look = Look { influence: 0.85, brightness: 1.0, emission: 0.0, alpha: 0.9 };
+    smoke.spawn_box = Some(Vec3::ZERO);
+    smoke.life = (1.0, 2.0);
+    smoke.speed = (5.0, 20.0);
+    smoke.drag = 2.0;
+    smoke.local_accel = Vec3::new(0.0, 10.0, 0.0);
+    smoke.size = Seq(vec![(0.0, 6.0, 0.0)]);
+    smoke.size_growth = Some(1.0);
+    smoke.color = smoke_color;
+    smoke.transparency = smoke_transparency;
+    smoke.rotation = (-200.0, 200.0);
+    smoke.rot_speed = (-30.0, 30.0);
+    smoke.texture = Some("rbxasset://textures/particles/explosion01_core_main.dds".into());
+    smoke.zoffset = 0.02;
+    smoke.look = Look { influence: 0.0, brightness: 1.0, emission: 0.0, alpha: base.look.alpha };
 
-    ([core, sparks, smoke], xf, radius, visible)
+    // Emitter 4 — Implosion Flash (explosion01_implosion_main.dds, burst 2, CurveAddOne BlendMode 1).
+    let mut implosion = core.clone();
+    implosion.shader = ParticleShader::CurveAddOne;
+    implosion.spawn_box = Some(Vec3::ZERO);
+    implosion.life = (0.1, 0.3);
+    implosion.speed = (20.0, 20.0);
+    implosion.spread = Vec2::ZERO;
+    implosion.drag = 0.0;
+    implosion.size = Seq(vec![(0.0, 20.0, 0.0)]);
+    implosion.size_growth = Some(14.0);
+    implosion.color = implosion_color;
+    implosion.rotation = (-300.0, 300.0);
+    implosion.rot_speed = (0.0, 0.0);
+    implosion.texture = Some("rbxasset://textures/particles/explosion01_implosion_main.dds".into());
+    implosion.zoffset = -0.02;
+    implosion.look = Look { influence: 0.0, brightness: 1.0, emission: 1.0, alpha: base.look.alpha };
+
+    ([core, outer, shockwave, smoke, implosion], xf, radius, visible)
 }
 
 /// Authentic Roblox Studio `ForceField` particle emitters (`ForceFieldStyle::Studio`).
@@ -1518,7 +1588,7 @@ enum Cfg {
     Fire(Box<[EmitterCfg; 2]>),
     Sparkles(Box<[EmitterCfg; 2]>),
     ForceField(Box<[EmitterCfg; 3]>),
-    Explosion(Box<([EmitterCfg; 3], Xform, f32, bool)>),
+    Explosion(Box<([EmitterCfg; 5], Xform, f32, bool)>),
     Beam(Box<BeamCfg>),
     Trail(Box<TrailCfg>),
 }
@@ -1794,7 +1864,18 @@ impl EmitterState {
             // counter-clockwise)
             p.rot -= p.spin * dts;
         }
-        self.particles.retain(|p| p.age < p.life);
+        self.particles.retain(|p| {
+            if p.age >= p.life {
+                return false;
+            }
+            // Cull particles whose linear size growth shrunk them strictly below 0.0.
+            if let Some(g) = c.size_growth {
+                if g < 0.0 && c.size.at(0.0, p.env[0]) + g * p.age < 0.0 {
+                    return false;
+                }
+            }
+            true
+        });
         // Spawn rate-emitted and script Emit() particles at age 0.
         let spawn_total = n.saturating_add(emit as usize);
         if spawn_total > 0 {
@@ -2535,11 +2616,11 @@ pub struct Effects {
     emitters: FxHashMap<Ref, EmitterState>,
     sparkles_extra: FxHashMap<Ref, EmitterState>,
     forcefield_states: FxHashMap<Ref, [EmitterState; 3]>,
-    /// Explosions whose one-shot 3D particle burst has already been spawned.
+    /// Explosion refs that already burst once (pruned when the instance leaves the DOM).
     fired_explosions: FxHashSet<Ref>,
-    /// Active 3-layer Explosion bursts kept alive until their particles finish
-    /// even if the `Explosion` instance is destroyed immediately by scripts.
-    explosion_bursts: Vec<(Ref, Xform, Vec3, [EmitterCfg; 3], [EmitterState; 3])>,
+    /// Active 5-layer Explosion particle bursts, kept alive until their particles
+    /// naturally fade out even if the Explosion instance is destroyed early.
+    explosion_bursts: FxHashMap<Ref, ([EmitterCfg; 5], [EmitterState; 5], Xform)>,
     trails: FxHashMap<Ref, TrailState>,
     /// Beam:SetTextureOffset: (offset, effects time it was set).
     beam_phase: FxHashMap<Ref, (f32, f64)>,
@@ -2766,7 +2847,10 @@ impl Effects {
                 }
                 return pose;
             }
-            Cfg::Explosion(data) => Pose::Host(Some((data.1, Vec3::splat(data.2 * 0.25))), None),
+            Cfg::Explosion(data) => {
+                let (_, xf, radius, _) = **data;
+                return Pose::Host(Some((xf, Vec3::splat(radius * 2.0))), None);
+            }
             Cfg::Constraint(_) => Pose::Ends(None, None),
         };
         for dep in deps {
@@ -2817,10 +2901,10 @@ impl Effects {
                     self.emitters.retain(|r, _| set.contains(r));
                     self.sparkles_extra.retain(|r, _| set.contains(r));
                     self.forcefield_states.retain(|r, _| set.contains(r));
-                    self.fired_explosions.retain(|r| set.contains(r));
                     self.trails.retain(|r, _| set.contains(r));
                     self.poses.retain(|r, _| set.contains(r));
                     self.beam_phase.retain(|r, _| set.contains(r));
+                    self.fired_explosions.retain(|r| d.exists(*r));
                     self.pose_deps.retain(|_, l| {
                         l.retain(|r| set.contains(r));
                         !l.is_empty()
@@ -3097,19 +3181,28 @@ impl Effects {
                     }
                 }
                 Cfg::Explosion(data) => {
-                    let (layers, xf, radius, visible) = &**data;
-                    if *visible && self.fired_explosions.insert(r) {
-                        let size = Vec3::splat((*radius * 0.25).max(0.5));
-                        let counts = [14u32, 26u32, 16u32];
-                        let mut states: [EmitterState; 3] = std::array::from_fn(|layer| EmitterState {
-                            rng: fixed_clock.then(|| Rng::seeded((index, layer))),
-                            ..Default::default()
-                        });
-                        for ((c, st), count) in layers.iter().zip(states.iter_mut()).zip(counts) {
-                            st.step(c, r, xf, size, 0.0, count, None, Vec3::ZERO);
+                    let (ref layers, xf, radius, visible) = **data;
+                    if let Some((active_layers, _, active_xf)) = self.explosion_bursts.get_mut(&r) {
+                        // Live updates to TimeScale / LocalTransparencyModifier / Position
+                        // while the Explosion instance is still in Workspace.
+                        *active_xf = xf;
+                        for (dst, src) in active_layers.iter_mut().zip(layers.iter()) {
+                            dst.time_scale = src.time_scale;
+                            dst.look.alpha = src.look.alpha;
                         }
-                        self.explosion_bursts.push((r, *xf, size, layers.clone(), states));
-                        live = true;
+                    } else if visible && self.fired_explosions.insert(r) {
+                        let dist = (xf.pos - view.pos).length() - radius;
+                        if dist <= mech::FX_MAX_DIST {
+                            let mut states: [EmitterState; 5] = std::array::from_fn(|layer| EmitterState {
+                                rng: fixed_clock.then(|| Rng::seeded((index, layer + 100))),
+                                ..Default::default()
+                            });
+                            for ((c, st), emit_n) in layers.iter().zip(states.iter_mut()).zip(EXPLOSION_BURST_COUNTS) {
+                                st.step(c, r, &xf, Vec3::ZERO, 0.0, emit_n, None, wind);
+                            }
+                            self.explosion_bursts.insert(r, (layers.clone(), states, xf));
+                            live = true;
+                        }
                     }
                 }
                 Cfg::Beam(c) => {
@@ -3263,33 +3356,37 @@ impl Effects {
                 _ => continue,
             }
         }
-        // Step and draw active 3D Explosion particle bursts (surviving early Destroy()).
-        let base_order = self.list.len().saturating_mul(4);
-        let mut burst_idx = 0usize;
-        self.explosion_bursts.retain_mut(|(r, xf, size, layers, states)| {
-            let mut any = false;
-            let dist = (xf.pos - view.pos).length();
-            for (sub, (c, st)) in layers.iter().zip(states.iter_mut()).enumerate() {
-                st.step(c, *r, xf, *size, dt, 0, None, wind);
-                if st.particles.is_empty() {
-                    continue;
-                }
-                any = true;
-                n_particles += st.particles.len();
-                if dist < mech::FX_MAX_DIST {
-                    let Some(tex) = texture_id(&c.texture, &mut texture) else { continue };
+        // Step & draw active 5-layer Explosion particle bursts (even if their
+        // Explosion instance was destroyed/Debris'd right after going off).
+        if !self.explosion_bursts.is_empty() {
+            let mut done = Vec::new();
+            let base_order = self.list.len().saturating_mul(4) + 1024;
+            for (b_idx, (&r, (layers, states, xf))) in self.explosion_bursts.iter_mut().enumerate() {
+                let mut any = false;
+                for (sub, (c, st)) in layers.iter().zip(states.iter_mut()).enumerate() {
+                    st.step(c, r, xf, Vec3::ZERO, dt, 0, None, wind);
+                    if st.particles.is_empty() {
+                        continue;
+                    }
+                    any = true;
+                    n_particles += st.particles.len();
+                    let tex = texture_id(&c.texture, &mut texture)
+                        .unwrap_or((TextureId::default(), false));
                     if let Some(mut dr) = particles_draw(c, st, xf, &view, tex, &mut budget) {
-                        dr.source = *r;
-                        dr.order = base_order + burst_idx * 4 + sub;
+                        dr.source = r;
+                        dr.order = base_order + b_idx * 5 + sub;
                         draws.push(dr);
                     }
                 }
+                if any {
+                    live = true;
+                } else {
+                    done.push(r);
+                }
             }
-            burst_idx += 1;
-            any
-        });
-        if !self.explosion_bursts.is_empty() {
-            live = true;
+            for r in done {
+                self.explosion_bursts.remove(&r);
+            }
         }
         rustudio_core::bench::add("fx_particles", 0.0, n_particles as u64);
         if std::env::var_os("RUSTUDIO_FX_TRACE").is_some() && (now / 5.0).floor() != ((now - dt as f64) / 5.0).floor() {
@@ -4540,8 +4637,8 @@ mod texture_tests {
         let mut fx = Effects::default();
         let mut tex_fn = |id: &str| match id {
             "rbxasset://textures/particles/explosion01_core_main.dds" => Some(TextureId::User(40)),
-            "rbxasset://textures/particles/fire_sparks_main.dds" => Some(TextureId::User(41)),
-            "rbxasset://textures/particles/explosion01_smoke_main.dds" => Some(TextureId::User(42)),
+            "rbxasset://textures/particles/explosion01_shockwave_main.dds" => Some(TextureId::User(41)),
+            "rbxasset://textures/particles/explosion01_implosion_main.dds" => Some(TextureId::User(42)),
             _ => Some(TextureId::User(99)),
         };
 
@@ -4558,11 +4655,14 @@ mod texture_tests {
         });
         let drawn = fx.drawn().expect("expected FxFrame with Explosion burst");
         assert!(drawn.draws.iter().any(|dr| dr.texture == TextureId::User(40)), "missing explosion core draw");
-        assert!(drawn.draws.iter().any(|dr| dr.texture == TextureId::User(41)), "missing explosion sparks draw");
-        assert!(drawn.draws.iter().any(|dr| dr.texture == TextureId::User(42)), "missing explosion smoke draw");
+        assert!(drawn.draws.iter().any(|dr| dr.texture == TextureId::User(41)), "missing explosion shockwave draw");
+        assert!(drawn.draws.iter().any(|dr| dr.texture == TextureId::User(42)), "missing explosion implosion draw");
         assert_eq!(fx.explosion_bursts.len(), 1, "Visible=false explosion must not spawn a burst");
+        let counts: Vec<usize> = fx.explosion_bursts[&exp_visible].1.iter().map(|s| s.particles.len()).collect();
+        assert_eq!(counts, vec![100, 50, 3, 60, 2], "exact Studio burst counts per layer");
         let _ = exp_hidden;
 
+        // Destroy the Explosion instance immediately — burst particles should keep simulating.
         d.dom.destroy(exp_visible);
         for _ in 0..10 {
             fx.frame(FrameIn {
@@ -4579,5 +4679,66 @@ mod texture_tests {
         }
         let drawn_after = fx.drawn().expect("explosion burst should continue rendering after Destroy()");
         assert!(!drawn_after.draws.is_empty(), "explosion particles disappeared immediately on Destroy()");
+        // After ~0.35s, smoke (layer 3) has faded in and renders using explosion01_core_main.dds (CurveModulate).
+        assert!(
+            drawn_after.draws.iter().any(|dr| dr.texture == TextureId::User(40)),
+            "smoke/core layer should still render at t=0.35s"
+        );
+    }
+
+    #[test]
+    fn explosion_five_layers_match_studio_and_cull_negative_size() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let e1 = d.dom.insert(
+            ws,
+            InstanceBuilder::new("Explosion")
+                .with_property("Position", Variant::Vector3(rbx_dom_weak::types::Vector3::new(1.0, 2.0, 3.0)))
+                .with_property("BlastRadius", Variant::Float32(4.0))
+                .with_property("TimeScale", Variant::Float32(2.5)) // renderer clamps to [0, 1]
+                .with_property("LocalTransparencyModifier", Variant::Float32(0.25)),
+        );
+        let e2 = d.dom.insert(
+            ws,
+            InstanceBuilder::new("Explosion")
+                .with_property("Position", Variant::Vector3(rbx_dom_weak::types::Vector3::new(1.0, 2.0, 3.0)))
+                .with_property("BlastRadius", Variant::Float32(80.0)),
+        );
+        let (l1, xf1, _, vis1) = explosion_cfgs(&d, e1);
+        let (l2, _, _, _) = explosion_cfgs(&d, e2);
+        assert!(vis1);
+        assert_eq!(xf1.pos, Vec3::new(1.0, 2.0, 3.0));
+        // Exact Studio layer shaders, textures, sizes, growth, and ZOffsets.
+        assert_eq!(l1[0].shader, ParticleShader::CurveGlow);
+        assert_eq!(l1[1].shader, ParticleShader::CurveGlow);
+        assert_eq!(l1[2].shader, ParticleShader::CurveAdd);
+        assert_eq!(l1[3].shader, ParticleShader::CurveModulate);
+        assert_eq!(l1[4].shader, ParticleShader::CurveAddOne);
+        assert_eq!(l1[0].texture.as_deref(), Some("rbxasset://textures/particles/explosion01_core_main.dds"));
+        assert_eq!(l1[1].texture.as_deref(), Some("rbxasset://textures/particles/explosion01_core_main.dds"));
+        assert_eq!(l1[2].texture.as_deref(), Some("rbxasset://textures/particles/explosion01_shockwave_main.dds"));
+        assert_eq!(l1[3].texture.as_deref(), Some("rbxasset://textures/particles/explosion01_core_main.dds"));
+        assert_eq!(l1[4].texture.as_deref(), Some("rbxasset://textures/particles/explosion01_implosion_main.dds"));
+        assert_eq!(l1[0].size_growth, Some(2.0));
+        assert_eq!(l1[1].size_growth, Some(-2.0));
+        assert_eq!(l1[2].size_growth, Some(200.0));
+        assert_eq!(l1[3].size_growth, Some(1.0));
+        assert_eq!(l1[4].size_growth, Some(14.0));
+        assert!((l1[0].time_scale - 1.0).abs() < 1e-6, "renderer clamps TimeScale to [0, 1]");
+        assert!((l1[0].look.alpha - 0.75).abs() < 1e-6, "LocalTransparencyModifier scales alpha");
+        assert_eq!(l1[3].look.influence, 0.0, "Studio Explosion smoke has LightInfluence = 0");
+        // Explosion visuals do not scale with BlastRadius.
+        assert_eq!(l1[0].size.at(0.0, 0.0), l2[0].size.at(0.0, 0.0));
+        assert_eq!(l1[2].size_growth, l2[2].size_growth);
+
+        // Layer 1 (InitialSize 1.3, SizeGrowth -2.0, Lifetime 1.0) must cull all particles
+        // once age > 0.65 s.
+        let mut st = EmitterState::default();
+        st.step(&l2[1], e2, &xf1, Vec3::ZERO, 0.0, 50, None, Vec3::ZERO);
+        assert_eq!(st.particles.len(), 50);
+        st.step(&l2[1], e2, &xf1, Vec3::ZERO, 0.5, 0, None, Vec3::ZERO);
+        assert_eq!(st.particles.len(), 50, "still positive size (0.3) at age 0.5 s");
+        st.step(&l2[1], e2, &xf1, Vec3::ZERO, 0.2, 0, None, Vec3::ZERO);
+        assert_eq!(st.particles.len(), 0, "all particles culled once size < 0 at age 0.7 s");
     }
 }

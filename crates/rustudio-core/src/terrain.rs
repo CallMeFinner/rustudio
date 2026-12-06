@@ -1050,6 +1050,54 @@ impl Voxels {
         self.finish();
     }
 
+    /// Explosion crater carve (Material::Air, preserving Water): smooth sphere
+    /// SDF carve to Air that skips `WATER` voxels. Returns `true` if any voxel changed.
+    pub fn carve_ball_preserve_water(&mut self, center: [f32; 3], radius: f32) -> bool {
+        if radius <= 0.0 {
+            return false;
+        }
+        let lo = [center[0] - radius, center[1] - radius, center[2] - radius];
+        let hi = [center[0] + radius, center[1] + radius, center[2] + radius];
+        let a = [0, 1, 2].map(|k| ((lo[k] / VOXEL).floor() as i32) - 1);
+        let b = [0, 1, 2].map(|k| ((hi[k] / VOXEL).ceil() as i32) + 1);
+        let mut changed = false;
+        for y in a[1]..=b[1] {
+            for z in a[2]..=b[2] {
+                for x in a[0]..=b[0] {
+                    let c = voxel_center([x, y, z]);
+                    let d = ((c[0] - center[0]).powi(2)
+                        + (c[1] - center[1]).powi(2)
+                        + (c[2] - center[2]).powi(2))
+                    .sqrt()
+                        - radius;
+                    let share = (0.5 - d / VOXEL).clamp(0.0, 1.0);
+                    if occupancy_to_byte(share).is_none() {
+                        continue;
+                    }
+                    let v = [x, y, z];
+                    let (old, old_byte, _) = self.get_raw(v);
+                    if old == 0 || old == WATER {
+                        continue;
+                    }
+                    let occ = occupancy_from_byte(old_byte);
+                    let left = 1.0 - share;
+                    if left >= occ {
+                        continue;
+                    }
+                    match occupancy_to_byte(left) {
+                        Some(b) => self.chunk_mut(chunk_key(v)).write(local_index(v), 1, old, b, 0),
+                        None => self.chunk_mut(chunk_key(v)).write(local_index(v), 1, 0, 0, 0),
+                    }
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.finish();
+        }
+        changed
+    }
+
     /// Terrain:FillRegion: fills every cell in the half-open voxel box `a..b`
     /// with full occupancy (or clears to Air when `mat == 0`).
     pub fn fill_box(&mut self, a: [i32; 3], b: [i32; 3], mat: u8) {

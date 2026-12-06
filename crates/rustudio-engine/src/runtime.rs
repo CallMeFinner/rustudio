@@ -3394,14 +3394,17 @@ fn set_parent_opts(lua: &Lua, r: Ref, new_parent: Ref, replicate: bool, stop_scr
             w.record(RepOp::Parent(r));
         }
         w.dm().mark_tree(r);
-        // An Explosion going into the Workspace goes off.
-        if w.d().class_of(r).is_some_and(|c| c == "Explosion")
-            && w.d().workspace().is_some_and(|ws| w.d().is_ancestor(ws, r))
-        {
-            w.requests.explosions.push(r);
-        }
         w.structure_changed = true;
         let descendants: Vec<Ref> = w.d().dom.descendants_of(r).map(|i| i.referent()).collect();
+        // An Explosion entering Workspace (directly or via an ancestor) detonates
+        // on the next step (`descendants_of(r)` already includes `r` itself).
+        if enters_ws {
+            for &cand in &descendants {
+                if w.d().class_of(cand).is_some_and(|c| c == "Explosion") {
+                    w.requests.explosions.push(cand);
+                }
+            }
+        }
         // Scripts arriving where they run start (next dispatch), as in Roblox.
         if new_parent.is_some() {
             w.queue_subtree_scripts(&descendants);
