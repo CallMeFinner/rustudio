@@ -645,15 +645,30 @@ fn terrain_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Re
     // `pending`: the copy holds unflushed edits. Read-only calls and failed
     // calls restore `terrain_edit` only when `pending` is true, so reads never
     // dirty SmoothGrid and errors never drop earlier edits from the same step.
+    // A read-only call with no pending edit reads the grid the world queries
+    // keep decoded (`terrain_state`: once per SmoothGrid change) instead of
+    // decoding the whole grid per call: a game's scripts call ReadVoxels
+    // every frame, and a decode of a big map's terrain took ~2 ms.
+    let read_only = matches!(
+        name,
+        "ReadVoxels" | "ReadVoxelChannels" | "CopyRegion" | "WorldToCellPreferSolid" | "WorldToCellPreferEmpty"
+    );
     let (mut voxels, pending) = {
         let mut w = world(lua)?;
         match w.terrain_edit.take() {
-            Some((r, v)) if r == this => (v, true),
+            Some((r, v)) if r == this => (Grid::Own(v), true),
             other => {
                 w.terrain_edit = other;
-                match Voxels::from_dom(&w.d().dom) {
-                    Some(Ok(v)) => (v, false),
-                    _ => (Voxels::empty(), false),
+                if read_only {
+                    drop(w);
+                    query_parts(lua)?;
+                    let shared = terrain_state(lua)?.map(|(_, v, _)| v);
+                    (shared.map_or_else(|| Grid::Own(Voxels::empty()), Grid::Shared), false)
+                } else {
+                    match Voxels::from_dom(&w.d().dom) {
+                        Some(Ok(v)) => (Grid::Own(v), false),
+                        _ => (Grid::Own(Voxels::empty()), false),
+                    }
                 }
             }
         }
@@ -1099,15 +1114,47 @@ fn terrain_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Re
     match res {
         Ok((mutated, val)) => {
             if mutated || pending {
-                world(lua)?.terrain_edit = Some((this, voxels));
+                if let Grid::Own(v) = voxels {
+                    world(lua)?.terrain_edit = Some((this, v));
+                }
             }
             Ok(val)
         }
         Err(e) => {
-            if pending {
-                world(lua)?.terrain_edit = Some((this, voxels));
+            if let (true, Grid::Own(v)) = (pending, voxels) {
+                world(lua)?.terrain_edit = Some((this, v));
             }
             Err(e)
+        }
+    }
+}
+
+/// The grid a Terrain call works on: its own copy (an edit, or the pending
+/// edits of this step), or the decoded grid the world queries share, which
+/// only the read-only calls get.
+enum Grid {
+    Own(GridVoxels),
+    Shared(std::sync::Arc<GridVoxels>),
+}
+
+use rustudio_core::terrain::Voxels as GridVoxels;
+
+impl std::ops::Deref for Grid {
+    type Target = GridVoxels;
+    fn deref(&self) -> &GridVoxels {
+        match self {
+            Grid::Own(v) => v,
+            Grid::Shared(v) => v,
+        }
+    }
+}
+
+impl std::ops::DerefMut for Grid {
+    fn deref_mut(&mut self) -> &mut GridVoxels {
+        match self {
+            Grid::Own(v) => v,
+            // (`terrain_call` hands the shared grid to read-only calls only.)
+            Grid::Shared(_) => unreachable!("a Terrain edit on the shared read-only grid"),
         }
     }
 }
@@ -10296,6 +10343,39 @@ print("corner", f(workspace:Raycast(Vector3.new(-3, 3, 3), Vector3.new(1, -1, -1
             "corner CollideNoQuery 3.464 -0.58,0.58,0.58",
         ] {
             assert!(out.iter().any(|l| l.starts_with(want)), "{want} not in\n{text}");
+        }
+    }
+
+    /// Read-only Terrain calls read the grid the world queries keep decoded
+    /// (not a decode per call): they see this step's pending edits, the
+    /// saved grid after the flush, and a later edit once it is saved.
+    #[test]
+    fn terrain_reads_follow_edits_through_the_shared_grid() {
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let s = d.dom.insert(sss, InstanceBuilder::new("Script").with_name("T").with_property("Source", r#"
+local t = workspace.Terrain
+local R = Region3.new(Vector3.new(0, 0, 0), Vector3.new(4, 4, 4))
+local function at() return t:ReadVoxels(R, 4)[1][1][1].Name end
+print("empty", at())
+t:FillBlock(CFrame.new(2, 2, 2), Vector3.new(4, 4, 4), Enum.Material.Rock)
+print("pending", at())
+task.wait()
+print("saved", at(), at(), tostring(t:WorldToCellPreferSolid(Vector3.new(2, 2, 2))))
+t:FillBlock(CFrame.new(2, 2, 2), Vector3.new(4, 4, 4), Enum.Material.Grass)
+task.wait()
+print("changed", at(), t:ReadVoxelChannels(R, 4, {"SolidMaterial"}).SolidMaterial[1][1][1].Name)
+"#.to_string()));
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        for _ in 0..10 {
+            rt.step(1.0 / 60.0);
+        }
+        let out: Vec<String> = rt.leave().output.into_iter().map(|(_, t)| t).collect();
+        for want in ["empty Air", "pending Rock", "saved Rock Rock 0, 0, 0", "changed Grass Grass"] {
+            assert!(out.iter().any(|l| l.starts_with(&format!("{want} "))), "{want} not in {out:?}");
         }
     }
 
