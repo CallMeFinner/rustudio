@@ -2332,7 +2332,7 @@ impl Physics {
             sv.number_parts(doc.dom.descendants_of(ws).map(|i| i.referent()));
         }
         self.query_live = false;
-        self.build(doc, ws, seeds);
+        self.build(doc, ws, seeds, &HashSet::default());
         self.build_terrain(doc);
         self.prime();
         self.query_live = true;
@@ -2404,26 +2404,34 @@ impl Physics {
         })
     }
 
-    /// Removes a part's collider (and its assembly's body once empty).
-    fn drop_part(&mut self, r: Ref) {
-        let Some(pb) = self.parts.remove(&r) else {
-            return;
-        };
-        self.by_collider.remove(&pb.collider);
-        self.union_offsets.remove(&pb.collider);
-        if let Some(sv) = self.studio.as_mut() {
-            sv.support_changed(pb.collider);
-        }
-        self.world.remove_collider(pb.collider);
-        if let Some(id) = pb.asm {
-            self.dyn_version += 1;
-            if let Some(a) = self.asms.get_mut(&id) {
-                a.parts.retain(|x| *x != r);
-                if a.parts.is_empty() {
-                    let body = a.body;
-                    self.asms.remove(&id);
-                    self.world.remove_body(body);
+    /// Removes the colliders of `parts` and the bodies of the assemblies they
+    /// were in, each body whole with its colliders. Every part of each of
+    /// those assemblies must be in `parts` (`build` closes over them). Part
+    /// by part, each removal searched its assembly's part list and its
+    /// body's collider list: quadratic in the assembly's size.
+    fn drop_parts(&mut self, parts: &[Ref]) {
+        let mut asms: Vec<u32> = Vec::new();
+        for r in parts {
+            let Some(pb) = self.parts.remove(r) else { continue };
+            self.by_collider.remove(&pb.collider);
+            self.union_offsets.remove(&pb.collider);
+            if let Some(sv) = self.studio.as_mut() {
+                sv.support_changed(pb.collider);
+            }
+            match pb.asm {
+                Some(id) => asms.push(id),
+                None => {
+                    self.world.remove_collider(pb.collider);
                 }
+            }
+        }
+        asms.sort_unstable();
+        asms.dedup();
+        for id in asms {
+            if let Some(a) = self.asms.remove(&id) {
+                debug_assert!(a.parts.iter().all(|p| !self.parts.contains_key(p)), "an assembly dropped in part");
+                self.dyn_version += 1;
+                self.world.remove_body(a.body);
             }
         }
     }
@@ -2436,8 +2444,9 @@ impl Physics {
     }
 
     /// Rebuilds the assemblies around `seeds`: everything welded to them and
-    /// everything that shared an assembly with them.
-    fn build(&mut self, doc: &Document, ws: Ref, seeds: HashSet<Ref>) {
+    /// everything that shared an assembly with them. `ends`: the seeds that
+    /// are only there as ends of a joint that changed.
+    fn build(&mut self, doc: &Document, ws: Ref, seeds: HashSet<Ref>, ends: &HashSet<Ref>) {
         // 1. Close over welds and old assemblies.
         let b1 = rustudio_core::bench::scope("pb_close");
         let mut all: HashSet<Ref> = HashSet::default();
@@ -2449,6 +2458,10 @@ impl Physics {
         // Each old assembly's parts go on the stack once, not once per part
         // reached (a 300-part welded model pushed 90 000 refs).
         let mut asms_seen: HashSet<u32> = HashSet::default();
+        // The fixed parts reached that hold the rebuilt groups in place. They
+        // keep their colliders: nothing about them changed, and a fixed
+        // part's collider doesn't depend on what is welded to it.
+        let mut support: HashSet<Ref> = HashSet::default();
         while let Some(r) = stack.pop() {
             if !all.insert(r) {
                 continue;
@@ -2466,15 +2479,17 @@ impl Physics {
             // Keep the existing fixed part as support in the rebuilt group
             // without walking its other welds (a part anchored itself, or one
             // another simulation moves: a networked client's `all_external`
-            // parts it doesn't own). A classic place's map is one web of
-            // Snaps and Welds through its Baseplate; MakeJoints on a
-            // regenerated model joins it to that web.
-            if !seeds.contains(&r)
+            // parts it doesn't own), also when a joint to it is what changed.
+            // A classic place's map is one web of Snaps and Welds through its
+            // Baseplate; MakeJoints on a regenerated model joins it to that
+            // web, and a streamed model welds itself to the map.
+            if (!seeds.contains(&r) || ends.contains(&r))
                 && self.parts.get(&r).is_some_and(|p| p.asm.is_none())
                 && self.wanted(doc, ws, r)
                 && (((self.external.contains(&r) || self.all_external) && !self.simulates(&r))
                     || matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true))))
             {
+                support.insert(r);
                 continue;
             }
             stack.extend(self.neighbours(r));
@@ -2484,7 +2499,7 @@ impl Physics {
         let b2 = rustudio_core::bench::scope("pb_drop");
         // 2. Drop what's there now (remembering dynamic bodies' velocity so
         //    rebuilding an assembly, e.g. adding a Weld, preserves motion).
-        let mut all: Vec<Ref> = all.into_iter().collect();
+        let mut all: Vec<Ref> = all.into_iter().filter(|r| !support.contains(r)).collect();
         all.sort_unstable_by_key(|r| rbx_dom_weak::ref_order(*r));
         let mut prev_vel: HashMap<Ref, (Vec3, Vec3)> = HashMap::default();
         for r in &all {
@@ -2498,9 +2513,7 @@ impl Physics {
                 }
             }
         }
-        for r in &all {
-            self.drop_part(*r);
-        }
+        self.drop_parts(&all);
         drop(b2);
         let b3 = rustudio_core::bench::scope("pb_sig");
         // 3. Group the parts that should exist into assemblies.
@@ -2534,8 +2547,13 @@ impl Physics {
                 continue;
             }
             let mut group = Vec::new();
+            let mut held = false;
             let mut stack = vec![start];
             while let Some(r) = stack.pop() {
+                if support.contains(&r) {
+                    held = true;
+                    continue;
+                }
                 if !info.contains_key(&r) || !done.insert(r) {
                     continue;
                 }
@@ -2543,10 +2561,13 @@ impl Physics {
                 stack.extend(self.neighbours(r));
             }
             group.sort_unstable_by_key(|r| rbx_dom_weak::ref_order(*r));
-            let terrain_grounded = group
-                .iter()
-                .any(|&r| self.neighbours(r).any(|n| Self::is_terrain(doc, ws, n)));
-            self.add_assembly(doc, &group, &info, &prev_vel, terrain_grounded);
+            // Held by a kept fixed part, or welded to Terrain: fixed. (A
+            // neighbour being rebuilt is no Terrain.)
+            let held = held
+                || group
+                    .iter()
+                    .any(|&r| self.neighbours(r).any(|n| !info.contains_key(&n) && Self::is_terrain(doc, ws, n)));
+            self.add_assembly(doc, &group, &info, &prev_vel, held);
             self.rebuilt += 1;
         }
     }
@@ -2557,13 +2578,13 @@ impl Physics {
         group: &[Ref],
         info: &HashMap<Ref, (Xform, Sig)>,
         prev_vel: &HashMap<Ref, (Vec3, Vec3)>,
-        terrain_grounded: bool,
+        held: bool,
     ) {
         let filtered_out = self
             .step_filter
             .as_ref()
             .is_some_and(|allowed| !group.iter().any(|r| allowed.contains(r)));
-        let anchored = filtered_out || terrain_grounded || group.iter().any(|r| info[r].1.anchored);
+        let anchored = filtered_out || held || group.iter().any(|r| info[r].1.anchored);
         if anchored {
             // Anchored assembly: plain fixed colliders, never simulated.
             for r in group {
@@ -2945,7 +2966,7 @@ impl Physics {
         }
         if !resized.is_empty() {
             if let Some(ws) = Self::workspace_of(server) {
-                self.build(server, ws, resized);
+                self.build(server, ws, resized, &HashSet::default());
             }
         }
     }
@@ -3038,6 +3059,7 @@ impl Physics {
             }
         }
         let mut seeds: HashSet<Ref> = std::mem::take(&mut self.queued);
+        let mut ends: HashSet<Ref> = HashSet::default();
         let mut moved: Vec<Ref> = Vec::new();
         let cframe = ustr("CFrame");
         let structural = |n: &str| {
@@ -3110,7 +3132,7 @@ impl Physics {
                         if self.joints.contains_key(&r)
                             || doc.class_of(r).is_some_and(|c| is_rigid_joint(&c))
                         {
-                            seeds.extend(self.read_joint(doc, ws, r));
+                            ends.extend(self.read_joint(doc, ws, r));
                         } else {
                             seeds.insert(r);
                         }
@@ -3129,7 +3151,7 @@ impl Physics {
                         if self.joints.contains_key(&d)
                             || doc.class_of(d).is_some_and(|c| is_rigid_joint(&c))
                         {
-                            seeds.extend(self.read_joint(doc, ws, d));
+                            ends.extend(self.read_joint(doc, ws, d));
                         } else {
                             seeds.insert(d);
                         }
@@ -3138,6 +3160,10 @@ impl Physics {
             }
         }
         drop(marks_scope);
+        // The parts reached only as ends of a joint that changed: a fixed one
+        // among them keeps its collider (`build`).
+        let ends_only: HashSet<Ref> = ends.iter().filter(|r| !seeds.contains(r)).copied().collect();
+        seeds.extend(ends);
         if !attachments.is_empty() {
             for (r, m) in &self.movers {
                 if m.att0.is_some_and(|a| attachments.contains(&a))
@@ -3184,7 +3210,7 @@ impl Physics {
         if !seeds.is_empty() {
             let _p = rustudio_core::bench::scope("ps_build");
             rustudio_core::bench::add("ps_seeds", 0.0, seeds.len() as u64);
-            self.build(doc, ws, seeds.clone());
+            self.build(doc, ws, seeds.clone(), &ends_only);
         }
         let mut reposed_asms: HashSet<u32> = HashSet::default();
         if !joint_moved.is_empty() {
@@ -5616,11 +5642,14 @@ impl Physics {
 
     /// A part's interaction groups from its CollisionGroup.
     fn part_groups(&self, doc: &Document, r: Ref) -> rp::InteractionGroups {
-        let name = match doc.prop(r, "CollisionGroup") {
-            Some(Variant::String(s)) if !s.is_empty() => s,
-            _ => rustudio_core::collision_groups::DEFAULT.to_string(),
+        // (read in place: a copy of the name for every collider made was a
+        // tenth of a streamed batch's collider building)
+        let props = doc.dom.get_by_ref(r).map(|i| &i.properties);
+        let name = match props.and_then(|p| p.get(&rustudio_core::ukey!("CollisionGroup"))) {
+            Some(Variant::String(s)) if !s.is_empty() => s.as_str(),
+            _ => rustudio_core::collision_groups::DEFAULT,
         };
-        self.interaction(&name)
+        self.interaction(name)
     }
 
     fn interaction(&self, group: &str) -> rp::InteractionGroups {
@@ -7194,6 +7223,89 @@ mod tests {
         p.sync(&mut doc);
         assert_eq!(p.counts().0, 1, "New and Hang are one loose assembly");
         assert_eq!(collider(&p, chain[10]), far, "the map still untouched");
+    }
+
+    /// A streamed batch costs the same per part whatever its size, and
+    /// leaves alone what was there, as Studio inserts each primitive on its
+    /// own. 2,000 welded
+    /// models of five parts (10,000 parts), every other one welded to the
+    /// map's anchored baseplate, against 400 of them; then a 2,000-part
+    /// welded assembly rebuilt against a 400-part one.
+    #[test]
+    fn building_costs_the_same_per_part_at_any_batch_size() {
+        fn model(doc: &mut Document, ws: Ref, i: usize, base: Option<Ref>) -> Ref {
+            let m = doc.dom.insert(ws, InstanceBuilder::new("Model"));
+            let x = (i % 100) as f32 * 12.0;
+            let z = (i / 100) as f32 * 12.0;
+            let parts: Vec<Ref> = (0..5)
+                .map(|k| doc.dom.insert(m, part(&format!("P{k}"), Vec3::new(x, 3.0 + 2.0 * k as f32, z), false)))
+                .collect();
+            for w in parts.windows(2) {
+                doc.dom.insert(m, InstanceBuilder::new("WeldConstraint").with_property("Part0", w[0]).with_property("Part1", w[1]));
+            }
+            if let Some(b) = base.filter(|_| i % 2 == 0) {
+                doc.dom.insert(m, InstanceBuilder::new("WeldConstraint").with_property("Part0", b).with_property("Part1", parts[0]));
+            }
+            m
+        }
+        let per_part_us = |n: usize| -> f64 {
+            (0..3)
+                .map(|_| {
+                    let mut doc = Document::new_place();
+                    let ws = doc.workspace().unwrap();
+                    let base = doc.dom.insert(
+                        ws,
+                        part("Baseplate", Vec3::ZERO, true).with_property("Size", Vector3::new(2048.0, 1.0, 2048.0)),
+                    );
+                    let old: Vec<Ref> = (0..50).map(|i| model(&mut doc, ws, 5000 + i, Some(base))).collect();
+                    let mut p = Physics::new(&mut doc);
+                    p.sync(&mut doc);
+                    let base_collider = p.parts[&base].collider;
+                    let old_part = doc.dom.get_by_ref(old[1]).unwrap().children()[0];
+                    let old_collider = p.parts[&old_part].collider;
+                    let rebuilt = p.rebuilt;
+                    let batch: Vec<Ref> = (0..n).map(|i| model(&mut doc, ws, i, Some(base))).collect();
+                    for m in &batch {
+                        doc.mark_tree(*m);
+                    }
+                    let t = std::time::Instant::now();
+                    p.sync(&mut doc);
+                    let us = t.elapsed().as_secs_f64() * 1e6 / (n * 5) as f64;
+                    assert_eq!(p.rebuilt - rebuilt, n as u64, "one assembly a model, nothing else rebuilt");
+                    assert_eq!(p.parts[&base].collider, base_collider, "the baseplate holding them is untouched");
+                    assert_eq!(p.parts[&old_part].collider, old_collider, "so is what was there");
+                    us
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let (small, big) = (per_part_us(400), per_part_us(2000));
+        assert!(big < 2.0 * small, "a 10,000-part batch: {big:.1} µs a part, 2,000 parts: {small:.1}");
+        // One welded assembly rebuilt whole (a part welded on).
+        let rebuild_us = |n: usize| -> f64 {
+            (0..3)
+                .map(|_| {
+                    let mut doc = Document::new_place();
+                    let ws = doc.workspace().unwrap();
+                    let chain: Vec<Ref> = (0..n).map(|i| doc.dom.insert(ws, part(&format!("C{i}"), Vec3::new(2.0 * i as f32, 30.0, 0.0), false))).collect();
+                    for w in chain.windows(2) {
+                        doc.dom.insert(w[0], InstanceBuilder::new("WeldConstraint").with_property("Part0", w[0]).with_property("Part1", w[1]));
+                    }
+                    let mut p = Physics::new(&mut doc);
+                    p.sync(&mut doc);
+                    let extra = doc.dom.insert(ws, part("Extra", Vec3::new(-2.0, 30.0, 0.0), false));
+                    let w = doc.dom.insert(extra, InstanceBuilder::new("WeldConstraint").with_property("Part0", extra).with_property("Part1", chain[0]));
+                    doc.mark_tree(extra);
+                    doc.mark_tree(w);
+                    let t = std::time::Instant::now();
+                    p.sync(&mut doc);
+                    let us = t.elapsed().as_secs_f64() * 1e6 / (n + 1) as f64;
+                    assert_eq!(p.counts().0, 1, "one assembly");
+                    us
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let (small, big) = (rebuild_us(400), rebuild_us(2000));
+        assert!(big < 2.0 * small, "a 2,000-part assembly: {big:.1} µs a part, 400 parts: {small:.1}");
     }
 
     #[test]
