@@ -115,6 +115,13 @@ else
     rm -rf "$PAYLOAD_DIR"
     mkdir -p "$PAYLOAD_DIR/Payload"
     cp -R "$BUILT_APP" "$PAYLOAD_DIR/Payload/Rustudio.app"
+    # Ad-hoc sign so the Mach-O carries an LC_CODE_SIGNATURE load command and
+    # _CodeSignature/CodeResources; zsign-based on-device signers (KSign,
+    # Feather, ESign) expect an existing signature slot when re-signing, while
+    # SideStore, AltStore, Sideloadly, TrollStore, and LiveContainer all accept
+    # and re-sign ad-hoc bundles cleanly.
+    codesign --force --sign - "$PAYLOAD_DIR/Payload/Rustudio.app"
+    codesign --verify --strict "$PAYLOAD_DIR/Payload/Rustudio.app"
 
     IPA="$OUT/rustudio-$VERSION-ios.ipa"
     rm -f "$IPA"
