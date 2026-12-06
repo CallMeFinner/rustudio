@@ -2297,6 +2297,8 @@ impl Physics {
             return;
         };
         let mut seeds = HashSet::default();
+        // Every BasePart in tree order, for the solver's part serials.
+        let mut parts: Vec<Ref> = Vec::new();
         for i in doc.dom.descendants_of(ws) {
             let r = i.referent();
             if i.class == "RopeConstraint" || i.class == "RodConstraint" {
@@ -2310,11 +2312,11 @@ impl Physics {
                 if let Some(m) = read_mover(doc, ws, r) {
                     self.movers.insert(r, m);
                 }
-            } else if i.class != "Terrain"
-                && doc::is_a(&i.class, "BasePart")
-                && !self.skip.contains(&r)
-            {
-                seeds.insert(r);
+            } else if doc::is_a(&i.class, "BasePart") {
+                parts.push(r);
+                if i.class != "Terrain" && !self.skip.contains(&r) {
+                    seeds.insert(r);
+                }
             }
         }
         if let Some(sv) = self.studio.as_mut() {
@@ -2328,8 +2330,11 @@ impl Physics {
             } else {
                 crate::solver::Config::default().max_level
             };
-            // Part serials for the solver's pair order (narrow.rs `first_is_a`).
-            sv.number_parts(doc.dom.descendants_of(ws).map(|i| i.referent()));
+            // Part serials for the solver's pair order (narrow.rs `first_is_a`):
+            // only parts' are compared, so only parts are numbered, in the
+            // same order (numbering every instance under Workspace in a second
+            // walk was 31 ms of a large game's client world being made).
+            sv.number_parts(parts.into_iter());
         }
         self.query_live = false;
         self.build(doc, ws, seeds, &HashSet::default());
