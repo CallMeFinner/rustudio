@@ -2028,6 +2028,10 @@ impl MaterialArrays {
             }
         }
         queue.submit(Some(enc.finish()));
+        #[cfg(target_os = "ios")]
+        {
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        }
     }
 
     fn upload(&self, queue: &wgpu::Queue, layer: u32, maps: &crate::matpack::Pixels) {
@@ -5474,14 +5478,19 @@ impl Renderer {
         }
 
         self.pending_upload_bytes += uploaded;
-        if self.pending_upload_bytes >= 32 * 1024 * 1024 {
+        let upload_flush_limit = if cfg!(target_os = "ios") {
+            8 * 1024 * 1024
+        } else {
+            32 * 1024 * 1024
+        };
+        if self.pending_upload_bytes >= upload_flush_limit {
             // The staging copies go to the GPU now; they are freed once it
-            // has run them. Only a GPU short of memory (low VRAM, or after an
-            // OOM) also waits for that here: the wait held the frame for
-            // as long as the GPU's queued frames took, 8-50 ms on a lobby
-            // whose textures stream in (measured at 2560x1440).
+            // has run them. Only a GPU short of memory (low VRAM, iOS Jetsam
+            // limits, or after an OOM) also waits for that here: the wait held
+            // the frame for as long as the GPU's queued frames took, 8-50 ms
+            // on a lobby whose textures stream in (measured at 2560x1440).
             queue.submit(std::iter::empty());
-            if self.caps.is_low_vram() || crate::gpu_health::oom_seen() {
+            if cfg!(target_os = "ios") || self.caps.is_low_vram() || crate::gpu_health::oom_seen() {
                 let _ = device.poll(wgpu::PollType::wait_indefinitely());
             }
             self.pending_upload_bytes = 0;

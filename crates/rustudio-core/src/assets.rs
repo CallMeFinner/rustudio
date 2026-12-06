@@ -976,6 +976,9 @@ pub enum Priority {
 
 /// Preloads downloading at once, out of [`MAX_ASSET_DOWNLOADS`]: the rest
 /// of the slots stay free for what is needed now.
+#[cfg(target_os = "ios")]
+pub const MAX_PRELOAD_DOWNLOADS: usize = 3;
+#[cfg(not(target_os = "ios"))]
 pub const MAX_PRELOAD_DOWNLOADS: usize = 8;
 
 struct Scheduler {
@@ -1503,7 +1506,9 @@ fn write_cache(a: AssetRef, bytes: &[u8]) {
     let _ = write_cache_file(&cache_path(a), bytes);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), target_os = "ios"))]
+const MAX_ASSET_DOWNLOADS: usize = 8;
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
 const MAX_ASSET_DOWNLOADS: usize = 32;
 #[cfg(not(target_arch = "wasm32"))]
 const ASSET_BACKOFF: [Duration; 4] = [
