@@ -5103,11 +5103,18 @@ fn layout_props() -> &'static rustc_hash::FxHashSet<rbx_dom_weak::Ustr> {
 }
 
 /// Non-GUI properties with overlapping names (such as Part.Size and
-/// Attachment.Position) cannot change a screen layout.
+/// Attachment.Position) cannot change a screen layout. A Name changes one
+/// only through `name_sorts_siblings`.
 fn mark_layout_roots(d: &Document, marks: &[doc::Mark], roots: &mut rustc_hash::FxHashSet<Ref>) {
     let props = layout_props();
     for mark in marks {
         let (r, tree) = match *mark {
+            doc::Mark::Prop(r, name) if name.as_str() == "Name" => {
+                if let Some(p) = name_sorts_siblings(d, r) {
+                    roots.insert(p);
+                }
+                continue;
+            }
             doc::Mark::Prop(r, name) if props.contains(&name) => (r, false),
             doc::Mark::Tree(r) => (r, true),
             _ => continue,
@@ -5126,6 +5133,24 @@ fn mark_layout_roots(d: &Document, marks: &[doc::Mark], roots: &mut rustc_hash::
             roots.insert(r);
         }
     }
+}
+
+/// The parent whose children a renamed GUI object `r` moves among: one
+/// whose UIListLayout / UIGridLayout / UIPageLayout / UITableLayout sorts
+/// them by Name (SortOrder Name; the walk's `place_children` reads Name for
+/// nothing else). A game renaming its hidden inventory items every few
+/// seconds re-read ~1,500 undrawn boxes under them each time (~20 ms).
+fn name_sorts_siblings(d: &Document, r: Ref) -> Option<Ref> {
+    let i = d.dom.get_by_ref(r)?;
+    if !doc::is_a(&i.class, "GuiBase2d") {
+        return None;
+    }
+    let p = i.parent();
+    let sorted = d.dom.get_by_ref(p)?.children().iter().any(|&k| {
+        d.dom.get_by_ref(k).is_some_and(|k| doc::is_a(&k.class, "UIGridStyleLayout"))
+            && rustudio_render::scene::enum_u32(d.prop(k, "SortOrder")).unwrap_or(2) == 0
+    });
+    sorted.then_some(p)
 }
 
 fn layout_ancestor_dirty(d: &Document, roots: &rustc_hash::FxHashSet<Ref>, mut r: Ref) -> bool {
@@ -9275,6 +9300,66 @@ mod tests {
         "#);
         pass();
         exec(r#"assert(table.concat(contents, ",") == "10,40,0")"#);
+    }
+
+    /// A renamed GUI object moves only among siblings a layout sorts by
+    /// Name: renaming one of many listened items in a LayoutOrder list
+    /// re-reads none of their boxes; in a Name-sorted list its siblings
+    /// move and fire.
+    #[test]
+    fn renaming_moves_only_name_sorted_siblings() {
+        let rt = crate::runtime::Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.side = crate::runtime::Side::Client;
+        w.input.view_size = [1000.0, 600.0];
+        // (a host-numbered drawn layout, as Play hands over: reads are kept)
+        w.input.gui_layout_gen = 1;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        let lua = &rt.lua;
+        let exec = |source: &str| lua.load(source).exec().unwrap();
+        let pass = || {
+            world(lua).unwrap().input.gui_layout_gen += 1;
+            fire_layout_changes(lua).unwrap();
+            rt.dispatch();
+        };
+        let worked_out = || ABS_WORKED_OUT.with(|n| n.replace(0));
+        exec(r#"
+            local screen = Instance.new("ScreenGui", workspace)
+            list = Instance.new("Frame", screen)
+            list.Size = UDim2.fromOffset(200, 600)
+            layout = Instance.new("UIListLayout", list)
+            layout.SortOrder = Enum.SortOrder.LayoutOrder
+            items, moved = {}, 0
+            for i = 1, 40 do
+                local item = Instance.new("Frame")
+                item.Name = string.format("Item%02d", i)
+                item.Size = UDim2.fromOffset(200, 10)
+                item.LayoutOrder = i
+                item.Parent = list
+                local icon = Instance.new("ImageLabel", item)
+                icon.Size = UDim2.fromScale(1, 1)
+                icon:GetPropertyChangedSignal("AbsolutePosition"):Connect(function() moved += 1 end)
+                items[i] = item
+            end
+        "#);
+        pass();
+        pass();
+        exec("moved = 0");
+        worked_out();
+        exec(r#"items[5].Name = "Renamed""#);
+        pass();
+        assert_eq!(worked_out(), 0, "a rename in a LayoutOrder list re-reads no box");
+        exec("assert(moved == 0, moved)");
+        exec("layout.SortOrder = Enum.SortOrder.Name");
+        pass();
+        exec(r#"
+            moved = 0
+            items[1].Name = "Last"
+        "#);
+        pass();
+        // (Item02..Item40 move up a slot, Item01 moves down to before "Renamed")
+        exec("assert(moved == 39, moved)");
     }
 
     /// Terrain's chunk triangle index answers rays and swept boxes exactly
