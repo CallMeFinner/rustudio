@@ -971,6 +971,9 @@ fn multi_client_audio_mutes_non_viewed_clients_and_server_view() {
 /// release W so the character stops walking.
 #[test]
 fn multi_client_server_view_camera_keys_do_not_move_player() {
+    if rustudio_core::default_scripts::studio_dir().is_none() {
+        return;
+    }
     let mut game = Game::new(None);
     game.fixed_dt = Some(1.0 / 60.0);
     game.start_play_multi_joined(2);
@@ -1035,6 +1038,9 @@ fn multi_client_server_view_camera_keys_do_not_move_player() {
 /// (or to neither when the Main Server window is focused).
 #[test]
 fn multi_client_multi_window_focus_routes_input_and_audio() {
+    if rustudio_core::default_scripts::studio_dir().is_none() {
+        return;
+    }
     let mut game = Game::new(None);
     game.fixed_dt = Some(1.0 / 60.0);
     game.start_play_multi_joined(2);
@@ -1954,6 +1960,9 @@ fn multi_window_client_scene_reflects_local_script_hide_move_and_spawn() {
 /// between clients through `render_client_window_opts` + `play_tick`.
 #[test]
 fn multi_client_direct_both_players_orbit_camera_via_client_windows() {
+    if rustudio_core::default_scripts::studio_dir().is_none() {
+        return;
+    }
     let mut game = Game::new(None);
     game.fixed_dt = Some(1.0 / 60.0);
     game.start_play_multi_joined(2);

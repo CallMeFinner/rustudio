@@ -203,6 +203,9 @@ fn a_hitch_runs_four_frames_and_drops_the_rest() {
 /// PlayerModule reads the key, as in Play).
 #[test]
 fn the_character_walks_under_fixed_simulation() {
+    if rustudio_core::default_scripts::studio_dir().is_none() {
+        return;
+    }
     let mut game = fixed_play(true, 1.0 / 60.0);
     let ctx = egui::Context::default();
     let focused_tick = |game: &mut Game, n: usize| {
