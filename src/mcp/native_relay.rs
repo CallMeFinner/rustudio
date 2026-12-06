@@ -2,7 +2,7 @@
 //! outbound TLS WebSocket (`tungstenite`) to the Rustudio MCP relay
 //! (`wss://web.rustudio.org/__mcp_ws`), exposing a public HTTPS endpoint
 //! (`https://web.rustudio.org/__mcp/<session_id>`) with OAuth 2.1 approval so
-//! Claude iOS, Claude.ai, ChatGPT, and remote agents can connect to native mobile
+//! mobile AI apps and remote MCP clients can connect to native mobile
 //! builds the same way they connect to Rustudio Web.
 
 #![cfg(not(target_arch = "wasm32"))]
@@ -645,8 +645,8 @@ mod tests {
             ws.send(Message::Text(
                 json!({
                     "type": "clients",
-                    "clients": [{"name": "Claude iOS"}],
-                    "oauth_clients": [{"client_id": "cid_1", "name": "Claude"}]
+                    "clients": [{"name": "Mobile Agent"}],
+                    "oauth_clients": [{"client_id": "cid_1", "name": "TestClient"}]
                 })
                 .to_string()
                 .into(),
@@ -656,7 +656,7 @@ mod tests {
                 json!({
                     "type": "auth_request",
                     "auth_id": "auth_42",
-                    "client_name": "Claude",
+                    "client_name": "TestClient",
                     "client_id": "cid_1"
                 })
                 .to_string()
@@ -669,12 +669,12 @@ mod tests {
                 json!({
                     "type": "request",
                     "id": "r_init",
-                    "client": "Claude",
+                    "client": "TestClient",
                     "message": {
                         "jsonrpc": "2.0",
                         "id": 1,
                         "method": "initialize",
-                        "params": {"clientInfo": {"name": "Claude"}}
+                        "params": {"clientInfo": {"name": "TestClient"}}
                     }
                 })
                 .to_string()
@@ -687,14 +687,14 @@ mod tests {
             let init_resp: J = serde_json::from_str(init_resp_txt.as_str()).unwrap();
             assert_eq!(init_resp["type"], "response");
             assert_eq!(init_resp["id"], "r_init");
-            assert_eq!(init_resp["initialized"], "Claude");
+            assert_eq!(init_resp["initialized"], "TestClient");
 
             // 4. Send tools/call -> expect auth_decision and tool response
             ws.send(Message::Text(
                 json!({
                     "type": "request",
                     "id": "r_call",
-                    "client": "Claude",
+                    "client": "TestClient",
                     "message": {
                         "jsonrpc": "2.0",
                         "id": 2,
@@ -756,8 +756,8 @@ mod tests {
             t.mcp_url().as_deref(),
             Some("https://web.rustudio.org/__mcp/abc123def4567890")
         );
-        assert_eq!(t.clients()[0].name, "Claude iOS");
-        assert_eq!(t.oauth_clients()[0].name, "Claude");
+        assert_eq!(t.clients()[0].name, "Mobile Agent");
+        assert_eq!(t.oauth_clients()[0].name, "TestClient");
 
         let mut got_auth = false;
         let mut got_job = false;
