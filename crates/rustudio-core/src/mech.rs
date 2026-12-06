@@ -551,6 +551,16 @@ pub const ALIGN_DRAGGED_BY_DEFAULT: bool = true;
 /// Studio.DraggerSoftSnapMarginFactor (GlobalSettings_13.xml default 1):
 /// Snap to Parts snaps within 0.02 · sin(FieldOfView) · depth · this.
 pub const SOFT_SNAP_MARGIN: f32 = 1.0;
+/// Studio.DraggerMaxSoftSnaps (GlobalSettings_13.xml default 32): maximum
+/// soft snap candidates collected along a Move / Scale handle axis.
+pub const MAX_SOFT_SNAPS: usize = 32;
+/// Physical dragger IK solver (`PartMover.moveToWithIk` / `rotateToWithIk`):
+/// 16 outer iterations, move stiffness (0.85, 0.4), rotate stiffness (0.4, 0.85).
+pub const IK_STEP_ITERS: usize = 16;
+pub const IK_MOVE_TRANSLATE_STIFFNESS: f32 = 0.85;
+pub const IK_MOVE_ROTATE_STIFFNESS: f32 = 0.4;
+pub const IK_ROTATE_TRANSLATE_STIFFNESS: f32 = 0.4;
+pub const IK_ROTATE_ROTATE_STIFFNESS: f32 = 0.85;
 /// Collisions: a handle move that would overlap another part by more than
 /// this is pulled back (PartMover.isIntersectingOthers, ArePartsTouchingOthers).
 pub const COLLISION_OVERLAP: f32 = 0.001;

@@ -1039,7 +1039,12 @@ impl Editor {
                 .parts
                 .iter()
                 .filter(|sp| sp.draw.alpha > 0.02 && !made.contains(&sp.r))
-                .filter_map(|sp| ray.hit_obb(&sp.xf, sp.size).filter(|t| *t > 0.0).map(|t| (t, sp.r, sp.xf, sp.size)))
+                .filter_map(|sp| {
+                    self.ray_part(&ray, sp)
+                        .map(|(t, _)| t)
+                        .filter(|t| *t > 0.0)
+                        .map(|t| (t, sp.r, sp.xf, sp.size))
+                })
                 .min_by(|a, b| a.0.total_cmp(&b.0));
             if let Some((t, part, xf, size)) = hit {
                 if self.game.doc.exists(decal) {
@@ -1066,7 +1071,7 @@ impl Editor {
                 .parts
                 .iter()
                 .filter(|sp| sp.draw.alpha > 0.02 && !made.contains(&sp.r))
-                .filter_map(|sp| ray.hit_obb(&sp.xf, sp.size).filter(|t| *t > 0.0))
+                .filter_map(|sp| self.ray_part(&ray, sp).map(|(t, _)| t).filter(|t| *t > 0.0))
                 .min_by(f32::total_cmp)
                 .filter(|t| *t <= 2048.0);
             let to = match t {

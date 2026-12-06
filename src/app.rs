@@ -2370,7 +2370,7 @@ impl Editor {
         let ray = self.game.cam.ray(rect, rect.center());
         let mut best: Option<f32> = None;
         self.game.scene.raycast_candidates(ray.origin, ray.dir, 500.0, |_idx, p, max_t| {
-            if let Some(t) = ray.hit_obb(&p.xf, p.size) {
+            if let Some((t, _)) = self.ray_part(&ray, p) {
                 if t < max_t {
                     best = Some(t);
                     return t;

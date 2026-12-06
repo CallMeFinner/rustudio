@@ -3288,6 +3288,28 @@ impl Document {
         self.push(label, changes, None);
     }
 
+    /// Moves `r` out of the live DOM into limbo (without recording an undo
+    /// entry yet) and returns `(r, old_parent)` so a drag can record it in one
+    /// step via [`record_drag_with_removed`] or put it back if the drag cancels.
+    pub fn remove_to_limbo(&mut self, r: Ref) -> Option<(Ref, Ref)> {
+        if !self.exists(r) {
+            return None;
+        }
+        let parent = self.dom.get_by_ref(r)?.parent();
+        let lr = self.limbo.root_ref();
+        self.dom.transfer(r, &mut self.limbo, lr);
+        self.mark_tree(r);
+        Some((r, parent))
+    }
+
+    /// Restores an instance previously moved out by [`remove_to_limbo`].
+    pub fn restore_from_limbo(&mut self, r: Ref, parent: Ref) {
+        if self.limbo.get_by_ref(r).is_some() && self.exists(parent) {
+            self.limbo.transfer(r, &mut self.dom, parent);
+            self.mark_tree(r);
+        }
+    }
+
     /// Records a drag as one step: property values already changed live and
     /// instances already inserted (`(instance, parent)`, e.g. Join Surfaces welds).
     pub fn record_drag(
@@ -3296,7 +3318,23 @@ impl Document {
         changes: Vec<(Ref, Ustr, Option<Variant>, Variant)>,
         created: Vec<(Ref, Ref)>,
     ) {
-        let mut all = self.expand_recorded_twins(changes);
+        self.record_drag_with_removed(label, changes, created, Vec::new());
+    }
+
+    /// Records a drag as one step: property changes, created instances (e.g.
+    /// Join Surfaces welds) and removed instances (e.g. broken outsider joints).
+    pub fn record_drag_with_removed(
+        &mut self,
+        label: &str,
+        changes: Vec<(Ref, Ustr, Option<Variant>, Variant)>,
+        created: Vec<(Ref, Ref)>,
+        removed: Vec<(Ref, Ref)>,
+    ) {
+        let mut all: Vec<Change> = removed
+            .into_iter()
+            .map(|(r, parent)| Change::Remove { r, parent })
+            .collect();
+        all.extend(self.expand_recorded_twins(changes));
         all.extend(created.into_iter().map(|(r, parent)| Change::Create { r, parent }));
         self.push(label, all, None);
     }

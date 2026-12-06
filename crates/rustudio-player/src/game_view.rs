@@ -289,12 +289,33 @@ impl Game {
     ) -> Option<Vec2> {
         use egui::viewport::CursorGrab;
         use egui::ViewportCommand as V;
-        let secondary_down = ctx.input(|i| i.pointer.secondary_down());
-        if resp.drag_started_by(PointerButton::Secondary) && self.look_grab.is_none() {
-            let start = ctx
-                .input(|i| i.pointer.press_origin())
-                .or(resp.hover_pos())
-                .unwrap_or(resp.rect.center());
+        let (secondary_down, secondary_pressed, primary_down, interact_pos) = ctx.input(|i| {
+            (
+                i.pointer.secondary_down(),
+                i.pointer.secondary_pressed(),
+                i.pointer.primary_down(),
+                i.pointer.interact_pos(),
+            )
+        });
+        // Start look-grab on a normal secondary drag, OR immediately when RMB is
+        // pressed while LMB is already dragging a gizmo/part (egui only tracks one
+        // dragged pointer button per widget, so `drag_started_by(Secondary)` never
+        // fires while LMB owns the widget drag).
+        let chord_start = secondary_pressed
+            && primary_down
+            && (resp.hovered()
+                || resp.is_pointer_button_down_on()
+                || interact_pos.is_some_and(|p| resp.rect.contains(p)));
+        if (resp.drag_started_by(PointerButton::Secondary) || chord_start) && self.look_grab.is_none() {
+            let start = if chord_start {
+                interact_pos
+                    .or(resp.hover_pos())
+                    .unwrap_or(resp.rect.center())
+            } else {
+                ctx.input(|i| i.pointer.press_origin())
+                    .or(resp.hover_pos())
+                    .unwrap_or(resp.rect.center())
+            };
             let confined = self.grab_use_confined;
             self.look_grab = Some(LookGrab {
                 start,

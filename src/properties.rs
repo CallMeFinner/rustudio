@@ -3552,12 +3552,19 @@ fn text_cell_on(
         st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
         st.store(&ctx, eid);
     }
-    let out = p
-        .ui
-        .scope_builder(egui::UiBuilder::new().max_rect(v).layout(egui::Layout::centered_and_justified(egui::Direction::TopDown)), |ui| {
-            egui::TextEdit::singleline(&mut text).id(eid).frame(egui::Frame::NONE).font(FontId::proportional(FONT)).show(ui)
-        })
-        .inner;
+    // Place the TextEdit in a child Ui over the already-allocated value cell `v`
+    // (`new_child`, NOT `scope_builder`, which would advance `p.ui`'s vertical cursor
+    // by an extra row height and shift every row below down while editing!).
+    let mut edit_ui = p.ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(v)
+            .layout(egui::Layout::centered_and_justified(egui::Direction::TopDown)),
+    );
+    let out = egui::TextEdit::singleline(&mut text)
+        .id(eid)
+        .frame(egui::Frame::NONE)
+        .font(FontId::proportional(FONT))
+        .show(&mut edit_ui);
     let resp = out.response.response.clone();
     if !mobile && sel.is_none() && pressed && frame_no > props.edit_open_frame {
         if let Some(q) = pos.filter(|q| v.contains(*q) || resp.rect.contains(*q)) {
@@ -4596,5 +4603,40 @@ mod tests {
             out2.platform_output.ime.is_some(),
             "IME must stay populated even when the edited row is momentarily clipped below the shrunk drawer"
         );
+    }
+
+    /// Regression test: editing a text cell (e.g. `Color`) must NOT advance the
+    /// Properties layout cursor by an extra row height; otherwise the row below
+    /// (`Material`) shifts down while editing and clicking it lands on `MaterialVariant`.
+    #[test]
+    fn editing_text_cell_does_not_shift_rows_below() {
+        let mut props = super::PropertiesState::default();
+        let ctx = egui::Context::default();
+
+        let mut run_frame = |frame: u64, click_color: bool| -> (egui::Rect, egui::Rect, egui::Rect) {
+            let mut rects = (egui::Rect::NOTHING, egui::Rect::NOTHING, egui::Rect::NOTHING);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                let mut p = super::Painter { ui, width: 300.0, x0: 0.0 };
+                let (r_color, v_color, _) = crate::app::Editor::cells(&mut p, "Color");
+                let _ = super::text_cell_on(&mut props, frame, &mut p, "Color", v_color, "163, 162, 165", false, click_color);
+                let (r_mat, _, _) = crate::app::Editor::cells(&mut p, "Material");
+                let (r_var, _, _) = crate::app::Editor::cells(&mut p, "MaterialVariant");
+                rects = (r_color, r_mat, r_var);
+            });
+            out.textures_delta.clear();
+            rects
+        };
+
+        let (c0, m0, v0) = run_frame(1, false);
+        let (c1, m1, v1) = run_frame(2, true); // click opens Color edit
+        let (c2, m2, v2) = run_frame(3, false); // active TextEdit rendered in Color row
+        assert!(props.editing_active());
+        assert_eq!(c0, c1);
+        assert_eq!(m0, m1);
+        assert_eq!(v0, v1);
+        assert_eq!(c0, c2, "Color row shifted while editing");
+        assert_eq!(m0, m2, "Material row shifted down while Color was being edited");
+        assert_eq!(v0, v2, "MaterialVariant row shifted down while Color was being edited");
     }
 }
