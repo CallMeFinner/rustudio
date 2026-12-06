@@ -76,6 +76,9 @@ pub struct Streaming {
     terrain_outside_since: FxHashMap<CellKey, f64>,
     pub terrain_blob: Option<Vec<u8>>,
     pub paused: bool,
+    /// The join's GameplayPaused, held until the client is ready
+    /// (`pauses_at_join`).
+    pub join_hold: bool,
     paused_until: f64,
     pub ready: bool,
 }
@@ -151,6 +154,23 @@ pub fn enabled(d: &Document) -> bool {
     }
     d.workspace()
         .is_some_and(|w| d.prop(w, "StreamingEnabled") == Some(Variant::Bool(true)))
+}
+
+/// Workspace.StreamingIntegrityMode, or the older StreamingPauseMode when
+/// that one is higher (both: Default 0, Disabled 1, MinimumRadiusPause 2,
+/// PauseOutsideLoadedArea 3).
+fn integrity_mode(d: &Document, workspace: Ref) -> u32 {
+    enum_property(d, workspace, "StreamingIntegrityMode").max(enum_property(d, workspace, "StreamingPauseMode"))
+}
+
+/// Whether a joining player starts with Player.GameplayPaused set: a
+/// streaming server sets it in integrity modes MinimumRadiusPause and
+/// PauseOutsideLoadedArea, and the client clears it once it is ready (its
+/// first stream in; rustudio's ready point is an estimate)
+/// [verified: matches Roblox; the client's change replicates to the
+/// server].
+pub fn pauses_at_join(d: &Document) -> bool {
+    enabled(d) && d.workspace().is_some_and(|w| matches!(integrity_mode(d, w), 2 | 3))
 }
 
 fn enum_property(d: &Document, r: Ref, name: &str) -> u32 {
@@ -255,6 +275,7 @@ impl Streaming {
             terrain_outside_since: FxHashMap::default(),
             terrain_blob: None,
             paused: false,
+            join_hold: false,
             paused_until: 0.0,
             ready: false,
         };
@@ -736,8 +757,7 @@ impl Streaming {
         if dirty {
             self.select(d, previous);
         }
-        let integrity = enum_property(d, self.workspace, "StreamingIntegrityMode")
-            .max(enum_property(d, self.workspace, "StreamingPauseMode"));
+        let integrity = integrity_mode(d, self.workspace);
         if entering_min
             && moved
             && jumped

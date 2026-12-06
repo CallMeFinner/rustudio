@@ -14,7 +14,7 @@ use rustudio_core::doc::Document;
 use crate::runtime::{RemoteMsg, RepOp, Runtime};
 use crate::replicate_streaming::{self, Streaming};
 
-pub use crate::replicate_streaming::StreamRequest;
+pub use crate::replicate_streaming::{pauses_at_join, StreamRequest};
 
 /// Services whose contents never reach the client.
 pub const SERVER_ONLY: &[&str] = &["ServerStorage", "ServerScriptService"];
@@ -151,7 +151,7 @@ impl RepMap {
     }
 
     pub fn gameplay_paused(&self) -> bool {
-        self.streaming.as_ref().is_some_and(|s| s.paused)
+        self.streaming.as_ref().is_some_and(|s| s.paused || s.join_hold)
     }
 
     pub fn forget_collected_client(&mut self, freed: &[Ref]) {
@@ -551,7 +551,11 @@ pub fn update_streaming(
         state.step(server, time, requests)
     };
     let terrain = state.terrain_blob.take();
-    let paused = state.paused;
+    // The client holds the join's GameplayPaused until it is ready; the
+    // server's copy follows it from the client (play.rs
+    // `replicate_owner_props`).
+    state.join_hold = !state.ready && replicate_streaming::pauses_at_join(server);
+    let paused = state.paused || state.join_hold;
     if changed {
         let mut departures = Vec::new();
         if let Some(mut w) = client.world_mut() {

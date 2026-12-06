@@ -1614,6 +1614,15 @@ impl Game {
             player,
             InstanceBuilder::new("Backpack").with_name("Backpack"),
         );
+        // A streaming server pauses a joining player in integrity modes 2
+        // and 3 until its client is ready (replicate_streaming
+        // `pauses_at_join`; the client's clear comes back by
+        // `replicate_owner_props`).
+        if self.play.as_ref().is_some_and(|s| s.map.streaming()) && replicate::pauses_at_join(&self.doc) {
+            if let Some(inst) = self.doc.dom.get_by_ref_mut(player) {
+                inst.properties.insert(ustr("GameplayPaused"), Variant::Bool(true));
+            }
+        }
         let gui = self.doc.dom.insert(
             player,
             InstanceBuilder::new("PlayerGui").with_name("PlayerGui"),
@@ -1985,10 +1994,13 @@ impl Game {
     /// raises MoveDirection's Changed on the server), Jump (as
     /// JumpReplicate, which raises Jump's) and Sit [verified: matches
     /// Roblox; the API dump tags MoveDirection and Jump NotReplicated, so
-    /// the hidden twins are their only way over]. A server script reading the player's
-    /// `Humanoid.MoveDirection` saw zero while it walked. Only a value the
-    /// client's copy changed to is sent (one replicated to it is the
-    /// server's own, and is skipped), and none comes back to it.
+    /// the hidden twins are their only way over]; and its Player's
+    /// GameplayPaused, which the client
+    /// sets as its streaming pause starts and ends (replicate_streaming
+    /// `pauses_at_join` has the evidence). A server script reading the
+    /// player's `Humanoid.MoveDirection` saw zero while it walked. Only a
+    /// value the client's copy changed to is sent (one replicated to it is
+    /// the server's own, and is skipped), and none comes back to it.
     fn replicate_owner_props(&mut self) {
         let Some(s) = self.play.as_ref() else { return };
         let Some(cd) = s.other_doc.as_ref() else { return };
@@ -1997,6 +2009,9 @@ impl Game {
         if let Some(ch) = s.character.as_ref().filter(|c| !c.dead) {
             keys.extend(OWNER_HUMANOID_PROPS.iter().map(|p| (ch.humanoid, *p)));
             jumped = ch.jump_request;
+        }
+        if s.player.is_some() {
+            keys.push((s.player, "GameplayPaused"));
         }
         let now: Vec<((Ref, &'static str), Variant)> = keys
             .into_iter()
@@ -8289,6 +8304,55 @@ mod respawn_gui_tests {
                 local hum = game.Players.LocalPlayer.Character.Humanoid
                 assert(hum.MoveDirection.X > 0.99, "client MoveDirection " .. tostring(hum.MoveDirection))
             "#),
+            None
+        );
+    }
+
+    /// In streaming integrity mode PauseOutsideLoadedArea a player joins
+    /// with GameplayPaused set by the server, and its client clears it once
+    /// its first stream is in; the server's copy follows the client's.
+    /// Before, the server's copy never changed and the client's was never
+    /// set at the join.
+    #[test]
+    fn gameplay_paused_is_set_at_the_join_and_cleared_by_the_client() {
+        let mut game = Game::new(None);
+        let root = game.doc.dom.root_ref();
+        let ws = game.doc.workspace().unwrap();
+        if let Some(i) = game.doc.dom.get_by_ref_mut(ws) {
+            i.properties.insert(rbx_dom_weak::ustr("StreamingEnabled"), Variant::Bool(true));
+            i.properties.insert(rbx_dom_weak::ustr("StreamingIntegrityMode"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(3)));
+        }
+        game.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Floor")
+                .with_property("Size", Variant::Vector3(rbx_types::Vector3::new(200.0, 2.0, 200.0)))
+                .with_property("Anchored", Variant::Bool(true)),
+        );
+        let sss = game.doc.find_child(root, "ServerScriptService").unwrap();
+        game.doc.dom.insert(sss, InstanceBuilder::new("Script").with_property("Source", r#"
+            _G.paused = {}
+            game:GetService("Players").PlayerAdded:Connect(function(p)
+                table.insert(_G.paused, "join " .. tostring(p.GameplayPaused))
+                p:GetPropertyChangedSignal("GameplayPaused"):Connect(function()
+                    table.insert(_G.paused, tostring(p.GameplayPaused))
+                end)
+            end)
+        "#.to_string()));
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        for _ in 0..120 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local log = table.concat(_G.paused, ",")
+                assert(log == "join true,false", "server saw " .. log)
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau(Side::Client, "assert(game.Players.LocalPlayer.GameplayPaused == false, 'client still paused')"),
             None
         );
     }
