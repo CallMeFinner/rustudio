@@ -514,6 +514,32 @@ fn decode_jobs() -> &'static std::sync::mpsc::Sender<DecodeJob> {
     })
 }
 
+thread_local! {
+    /// Compressed audio bytes decoded on this (the game) thread since the
+    /// frame's media step began.
+    static SYNC_DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A new frame's game-thread decoding (`take_sync_decode`), at the start of
+/// the media step.
+fn begin_frame_decodes() {
+    SYNC_DECODED.with(|c| c.set(0));
+}
+
+/// Whether `len` more compressed bytes fit in this frame's game-thread
+/// decoding (`mech::AUDIO_SYNC_DECODE_BYTES`); counts them when they do.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn take_sync_decode(len: usize) -> bool {
+    SYNC_DECODED.with(|c| {
+        let used = c.get() + len;
+        let fits = used <= rustudio_core::mech::AUDIO_SYNC_DECODE_BYTES;
+        if fits {
+            c.set(used);
+        }
+        fits
+    })
+}
+
 fn decode(id: &str, bytes: Arc<Vec<u8>>, eager: bool) -> Got {
     #[cfg(target_arch = "wasm32")]
     {
@@ -522,10 +548,17 @@ fn decode(id: &str, bytes: Arc<Vec<u8>>, eager: bool) -> Got {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-    // AudioPlayer keeps the small-file fast path. Legacy Sound readiness
-    // is polled by the frame loop. A compressed track can take a long time
-    // to decode even when the file is small.
-    if (eager || rustudio_core::sim_clock::on()) && bytes.len() < 1 << 21 {
+    // An AudioPlayer's cached asset is ready in the frame it is parented
+    // while this frame's decoding on the game thread stays within
+    // AUDIO_SYNC_DECODE_BYTES; the rest decode on the workers and arrive a
+    // few frames later (a streamed AudioPlayer's 1-2 MB mp3 took 150-200 ms
+    // to decode on the game thread, in one frame). Roblox doesn't decode
+    // there either: an AudioPlayer's load is handed off and the call
+    // returns [verified: matches Roblox]. Legacy Sound readiness is polled
+    // by the frame loop.
+    // --fixed-dt decodes here so a run repeats frame for frame.
+    let sync = if rustudio_core::sim_clock::on() { bytes.len() < 1 << 21 } else { eager && take_sync_decode(bytes.len()) };
+    if sync {
         return match crate::audio::decode_pcm(&bytes) {
             Ok(p) => {
                 let p = Arc::new(p);
@@ -1909,6 +1942,7 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     if lua.app_data_ref::<Media>().is_none() {
         return Ok(());
     }
+    begin_frame_decodes();
     let edit = world(lua)?.mode == RunMode::Edit;
     if edit {
         // Edit mode does not play place audio or eagerly decode every Sound
@@ -2608,6 +2642,31 @@ fn render_listener(ctx: &mut Ctx, li: Ref) -> mlua::Result<Option<Buf>> {
 #[cfg(test)]
 mod curve_tests {
     use super::*;
+
+    /// A streamed AudioPlayer's 1-2 MB mp3 decoded on the game thread for
+    /// 150-200 ms in one frame. A frame decodes there only up to
+    /// AUDIO_SYNC_DECODE_BYTES; a file over it, or past it, goes to the
+    /// decode workers.
+    #[test]
+    fn game_thread_audio_decoding_stops_at_the_frame_budget() {
+        let budget = rustudio_core::mech::AUDIO_SYNC_DECODE_BYTES;
+        let small = crate::audio::tests::wav(0.5, 8000);
+        let large = crate::audio::tests::wav(budget as f64 / 16000.0 + 0.1, 8000);
+        assert!(large.len() > budget && small.len() * 2 < budget);
+        let pending = |g: Got| matches!(g, Got::Pending(_));
+        let ready = |g: Got| matches!(g, Got::Ready(_));
+        begin_frame_decodes();
+        assert!(pending(decode("rbxassetid://9900012100", large.clone(), true)), "a file over the budget");
+        let fit = budget / small.len();
+        for i in 0..fit {
+            assert!(ready(decode(&format!("rbxassetid://99000122{i:02}"), small.clone(), true)), "file {i} fits");
+        }
+        assert!(pending(decode("rbxassetid://9900012300", small.clone(), true)), "the frame's budget is spent");
+        // (a legacy Sound never decodes on the game thread)
+        begin_frame_decodes();
+        assert!(pending(decode("rbxassetid://9900012301", small.clone(), false)));
+        assert!(ready(decode("rbxassetid://9900012302", small.clone(), true)), "a new frame decodes at once again");
+    }
 
     /// #16: a running place's audio (Sound.SoundId, AudioPlayer.Asset) is
     /// readable through GetWaveformAsync / AudioAnalyzer, so local files
