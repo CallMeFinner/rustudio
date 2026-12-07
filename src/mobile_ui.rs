@@ -525,7 +525,7 @@ pub struct MobileUiState {
     pub new_dd_icon_idx: usize,
     pub add_action_category: usize,
     /// Last rendered screen rects of each widget (used by Customize Mode overlay).
-    widget_rects: HashMap<String, Rect>,
+    pub(crate) widget_rects: HashMap<String, Rect>,
     drag_edit: Option<HudDragEdit>,
     /// User-dragged top-left position of the Playtest Stop/FPS pill (`None` = default top-right).
     play_pill_pos: Option<Pos2>,
