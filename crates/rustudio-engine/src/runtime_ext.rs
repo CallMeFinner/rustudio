@@ -645,15 +645,30 @@ fn terrain_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Re
     // `pending`: the copy holds unflushed edits. Read-only calls and failed
     // calls restore `terrain_edit` only when `pending` is true, so reads never
     // dirty SmoothGrid and errors never drop earlier edits from the same step.
+    // A read-only call with no pending edit reads the grid the world queries
+    // keep decoded (`terrain_state`: once per SmoothGrid change) instead of
+    // decoding the whole grid per call: a game's scripts call ReadVoxels
+    // every frame, and a decode of a big map's terrain took ~2 ms.
+    let read_only = matches!(
+        name,
+        "ReadVoxels" | "ReadVoxelChannels" | "CopyRegion" | "WorldToCellPreferSolid" | "WorldToCellPreferEmpty"
+    );
     let (mut voxels, pending) = {
         let mut w = world(lua)?;
         match w.terrain_edit.take() {
-            Some((r, v)) if r == this => (v, true),
+            Some((r, v)) if r == this => (Grid::Own(v), true),
             other => {
                 w.terrain_edit = other;
-                match Voxels::from_dom(&w.d().dom) {
-                    Some(Ok(v)) => (v, false),
-                    _ => (Voxels::empty(), false),
+                if read_only {
+                    drop(w);
+                    query_parts(lua)?;
+                    let shared = terrain_state(lua)?.map(|(_, v, _)| v);
+                    (shared.map_or_else(|| Grid::Own(Voxels::empty()), Grid::Shared), false)
+                } else {
+                    match Voxels::from_dom(&w.d().dom) {
+                        Some(Ok(v)) => (Grid::Own(v), false),
+                        _ => (Grid::Own(Voxels::empty()), false),
+                    }
                 }
             }
         }
@@ -1099,15 +1114,47 @@ fn terrain_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Re
     match res {
         Ok((mutated, val)) => {
             if mutated || pending {
-                world(lua)?.terrain_edit = Some((this, voxels));
+                if let Grid::Own(v) = voxels {
+                    world(lua)?.terrain_edit = Some((this, v));
+                }
             }
             Ok(val)
         }
         Err(e) => {
-            if pending {
-                world(lua)?.terrain_edit = Some((this, voxels));
+            if let (true, Grid::Own(v)) = (pending, voxels) {
+                world(lua)?.terrain_edit = Some((this, v));
             }
             Err(e)
+        }
+    }
+}
+
+/// The grid a Terrain call works on: its own copy (an edit, or the pending
+/// edits of this step), or the decoded grid the world queries share, which
+/// only the read-only calls get.
+enum Grid {
+    Own(GridVoxels),
+    Shared(std::sync::Arc<GridVoxels>),
+}
+
+use rustudio_core::terrain::Voxels as GridVoxels;
+
+impl std::ops::Deref for Grid {
+    type Target = GridVoxels;
+    fn deref(&self) -> &GridVoxels {
+        match self {
+            Grid::Own(v) => v,
+            Grid::Shared(v) => v,
+        }
+    }
+}
+
+impl std::ops::DerefMut for Grid {
+    fn deref_mut(&mut self) -> &mut GridVoxels {
+        match self {
+            Grid::Own(v) => v,
+            // (`terrain_call` hands the shared grid to read-only calls only.)
+            Grid::Shared(_) => unreachable!("a Terrain edit on the shared read-only grid"),
         }
     }
 }
@@ -1402,6 +1449,13 @@ struct QueryCache {
     /// across journal invalidations so unrelated changes do not discard meshes.
     terrain: Option<TerrainQuery>,
     terrain_source: Option<Vec<u8>>,
+    /// The shared grid `terrain` copies (`rustudio_core::terrain_store`) and
+    /// the revision the copy is at, when the SmoothGrid stands for one.
+    terrain_shared: Option<(std::sync::Arc<rustudio_core::terrain_store::Shared>, u64)>,
+    /// The voxel bounds of each chunk of `terrain` while it follows a shared
+    /// grid: an update rescans only the chunks that changed for the grid's
+    /// bounds, not every voxel of the grid.
+    terrain_chunk_bounds: rustc_hash::FxHashMap<[i32; 3], ([i32; 3], [i32; 3])>,
     terrain_valid: bool,
     /// The material of the last ray that hit terrain (for its RaycastResult).
     terrain_material: Option<u8>,
@@ -2868,17 +2922,66 @@ fn terrain_state(lua: &Lua) -> mlua::Result<Option<(Ref, std::sync::Arc<rustudio
     let terrain = match lua.app_data_mut::<QueryCache>() {
         Some(c) if c.terrain_valid => c.terrain.clone(),
         Some(mut c) => {
-            use rustudio_core::terrain::Voxels;
+            use rustudio_core::terrain::{bounds_union, voxel_bounds_to_world, Voxels};
+            use rustudio_core::terrain_store::{resolve, Update};
+            let all_bounds = |v: &Voxels| v.chunk_keys().filter_map(|k| Some((k, v.chunk_bounds(k)?))).collect();
+            let c = &mut *c;
             let w = world(lua)?;
             let d = w.d();
             let r = d.workspace().and_then(|ws| d.find_child(ws, "Terrain"));
             let source = Voxels::smooth_grid_bytes(&d.dom).and_then(Result::ok);
-            if c.terrain.as_ref().map(|t| t.0) != r || c.terrain_source.as_deref() != source {
-                c.terrain = match (r, source) {
-                    (Some(r), Some(bytes)) => Voxels::decode(bytes).ok().filter(|v| v.count() > 0).map(|v| {
-                        let bounds = v.world_bounds();
-                        (r, std::sync::Arc::new(v), bounds)
-                    }),
+            let shared = source.and_then(resolve).and_then(Result::ok);
+            // A shared grid's stand-in: the copy takes the chunks that
+            // changed and only their meshes are dropped.
+            let follows = shared.as_ref().is_some_and(|s| c.terrain_shared.as_ref().is_some_and(|(h, _)| h.id() == s.id()))
+                && c.terrain.as_ref().map(|t| t.0) == r;
+            if let (true, Some(shared), Some((_, synced)), Some(t)) = (follows, &shared, c.terrain_shared.as_mut(), c.terrain.as_mut()) {
+                let voxels = std::sync::Arc::make_mut(&mut t.1);
+                let bounds = &mut c.terrain_chunk_bounds;
+                match shared.update(voxels, synced) {
+                    Update::Same => {}
+                    Update::Chunks(changed) => {
+                        for k in changed.solid.iter().chain(&changed.water) {
+                            c.terrain_tris.remove(k);
+                            c.terrain_water.remove(k);
+                            c.terrain_index.remove(k);
+                            match voxels.chunk_bounds(*k) {
+                                Some(b) => bounds.insert(*k, b),
+                                None => bounds.remove(k),
+                            };
+                        }
+                    }
+                    Update::Whole => {
+                        c.terrain_tris.clear();
+                        c.terrain_water.clear();
+                        c.terrain_index.clear();
+                        *bounds = all_bounds(&*voxels);
+                    }
+                }
+                t.2 = bounds.values().copied().reduce(bounds_union).map(voxel_bounds_to_world);
+                c.terrain_source = source.map(<[u8]>::to_vec);
+            } else if c.terrain.as_ref().map(|t| t.0) != r || c.terrain_source.as_deref() != source {
+                let decoded = match &shared {
+                    Some(s) => {
+                        let (v, rev) = s.snapshot();
+                        c.terrain_shared = Some((s.clone(), rev));
+                        c.terrain_chunk_bounds = all_bounds(&v);
+                        Ok(v)
+                    }
+                    None => {
+                        c.terrain_shared = None;
+                        c.terrain_chunk_bounds.clear();
+                        source.map_or(Err(String::new()), Voxels::decode)
+                    }
+                };
+                c.terrain = match (r, decoded) {
+                    (Some(r), Ok(v)) if v.count() > 0 || shared.is_some() => {
+                        let bounds = match &shared {
+                            Some(_) => c.terrain_chunk_bounds.values().copied().reduce(bounds_union).map(voxel_bounds_to_world),
+                            None => v.world_bounds(),
+                        };
+                        Some((r, std::sync::Arc::new(v), bounds))
+                    }
                     _ => None,
                 };
                 c.terrain_source = source.map(<[u8]>::to_vec);
@@ -10256,6 +10359,39 @@ print("corner", f(workspace:Raycast(Vector3.new(-3, 3, 3), Vector3.new(1, -1, -1
             "corner CollideNoQuery 3.464 -0.58,0.58,0.58",
         ] {
             assert!(out.iter().any(|l| l.starts_with(want)), "{want} not in\n{text}");
+        }
+    }
+
+    /// Read-only Terrain calls read the grid the world queries keep decoded
+    /// (not a decode per call): they see this step's pending edits, the
+    /// saved grid after the flush, and a later edit once it is saved.
+    #[test]
+    fn terrain_reads_follow_edits_through_the_shared_grid() {
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let s = d.dom.insert(sss, InstanceBuilder::new("Script").with_name("T").with_property("Source", r#"
+local t = workspace.Terrain
+local R = Region3.new(Vector3.new(0, 0, 0), Vector3.new(4, 4, 4))
+local function at() return t:ReadVoxels(R, 4)[1][1][1].Name end
+print("empty", at())
+t:FillBlock(CFrame.new(2, 2, 2), Vector3.new(4, 4, 4), Enum.Material.Rock)
+print("pending", at())
+task.wait()
+print("saved", at(), at(), tostring(t:WorldToCellPreferSolid(Vector3.new(2, 2, 2))))
+t:FillBlock(CFrame.new(2, 2, 2), Vector3.new(4, 4, 4), Enum.Material.Grass)
+task.wait()
+print("changed", at(), t:ReadVoxelChannels(R, 4, {"SolidMaterial"}).SolidMaterial[1][1][1].Name)
+"#.to_string()));
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        for _ in 0..10 {
+            rt.step(1.0 / 60.0);
+        }
+        let out: Vec<String> = rt.leave().output.into_iter().map(|(_, t)| t).collect();
+        for want in ["empty Air", "pending Rock", "saved Rock Rock 0, 0, 0", "changed Grass Grass"] {
+            assert!(out.iter().any(|l| l.starts_with(&format!("{want} "))), "{want} not in {out:?}");
         }
     }
 

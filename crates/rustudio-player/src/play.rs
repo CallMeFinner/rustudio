@@ -1596,13 +1596,47 @@ impl Game {
         }
     }
 
+    /// Other characters' pose LOD for a client: Roblox's animation LOD
+    /// (`client_joints::lod_stride`), except in fixed-step runs (every rig
+    /// every frame, deterministic) and for a multi-window Play's unfocused
+    /// background client.
+    fn client_lod(fixed_dt: bool, multi_window: bool, focused: bool) -> rustudio_physics::client_joints::Lod {
+        use rustudio_physics::client_joints::Lod;
+        match (fixed_dt, multi_window && !focused) {
+            (true, _) => Lod::Off,
+            (false, true) => Lod::Background,
+            (false, false) => Lod::Roblox,
+        }
+    }
+
+    /// A client's `Workspace.CurrentCamera` (or its `Camera`).
+    fn doc_camera(cd: &Document) -> Option<Ref> {
+        let ws = cd.workspace()?;
+        match cd.prop(ws, "CurrentCamera") {
+            Some(Variant::Ref(r)) if cd.exists(r) => Some(r),
+            _ => cd.find_child(ws, "Camera"),
+        }
+    }
+
+    /// The camera other characters' animation LOD measures from: the shown
+    /// client's camera (its CFrame and FieldOfView) over the viewport.
+    pub(super) fn lod_view(&self) -> Option<rustudio_physics::client_joints::LodView> {
+        let cd = self.play.as_ref()?.other_doc.as_ref()?;
+        let cam = Self::doc_camera(cd)?;
+        let xf = rustudio_render::scene::xform_of(cd, cam)?;
+        let fov = f32_of(cd.prop(cam, "FieldOfView")).unwrap_or(mech::FOV_DEG);
+        let r = self.viewport_rect;
+        Some(rustudio_physics::client_joints::LodView {
+            pos: xf.pos,
+            rot: xf.rot,
+            fov_y: fov.to_radians(),
+            aspect_hw: if r.width() > 0.0 { r.height() / r.width() } else { 9.0 / 16.0 },
+        })
+    }
+
     /// Reads a client's `Workspace.CurrentCamera` into a render `Camera`.
     pub(crate) fn camera_from_doc(cd: &Document) -> Option<Camera> {
-        let ws = cd.workspace()?;
-        let cam = match cd.prop(ws, "CurrentCamera") {
-            Some(Variant::Ref(r)) if cd.exists(r) => r,
-            _ => cd.find_child(ws, "Camera")?,
-        };
+        let cam = Self::doc_camera(cd)?;
         let xf = rustudio_render::scene::xform_of(cd, cam)?;
         let fov = f32_of(cd.prop(cam, "FieldOfView")).unwrap_or(mech::FOV_DEG);
         let ortho = (rustudio_render::scene::enum_u32(cd.prop(cam, "ProjectionType")) == Some(1)).then(|| {
@@ -6222,18 +6256,14 @@ impl Game {
                 }
             }
             // If `sync` rebuilt a vehicle assembly (e.g. on the frame SeatWeld was
-            // created), re-attach any seated character's FixedJoint to the live seat body.
+            // created, or a car became this client's), re-attach any seated or
+            // welded-on character's FixedJoint to the live body (`character_hold`).
             for idx in 0..client_count {
                 self.swap_client(idx);
-                if let Some((model, seat, seat_root)) = self
-                    .play
-                    .as_ref()
-                    .and_then(|s| s.character.as_ref())
-                    .and_then(|c| c.seat.map(|seat| (c.model, seat)))
-                    .and_then(|(m, seat)| self.seat_root_xform().map(|xf| (m, seat, xf)))
-                {
+                let model = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model);
+                if let Some((model, hold)) = model.zip(self.character_hold()) {
                     if let Some(s) = self.play.as_mut() {
-                        s.physics.seat_humanoid(model, Some((seat, seat_root)));
+                        s.physics.seat_humanoid(model, Some(hold));
                     }
                 }
             }
@@ -7060,22 +7090,13 @@ impl Game {
         let vehicle_seat = vehicle_input.map(|(seat, cseat, _, _)| (seat, cseat));
         {
             let _cj = rustudio_core::bench::scope("p6a_client_joints");
-            let cam_pos = self
-                .play
-                .as_ref()
-                .and_then(|s| s.other_doc.as_ref())
-                .and_then(Self::camera_from_doc)
-                .map(|c| c.pos)
-                .unwrap_or(self.cam.pos);
+            let view = self.lod_view();
+            let cam_pos = view.map_or(self.cam.pos, |v| v.pos);
             rustudio_engine::runtime::domains::anim::anim_tracks::set_camera_pos(cam_pos);
             if let Some(s) = self.play.as_mut() {
-                s.client_joints.set_camera_pos(cam_pos);
-                let lod_mode = if self.fixed_dt.is_none() && s.multi_window && s.client_count > 1 {
-                    if is_focused { 1 } else { 2 }
-                } else {
-                    0
-                };
-                s.client_joints.set_lod_mode(lod_mode);
+                s.client_joints.set_view(view);
+                s.client_joints.set_own_root(s.character.as_ref().and_then(|c| s.map.s2c.get(&c.rig.root).copied()));
+                s.client_joints.set_lod(Self::client_lod(self.fixed_dt.is_some(), s.multi_window && s.client_count > 1, is_focused));
                 if let Some(cd) = s.other_doc.as_mut() {
                     s.client_joints.solve(cd, &s.map.c2s);
                 }

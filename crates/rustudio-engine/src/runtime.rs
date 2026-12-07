@@ -1292,6 +1292,11 @@ impl UserData for $ty {
         });
     }
 
+    // No __eq [verified: matches Roblox: an Instance's metatable has
+    // __index, __newindex, __namecall, __tostring and no __eq]. Each
+    // instance has one Lua value (`inst_value` interns it), so `==` and
+    // table.find compare identities in the VM; an __eq made every
+    // comparison of two different instances a call into Rust.
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         m.add_meta_method(MetaMethod::ToString, |lua, this, ()| {
             Ok(world(lua)?
@@ -1300,9 +1305,6 @@ impl UserData for $ty {
                 .get_by_ref(this.0)
                 .map(|i| i.name.clone())
                 .unwrap_or_default())
-        });
-        m.add_meta_method(MetaMethod::Eq, |_, this, o: Value| {
-            Ok(opt_inst(&o) == Some(this.0))
         });
     }
 }
@@ -7338,12 +7340,17 @@ fn thread_arg(lua: &Lua, v: Option<Value>, what: &str) -> mlua::Result<Thread> {
 
 /// Luau feature flags Roblox ships on. The compiler flags reuse a dead
 /// local's register (Luau 745); without them a big script like Place A'
-/// Weapons client fails with "Out of local registers". Flags are global and
-/// must be set before any VM exists or compiles, so this runs once.
+/// Weapons client fails with "Out of local registers".
+/// LuauTableFindImprovement: table.find scans the array part in one tight
+/// loop when the value has no __eq (an Instance, a number, a string)
+/// instead of a lookup and a generic comparison per element, and table
+/// lookups compare keys by tag [verified: Roblox's client settings turn it
+/// on]. Flags are global and must be set before any VM exists or compiles,
+/// so this runs once.
 pub fn luau_flags() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        for f in ["LuauCompileReuseLocalRegs", "LuauCompileReuseLowersLimit"] {
+        for f in ["LuauCompileReuseLocalRegs", "LuauCompileReuseLowersLimit", "LuauTableFindImprovement"] {
             if Lua::set_fflag(f, true).is_err() {
                 eprintln!("rustudio: Luau flag {f} missing");
             }
@@ -10943,6 +10950,27 @@ mod tests {
         "#);
         assert!(out.iter().any(|(_, s)| s.starts_with("V2 2, 3")), "{out:?}");
         assert!(out.iter().any(|(_, s)| s.starts_with("V3 2, 3, 4")), "{out:?}");
+    }
+
+    /// Instances compare by identity, with no __eq in their metatable (as
+    /// Roblox's): one Lua value per instance, so `==`, rawequal and
+    /// table.find agree, and a different instance is never equal.
+    #[test]
+    fn instances_compare_by_identity_without_eq() {
+        let out = run(r#"
+            local a, b = Instance.new("Folder"), Instance.new("Folder")
+            a.Parent = workspace
+            local list = {b, workspace, a}
+            print("EQ", a == workspace:FindFirstChild("Folder"), rawequal(game.Workspace, workspace), a == b, a ~= b)
+            print("FIND", table.find(list, a), table.find(list, game:GetService("Workspace")), table.find(list, Instance.new("Folder")))
+        "#);
+        assert!(out.iter().any(|(_, s)| s.starts_with("EQ true true false true ")), "{out:?}");
+        assert!(out.iter().any(|(_, s)| s.starts_with("FIND 3 2 nil ")), "{out:?}");
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        let ws: mlua::AnyUserData = rt.lua.load("return workspace").eval().unwrap();
+        assert!(ws.metatable().unwrap().get::<Value>("__eq").unwrap().is_nil());
     }
 
     /// Vector3 methods called as `v:M(...)` (dtmeta's namecall fast path)

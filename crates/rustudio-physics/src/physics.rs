@@ -395,6 +395,102 @@ pub fn root_weight(doc: &Document, r: Ref) -> f32 {
     d[2] * d[1] * multiplier
 }
 
+/// A part's claim to be its assembly's root, in Studio's order: Anchored,
+/// then not Massless, then RootPriority, then `root_weight`.
+fn root_claim(doc: &Document, r: Ref) -> ((bool, bool, i32), f32) {
+    let anchored = matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true)));
+    let massless = matches!(doc.prop(r, "Massless"), Some(Variant::Bool(true)));
+    ((anchored, !massless, root_priority(doc, r)), root_weight(doc, r))
+}
+
+fn claim_cmp(a: &((bool, bool, i32), f32), b: &((bool, bool, i32), f32)) -> std::cmp::Ordering {
+    a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1))
+}
+
+/// Each assembly's root (`groups`: the parts of each rigidly joined
+/// assembly) where constraints join assemblies into a mechanism (`links`:
+/// the two parts holding each constraint's attachments). Roblox roots a
+/// mechanism at the part with the strongest claim (`root_claim`) among all
+/// its parts; every other assembly's root is the part through which the
+/// mechanism reaches it from there, the part holding the constraint's
+/// attachment, whatever that part's own claim. A car's wheel (a massless
+/// 0.5×0.9×0.9 hub welded to a 3×3×3 collision box, hung from the chassis
+/// by a CylindricalConstraint and a SpringConstraint on the hub) is rooted
+/// at its hub, though the box alone would root it; the same wheel on a
+/// lighter base roots at its box and the base at the part holding the
+/// attachment [verified: matches Roblox, `AssemblyRootPart` read by a
+/// server script for Cylindrical, Hinge, Spring, Rope and BallSocket constraints,
+/// with the base anchored or not; an AlignPosition joins nothing]. An
+/// anchored end roots the mechanism from outside it. Where several
+/// constraints reach one assembly, the strongest-claimed link joins it
+/// first (a maximum spanning tree grown from the root: an estimate of
+/// Roblox's spanning tree, not checked against it).
+pub fn mechanism_roots(doc: &Document, groups: &[Vec<Ref>], links: &[(Ref, Ref)]) -> Vec<Ref> {
+    let mut group_of: HashMap<Ref, usize> = HashMap::default();
+    for (gi, g) in groups.iter().enumerate() {
+        for r in g {
+            group_of.insert(*r, gi);
+        }
+    }
+    let best = |parts: &mut dyn Iterator<Item = Ref>| parts.max_by(|a, b| claim_cmp(&root_claim(doc, *a), &root_claim(doc, *b)));
+    let mut roots: Vec<Option<Ref>> = groups.iter().map(|g| best(&mut g.iter().copied())).collect();
+    // Each link from both ends: (from group or None for an anchored or
+    // unsimulated part, the far group, the part it enters by).
+    let mut adj: Vec<Vec<(usize, Ref, Ref)>> = vec![Vec::new(); groups.len()];
+    let mut entries: Vec<(Ref, usize)> = Vec::new();
+    for &(a, b) in links {
+        match (group_of.get(&a).copied(), group_of.get(&b).copied()) {
+            (Some(ga), Some(gb)) if ga != gb => {
+                adj[ga].push((gb, a, b));
+                adj[gb].push((ga, b, a));
+            }
+            (Some(ga), None) if root_claim(doc, b).0 .0 => entries.push((a, ga)),
+            (None, Some(gb)) if root_claim(doc, a).0 .0 => entries.push((b, gb)),
+            _ => {}
+        }
+    }
+    let mut seen = vec![false; groups.len()];
+    for start in 0..groups.len() {
+        if seen[start] || (adj[start].is_empty() && !entries.iter().any(|e| e.1 == start)) {
+            continue;
+        }
+        // The mechanism: every group the links reach from `start`.
+        let mut members = vec![start];
+        seen[start] = true;
+        let mut i = 0;
+        while i < members.len() {
+            for &(g, _, _) in &adj[members[i]] {
+                if !seen[g] {
+                    seen[g] = true;
+                    members.push(g);
+                }
+            }
+            i += 1;
+        }
+        // Grown from its anchored ends if it has any, else from the part
+        // with the strongest claim.
+        let mut placed: HashSet<usize> = HashSet::default();
+        let mut frontier: Vec<(usize, Ref)> = entries.iter().filter(|e| members.contains(&e.1)).map(|e| (e.1, e.0)).collect();
+        if frontier.is_empty() {
+            let top = members.iter().copied().filter_map(|g| roots[g].map(|r| (g, r))).max_by(|a, b| claim_cmp(&root_claim(doc, a.1), &root_claim(doc, b.1)));
+            frontier.extend(top);
+        }
+        while let Some(k) = (0..frontier.len()).max_by(|&x, &y| claim_cmp(&root_claim(doc, frontier[x].1), &root_claim(doc, frontier[y].1))) {
+            let (g, entry) = frontier.swap_remove(k);
+            if !placed.insert(g) {
+                continue;
+            }
+            roots[g] = Some(entry);
+            for &(far, _, by) in &adj[g] {
+                if !placed.contains(&far) {
+                    frontier.push((far, by));
+                }
+            }
+        }
+    }
+    roots.into_iter().zip(groups).map(|(r, g)| r.unwrap_or(g[0])).collect()
+}
+
 /// Lightweight pose + size read for `follow_client`: avoids `part_sig`'s
 /// MeshId String allocation and shape/collision reads when only CFrame and Size
 /// are compared.
@@ -1602,6 +1698,9 @@ pub struct Physics {
     terrain_empty_chunks: HashSet<[i32; 3]>,
     /// Hash signature of `Terrain.SmoothGrid` bytes + `use2022` last decoded.
     terrain_grid_sig: Option<(usize, u64)>,
+    /// The shared grid `voxels` copies (`rustudio_core::terrain_store`) and
+    /// the revision the copy is at, when the SmoothGrid stands for one.
+    terrain_shared: Option<(std::sync::Arc<rustudio_core::terrain_store::Shared>, u64)>,
     /// Optional world-space focus point (camera / player spawn) for pre-streaming
     /// nearby terrain colliders.
     terrain_focus: Option<Vec3>,
@@ -1901,6 +2000,7 @@ impl Physics {
             terrain_chunks: HashMap::default(),
             terrain_empty_chunks: HashSet::default(),
             terrain_grid_sig: None,
+            terrain_shared: None,
             terrain_focus: None,
             terrain_stream_tick: 0,
             terrain_max_chunks: DEFAULT_TERRAIN_MAX_CHUNKS,
@@ -2058,33 +2158,50 @@ impl Physics {
     }
 
     /// The moving assemblies holding an owned part: (root part, linear
-    /// velocity, angular velocity). The root is Studio's: Anchored >
-    /// non-Massless > RootPriority > `root_weight`. A server moves a
-    /// remotely owned assembly by its root's states only, so another
-    /// part's state (a car's chassis, where its seat is the root) moves
-    /// nothing [verified: matches Roblox, which interpolates assembly
-    /// roots; on a networked session, a test place's
-    /// three VehicleSeat cars: their server positions stayed at the start
-    /// while the chassis' states were sent, and followed the driver once
-    /// the seat's were].
+    /// velocity, angular velocity). The root is Studio's within the
+    /// assembly's mechanism (`mechanism_roots`). A server moves a remotely
+    /// owned assembly by its root's states only, so another part's state (a
+    /// car's chassis, where its seat is the root) moves nothing [verified:
+    /// matches Roblox, which interpolates assembly roots; on a networked
+    /// session, a test place's three VehicleSeat cars: their server
+    /// positions stayed at the start while the chassis' states were sent,
+    /// and followed the driver once the seat's were]. A car whose wheels
+    /// hang from its chassis by constraints is rooted at each wheel's hub:
+    /// the states sent for the wheels' collision boxes moved nothing, the
+    /// server's wheels stayed where the drive began while the chassis drove
+    /// off, and when the driver got out the server's constraints pulled the
+    /// two back together, flinging the car [verified: a networked session,
+    /// the server's wheel `AssemblyRootPart` and positions logged].
     pub fn owned_assemblies(&self, doc: &Document) -> Vec<(Ref, Vec3, Vec3)> {
-        let root_key = |r: Ref| {
-            let anchored = matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true)));
-            let massless = matches!(doc.prop(r, "Massless"), Some(Variant::Bool(true)));
-            let prio = root_priority(doc, r);
-            ((anchored, !massless, prio), root_weight(doc, r))
-        };
-        self.asms
-            .values()
-            .filter(|a| a.parts.iter().any(|r| self.simulates(r)))
-            .filter_map(|a| {
+        let asms: Vec<&Assembly> = self.asms.values().filter(|a| a.parts.iter().any(|r| self.simulates(r))).collect();
+        if asms.is_empty() {
+            return Vec::new();
+        }
+        let groups: Vec<Vec<Ref>> = asms.iter().map(|a| a.parts.clone()).collect();
+        let roots = mechanism_roots(doc, &groups, &self.mechanism_links(doc));
+        asms.iter()
+            .zip(roots)
+            .filter_map(|(a, root)| {
                 let b = self.world.bodies.get(a.body).filter(|b| b.is_dynamic())?;
-                let root = a.parts.iter().copied().max_by(|x, y| {
-                    let (kx, vx) = root_key(*x);
-                    let (ky, vy) = root_key(*y);
-                    kx.cmp(&ky).then_with(|| vx.total_cmp(&vy))
-                })?;
                 Some((root, gv(b.linvel()), gv(b.angvel())))
+            })
+            .collect()
+    }
+
+    /// The parts each mechanism constraint joins (`mechanism_roots`): its two
+    /// attachments' parts. NoCollisionConstraint and LineForce join nothing.
+    fn mechanism_links(&self, doc: &Document) -> Vec<(Ref, Ref)> {
+        self.joint_cons
+            .iter()
+            .chain(self.ropes.iter())
+            .filter(|c| doc.class_of(**c).is_some_and(|k| k != "NoCollisionConstraint" && k != "LineForce"))
+            .filter(|c| !matches!(doc.prop(**c, "Enabled"), Some(Variant::Bool(false))))
+            .filter_map(|&c| {
+                let part = |n: &str| match doc.prop(c, n) {
+                    Some(Variant::Ref(a)) if !a.is_none() => attachment_part(doc, a),
+                    _ => None,
+                };
+                Some((part("Attachment0")?, part("Attachment1")?))
             })
             .collect()
     }
@@ -2192,6 +2309,7 @@ impl Physics {
             terrain_chunks: HashMap::default(),
             terrain_empty_chunks: HashSet::default(),
             terrain_grid_sig: None,
+            terrain_shared: None,
             terrain_focus: None,
             terrain_stream_tick: 0,
             terrain_max_chunks: DEFAULT_TERRAIN_MAX_CHUNKS,
@@ -2342,6 +2460,7 @@ impl Physics {
         self.terrain_chunks.clear();
         self.terrain_empty_chunks.clear();
         self.terrain_grid_sig = None;
+        self.terrain_shared = None;
         self.terrain_tris = 0;
         self.terrain = None;
         // The world is new: characters' bodies are built again by their owner.
@@ -3540,12 +3659,58 @@ impl Physics {
             self.sync_terrain_colliders();
             return;
         }
-        let voxels = {
-            let _dec = rustudio_core::bench::scope("pt_decode");
-            terrain
-                .and_then(|_| terrain::Voxels::from_dom(&doc.dom))
-                .and_then(|result| result.map_err(|e| eprintln!("physics: terrain not loaded: {e}")).ok())
+        // A shared grid's stand-in (rustudio_core::terrain_store): the copy
+        // here takes only the chunks that changed since it last looked, and
+        // only their colliders are built again.
+        let shared = terrain
+            .and_then(|_| terrain::Voxels::smooth_grid_bytes(&doc.dom))
+            .and_then(Result::ok)
+            .and_then(rustudio_core::terrain_store::resolve)
+            .and_then(Result::ok);
+        let followed = match (&shared, self.terrain_shared.as_mut(), self.voxels.as_mut()) {
+            (Some(shared), Some((held, synced)), Some(voxels)) if terrain == self.terrain && held.id() == shared.id() => {
+                let _s = rustudio_core::bench::scope("pt_chunks");
+                Some(shared.update(voxels, synced))
+            }
+            _ => None,
         };
+        match followed {
+            Some(rustudio_core::terrain_store::Update::Whole) => {
+                // (too far behind to list the changes: everything is built
+                // again below)
+                self.voxels = None;
+            }
+            Some(update) => {
+                if let rustudio_core::terrain_store::Update::Chunks(changes) = update {
+                    self.drop_terrain_chunks(&changes.solid);
+                    self.terrain_bounds = self
+                        .voxels
+                        .as_ref()
+                        .and_then(|v| v.chunk_world_bounds())
+                        .map(|(lo, hi)| (Vec3::from(lo), Vec3::from(hi)));
+                }
+                self.terrain_grid_sig = grid_sig;
+                self.sync_terrain_colliders();
+                return;
+            }
+            None => {}
+        }
+        let (voxels, synced) = {
+            let _dec = rustudio_core::bench::scope("pt_decode");
+            match &shared {
+                Some(shared) => {
+                    let (voxels, rev) = shared.snapshot();
+                    (Some(voxels), Some(rev))
+                }
+                None => (
+                    terrain
+                        .and_then(|_| terrain::Voxels::from_dom(&doc.dom))
+                        .and_then(|result| result.map_err(|e| eprintln!("physics: terrain not loaded: {e}")).ok()),
+                    None,
+                ),
+            }
+        };
+        self.terrain_shared = shared.zip(synced);
         // Incremental path when editing the same Terrain instance: diff only the
         // changed solid chunks so edits never discard or remesh the whole map.
         if terrain == self.terrain {
@@ -3565,27 +3730,7 @@ impl Physics {
                         self.sync_terrain_colliders();
                         return;
                     }
-                    if let Some(sv) = self.studio.as_mut() {
-                        let chunk_studs = terrain::VOXEL * 32.0;
-                        let mut lo = Vec3::splat(f32::MAX);
-                        let mut hi = Vec3::splat(f32::MIN);
-                        for k in &dirty_solid {
-                            let c_lo = Vec3::new(k[0] as f32, k[1] as f32, k[2] as f32) * chunk_studs;
-                            lo = lo.min(c_lo);
-                            hi = hi.max(c_lo + Vec3::splat(chunk_studs));
-                        }
-                        if lo.x <= hi.x {
-                            sv.region_changed(lo, hi);
-                        }
-                    }
-                    for k in &dirty_solid {
-                        self.terrain_empty_chunks.remove(k);
-                        if let Some(chunk) = self.terrain_chunks.remove(k) {
-                            self.terrain_tris = self.terrain_tris.saturating_sub(chunk.tris);
-                            self.by_collider.remove(&chunk.handle);
-                            self.world.remove_collider(chunk.handle);
-                        }
-                    }
+                    self.drop_terrain_chunks(&dirty_solid);
                     self.voxels = voxels;
                     self.terrain_grid_sig = grid_sig;
                     self.terrain_bounds = new_bounds;
@@ -3618,6 +3763,32 @@ impl Physics {
             .map(|(lo, hi)| (Vec3::from(lo), Vec3::from(hi)));
         self.voxels = Some(voxels);
         self.sync_terrain_colliders();
+    }
+
+    /// Drops the colliders of terrain chunks whose solid surface changed
+    /// (built again on demand), waking what rests in them.
+    fn drop_terrain_chunks(&mut self, dirty_solid: &[[i32; 3]]) {
+        if let Some(sv) = self.studio.as_mut() {
+            let chunk_studs = terrain::VOXEL * 32.0;
+            let mut lo = Vec3::splat(f32::MAX);
+            let mut hi = Vec3::splat(f32::MIN);
+            for k in dirty_solid {
+                let c_lo = Vec3::new(k[0] as f32, k[1] as f32, k[2] as f32) * chunk_studs;
+                lo = lo.min(c_lo);
+                hi = hi.max(c_lo + Vec3::splat(chunk_studs));
+            }
+            if lo.x <= hi.x {
+                sv.region_changed(lo, hi);
+            }
+        }
+        for k in dirty_solid {
+            self.terrain_empty_chunks.remove(k);
+            if let Some(chunk) = self.terrain_chunks.remove(k) {
+                self.terrain_tris = self.terrain_tris.saturating_sub(chunk.tris);
+                self.by_collider.remove(&chunk.handle);
+                self.world.remove_collider(chunk.handle);
+            }
+        }
     }
 
     /// Streams fixed terrain triangle-mesh colliders on demand for the 32^3
@@ -7923,6 +8094,70 @@ mod tests {
         assert_eq!(sent, vec![seat], "the seat roots the car");
     }
 
+    /// A wheel hung from a chassis by a CylindricalConstraint and a
+    /// SpringConstraint on its hub: a massless 0.5 × 0.9 × 0.9 hub welded to
+    /// a 3 × 3 × 3 collision box. Roblox roots the chassis at its
+    /// RootPriority 127 part and the wheel at the hub the constraints hold,
+    /// though alone the box would root it; the server takes the wheel's
+    /// states only for the hub. Sending the box's left the server's wheels
+    /// where the drive began, and the car flew apart when the driver got
+    /// out (a networked session).
+    #[test]
+    fn a_constraint_hung_wheel_is_rooted_at_its_hub_like_studio() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let sized = |name: &str, at: Vec3, s: Vec3| part(name, at, false).with_property("Size", Vector3::new(s.x, s.y, s.z));
+        let center = doc.dom.insert(ws, sized("Chassis", Vec3::new(0.0, 20.0, 0.0), Vec3::ONE).with_property("RootPriority", 127i32));
+        let body = doc.dom.insert(ws, sized("Body", Vec3::new(0.0, 20.0, 0.0), Vec3::new(10.0, 4.0, 20.0)));
+        doc.dom.insert(center, InstanceBuilder::new("WeldConstraint").with_property("Part0", center).with_property("Part1", body));
+        let mount = doc.dom.insert(ws, sized("FL", Vec3::new(4.0, 19.0, -6.0), Vec3::new(0.6, 0.2, 0.6)));
+        doc.dom.insert(mount, InstanceBuilder::new("WeldConstraint").with_property("Part0", center).with_property("Part1", mount));
+        let hub = doc.dom.insert(ws, sized("Hub", Vec3::new(4.0, 17.0, -6.0), Vec3::new(0.5, 0.9, 0.9)).with_property("Massless", true));
+        let boxp = doc.dom.insert(ws, sized("Tire", Vec3::new(4.0, 17.0, -6.0), Vec3::splat(3.0)));
+        doc.dom.insert(hub, InstanceBuilder::new("WeldConstraint").with_property("Part0", hub).with_property("Part1", boxp));
+        let a0 = doc.dom.insert(mount, InstanceBuilder::new("Attachment"));
+        let a1 = doc.dom.insert(hub, InstanceBuilder::new("Attachment"));
+        for class in ["CylindricalConstraint", "SpringConstraint"] {
+            doc.dom.insert(mount, InstanceBuilder::new(class).with_property("Attachment0", a0).with_property("Attachment1", a1));
+        }
+        let mut p = Physics::new(&mut doc);
+        p.make_all_external(&mut doc);
+        p.set_owned(&doc, [center, boxp].into_iter().collect());
+        run(&mut p, &mut doc, 2);
+        let sent: HashSet<Ref> = p.owned_assemblies(&doc).into_iter().map(|(r, _, _)| r).collect();
+        let want: HashSet<Ref> = [center, hub].into_iter().collect();
+        assert_eq!(sent, want, "the chassis by its RootPriority part, the wheel by its hub");
+    }
+
+    /// Which side of a constraint keeps its own root: the mechanism is
+    /// rooted at its strongest-claimed part, and the other assembly at the
+    /// part holding the constraint. A 3 × 3 × 3 wheel box on a 2 × 1 × 2
+    /// base (whose 0.5-stud attachment block is welded to it) roots the
+    /// wheel at its box and the base at the block; on a 4 × 1 × 4 base, or
+    /// a RootPriority 1 one, the base keeps its own root and the wheel is
+    /// rooted at its hub; an anchored base roots the wheel at its hub
+    /// [verified: matches Roblox, `AssemblyRootPart` read by a server script].
+    #[test]
+    fn mechanism_roots_follow_the_strongest_claim() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let roots = |doc: &mut Document, base: Vec3, priority: i32, anchored: bool| {
+            let sized = |name: &str, s: Vec3| part(name, Vec3::ZERO, anchored && name == "B1").with_property("Size", Vector3::new(s.x, s.y, s.z));
+            let b1 = doc.dom.insert(ws, sized("B1", base).with_property("RootPriority", priority));
+            let b2 = doc.dom.insert(ws, sized("B2", Vec3::splat(0.5)));
+            let hub = doc.dom.insert(ws, sized("Hub", Vec3::new(0.5, 0.9, 0.9)).with_property("Massless", true));
+            let boxp = doc.dom.insert(ws, sized("Tire", Vec3::splat(3.0)));
+            let groups = if anchored { vec![vec![hub, boxp]] } else { vec![vec![b1, b2], vec![hub, boxp]] };
+            let links = if anchored { vec![(b1, hub)] } else { vec![(b2, hub)] };
+            let names = mechanism_roots(doc, &groups, &links).into_iter().map(|r| doc.dom.get_by_ref(r).unwrap().name.clone()).collect::<Vec<_>>();
+            names.join(",")
+        };
+        assert_eq!(roots(&mut doc, Vec3::new(2.0, 1.0, 2.0), 0, false), "B2,Tire");
+        assert_eq!(roots(&mut doc, Vec3::new(4.0, 1.0, 4.0), 0, false), "B1,Hub");
+        assert_eq!(roots(&mut doc, Vec3::new(2.0, 1.0, 2.0), 1, false), "B1,Hub");
+        assert_eq!(roots(&mut doc, Vec3::new(4.0, 1.0, 4.0), 0, true), "Hub");
+    }
+
     /// `root_weight`'s multipliers: a HumanoidRootPart outweighs a Torso of
     /// the same size, and a plain part needs ten times its face to match it.
     #[test]
@@ -8972,6 +9207,56 @@ mod tests {
             .properties
             .insert(rbx_dom_weak::ustr("SmoothGrid"), Variant::BinaryString(grid));
         t
+    }
+
+    /// A SmoothGrid that stands for a shared grid (terrain_store) builds the
+    /// colliders of the grid it names, and a write to that grid rebuilds
+    /// only the changed chunks' colliders, ending where a full build of the
+    /// same voxels ends.
+    #[test]
+    fn shared_terrain_colliders_follow_by_chunk_as_a_full_build() {
+        use rustudio_core::terrain_store::Shared;
+        let rock = terrain::material_index("Rock").unwrap();
+        let cells = |x: std::ops::Range<i32>, y: std::ops::Range<i32>, z: std::ops::Range<i32>, mat: u8| {
+            let mut out = Vec::new();
+            for xi in x {
+                for yi in y.clone() {
+                    for zi in z.clone() {
+                        out.push(([xi, yi, zi], (mat, 255, 0)));
+                    }
+                }
+            }
+            out
+        };
+        let focus = Vec3::new(64.0, 10.0, 64.0);
+        let shared = Shared::new();
+        shared.write(cells(0..64, 0..2, 0..64, rock));
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let bp = doc.find_named(ws, "Baseplate").unwrap();
+        doc.dom.destroy(bp);
+        let t = set_smooth_grid(&mut doc, shared.stand_in().into());
+        let mut p = Physics::new(&mut doc);
+        p.set_terrain_focus(Some(focus));
+        let before = p.terrain_triangles();
+        assert!(before > 0);
+        // a pit dug at the focus, a mound beside it
+        shared.write(cells(12..20, 0..2, 12..20, 0));
+        shared.write(cells(24..28, 2..6, 24..28, rock));
+        doc.set_prop_live(t, ustr("SmoothGrid"), Variant::BinaryString(shared.stand_in().into()));
+        p.sync(&mut doc);
+        let copy = p.voxels.as_ref().unwrap().encode();
+        assert_eq!(copy, shared.read(terrain::Voxels::encode), "the physics' copy is the grid");
+        assert_eq!(p.terrain_shared.as_ref().map(|(_, rev)| *rev), Some(shared.snapshot().1));
+        let mut full = Document::new_place();
+        let bp = full.find_named(full.workspace().unwrap(), "Baseplate").unwrap();
+        full.dom.destroy(bp);
+        set_smooth_grid(&mut full, copy.into());
+        let mut q = Physics::new(&mut full);
+        q.set_terrain_focus(Some(focus));
+        let (p_tris, q_tris) = (p.terrain_triangles(), q.terrain_triangles());
+        let (p_chunks, q_chunks) = (p.terrain_collider_chunks(), q.terrain_collider_chunks());
+        assert_eq!((p_tris, p_chunks), (q_tris, q_chunks), "by chunk vs full build (before: {before} tris)");
     }
 
     #[test]

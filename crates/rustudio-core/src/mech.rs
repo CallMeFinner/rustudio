@@ -441,18 +441,28 @@ pub const BENCH_WARMUP_S: f32 = 3.0; // frames ignored after load / Play start b
 pub const PERF_SECONDS: f32 = 10.0; // --bench default measured time
 pub const SELFTEST_PERF_SECONDS: f32 = 5.0; // the self-test's perf step (round 20: it runs after the 74 s Place A child and the run has 90 s in all)
 pub const JOURNAL_LIMIT: usize = 1_000_000; // change-journal entries kept before readers must rebuild
-pub const RENDER_CELL: f32 = 128.0; // studs per side of a static-batch culling cell
+pub const RENDER_CELL: f32 = 128.0; // studs per side of a static-batch cell: each is culled, and rebuilt when its parts change, on its own
 pub const LOD_MIN_PX: f32 = 1.0; // parts whose bounding radius covers fewer pixels are skipped
-pub const STATIC_SETTLE_S: f32 = 0.5; // new parts join the static batches after this long without more new parts
-pub const PENDING_MAX: usize = 4096; // ...or as soon as this many are waiting
+pub const STATIC_SETTLE_S: f32 = 0.5; // a cell's new parts join its static batches this long after the first of them arrived
+pub const PENDING_MAX: usize = 4096; // ...or as soon as this many wait in one cell
 pub const DYNAMIC_SETTLE_S: f32 = 5.0; // a per-frame part this long without changes rejoins the static batches
-pub const STATIC_REBUILD_MIN_S: f32 = 3.0; // static rebuilds (a full re-sort + upload) at most this often
+pub const STATIC_CELL_BUDGET_MS: f32 = 2.0; // static cells snapshotted and written per frame for at most this long, nearest the camera first (the sorting runs on a worker); the rest wait (estimated; Roblox gives part updates FIntGfxPartInvalidationBudgetMs = 4 a frame, the draw resolve has 4 of its own here)
+pub const STATIC_CELL_BUILDS: usize = 64; // static cells being sorted on the worker at once (estimated)
+pub const STATIC_COMPACT_MIN: usize = 16; // a cell is rebuilt without its removed parts' slots once this many and a quarter of its slots are such (estimated)
 pub const DEPTH_BIAS_STEP: f32 = 4e-7; // per-part relative depth nudge (16 steps) against coplanar flicker
 pub const DECAL_DEPTH_BIAS: i32 = 16; // Decals / Textures sit on their face's plane and win its depth test by this depth bias toward the camera: Studio's decal technique's RasterizerState depthBias (MaterialGenerator::createDecalMaterial)
 pub const DEPTH_BIAS_SLOPE_PER_UNIT: f32 = 1.0 / 32.0; // a depth bias's slope scale per unit of bias: Studio's Metal setDepthBias slopeScale and GL glPolygonOffset factor (depthBias × 0.03125)
 pub const DEPTH_BIAS_CLAMP_PER_UNIT: f32 = 1.0 / 524_288.0; // a depth bias's clamp per unit of bias: Studio's Metal setDepthBias clamp (depthBias × 2^-19)
-pub const DRAW_SYNC_BUDGET_MS: f32 = 4.0; // the viewport resolves changed parts' draws (meshes, textures, clothing, decals, uploads) for at most this long a frame; the rest wait for the next (estimated; a whole new scene is resolved at once)
+pub const DRAW_SYNC_BUDGET_MS: f32 = 4.0; // the viewport resolves changed parts' draws (meshes, textures, clothing, decals, uploads) for at most this long a frame, nearest the camera first; the rest wait for later frames, in Play a whole new scene too [verified: matches Roblox, its FIntGfxPartInvalidationBudgetMs = 4]; the editor still resolves a whole new scene at once
+pub const DRAW_SYNC_WINDOW: usize = 2048; // parts put off by the draw budget considered each frame: the nearest this many (a linear selection), not a sort of all of them (estimated: about 4 frames' worth at the budget)
+pub const MATERIAL_LAYERS_PER_FRAME: usize = 1; // material packs uploaded into the material texture arrays (14 MB of maps each, and any growth of the arrays) per frame; parts waiting on another try next frame (estimated; measured: a streamed area's packs all uploaded in one frame of 13 s growing + 4.6 s uploading on a busy laptop)
 pub const ANIM_LOAD_BUDGET_MS: f64 = 4.0; // an Animator step loads (parses) new clips until this much is spent; tracks of the rest load next step, Length 0 meanwhile, as Roblox's clips load asynchronously (estimated)
+pub const ANIM_LOD_DISTANCE: [f32; 2] = [100.0, 200.0]; // animation LOD distances (studs): a rig simulated elsewhere is at LOD proportion 1 at the first, 2 at the second, from its squared distance to the camera [verified: matches Roblox, its AnimationLodDistanceMaxLod0/1 fast flags]
+pub const ANIM_LOD_INVERSE_VISIBILITY: [f32; 2] = [1000.0, 10000.0]; // the same ramp for a rig in view over 1/coverage − 1 of its bounding sphere; the smaller proportion wins [verified: matches Roblox, AnimationLodInverseVisibilityMinLod0/1]
+pub const ANIM_LOD_OUTSIDE_VIEW_DIST2: f32 = 10.0; // a rig out of view farther than this squared distance (studs²) is at proportion 2 [verified: matches Roblox, AnimationLodOutsideFrustumDistanceMaxLod0, compared with the squared distance]
+pub const ANIM_LOD_MAX_FRAMES_TO_SKIP: f32 = 8.0; // proportion p (0..3) poses a rig every ⌊(p − 1) / 2 · this⌋ frames, every frame below 2 [verified: matches Roblox, AnimationLodThrottleMaxFramesToSkip]
+pub const POSE_PARALLEL_MIN_RIGS: usize = 8; // a frame posing at least this many rigs simulated elsewhere solves them on POSE_THREADS threads, fewer on the calling thread (estimated: Roblox steps its Animators in a parallel-for; a few rigs cost less than waking workers)
+pub const POSE_THREADS: usize = 4; // threads other rigs' poses are solved on at most (estimated, as the character pool's 4)
 pub const PHYSICS_SERIAL_MAX_AWAKE: usize = 512; // awake bodies up to which a world step runs on the stepping thread instead of rapier's rayon pool (fan-out costs more than it saves on small active sets). the NPC test place, 205 awake NPC bodies, release, load ~19: 2.5 ms of physics per frame on one thread against 4.6-7.7 ms on the pool
 pub const MAX_PHYSICS_STEPS: usize = 12;
 pub const THROTTLED_MAX_PHYSICS_STEPS: usize = 4;
@@ -461,11 +471,30 @@ pub const PHYSICS_LENGTH_UNIT: f32 = 5.0; // rapier length scale in studs (sleep
 pub const MAX_FRAME_DT: f32 = 1.0 / 15.0; // Play's game step per frame at most (Studio 0.746: PreAnimation dt and DistributedGameTime stop at 0.0667 s however long the frame; waits keep wall time)
 pub const PLAY_STEP_WAIT_MS: f32 = 1000.0 / 15.0; // each display frame waits at most this long for the gameplay step in flight before it shows the last frame again: a Roblox frame draws the state its own DataModel step left; the bound is one MAX_FRAME_DT (estimated: a step this slow is a hitch either way)
 pub const SCRIPT_FRAME_BUDGET_MS: f64 = 6.0; // per side: waiting scripts past this resume next frame (estimated)
+// Replication apply budget (apply_budget.rs), Roblox's client packet budget
+// [verified: matches Roblox, with its DFInt defaults named below; its
+// ClientPacketLimiting fast flag is on].
+pub const APPLY_HEALTHY_PERCENT: f64 = 15.0; // a healthy apply step takes this share of the average frame (DFInt ClientPacketHealthyAllocationPercent)
+pub const APPLY_MIN_US: f64 = 1600.0; // ...and at least this long (DFInt ClientPacketMinMicroseconds)
+pub const APPLY_MAX_FRAME_US: f64 = 48_000.0; // a frame counts this long at most in the frame average (DFInt ClientPacketMaxFrameMicroseconds)
+pub const APPLY_FRAME_AVG_WEIGHT: f64 = 0.05; // the frame average's weight of each new frame [verified: matches Roblox]
+pub const APPLY_EXCESS_US: f64 = 500.0; // a step this much over its allowance was unhealthy (DFInt ClientPacketExcessMicroseconds)
+pub const APPLY_MAX_DELAY_MS: f64 = 100.0; // data older than this after an unhealthy step leaves the healthy budget for catch-up (DFInt ClientPacketMaxDelayMs)
+pub const APPLY_HEALTHY_MS_PER_S: f64 = 300.0; // unhealthy steps may take this many ms a second (a 0.3 s bucket draining over 2 s) before catch-up starts (DFInt ClientPacketHealthyMsPerSecondLimit)
+pub const APPLY_CATCH_UP_MS_PER_S: f64 = 750.0; // healthy steps fill this bucket (0.75 s draining over 2 s); once full, catch-up ends (DFInt ClientPacketUnhealthyContEscMsPerSecond)
+pub const APPLY_BUCKET_S: f64 = 2.0; // both buckets drain their capacity over this long [verified: matches Roblox]
+pub const APPLY_CATCH_UP_RATE: f64 = 60.0; // catch-up steps accrue at this rate [verified: matches Roblox]
+pub const APPLY_CATCH_UP_STEPS_PER_FRAME: f64 = 5.0; // catch-up steps a frame at most (DFInt MaxProcessPacketsStepsPerCyclic)
+pub const APPLY_CATCH_UP_STEPS_KEPT: f64 = 15.0; // catch-up steps carried to later frames at most (DFInt MaxProcessPacketsStepsAccumulated)
+pub const APPLY_CATCH_UP_WAITING_MAX: usize = 5; // waiting packets counted at most in a catch-up allowance [verified: matches Roblox]
+pub const APPLY_CATCH_UP_SCALING: f64 = 10.0; // packets × steps at most in a catch-up allowance (DFInt MaxProcessPacketsJobScaling)
+pub const APPLY_CATCH_UP_UNIT_S: f64 = 1.0 / 120.0; // a catch-up allowance is that many of these: at most 83 ms
 pub const BENCH_TURN_DEG_PER_S: f32 = 36.0; // edit-mode benchmark camera turn rate
 pub const BODY_MOVER_P_SCALE: f32 = 1.0; // legacy BodyMover P/D read as force (torque) per stud (radian) and per stud/s (rad/s) (estimated)
 pub const ALIGN_DAMPING_RATIO: f32 = 1.0; // AlignPosition/AlignOrientation: damped spring with natural frequency = Responsiveness (estimated)
 pub const CONSTRAINT_RIGID_FRACTION: f32 = 1.0; // LinearVelocity/AngularVelocity and RigidityEnabled aligns close this fraction of the error per step (estimated)
 pub const TERRAIN_COLLIDER_CELL: f32 = 64.0; // studs per side of one terrain triangle-mesh collider (estimated)
+pub const TERRAIN_STORE_LOG_MAX: usize = 16_384; // a shared terrain grid lists this many chunk changes for its readers to catch up by; a reader further behind copies the whole grid (terrain_store.rs; estimated: some hundreds of frames of a streamed map's arrivals)
 pub const TERRAIN_FRICTION: f32 = 0.4; // terrain collider friction, one value for all materials (estimated)
 pub const TERRAIN_ELASTICITY: f32 = 0.1; // terrain collider elasticity, one value for all materials (estimated)
 pub const CLICK_DISTANCE: f32 = 32.0; // ClickDetector.MaxActivationDistance default (Roblox docs)

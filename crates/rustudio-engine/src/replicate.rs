@@ -10,6 +10,7 @@ use rustudio_core::time::{Duration, Instant};
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::{ustr, InstanceBuilder, Ustr, WeakDom};
 
+use rustudio_core::apply_budget::ApplyBudget;
 use rustudio_core::doc::Document;
 use crate::runtime::{RemoteMsg, RepOp, Runtime};
 use crate::replicate_streaming::{self, Streaming};
@@ -115,10 +116,18 @@ pub struct RepMap {
     /// Server parts whose client copy the hand-over buffer moves (play.rs
     /// `handover_frame`, lane DEATH): their physics moves are not copied over.
     pub buffered: rustc_hash::FxHashSet<Ref>,
-    /// Frame time average (µs) and this frame's replication time.
-    frame_ema_us: f64,
+    /// The apply budget (Roblox's client packet budget,
+    /// `rustudio_core::apply_budget`); whether frames are budgeted (a
+    /// realtime run calls `begin_frame`); this frame's time until its step
+    /// starts; the step's allowance once it has; this frame's replication
+    /// time and items.
+    budget: ApplyBudget,
+    budgeting: bool,
+    frame_dt: Option<f64>,
+    frame_allowance: Option<Duration>,
     frame_used: Duration,
     frame_items: u32,
+    /// A fixed allowance in place of the budget's (tests).
     frame_budget: Option<Duration>,
     /// Bumped by every link / unlink (readers caching a mapped set).
     revision: u64,
@@ -148,21 +157,6 @@ enum PendingKind {
     /// instances over several packets, parents first).
     Attach { s: Ref, next: usize },
 }
-/// Studio's client packet budget (ProcessPacketsJob step Studio, its
-/// deadline Studio; DFInt defaults read from the exe):
-/// ClientPacketHealthyAllocationPercent 15 % of the frame-time average,
-/// at least ClientPacketMinMicroseconds 1600, frames counted up to
-/// ClientPacketMaxFrameMicroseconds 48000. Once the oldest waiting data is
-/// older than ClientPacketMaxDelayMs 100, it catches up: min(packets
-/// waiting, MaxProcessPacketsStepsPerCyclic 5) x max(frame / (1/60 s), 1),
-/// at most MaxProcessPacketsJobScaling 10, steps of 1/120 s.
-const HEALTHY_PERCENT: f64 = 15.0;
-const MIN_US: f64 = 1600.0;
-const MAX_FRAME_US: f64 = 48_000.0;
-const MAX_DELAY: Duration = Duration::from_millis(100);
-const STEPS_PER_CYCLIC: f64 = 5.0;
-const JOB_SCALING: f64 = 10.0;
-const STEP_S: f64 = 1.0 / 120.0;
 /// Instances per piece when a big new subtree streams over (about what a
 /// few of Studio's packets carry); smaller subtrees arrive whole.
 #[cfg(not(target_arch = "wasm32"))]
@@ -333,35 +327,36 @@ impl RepMap {
         }
     }
 
-    /// Starts a frame's replication budget (`dt`: the frame's length).
+    /// Starts a frame's replication budget (`dt`: the frame's length). The
+    /// last frame's step ends here, with what it left waiting; this frame's
+    /// starts at its first apply with something queued, as Roblox steps on
+    /// the packets already received.
     pub fn begin_frame(&mut self, dt: f64) {
-        let us = (dt * 1e6).clamp(0.0, MAX_FRAME_US);
-        self.frame_ema_us = if self.frame_ema_us == 0.0 {
-            us
-        } else {
-            0.9 * self.frame_ema_us + 0.1 * us
-        };
+        if self.frame_allowance.take().is_some() {
+            self.budget.finish(self.frame_used, !self.queue.is_empty());
+        }
+        if let Some(idle) = self.frame_dt.take() {
+            // (a frame that applied nothing: no step, its time goes on)
+            self.budget.start(idle, 0, Duration::ZERO);
+        }
+        self.budgeting = true;
+        self.frame_dt = Some(dt);
         self.frame_used = Duration::ZERO;
         self.frame_items = 0;
-        let late = self
-            .queue
-            .front()
-            .is_some_and(|p| p.at.elapsed() > MAX_DELAY);
-        let secs = if late {
-            let waiting = (self.queue.len() as f64).min(STEPS_PER_CYCLIC);
-            let s = (waiting * (dt * 60.0).max(1.0)).min(JOB_SCALING) * STEP_S;
+    }
+
+    /// This frame's step's allowance, starting the step if it hasn't.
+    fn frame_limit(&mut self) -> Duration {
+        if let Some(dt) = self.frame_dt.take() {
+            let oldest = self.queue.front().map_or(Duration::ZERO, |p| p.at.elapsed());
+            let allowance = self.budget.start(dt, self.queue.len(), oldest);
             // On single-threaded wasm32, never let catch-up replication starve
             // the frame loop into an 80+ ms/frame (6 FPS) death spiral.
             #[cfg(target_arch = "wasm32")]
-            let s = s.min(0.0035);
-            s
-        } else {
-            let s = (HEALTHY_PERCENT / 100.0 * self.frame_ema_us).max(MIN_US) * 1e-6;
-            #[cfg(target_arch = "wasm32")]
-            let s = s.min(0.003);
-            s
-        };
-        self.frame_budget = Some(Duration::from_secs_f64(secs));
+            let allowance = allowance.min(Duration::from_micros(if self.budget.catching_up() { 3500 } else { 3000 }));
+            self.frame_allowance = Some(allowance);
+        }
+        self.frame_budget.or(self.frame_allowance).unwrap_or(Duration::MAX)
     }
 
     /// Whether server changes are still waiting to reach the client.
@@ -739,7 +734,7 @@ pub fn update_streaming(
         let _sc = rustudio_core::bench::scope("rep_str_step");
         state.step(server, time, requests)
     };
-    let terrain = state.terrain_blob.take();
+    let terrain = state.terrain_stand_in.take();
     // The client holds the join's GameplayPaused until it is ready; the
     // server's copy follows it from the client (play.rs
     // `replicate_owner_props`).
@@ -776,10 +771,16 @@ pub fn update_streaming(
             }
         }
     }
-    if let Some(blob) = terrain {
+    if let Some(stand_in) = terrain {
         let terrain = server.workspace().and_then(|ws| server.find_child(ws, "Terrain"));
-        if let Some(c) = terrain.and_then(|r| map.s2c.get(&r).copied()) {
-            client.apply_prop(c, "SmoothGrid", Variant::BinaryString(blob.into()));
+        match terrain.and_then(|r| map.s2c.get(&r).copied()) {
+            Some(c) => client.apply_prop(c, "SmoothGrid", Variant::BinaryString(stand_in.into())),
+            // (the client's Terrain isn't there yet: it takes the grid once it is)
+            None => {
+                if let Some(state) = &mut map.streaming {
+                    state.terrain_stand_in.get_or_insert(stand_in);
+                }
+            }
         }
     }
     if let Some(&c) = map.s2c.get(&player) {
@@ -859,7 +860,7 @@ pub fn apply_immediate_with_deferred(
 pub fn apply_budgeted(server: &Document, client: &Runtime, map: &mut RepMap, ops: Vec<RepOp>) -> Vec<Ref> {
     map.enqueue(ops);
     let realtime = client.world_mut().is_some_and(|w| w.realtime);
-    drain(server, client, map, realtime && map.frame_budget.is_some())
+    drain(server, client, map, realtime && map.budgeting)
 }
 
 fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool) -> Vec<Ref> {
@@ -868,7 +869,7 @@ fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool) 
         return created;
     }
     let start = Instant::now();
-    let limit = map.frame_budget.unwrap_or(Duration::MAX);
+    let limit = if budgeted { map.frame_limit() } else { Duration::MAX };
     let used = map.frame_used;
     // At least one piece a frame, as Studio's job always takes a packet.
     // On wasm32, also cap items per frame so browsers with coarsened timers

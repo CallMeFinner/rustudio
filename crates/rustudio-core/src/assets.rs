@@ -3111,15 +3111,24 @@ fn normalize_mesh(m: mesh::MeshData) -> Result<(Vec<Vec3>, Vec<Vec3>, Vec<Vec2>,
     Ok((positions, normals, m.uvs, extent, colors, planes, center))
 }
 
-/// Uploads positions, normals, UVs and (possibly empty) per-corner colours.
-pub type MeshUpload<'a> = dyn FnMut(&[Vec3], &[Vec3], &[Vec2], &[glam::Vec4], &[glam::Vec4], &mesh::MeshLods) -> u32 + 'a;
+/// Uploads a mesh made ready on the asset workers (vertex::Prepared).
+pub type MeshUpload<'a> = dyn FnMut(&crate::vertex::Prepared) -> u32 + 'a;
 /// Uploads an image; the second argument is the texture slot it replaces
 /// (`None`: a new one), so the slot itself stays with the renderer.
 pub type TextureUpload<'a> = dyn FnMut(&Rgba, Option<u32>) -> u32 + 'a;
 
-/// A mesh parsed and normalised on the asset workers, waiting for its
-/// upload, and whether it carries skinning data.
-type Parsed = Result<((Vec<Vec3>, Vec<Vec3>, Vec<Vec2>, Vec3, Vec<glam::Vec4>, Vec<glam::Vec4>, Vec3), mesh::MeshLods, bool), String>;
+/// A mesh parsed, normalised and laid out for its upload on the asset
+/// workers, waiting for the upload.
+struct ParsedMesh {
+    prepared: crate::vertex::Prepared,
+    extent: Vec3,
+    center: Vec3,
+    /// Every corner's UV is (0, 0).
+    uvless: bool,
+    /// The mesh file carries skinning data.
+    skinned: bool,
+}
+type Parsed = Result<ParsedMesh, String>;
 
 fn smooth_angle_from_id(id: &str) -> f32 {
     let Some(pos) = id.find("#smooth=") else {
@@ -3130,16 +3139,25 @@ fn smooth_angle_from_id(id: &str) -> f32 {
     digits.parse::<u32>().map(|t| (t as f32 * 0.1).clamp(0.0, 180.0)).unwrap_or(0.0)
 }
 
-fn parse_for_upload(bytes: &[u8], smooth_deg: f32) -> Parsed {
-    mesh::parse_with_lods(bytes)
-        .or_else(|_| mesh::parse(bytes).map(|mesh| (mesh, mesh::MeshLods::default())))
-        .and_then(|(mut mesh, lods)| {
-            if smooth_deg > 0.0 {
-                mesh::apply_smoothing_angle(&mut mesh, smooth_deg);
-            }
-            let is_skinned = mesh.skin.is_some();
-            normalize_mesh(mesh).map(|geometry| (geometry, lods, is_skinned))
-        })
+/// Parses `bytes` for upload; `colors` false drops the per-corner colours.
+/// The corners are laid out (and shared through an index) here, on the
+/// asset workers: done at upload, a large mesh's hashing held the render
+/// thread for tens of ms.
+fn parse_for_upload(bytes: &[u8], smooth_deg: f32, colors: bool) -> Parsed {
+    let (mut mesh, lods) = mesh::parse_with_lods(bytes)
+        .or_else(|_| mesh::parse(bytes).map(|mesh| (mesh, mesh::MeshLods::default())))?;
+    if smooth_deg > 0.0 {
+        mesh::apply_smoothing_angle(&mut mesh, smooth_deg);
+    }
+    let skinned = mesh.skin.is_some();
+    let (pos, nrm, uv, extent, mut corner_colors, planes, center) = normalize_mesh(mesh)?;
+    if !colors {
+        corner_colors.clear();
+    }
+    let uvless = uv.iter().all(|t| *t == Vec2::ZERO);
+    let corners = crate::vertex::corners(&pos, &nrm, &uv, &corner_colors, &planes);
+    drop((pos, nrm, uv, corner_colors, planes));
+    Ok(ParsedMesh { prepared: crate::vertex::Prepared::new(corners, lods), extent, center, uvless, skinned })
 }
 
 /// Positions, normals and UVs of a mesh made from another's bytes
@@ -3236,7 +3254,8 @@ impl MeshCache {
                 f32::from_bits(u32::from_str_radix(fields[2], 16).ok()?),
             );
             let (p, n, uv) = crate::truss::generate(size, fields[3].parse().ok()?);
-            let mesh = LoadedMesh { index: upload(&p, &n, &uv, &[], &[], &mesh::MeshLods::default()), extent: size, center: Vec3::ZERO };
+            let prepared = crate::vertex::Prepared::new(crate::vertex::corners(&p, &n, &uv, &[], &[]), mesh::MeshLods::default());
+            let mesh = LoadedMesh { index: upload(&prepared), extent: size, center: Vec3::ZERO };
             self.entries.insert(id.to_owned(), Some(mesh));
             bump_mesh_generation();
             return Some(mesh);
@@ -3278,10 +3297,14 @@ impl MeshCache {
                     bump_mesh_generation();
                     return None;
                 }
-                Fetch::Ready(bytes) if sync_decode() => parse_for_upload(&bytes, smooth_angle_from_id(id)),
+                // (A union with UsePartColor: its own Color, not its children's.)
+                Fetch::Ready(bytes) if sync_decode() => {
+                    parse_for_upload(&bytes, smooth_angle_from_id(id), colors && !id.contains("#partcolor"))
+                }
                 Fetch::Ready(bytes) => {
                     let smooth = smooth_angle_from_id(id);
-                    self.parses.start(key, move || parse_for_upload(&bytes, smooth));
+                    let colors = colors && !id.contains("#partcolor");
+                    self.parses.start(key, move || parse_for_upload(&bytes, smooth, colors));
                     return None;
                 }
             },
@@ -3292,21 +3315,17 @@ impl MeshCache {
             return None;
         }
         let loaded = match parsed {
-            Ok(((pos, nrm, uv, extent, mut corner_colors, planes, center), lods, is_skinned)) => {
-                // A union with UsePartColor: its own Color, not its children's.
-                if !colors || id.contains("#partcolor") {
-                    corner_colors.clear();
-                }
-                if uv.iter().all(|t| *t == Vec2::ZERO) {
+            Ok(m) => {
+                if m.uvless {
                     self.uvless.insert(id.to_string());
                 }
-                if is_skinned {
+                if m.skinned {
                     self.skinned.insert(id.to_string());
                 }
                 let t0 = crate::time::Instant::now();
-                let index = upload(&pos, &nrm, &uv, &corner_colors, &planes, &lods);
-                self.uploaded(t0, pos.len() * 40 + corner_colors.len() * 16 + planes.len() * 16);
-                Some(LoadedMesh { index, extent, center })
+                let index = upload(&m.prepared);
+                self.uploaded(t0, m.prepared.bytes());
+                Some(LoadedMesh { index, extent: m.extent, center: m.center })
             }
             Err(e) => {
                 self.messages
@@ -3459,6 +3478,22 @@ impl MeshCache {
             Some(_) => Some(Ok(())),
             None => Some(Err(self.reasons.get(id).cloned().unwrap_or_else(|| "failed".into()))),
         }
+    }
+
+    /// Whether asking for mesh `id` again can get further: false while its
+    /// download or parse is still running (a part waiting on it is left
+    /// alone until then, as `TextureCache::can_progress`). Covers the copy
+    /// without vertex colours (`get_colored`) too.
+    pub fn can_progress(&self, id: &str, store: &AssetStore) -> bool {
+        let novc = format!("{id}#novc");
+        let keys = [id, novc.as_str()];
+        if keys.iter().any(|k| self.entries.contains_key(*k) || self.parses.finished(k)) {
+            return true;
+        }
+        if keys.iter().any(|k| self.parses.running(k)) {
+            return false;
+        }
+        !asset_ref(id).is_some_and(|a| store.pending.contains(&a))
     }
 }
 
@@ -5381,6 +5416,45 @@ mod tests {
         assert!(!cache.can_progress("rbxassetid://999999", &store));
         cache.decoded.remove("rbxassetid://1000");
         assert!(cache.can_progress("rbxassetid://999999", &store));
+    }
+
+    /// A part waiting on its mesh is left alone while the mesh downloads or
+    /// parses; the parse lays the corners out for the GPU on the workers, so
+    /// the upload gets them ready-made.
+    #[test]
+    fn a_mesh_waiting_on_its_download_or_parse_cannot_progress() {
+        let a = AssetRef { id: 90000001201, version: None };
+        let uri = format!("rbxassetid://{}", a.id);
+        let mut store = AssetStore::default();
+        let mut meshes = MeshCache::default();
+        store.pending.insert(a);
+        assert!(!meshes.can_progress(&uri, &store));
+        store.pending.remove(&a);
+        let v1 = b"version 1.01\n1\n[0,1,0][0,0,1][0,0,0][2,1,0][0,0,1][1,0,0][0,3,1][0,0,1][0,1,0]";
+        store.memory.insert(a, Arc::new(v1.to_vec()));
+        assert!(meshes.can_progress(&uri, &store));
+        let mut uploaded: Vec<crate::vertex::Prepared> = Vec::new();
+        let mut upload = |p: &crate::vertex::Prepared| {
+            uploaded.push(p.clone());
+            7
+        };
+        let mut got = meshes.get(&uri, None, &mut store, &mut upload);
+        if !sync_decode() {
+            assert!(got.is_none());
+            assert!(!meshes.can_progress(&uri, &store), "parsing: nothing to do yet");
+            let t0 = std::time::Instant::now();
+            while !meshes.can_progress(&uri, &store) && t0.elapsed().as_secs() < 10 {
+                meshes.poll();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(meshes.can_progress(&uri, &store), "parsed: ready to upload");
+            got = meshes.get(&uri, None, &mut store, &mut upload);
+        }
+        assert_eq!(got.map(|m| m.index), Some(7));
+        assert_eq!(uploaded.len(), 1);
+        assert_eq!(uploaded[0].count, 3);
+        assert_eq!(uploaded[0].corners.len(), 3, "a triangle stays a corner list");
+        assert!(meshes.can_progress(&uri, &store));
     }
 
     #[test]
