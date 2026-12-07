@@ -2401,6 +2401,9 @@ impl Game {
         // shared grid listed, a brush stroke's, or a comparison with what was
         // drawn; None to mesh it all.
         use rustudio_core::terrain_store::Update;
+        // (a shared grid's chunks changed with no one waiting on them: those
+        // still drawn are meshed again at the streaming rate, nearest first)
+        let streamed = matches!(followed, Some(Update::Chunks(_)));
         let dirty = match (followed, &brushed, old.as_ref()) {
             (Some(Update::Same), ..) => Some((Vec::new(), Vec::new())),
             (Some(Update::Chunks(c)), ..) => Some((c.solid, c.water)),
@@ -2414,22 +2417,20 @@ impl Game {
         };
         let any_dirty = match dirty {
             Some((dirty_s, dirty_w)) => {
-                for k in renderer
-                    .terrain_stream
-                    .solid
-                    .apply_dirty(&dirty_s, |k| voxels.has_solid_near(k))
-                {
+                let solid = &mut renderer.terrain_stream.solid;
+                let has_solid = |k| voxels.has_solid_near(k);
+                let cleared = if streamed { solid.apply_stale(&dirty_s, has_solid) } else { solid.apply_dirty(&dirty_s, has_solid) };
+                for k in cleared {
                     renderer.set_terrain_chunk(&device, k, &[]);
                     self.terrain_grass_chunks.remove(&k);
                     if self.terrain_grass_built.remove(&k) {
                         renderer.set_terrain_grass(&device, k, &[]);
                     }
                 }
-                for k in renderer
-                    .terrain_stream
-                    .water
-                    .apply_dirty(&dirty_w, |k| voxels.has_water_near(k))
-                {
+                let water = &mut renderer.terrain_stream.water;
+                let has_water = |k| voxels.has_water_near(k);
+                let cleared = if streamed { water.apply_stale(&dirty_w, has_water) } else { water.apply_dirty(&dirty_w, has_water) };
+                for k in cleared {
                     renderer.set_terrain_water_chunk(&device, k, None);
                 }
                 !dirty_s.is_empty() || !dirty_w.is_empty()
