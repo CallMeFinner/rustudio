@@ -354,6 +354,7 @@ impl Editor {
         // so the search box and results remain visible above the soft keyboard).
         let compact_ime_header =
             ui.available_height() < 165.0 && (self.toolbox.ui.search_focused || pointer_in_suggest);
+        let mut ham_clicked = false;
         let ham_anchor = if compact_ime_header {
             ui.cursor().left_top()
         } else {
@@ -361,6 +362,7 @@ impl Editor {
                 ui.add_space(4.0);
                 if icon_button(ui, "menu-2", 24.0, self.toolbox.ui.hamburger, "Categories").clicked() {
                     self.toolbox.ui.hamburger = !self.toolbox.ui.hamburger;
+                    ham_clicked = true;
                 }
                 ui.label(egui::RichText::new("Creator Store").font(bold(14.0)).color(theme::text()));
             })
@@ -477,7 +479,7 @@ impl Editor {
             self.toolbox.ui.suggest_rect = None;
         }
         if self.toolbox.ui.hamburger {
-            self.hamburger_popup(ui, ham_anchor, cmds);
+            self.hamburger_popup(ui, ham_anchor, ham_clicked, cmds);
         }
         if self.toolbox.ui.filters_open {
             self.filter_sheet(ui, body_top);
@@ -522,7 +524,7 @@ impl Editor {
         self.toolbox.ui.suggest_rect = if chosen { None } else { Some(area.response.rect) };
     }
 
-    fn hamburger_popup(&mut self, ui: &mut egui::Ui, anchor: Pos2, cmds: &mut Vec<Cmd>) {
+    fn hamburger_popup(&mut self, ui: &mut egui::Ui, anchor: Pos2, ham_clicked: bool, cmds: &mut Vec<Cmd>) {
         let w = (ui.available_width() - 16.0).clamp(180.0, 260.0);
         let max_h = (ui.clip_rect().max.y - anchor.y - 20.0).max(160.0).min(520.0);
         let area = toolbox_popup(ui, "tbham", anchor + Vec2::new(8.0, 0.0), |ui| {
@@ -578,7 +580,7 @@ impl Editor {
                 }
             });
         });
-        if area.response.clicked_elsewhere() {
+        if area.response.clicked_elsewhere() && !ham_clicked {
             self.toolbox.ui.hamburger = false;
         }
     }

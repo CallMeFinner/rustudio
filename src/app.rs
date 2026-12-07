@@ -2405,15 +2405,43 @@ impl Editor {
 
     pub fn undo(&mut self) {
         match self.game.doc.undo() {
-            Some(l) => self.info(format!("Undo: {l}")),
-            None => self.warn("Nothing to undo"),
+            Some(l) => {
+                self.info(format!("Undo: {l}"));
+                self.show_mobile_toast(
+                    "arrow-back-up",
+                    format!("Undo: {l}"),
+                    crate::mobile_ui::ActionToastTone::Neutral,
+                );
+            }
+            None => {
+                self.warn("Nothing to undo");
+                self.show_mobile_toast(
+                    "arrow-back-up",
+                    "Nothing to undo",
+                    crate::mobile_ui::ActionToastTone::Warning,
+                );
+            }
         }
     }
 
     pub fn redo(&mut self) {
         match self.game.doc.redo() {
-            Some(l) => self.info(format!("Redo: {l}")),
-            None => self.warn("Nothing to redo"),
+            Some(l) => {
+                self.info(format!("Redo: {l}"));
+                self.show_mobile_toast(
+                    "arrow-forward-up",
+                    format!("Redo: {l}"),
+                    crate::mobile_ui::ActionToastTone::Neutral,
+                );
+            }
+            None => {
+                self.warn("Nothing to redo");
+                self.show_mobile_toast(
+                    "arrow-forward-up",
+                    "Nothing to redo",
+                    crate::mobile_ui::ActionToastTone::Warning,
+                );
+            }
         }
     }
 
@@ -2424,6 +2452,11 @@ impl Editor {
                     && crate::os_clipboard::set_roblox_instances(&bytes);
                 self.clipboard_in_os = in_os;
                 self.clipboard = Some(bytes);
+                self.show_mobile_toast(
+                    "copy",
+                    "Copied",
+                    crate::mobile_ui::ActionToastTone::Neutral,
+                );
                 true
             }
             None => false,
@@ -2446,6 +2479,11 @@ impl Editor {
         if self.copy() {
             let sel = self.game.doc.selection.clone();
             self.game.doc.remove(&sel);
+            self.show_mobile_toast(
+                "trash",
+                "Cut",
+                crate::mobile_ui::ActionToastTone::Neutral,
+            );
         }
     }
 
@@ -2484,11 +2522,24 @@ impl Editor {
         };
         let Some(bytes) = bytes else {
             self.warn("Clipboard is empty");
+            self.show_mobile_toast(
+                "copy",
+                "Clipboard empty",
+                crate::mobile_ui::ActionToastTone::Warning,
+            );
             return;
         };
         let parent = self.paste_target(into);
         match self.game.doc.try_paste(&bytes, parent, "Paste") {
-            Ok(refs) => self.select(refs),
+            Ok(refs) => {
+                let n = refs.len();
+                self.select(refs);
+                self.show_mobile_toast(
+                    "copy",
+                    if n > 1 { format!("Pasted {n} items") } else { "Pasted".into() },
+                    crate::mobile_ui::ActionToastTone::Neutral,
+                );
+            }
             Err(e) => self.error(format!("Paste failed: {e}")),
         }
     }
@@ -2517,7 +2568,13 @@ impl Editor {
             }
             self.duplicate_part_drag(&map);
             self.duplicate_handle_drag(&map);
+            let n = refs.len();
             self.select(refs);
+            self.show_mobile_toast(
+                "copy",
+                if n > 1 { format!("Duplicated {n} items") } else { "Duplicated".into() },
+                crate::mobile_ui::ActionToastTone::Neutral,
+            );
         }
     }
 
@@ -2526,6 +2583,17 @@ impl Editor {
         let n = self.game.doc.remove(&sel);
         if n == 0 && !sel.is_empty() {
             self.warn("Services and the root cannot be deleted");
+            self.show_mobile_toast(
+                "trash",
+                "Cannot delete service",
+                crate::mobile_ui::ActionToastTone::Warning,
+            );
+        } else if n > 0 {
+            self.show_mobile_toast(
+                "trash",
+                if n > 1 { format!("Deleted {n} items") } else { "Deleted".into() },
+                crate::mobile_ui::ActionToastTone::Neutral,
+            );
         }
     }
 
@@ -2533,6 +2601,11 @@ impl Editor {
         let sel = self.game.doc.selection.clone();
         if let Some(m) = self.game.doc.group(&sel) {
             self.select(vec![m]);
+            self.show_mobile_toast(
+                "folder-plus",
+                "Grouped",
+                crate::mobile_ui::ActionToastTone::Neutral,
+            );
         }
     }
 
@@ -2541,6 +2614,11 @@ impl Editor {
         let refs = self.game.doc.ungroup(&sel);
         if !refs.is_empty() {
             self.select(refs);
+            self.show_mobile_toast(
+                "folder-minus",
+                "Ungrouped",
+                crate::mobile_ui::ActionToastTone::Neutral,
+            );
         }
     }
 
@@ -4479,7 +4557,7 @@ impl eframe::App for RustudioApp {
             raw.safe_area_insets = Some(egui::SafeAreaInsets::default());
             raw.events.retain(|event| !matches!(event, egui::Event::PointerGone));
             ctx.options_mut(|options| {
-                options.input_options.max_click_dist = options.input_options.max_click_dist.max(14.0);
+                options.input_options.max_click_dist = options.input_options.max_click_dist.max(20.0);
                 options.input_options.max_click_duration = options.input_options.max_click_duration.max(1.2);
             });
             ctx.all_styles_mut(|style| style.interaction.tooltip_delay = 3600.0);

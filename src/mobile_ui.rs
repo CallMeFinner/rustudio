@@ -310,6 +310,120 @@ fn hud_hide_offset(
     raw * hide
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ActionToastTone {
+    Neutral,
+    Success,
+    Warning,
+}
+
+pub struct ActionToast {
+    pub icon: &'static str,
+    pub text: String,
+    pub tone: ActionToastTone,
+    pub shown_at: rustudio_core::time::Instant,
+    pub duration_s: f32,
+}
+
+/// Returns `(opacity, y_offset_dp)` for the floating top action toast, or `None` once expired.
+fn action_toast_anim(elapsed_s: f32, duration_s: f32) -> Option<(f32, f32)> {
+    const FADE_IN_S: f32 = 0.12;
+    const FADE_OUT_S: f32 = 0.28;
+    let total = duration_s.max(FADE_IN_S + FADE_OUT_S);
+    if elapsed_s < 0.0 {
+        return Some((0.0, -10.0));
+    }
+    if elapsed_s >= total {
+        return None;
+    }
+    if elapsed_s < FADE_IN_S {
+        let e = ease_out_cubic(elapsed_s / FADE_IN_S);
+        Some((e, -(1.0 - e) * 10.0))
+    } else if elapsed_s > total - FADE_OUT_S {
+        let t = ((elapsed_s - (total - FADE_OUT_S)) / FADE_OUT_S).clamp(0.0, 1.0);
+        let e = 1.0 - ease_out_cubic(t);
+        Some((e, -t * 6.0))
+    } else {
+        Some((1.0, 0.0))
+    }
+}
+
+#[derive(Default)]
+pub struct TwoFingerTapUndo {
+    started: Option<f64>,
+    touches: Vec<(egui::TouchId, Pos2)>,
+    max_fingers: usize,
+    invalidated: bool,
+}
+
+impl TwoFingerTapUndo {
+    const MAX_DURATION_S: f64 = 0.30;
+    const MAX_STAGGER_S: f64 = 0.18;
+    const MAX_DRIFT_DP: f32 = 22.0;
+
+    pub fn cancel(&mut self) {
+        self.started = None;
+        self.touches.clear();
+        self.max_fingers = 0;
+        self.invalidated = false;
+    }
+
+    pub fn invalidate(&mut self) {
+        if self.started.is_some() || !self.touches.is_empty() {
+            self.invalidated = true;
+        }
+    }
+
+    pub fn on_start(&mut self, id: egui::TouchId, pos: Pos2, now: f64) {
+        if self.touches.iter().any(|(tid, _)| *tid == id) {
+            return;
+        }
+        if self.started.is_none() {
+            self.started = Some(now);
+            self.max_fingers = 0;
+            self.invalidated = false;
+        } else if self.started.is_some_and(|t0| now - t0 > Self::MAX_STAGGER_S)
+            || self.max_fingers >= 2
+        {
+            self.invalidated = true;
+        }
+        self.touches.push((id, pos));
+        self.max_fingers = self.max_fingers.max(self.touches.len());
+        if self.max_fingers > 2 {
+            self.invalidated = true;
+        }
+    }
+
+    pub fn on_move(&mut self, id: egui::TouchId, pos: Pos2) {
+        if let Some((_, origin)) = self.touches.iter().find(|(tid, _)| *tid == id) {
+            if pos.distance(*origin) > Self::MAX_DRIFT_DP {
+                self.invalidated = true;
+            }
+        }
+    }
+
+    pub fn on_end(&mut self, id: egui::TouchId, cancelled: bool, now: f64) -> bool {
+        let before = self.touches.len();
+        self.touches.retain(|(tid, _)| *tid != id);
+        if before == self.touches.len() {
+            return false;
+        }
+        if cancelled {
+            self.invalidated = true;
+        }
+        if self.touches.is_empty() {
+            let fired = !self.invalidated
+                && self.max_fingers == 2
+                && self
+                    .started
+                    .is_some_and(|t0| now >= t0 && (now - t0) <= Self::MAX_DURATION_S);
+            self.cancel();
+            return fired;
+        }
+        false
+    }
+}
+
 pub struct MobileUiState {
     pub layout: MobileLayoutConfig,
     pub layout_undo: Option<MobileLayoutConfig>,
@@ -338,9 +452,21 @@ pub struct MobileUiState {
     pub altitude_touch: Option<(egui::TouchId, f32)>,
     /// Secondary touch finger looking around the viewport while the fly pad is held.
     pub look_touch: Option<(egui::TouchId, Pos2)>,
+    /// Touch-down origin for `look_touch`, used for a 10dp camera-look deadzone
+    /// so slight thumb jitter during a tap never shifts the camera.
+    pub look_touch_origin: Option<Pos2>,
+    /// True once `look_touch` has moved past the deadzone and begun rotating.
+    pub look_touch_engaged: bool,
+    /// Touch-down position of the latest single-finger viewport tap, so touch
+    /// selection raycasts where the finger landed even if it rolls slightly on lift.
+    pub touch_tap_origin: Option<Pos2>,
     /// Active non-pad, non-gizmo touch fingers on the 3D viewport (used for
     /// 2-finger pinch-to-scale and 2-finger pan in main editing).
     pub viewport_touches: Vec<(egui::TouchId, Pos2)>,
+    /// Quick 2-finger tap gesture recognizer for Undo.
+    pub two_finger_tap: TwoFingerTapUndo,
+    /// Transient top floating toast pill for misc actions (Undo/Redo/Duplicate/etc.).
+    pub action_toast: Option<ActionToast>,
     /// Suppress single-finger look rotation after a multi-touch gesture until
     /// all remaining fingers lift, so releasing one finger never whips the camera.
     pub suppress_look_until_no_touches: bool,
@@ -456,7 +582,12 @@ impl Default for MobileUiState {
             joystick_mouse_origin: None,
             altitude_touch: None,
             look_touch: None,
+            look_touch_origin: None,
+            look_touch_engaged: false,
+            touch_tap_origin: None,
             viewport_touches: Vec::new(),
+            two_finger_tap: TwoFingerTapUndo::default(),
+            action_toast: None,
             suppress_look_until_no_touches: false,
             joystick_zone_rect: Rect::NOTHING,
             altitude_zone_rect: Rect::NOTHING,
@@ -1558,11 +1689,11 @@ impl Editor {
 
     /// Full touch-first, customizable Mobile Studio UI frame.
     pub fn mobile_editor_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        // Use mobile-standard touch slop (16dp) instead of egui's 6dp mouse default
-        // so thumb taps on edge tabs/buttons aren't cancelled by slight finger roll.
+        // Use generous mobile touch slop (24dp) instead of egui's 6dp mouse default
+        // so thumb taps on 3D parts and HUD controls aren't cancelled by slight finger roll.
         ctx.options_mut(|o| {
-            if o.input_options.max_click_dist < 16.0 {
-                o.input_options.max_click_dist = 16.0;
+            if o.input_options.max_click_dist < 24.0 {
+                o.input_options.max_click_dist = 24.0;
             }
         });
         for r in std::mem::take(&mut self.open_script) {
@@ -1764,6 +1895,9 @@ impl Editor {
             if self.mobile_ui.box_select_mode || self.mobile_ui.anims.box_select > 0.005 {
                 self.mobile_box_select_banner(ctx, screen, insets);
             }
+            if self.mobile_ui.action_toast.is_some() {
+                self.mobile_action_toast(ctx, screen, insets);
+            }
             if self.mobile_ui.menu_open
                 || self.mobile_ui.insert_open
                 || self.mobile_ui.open_dropdown.is_some()
@@ -1952,7 +2086,22 @@ impl Editor {
         }
     }
 
-    fn anim_history_step(&mut self, is_undo: bool) {
+    pub fn show_mobile_toast(
+        &mut self,
+        icon: &'static str,
+        text: impl Into<String>,
+        tone: ActionToastTone,
+    ) {
+        self.mobile_ui.action_toast = Some(ActionToast {
+            icon,
+            text: text.into(),
+            tone,
+            shown_at: rustudio_core::time::Instant::now(),
+            duration_s: 1.55,
+        });
+    }
+
+    pub(crate) fn anim_history_step(&mut self, is_undo: bool) {
         if let Some(hosted) = self
             .plugins
             .native_mut()
@@ -1970,6 +2119,17 @@ impl Editor {
                 };
                 if changed {
                     anim.step_rig(&mut self.game.doc);
+                    self.show_mobile_toast(
+                        if is_undo { "arrow-back-up" } else { "arrow-forward-up" },
+                        if is_undo { "Undo: Keyframe" } else { "Redo: Keyframe" },
+                        ActionToastTone::Neutral,
+                    );
+                } else {
+                    self.show_mobile_toast(
+                        if is_undo { "arrow-back-up" } else { "arrow-forward-up" },
+                        if is_undo { "Nothing to undo" } else { "Nothing to redo" },
+                        ActionToastTone::Warning,
+                    );
                 }
             }
         }
@@ -3712,12 +3872,22 @@ impl Editor {
             MobileAction::MultiSelectAdd => {
                 android_bridge::haptic(HapticKind::Tick);
                 self.mobile_ui.multi_select_add = !self.mobile_ui.multi_select_add;
+                self.show_mobile_toast(
+                    "layers-union",
+                    if self.mobile_ui.multi_select_add { "Multi-Select On" } else { "Multi-Select Off" },
+                    ActionToastTone::Neutral,
+                );
             }
             MobileAction::GridSnap => {
                 android_bridge::haptic(HapticKind::Tick);
                 self.game.snap_move = !self.game.snap_move;
                 self.game.snap_rotate = self.game.snap_move;
                 self.ui.layout_dirty = true;
+                self.show_mobile_toast(
+                    "magnet",
+                    if self.game.snap_move { "Grid Snap On" } else { "Grid Snap Off" },
+                    ActionToastTone::Neutral,
+                );
             }
             MobileAction::CycleSnapStep => {
                 android_bridge::haptic(HapticKind::Tick);
@@ -3728,6 +3898,11 @@ impl Editor {
                 self.game.move_inc = SNAP_STEPS[idx];
                 self.game.snap_move = true;
                 self.ui.layout_dirty = true;
+                self.show_mobile_toast(
+                    "ruler-2",
+                    format!("Snap: {} stud{}", self.game.move_inc, if (self.game.move_inc - 1.0).abs() < 0.01 { "" } else { "s" }),
+                    ActionToastTone::Neutral,
+                );
             }
             MobileAction::LocalSpace => {
                 android_bridge::haptic(HapticKind::Tick);
@@ -3736,6 +3911,11 @@ impl Editor {
                 } else {
                     self.game.local_space = !self.game.local_space;
                     self.ui.layout_dirty = true;
+                    self.show_mobile_toast(
+                        if self.game.local_space { "cube" } else { "world" },
+                        if self.game.local_space { "Local Space" } else { "World Space" },
+                        ActionToastTone::Neutral,
+                    );
                 }
             }
             MobileAction::Focus => {
@@ -3765,10 +3945,22 @@ impl Editor {
             MobileAction::Anchor => {
                 android_bridge::haptic(HapticKind::Tick);
                 self.ui_action(ctx, "anchor");
+                let anchored = self.action_state("anchor").1 == Some(true);
+                self.show_mobile_toast(
+                    "anchor",
+                    if anchored { "Anchored" } else { "Unanchored" },
+                    ActionToastTone::Neutral,
+                );
             }
             MobileAction::Lock => {
                 android_bridge::haptic(HapticKind::Tick);
                 self.ui_action(ctx, "lock");
+                let locked = self.action_state("lock").1 == Some(true);
+                self.show_mobile_toast(
+                    "lock",
+                    if locked { "Locked" } else { "Unlocked" },
+                    ActionToastTone::Neutral,
+                );
             }
             MobileAction::Group => {
                 android_bridge::haptic(HapticKind::Click);
@@ -3895,7 +4087,7 @@ impl Editor {
             MobileAction::SwitchDesktopUi => {
                 android_bridge::haptic(HapticKind::Click);
                 ctx.options_mut(|o| {
-                    o.input_options.max_click_dist = if cfg!(any(target_os = "ios", target_os = "android")) { 14.0 } else { 6.0 };
+                    o.input_options.max_click_dist = if cfg!(any(target_os = "ios", target_os = "android")) { 20.0 } else { 6.0 };
                 });
                 rustudio_core::rustudio_settings::set_mobile_ui(false);
             }
@@ -5147,6 +5339,54 @@ impl Editor {
                             self.mobile_ui.box_select_mode = false;
                             self.mobile_ui.multi_select_add = false;
                         }
+                    });
+                });
+            });
+    }
+
+    fn mobile_action_toast(&mut self, ctx: &egui::Context, screen: Rect, insets: [f32; 4]) {
+        let Some((icon, text, tone, opacity, y_off)) = self.mobile_ui.action_toast.as_ref().and_then(|t| {
+            let elapsed = t.shown_at.elapsed().as_secs_f32();
+            action_toast_anim(elapsed, t.duration_s)
+                .map(|(op, dy)| (t.icon, t.text.clone(), t.tone, op, dy))
+        }) else {
+            self.mobile_ui.action_toast = None;
+            return;
+        };
+        ctx.request_repaint();
+        if opacity <= 0.01 {
+            return;
+        }
+        let portrait = screen.height() > screen.width();
+        let box_banner_offset = if self.mobile_ui.box_select_mode || self.mobile_ui.anims.box_select > 0.05 {
+            44.0
+        } else {
+            0.0
+        };
+        let base_y = if portrait { 90.0 } else { 52.0 };
+        let top_y = screen.min.y + insets[1].max(6.0) + base_y + box_banner_offset + y_off;
+        let icon_color = match tone {
+            ActionToastTone::Neutral => theme::accent(),
+            ActionToastTone::Success => theme::success(),
+            ActionToastTone::Warning => theme::warn(),
+        };
+        egui::Area::new(egui::Id::new("mobile_action_toast"))
+            .order(egui::Order::Tooltip)
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, top_y))
+            .interactable(false)
+            .show(ctx, |ui| {
+                ui.multiply_opacity(opacity);
+                glass_frame(Margin::symmetric(12, 6), 16, 0.94).show(ui, |ui| {
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                        rustudio_engine::ti::paint(ui.painter(), ir, icon, icon_color);
+                        ui.label(
+                            RichText::new(text)
+                                .size(12.5)
+                                .color(theme::text())
+                                .strong(),
+                        );
                     });
                 });
             });
@@ -9043,7 +9283,7 @@ impl Editor {
                                         ui.add_space(5.0);
                                         if menu_tile(ui, inner_w, 34.0, "device-desktop", "Switch to Desktop UI") {
                                             ctx.options_mut(|o| {
-                                                o.input_options.max_click_dist = if cfg!(any(target_os = "ios", target_os = "android")) { 14.0 } else { 6.0 };
+                                                o.input_options.max_click_dist = if cfg!(any(target_os = "ios", target_os = "android")) { 20.0 } else { 6.0 };
                                             });
                                             rustudio_core::rustudio_settings::set_mobile_ui(false);
                                             close = true;
@@ -9271,5 +9511,78 @@ mod tests {
         let (f3, ime3) = run(true, false);
         assert!(f3, "Search TextEdit lost focus when compact IME chrome collapsed headers");
         assert!(ime3, "PlatformOutput::ime dropped when compact IME chrome collapsed headers");
+    }
+
+    #[test]
+    fn two_finger_tap_undo_recognizes_quick_tap_and_rejects_drags_holds_and_single_taps() {
+        use super::TwoFingerTapUndo;
+        let t1 = egui::TouchId(1);
+        let t2 = egui::TouchId(2);
+        let t3 = egui::TouchId(3);
+        let p1 = Pos2::new(120.0, 200.0);
+        let p2 = Pos2::new(220.0, 200.0);
+
+        // Quick 2-finger tap (slight stagger + slight natural finger roll) fires on final lift.
+        let mut g = TwoFingerTapUndo::default();
+        g.on_start(t1, p1, 1.00);
+        g.on_start(t2, p2, 1.04);
+        g.on_move(t1, p1 + egui::vec2(6.0, -4.0));
+        assert!(!g.on_end(t1, false, 1.14));
+        assert!(g.on_end(t2, false, 1.16));
+
+        // Single-finger tap must not fire.
+        g.on_start(t1, p1, 2.00);
+        assert!(!g.on_end(t1, false, 2.08));
+
+        // 2-finger drag/pinch (>22dp drift) must not fire.
+        g.on_start(t1, p1, 3.00);
+        g.on_start(t2, p2, 3.02);
+        g.on_move(t2, p2 + egui::vec2(30.0, 0.0));
+        assert!(!g.on_end(t1, false, 3.12));
+        assert!(!g.on_end(t2, false, 3.14));
+
+        // Slow 2-finger hold (>300ms) must not fire.
+        g.on_start(t1, p1, 4.00);
+        g.on_start(t2, p2, 4.02);
+        assert!(!g.on_end(t1, false, 4.35));
+        assert!(!g.on_end(t2, false, 4.38));
+
+        // 3-finger tap must not fire.
+        g.on_start(t1, p1, 5.00);
+        g.on_start(t2, p2, 5.02);
+        g.on_start(t3, Pos2::new(320.0, 200.0), 5.04);
+        assert!(!g.on_end(t1, false, 5.10));
+        assert!(!g.on_end(t2, false, 5.11));
+        assert!(!g.on_end(t3, false, 5.12));
+
+        // Staggered 2nd finger (>180ms after 1st) must not fire.
+        g.on_start(t1, p1, 6.00);
+        g.on_start(t2, p2, 6.22);
+        assert!(!g.on_end(t1, false, 6.25));
+        assert!(!g.on_end(t2, false, 6.26));
+
+        // Cancelled touch must not fire.
+        g.on_start(t1, p1, 7.00);
+        g.on_start(t2, p2, 7.02);
+        assert!(!g.on_end(t1, true, 7.08));
+        assert!(!g.on_end(t2, false, 7.10));
+    }
+
+    #[test]
+    fn action_toast_anim_fades_in_holds_fades_out_and_expires() {
+        use super::action_toast_anim;
+        let (op_in, dy_in) = action_toast_anim(0.04, 1.55).expect("fading in");
+        assert!(op_in > 0.0 && op_in < 1.0);
+        assert!(dy_in < 0.0);
+
+        let (op_hold, dy_hold) = action_toast_anim(0.50, 1.55).expect("holding");
+        assert!((op_hold - 1.0).abs() < 1e-6);
+        assert!(dy_hold.abs() < 1e-6);
+
+        let (op_out, dy_out) = action_toast_anim(1.42, 1.55).expect("fading out");
+        assert!(op_out > 0.0 && op_out < 1.0);
+        assert!(dy_out < 0.0);
+
+        assert!(action_toast_anim(1.55, 1.55).is_none());
     }
 }
