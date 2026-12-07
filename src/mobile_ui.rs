@@ -6420,7 +6420,7 @@ impl Editor {
         let drawer_rect = if portrait {
             let safe_top = screen.min.y
                 + insets[1].max(2.0)
-                + if scripts_expanded || wide_expanded || assistant_typing_ime { 2.0 } else { 48.0 };
+                + if scripts_expanded || wide_expanded { 2.0 } else { 48.0 };
             let dock_top = self
                 .mobile_ui
                 .widget_rects
@@ -6433,11 +6433,11 @@ impl Editor {
             } else {
                 dock_top.max(safe_top + 180.0)
             };
-            let top = if scripts_expanded || wide_expanded || assistant_typing_ime {
+            let top = if scripts_expanded || wide_expanded {
                 safe_top
             } else {
                 let frac = if wide_bottom { 0.48 } else { 0.44 };
-                let h = ((screen.height() - ime_h) * frac).clamp(160.0, 440.0);
+                let h = (screen.height() * frac).clamp(160.0, 440.0);
                 (bottom - h).max(safe_top)
             };
             Rect::from_min_max(
@@ -6475,8 +6475,6 @@ impl Editor {
             let avail_w = (screen.width() - insets[0].max(4.0) - insets[2].max(4.0)).max(240.0);
             let w = if scripts_expanded {
                 avail_w
-            } else if assistant_typing_ime {
-                (screen.width() * 0.52).clamp(300.0, avail_w)
             } else {
                 (screen.width() * 0.38).clamp(250.0, 360.0)
             };
