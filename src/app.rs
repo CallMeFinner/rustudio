@@ -6773,12 +6773,12 @@ fn apply_ios_input_event(ev: &str, events: &mut Vec<egui::Event>) -> Option<bool
 
 #[cfg(target_os = "ios")]
 fn drain_ios_input_events(raw: &mut egui::RawInput) -> bool {
-    let m = ios_mods_from_mask(rustudio_core::ios_ffi::modifier_flags());
-    raw.modifiers.shift |= m.shift;
-    raw.modifiers.ctrl |= m.ctrl;
-    raw.modifiers.alt |= m.alt;
-    raw.modifiers.mac_cmd |= m.mac_cmd;
-    raw.modifiers.command |= m.command;
+    static LAST_MOD_MASK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let mask = rustudio_core::ios_ffi::modifier_flags();
+    let prev = LAST_MOD_MASK.swap(mask, std::sync::atomic::Ordering::Relaxed);
+    if mask != prev {
+        raw.events.push(egui::Event::ModifiersChanged(ios_mods_from_mask(mask)));
+    }
 
     let mut paste_hydrated = false;
     for ev in rustudio_core::ios_ffi::take_input_events() {
