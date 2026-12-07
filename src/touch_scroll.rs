@@ -132,6 +132,12 @@ impl TouchScroll {
                     }
                     out.push(event);
                 }
+                Event::PointerMoved(_) if self.mode == Mode::Scrolling => {
+                    // Keep egui's hover position anchored inside the panel where
+                    // the scroll started so dragging a finger out into the 3D
+                    // viewport keeps scrolling the panel instead of zooming the camera.
+                    out.push(Event::PointerMoved(self.start));
+                }
                 Event::PointerButton { pressed: true, .. } if self.mode == Mode::Pending => {
                     self.held.push(event);
                 }
@@ -167,6 +173,7 @@ impl TouchScroll {
             }
         }
         if moved != Vec2::ZERO {
+            out.push(Event::PointerMoved(self.start));
             out.push(wheel(moved));
             self.velocity = self.velocity * 0.5 + (moved / dt) * 0.5;
             repaint = true;
@@ -174,6 +181,7 @@ impl TouchScroll {
             self.velocity *= 0.6;
         }
         if self.fling && self.mode == Mode::Idle {
+            out.push(Event::PointerMoved(self.start));
             out.push(wheel(self.velocity * dt));
             self.velocity *= (-FRICTION * dt).exp();
             if self.velocity.length() < STOP_SPEED {
@@ -324,5 +332,55 @@ mod tests {
         assert!(ts.process_with_dt(&mut raw, 0.09, |_| true));
         assert!(!ts.pending_hold());
         assert!(raw.events.iter().any(|e| matches!(e, Event::PointerButton { pressed: true, .. })));
+    }
+
+    #[test]
+    fn scrolling_pins_pointer_to_start_when_finger_drags_into_viewport() {
+        let mut ts = TouchScroll::default();
+        let start = Pos2::new(50.0, 350.0);
+        let mut raw = egui::RawInput {
+            events: vec![
+                touch(1, TouchPhase::Start, start.x, start.y),
+                Event::PointerMoved(start),
+                ptr_btn(true, start.x, start.y),
+            ],
+            ..Default::default()
+        };
+        ts.process_with_dt(&mut raw, 0.016, |p| p.y >= 250.0);
+
+        // Finger drags far up into the 3D viewport (y = 100, outside Output).
+        let mut raw = egui::RawInput {
+            events: vec![
+                touch(1, TouchPhase::Move, 50.0, 100.0),
+                Event::PointerMoved(Pos2::new(50.0, 100.0)),
+            ],
+            ..Default::default()
+        };
+        assert!(ts.process_with_dt(&mut raw, 0.016, |p| p.y >= 250.0));
+        assert!(raw.events.iter().any(|e| matches!(e, Event::MouseWheel { .. })));
+        let ptr_positions: Vec<Pos2> = raw
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                Event::PointerMoved(p) => Some(*p),
+                _ => None,
+            })
+            .collect();
+        assert!(!ptr_positions.is_empty());
+        assert!(
+            ptr_positions.iter().all(|&p| p == start),
+            "all PointerMoved events during scroll must stay pinned to start, got {ptr_positions:?}"
+        );
+
+        // Lift finger over the viewport -> fling inertia also keeps pointer at start.
+        let mut raw = egui::RawInput {
+            events: vec![touch(1, TouchPhase::End, 50.0, 100.0), ptr_btn(false, 50.0, 100.0)],
+            ..Default::default()
+        };
+        ts.process_with_dt(&mut raw, 0.016, |p| p.y >= 250.0);
+        let mut raw = egui::RawInput::default();
+        assert!(ts.process_with_dt(&mut raw, 0.016, |p| p.y >= 250.0));
+        assert!(raw.events.iter().any(|e| matches!(e, Event::PointerMoved(p) if *p == start)));
+        assert!(raw.events.iter().any(|e| matches!(e, Event::MouseWheel { .. })));
     }
 }
