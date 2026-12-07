@@ -324,6 +324,8 @@ pub struct MobileUiState {
     pub hud_hidden: bool,
     /// When true, the floating Output & Command Bar sheet is open during Mobile Playtest.
     pub play_output_open: bool,
+    /// When true, the live Editor UI (Panels Dock + drawers) is shown during Mobile Playtest.
+    pub play_editor_ui_open: bool,
     /// Camera fly movement vector this frame (x = right, y = up, z = forward).
     pub fly_vec: Vec3,
     /// True while a finger is dragging the fly pad so the viewport doesn't also orbit.
@@ -400,6 +402,9 @@ pub struct MobileUiState {
     /// `[0, 1]` slide/fade progress after rotating the Panels Dock page.
     pub drawer_page_anim: f32,
     was_ime_open: bool,
+    /// Locks drawer geometry while a finger/pointer is held down so a transient
+    /// `ime_open` focus blur during text selection never resizes the drawer mid-drag.
+    locked_drawer_rect: Option<(MobileDrawer, bool, Rect, Rect)>,
     anims: MobileAnims,
 }
 
@@ -444,6 +449,7 @@ impl Default for MobileUiState {
             show_fly_pad: true,
             hud_hidden: false,
             play_output_open: false,
+            play_editor_ui_open: false,
             fly_vec: Vec3::ZERO,
             joystick_active: false,
             joystick_touch: None,
@@ -490,6 +496,7 @@ impl Default for MobileUiState {
             drawer_page: 0,
             drawer_page_anim: 1.0,
             was_ime_open: false,
+            locked_drawer_rect: None,
             anims,
         }
     }
@@ -755,7 +762,7 @@ impl Editor {
             return;
         }
         let customizing = mobile_on && self.mobile_ui.customize_mode;
-        if self.game.is_playing()
+        if self.game.play_game_input()
             || (mobile_on && !self.mobile_ui.show_fly_pad && !customizing)
             || (desktop_on && self.ui.viewport_hidden)
         {
@@ -934,13 +941,13 @@ impl Editor {
         let pad_r = if mobile_on {
             (j_rad * j_pl.scale * if compact { 0.86 } else { 1.0 } * lift_scale).clamp(28.0, 88.0)
         } else {
-            (j_rad * desktop_scale).clamp(26.0, 48.0)
+            (j_rad * desktop_scale).clamp(22.0, 36.0)
         };
         let knob_r = (pad_r * 0.41).clamp(11.0, 34.0);
         let hit_pad = if mobile_on {
             (j_hit * if compact { 0.72 } else { 1.0 } * if anim_lifted { 0.55 } else { 1.0 }).clamp(12.0, 120.0)
         } else {
-            (j_hit * desktop_scale).clamp(10.0, 42.0)
+            6.0
         };
 
         let ring_size = [pad_r * 2.0, pad_r * 2.0];
@@ -958,7 +965,7 @@ impl Editor {
         let alt_btn_sz = if mobile_on {
             (a_sz * a_pl.scale * if compact { 0.91 } else { 1.0 } * lift_scale).clamp(28.0, 72.0)
         } else {
-            (a_sz * desktop_scale).clamp(26.0, 42.0)
+            (a_sz * desktop_scale).clamp(22.0, 34.0)
         };
         // Connected rocker capsule: Up and Down touch seamlessly at the center divider.
         let alt_size = if a_horiz {
@@ -1019,6 +1026,10 @@ impl Editor {
         let selected_gui_bounds = self.selected_screen_gui_bounds(rect);
         let joy_active_already =
             self.mobile_ui.joystick_touch.is_some() || self.mobile_ui.joystick_mouse_origin.is_some();
+        let plugin_wants_pos = |p: Pos2| {
+            self.plugin_ui.core_object_at(p).is_some()
+                || self.plugin_ui.core_adornment_at(p, 14.0)
+        };
         let (ptr_pos, touch_pos, has_touch_input) = ctx.input(|i| {
             let pp = i
                 .pointer
@@ -1038,12 +1049,81 @@ impl Editor {
             (pp, tp, i.any_touches() || any_t_ev)
         });
         let ptr_on_gui = ptr_pos
-            .is_some_and(|p| self.gui_gizmo_wants_pointer(rect, p) || self.plugin_ui.core_object_at(p).is_some())
+            .is_some_and(|p| self.gui_gizmo_wants_pointer(rect, p) || plugin_wants_pos(p))
             || touch_pos
-                .is_some_and(|p| self.gui_gizmo_wants_pointer(rect, p) || self.plugin_ui.core_object_at(p).is_some());
+                .is_some_and(|p| self.gui_gizmo_wants_pointer(rect, p) || plugin_wants_pos(p));
         let gui_overlaps_stick = selected_gui_bounds.is_some_and(|b| b.intersects(stick_zone));
         let joy_interactable =
             !customizing && (joy_active_already || (!gui_editing && !gui_overlaps_stick && !ptr_on_gui));
+
+        let joy_layer_id = egui::LayerId::new(egui::Order::Middle, egui::Id::new("edit_fly_joystick_area"));
+        let alt_layer_id = egui::LayerId::new(egui::Order::Middle, egui::Id::new("edit_fly_altitude_area"));
+        let viewport_layer_id = self.hud.viewport_layer;
+        let modal_open_now = ctx.memory(|m| m.top_modal_layer()).is_some();
+        let drawer_sheet_rect = self
+            .mobile_ui
+            .open_drawer
+            .and_then(|_| self.mobile_ui.widget_rects.get("mobile_drawer_sheet").copied());
+        // Collect every visible non-fly overlying UI area rect (Middle / Foreground /
+        // Tooltip) so coverage checks do not depend on `layer_id_at` z-order promotion
+        // when the altitude area hides and reappears on a later frame.
+        let overlay_rects: Vec<Rect> = {
+            let visible_layers = ctx.memory(|m| {
+                let vis = m.areas().visible_layer_ids();
+                m.layer_ids()
+                    .filter(|l| {
+                        vis.contains(l)
+                            && *l != joy_layer_id
+                            && *l != alt_layer_id
+                            && viewport_layer_id != Some(*l)
+                            && matches!(
+                                l.order,
+                                egui::Order::Middle | egui::Order::Foreground | egui::Order::Tooltip
+                            )
+                    })
+                    .filter_map(|l| m.area_rect(l.id).map(|r| (l, r)))
+                    .collect::<Vec<_>>()
+            });
+            visible_layers
+                .into_iter()
+                .map(|(l, r)| {
+                    ctx.layer_transform_to_global(l)
+                        .map_or(r, |t| t.mul_rect(r))
+                })
+                .filter(|r| r.is_positive())
+                .collect()
+        };
+        let ui_covers_point = |ed: &Editor, pos: Pos2| -> bool {
+            if modal_open_now || ed.mobile_ui.context_popover.is_some() {
+                return true;
+            }
+            if drawer_sheet_rect.is_some_and(|r| r.contains(pos)) {
+                return true;
+            }
+            if ed.plugin_ui.core_object_at(pos).is_some()
+                || ed.plugin_ui.core_adornment_at(pos, 14.0)
+            {
+                return true;
+            }
+            if overlay_rects.iter().any(|r| r.contains(pos)) {
+                return true;
+            }
+            ctx.layer_id_at(pos).is_some_and(|l| {
+                l != joy_layer_id
+                    && l != alt_layer_id
+                    && viewport_layer_id != Some(l)
+                    && l.order != egui::Order::Background
+            })
+        };
+        let up_covered = !customizing && ui_covers_point(self, up_r.center());
+        let dn_covered = !customizing && ui_covers_point(self, dn_r.center());
+        let alt_covered_by_ui = !customizing
+            && (modal_open_now
+                || self.mobile_ui.context_popover.is_some()
+                || drawer_sheet_rect.is_some_and(|r| r.intersects(alt_rect))
+                || ui_covers_point(self, alt_rect.center())
+                || up_covered
+                || dn_covered);
 
         if j_vis || customizing {
             if joy_interactable {
@@ -1066,21 +1146,20 @@ impl Editor {
                     };
 
                     if !customizing && !gui_editing {
-                        let modal_open = ctx.memory(|m| m.top_modal_layer()).is_some();
-                        let joy_layer = ui.layer_id();
-                        let alt_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("edit_fly_altitude_area"));
-                        let can_start_at = |pos: Pos2, allow_alt: bool| -> bool {
-                            if modal_open || self.plugin_ui.core_object_at(pos).is_some() {
+                        let can_start_at = |ed: &Editor, pos: Pos2, allow_alt: bool| -> bool {
+                            if allow_alt && alt_covered_by_ui {
                                 return false;
                             }
-                            match ctx.layer_id_at(pos) {
-                                None => true,
-                                Some(l) => {
-                                    l == joy_layer
-                                        || (allow_alt && l == alt_layer)
-                                        || l.order == egui::Order::Background
-                                }
+                            if ui_covers_point(ed, pos) {
+                                return false;
                             }
+                            if allow_alt && up_r.contains(pos) && up_covered {
+                                return false;
+                            }
+                            if allow_alt && dn_r.contains(pos) && dn_covered {
+                                return false;
+                            }
+                            true
                         };
                         // Copy touch events out of `ctx.input` first — calling
                         // `ctx.layer_id_at` inside `ctx.input` deadlocks egui's RwLock.
@@ -1096,7 +1175,7 @@ impl Editor {
                                 .collect();
                             (no_t, evs)
                         });
-                        if modal_open || no_touches {
+                        if modal_open_now || no_touches {
                             self.mobile_ui.joystick_touch = None;
                             self.mobile_ui.joystick_mouse_origin = None;
                             self.mobile_ui.altitude_touch = None;
@@ -1104,15 +1183,19 @@ impl Editor {
                         for (id, phase, pos) in touch_events {
                             match phase {
                                 egui::TouchPhase::Start => {
-                                    if self.gui_gizmo_wants_pointer(rect, pos) {
+                                    if self.drag.is_some()
+                                        || self.part_drag.is_some()
+                                        || self.gui_gizmo_wants_pointer(rect, pos)
+                                    {
                                         continue;
                                     }
                                     if a_vis
                                         && !hud_hidden
                                         && hud_hide < 0.05
+                                        && !alt_covered_by_ui
                                         && self.mobile_ui.altitude_touch.is_none()
-                                        && alt_rect.expand(10.0).contains(pos)
-                                        && can_start_at(pos, true)
+                                        && alt_rect.expand(if mobile_on { 10.0 } else { 4.0 }).contains(pos)
+                                        && can_start_at(self, pos, true)
                                     {
                                         let v = alt_vel_at(pos);
                                         let init = if v == 0.0 {
@@ -1123,8 +1206,8 @@ impl Editor {
                                         self.mobile_ui.altitude_touch = Some((id, init));
                                         android_bridge::haptic(HapticKind::Tick);
                                     } else if self.mobile_ui.joystick_touch.is_none()
-                                        && zone_r.contains(pos)
-                                        && can_start_at(pos, false)
+                                        && if mobile_on { zone_r.contains(pos) } else { ring_rect.expand(6.0).contains(pos) }
+                                        && can_start_at(self, pos, false)
                                     {
                                         let anchor = if j_dyn { clamp_anchor(pos) } else { rest_center };
                                         self.mobile_ui.joystick_touch = Some((id, anchor, pos));
@@ -1186,6 +1269,7 @@ impl Editor {
                                     .is_some_and(|p| {
                                         self.gui_gizmo_wants_pointer(rect, p)
                                             || self.plugin_ui.core_object_at(p).is_some()
+                                            || self.plugin_ui.core_adornment_at(p, 14.0)
                                     });
                             if !press_on_gui {
                                 if let Some(p) = interact_pos {
@@ -1270,10 +1354,15 @@ impl Editor {
                 && !hud_hidden
                 && hud_hide < 0.05
                 && !gui_editing
+                && !alt_covered_by_ui
                 && !selected_gui_bounds.is_some_and(|b| b.intersects(alt_zone));
+            if !alt_enabled {
+                self.mobile_ui.altitude_touch = None;
+            }
             if alt_enabled {
                 self.mobile_ui.altitude_zone_rect = alt_zone;
             }
+            if !alt_covered_by_ui {
             let alt_slide = hud_hide_offset(&a_pl, alt_rect.min, alt_size, screen, a_horiz, hud_hide);
             let draw_alt_zone = alt_zone.translate(alt_slide);
             let draw_alt_rect = alt_rect.translate(alt_slide);
@@ -1373,6 +1462,28 @@ impl Editor {
                         if active_y < 0.0 { Color32::WHITE.gamma_multiply(1.0 - hud_hide) } else { glass_text((220.0 * vis_mul) as u8) },
                     );
                 });
+            }
+        }
+        // Keep the fly joystick and Up/Down altitude pad pinned at the bottom of
+        // `Order::Middle` by stably promoting all other visible `Order::Middle`
+        // layers above them. Without this, hiding and re-showing the altitude area
+        // causes egui to auto-promote it on top of menus/drawers/popovers.
+        if !customizing && (j_vis || a_vis) {
+            let other_middle: Vec<egui::LayerId> = ctx.memory(|m| {
+                let vis = m.areas().visible_layer_ids();
+                m.layer_ids()
+                    .filter(|l| {
+                        l.order == egui::Order::Middle
+                            && vis.contains(l)
+                            && *l != joy_layer_id
+                            && *l != alt_layer_id
+                            && viewport_layer_id != Some(*l)
+                    })
+                    .collect()
+            });
+            for l in other_middle {
+                ctx.move_to_top(l);
+            }
         }
     }
 
@@ -1504,10 +1615,14 @@ impl Editor {
                 m.anims.last_context = Some(pop.clone());
             }
             let has_sel = !self.game.doc.selection.is_empty();
+            let plugin_active = self.plugins.active_plugin().is_some();
             let wide_bottom = m
                 .open_drawer
                 .is_some_and(MobileDrawer::is_wide_bottom_in_landscape);
-            let sel_show = has_sel && !((portrait || wide_bottom) && m.open_drawer.is_some()) && not_custom;
+            let sel_show = has_sel
+                && !plugin_active
+                && !((portrait || wide_bottom) && m.open_drawer.is_some())
+                && not_custom;
             let tab_target = match m.menu_tab {
                 MobileMenuTab::Place => 0.0,
                 MobileMenuTab::Controls => 1.0,
@@ -1516,7 +1631,8 @@ impl Editor {
             let mut moving = false;
             moving |= step_anim(&mut m.anims.menu, m.menu_open && not_custom, dt, 0.18, 0.13);
             moving |= step_anim(&mut m.anims.insert, m.insert_open && not_custom, dt, 0.17, 0.13);
-            moving |= step_anim(&mut m.anims.drawer, m.open_drawer.is_some() && not_custom, dt, 0.21, 0.16);
+            let allow_drawer_anim = not_custom || (playing && m.play_editor_ui_open);
+            moving |= step_anim(&mut m.anims.drawer, m.open_drawer.is_some() && allow_drawer_anim, dt, 0.21, 0.16);
             moving |= step_anim(&mut m.drawer_page_anim, true, dt, 0.17, 0.17);
             moving |= step_anim(&mut m.anims.dropdown, m.open_dropdown.is_some() && not_custom, dt, 0.16, 0.12);
             moving |= step_anim(&mut m.anims.context, m.context_popover.is_some() && not_custom, dt, 0.16, 0.12);
@@ -1526,6 +1642,7 @@ impl Editor {
             moving |= step_anim(&mut m.anims.hud_hide, m.hud_hidden && not_custom, dt, 0.24, 0.22);
             if !playing {
                 m.play_output_open = false;
+                m.play_editor_ui_open = false;
             }
             moving |= step_anim(&mut m.anims.play_output, playing && m.play_output_open, dt, 0.18, 0.14);
             moving |= damp_anim(&mut m.anims.menu_tab_pos, tab_target, dt, 22.0);
@@ -1587,6 +1704,9 @@ impl Editor {
 
         if playing {
             self.mobile_play_top_pill(ctx, screen, insets);
+            if !self.game.play_game_input() {
+                self.draw_edit_fly_pad(ctx);
+            }
             if self.device_sim.shown {
                 let sim_actions = self.mobile_device_sim_bar(ctx, screen, insets, portrait, true);
                 self.device_sim_windows(ctx, self.game.view_panel, sim_actions);
@@ -1595,6 +1715,12 @@ impl Editor {
             }
             if self.device_sim.controller {
                 self.mobile_play_controller_sheet(ctx, screen, insets, portrait);
+            }
+            if self.mobile_ui.play_editor_ui_open {
+                self.mobile_play_editor_dock(ctx, screen, insets, portrait);
+                if self.mobile_ui.open_drawer.is_some() || self.mobile_ui.anims.drawer > 0.005 {
+                    self.mobile_active_drawer(ctx, screen, insets, ime_h, portrait);
+                }
             }
             if self.mobile_ui.play_output_open || self.mobile_ui.anims.play_output > 0.005 {
                 self.mobile_play_output_sheet(ctx, screen, insets, ime_h, portrait);
@@ -2375,6 +2501,7 @@ impl Editor {
                         if ui.add_sized([stop_w, btn_h], stop_btn).clicked() && mode.is_some() {
                             android_bridge::haptic(HapticKind::Double);
                             self.mobile_ui.play_output_open = false;
+                            self.mobile_ui.play_editor_ui_open = false;
                             self.stop_play();
                         }
                         if let Some((side, multi_client, multi_window, client_count, viewed_client, focused_client, client_names, client_open, client_hq, server_hq)) = self
@@ -2655,6 +2782,41 @@ impl Editor {
                                 }
                             }
                         }
+                        // Live Editor UI toggle button (Explorer / Properties / Output / Scripts / AI).
+                        {
+                            let ed_open = self.mobile_ui.play_editor_ui_open;
+                            let (r, resp) = ui.allocate_exact_size(Vec2::new(icon_btn_w, btn_h), Sense::click());
+                            let fill = if ed_open {
+                                theme::accent()
+                            } else if resp.hovered() {
+                                glass_ink(32)
+                            } else {
+                                glass_ink(22)
+                            };
+                            ui.painter().rect_filled(r, 12.0, fill);
+                            let icon_r = Rect::from_center_size(r.center(), Vec2::splat(if portrait { 15.0 } else { 16.0 }));
+                            rustudio_engine::ti::paint(
+                                ui.painter(),
+                                icon_r,
+                                "layout-sidebar-right",
+                                if ed_open { Color32::WHITE } else { theme::text() },
+                            );
+                            let resp = if ui.input(|i| i.has_touch_screen()) {
+                                resp
+                            } else {
+                                resp.on_hover_text(if ed_open { "Hide Editor UI" } else { "Show Editor UI" })
+                            };
+                            if resp.clicked() {
+                                android_bridge::haptic(HapticKind::Tick);
+                                self.mobile_ui.play_editor_ui_open = !ed_open;
+                                if self.mobile_ui.play_editor_ui_open && self.mobile_ui.open_drawer.is_none() {
+                                    self.mobile_ui.open_drawer = Some(MobileDrawer::Explorer);
+                                } else if !self.mobile_ui.play_editor_ui_open {
+                                    self.mobile_ui.open_drawer = None;
+                                    android_bridge::hide_keyboard_now();
+                                }
+                            }
+                        }
                         // Draggable FPS handle: drag here to reposition the Stop/FPS pill anywhere.
                         let fps_w = if portrait { 52.0 } else { 58.0 };
                         let (fr, fps_resp) = ui.allocate_exact_size(Vec2::new(fps_w, btn_h), Sense::drag());
@@ -2692,6 +2854,68 @@ impl Editor {
                 });
             });
         self.mobile_ui.play_pill_size = area_resp.response.rect.size();
+    }
+
+    /// Compact live Panels Dock strip shown during Mobile Playtest when the user
+    /// toggles the Editor UI button on the Play pill.
+    fn mobile_play_editor_dock(
+        &mut self,
+        ctx: &egui::Context,
+        screen: Rect,
+        insets: [f32; 4],
+        portrait: bool,
+    ) {
+        let drawers = [
+            (MobileDrawer::Explorer, "list-tree", "Explorer"),
+            (MobileDrawer::Properties, "sliders", "Properties"),
+            (MobileDrawer::Output, "terminal", "Output"),
+            (MobileDrawer::Scripts, "code", "Scripts"),
+            (MobileDrawer::Assistant, "sparkles", "Assistant"),
+        ];
+        let btn_sz = if portrait { 34.0 } else { 32.0 };
+        let gap = 4.0;
+        let strip_len = drawers.len() as f32 * btn_sz + (drawers.len() as f32 - 1.0) * gap + 12.0;
+        let pos = if portrait {
+            Pos2::new(
+                (screen.center().x - strip_len * 0.5).clamp(screen.min.x + insets[0] + 4.0, screen.max.x - insets[2] - strip_len - 4.0),
+                screen.max.y - insets[3].max(8.0) - btn_sz - 12.0,
+            )
+        } else {
+            Pos2::new(
+                screen.max.x - insets[2].max(6.0) - btn_sz - 12.0,
+                (screen.center().y - strip_len * 0.5).max(screen.min.y + insets[1] + 52.0),
+            )
+        };
+        let resp = egui::Area::new(egui::Id::new("mobile_play_editor_dock"))
+            .order(egui::Order::Middle)
+            .fixed_pos(pos)
+            .constrain(true)
+            .show(ctx, |ui| {
+                glass_frame(Margin::same(6), 14, 0.88).show(ui, |ui| {
+                    let mut draw_items = |ui: &mut egui::Ui| {
+                        ui.spacing_mut().item_spacing = Vec2::splat(gap);
+                        for (drawer, icon, tip) in drawers {
+                            let active = self.mobile_ui.open_drawer == Some(drawer);
+                            if icon_pill(ui, icon, btn_sz, active, theme::text(), tip).clicked() {
+                                android_bridge::haptic(HapticKind::Tick);
+                                if active {
+                                    self.mobile_ui.open_drawer = None;
+                                } else {
+                                    self.mobile_ui.open_drawer = Some(drawer);
+                                }
+                            }
+                        }
+                    };
+                    if portrait {
+                        ui.horizontal(draw_items);
+                    } else {
+                        ui.vertical(draw_items);
+                    }
+                });
+            });
+        self.mobile_ui
+            .widget_rects
+            .insert("drawers".into(), resp.response.rect);
     }
 
     /// Floating Output & Command Bar sheet shown during Mobile Playtest when
@@ -2818,6 +3042,7 @@ impl Editor {
                                 let te = ui.add_sized(
                                     [ui.available_width() - 48.0, 26.0],
                                     egui::TextEdit::singleline(&mut self.mobile_ui.cmd_input)
+                                        .id(egui::Id::new("mobile_play_output_cmd"))
                                         .hint_text("Run Luau command…"),
                                 );
                                 let submit = (te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
@@ -6156,7 +6381,14 @@ impl Editor {
         }
 
         let ime_open = ime_h > 40.0;
-        let blurred = android_bridge::take_input_blurred();
+        let recently_shown =
+            android_bridge::keyboard_recently_shown(std::time::Duration::from_millis(450));
+        let blurred = if recently_shown {
+            let _ = android_bridge::take_input_blurred();
+            false
+        } else {
+            android_bridge::take_input_blurred()
+        };
         let assistant_just_focused = drawer == MobileDrawer::Assistant
             && ctx
                 .data(|d| {
@@ -6165,6 +6397,7 @@ impl Editor {
                 .is_some_and(|f| self.game.frame_no <= f.saturating_add(3));
         let dismissed_keyboard =
             ((self.mobile_ui.was_ime_open && !ime_open) || blurred)
+                && !recently_shown
                 && !self.props.editing_just_opened(self.game.frame_no)
                 && !assistant_just_focused;
         if dismissed_keyboard {
@@ -6249,7 +6482,7 @@ impl Editor {
             };
             let top = screen.min.y
                 + insets[1].max(2.0)
-                + if scripts_expanded || assistant_typing_ime { 2.0 } else { 46.0 };
+                + if scripts_expanded || assistant_typing_ime || ime_open { 2.0 } else { 46.0 };
             let bottom = if ime_open {
                 (screen.max.y - ime_h).max(top + 84.0)
             } else {
@@ -6260,10 +6493,33 @@ impl Editor {
                 Pos2::new(screen.max.x - insets[2].max(4.0), bottom),
             )
         };
+        // Lock drawer geometry while a finger or mouse button is held down (and
+        // on the release frame where buffered taps deliver clicks) so transient
+        // `ime_open` changes mid-tap never snap the drawer out from under a click.
+        let pointer_down = ctx.input(|i| {
+            i.any_touches() || i.pointer.any_down() || i.pointer.any_released()
+        });
+        let drawer_rect = if pointer_down {
+            if let Some((ld, lp, ls, lr)) = self.mobile_ui.locked_drawer_rect {
+                if ld == drawer && lp == portrait && ls == screen {
+                    lr
+                } else {
+                    self.mobile_ui.locked_drawer_rect = Some((drawer, portrait, screen, drawer_rect));
+                    drawer_rect
+                }
+            } else {
+                self.mobile_ui.locked_drawer_rect = Some((drawer, portrait, screen, drawer_rect));
+                drawer_rect
+            }
+        } else {
+            self.mobile_ui.locked_drawer_rect = None;
+            drawer_rect
+        };
         let compact_script_chrome = (drawer == MobileDrawer::Scripts
             && !scripts_browsing
             && (ime_open || drawer_rect.height() < 260.0))
-            || (assistant_typing_ime && drawer_rect.height() < 260.0);
+            || (assistant_typing_ime && drawer_rect.height() < 260.0)
+            || (ime_open && drawer_rect.height() < 230.0);
         let slide_off = if portrait || wide_bottom {
             Vec2::new(0.0, (1.0 - ease) * (drawer_rect.height() * 0.45 + 32.0))
         } else {
@@ -6548,7 +6804,14 @@ impl Editor {
                         }
 
                         let body_rect = ui.available_rect_before_wrap();
-                        ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect), |ui| {
+                        // Explicit ID independent of `ui.next_auto_id_salt` so collapsing
+                        // the drawer header (`compact_script_chrome`) when the soft keyboard
+                        // opens never shifts child `TextEdit` IDs and drops focus/IME.
+                        ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .id(egui::Id::new(("mobile_drawer_body", drawer as u8)))
+                                .max_rect(body_rect),
+                            |ui| {
                             ui.set_clip_rect(body_rect);
                             match drawer {
                                 MobileDrawer::Explorer => self.explorer_ui(ui),
@@ -6564,6 +6827,7 @@ impl Editor {
                                         let te = ui.add_sized(
                                             [ui.available_width() - 48.0, 26.0],
                                             egui::TextEdit::singleline(&mut self.mobile_ui.cmd_input)
+                                                .id(egui::Id::new("mobile_output_cmd"))
                                                 .hint_text("Run Luau command…"),
                                         );
                                         let submit = (te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
@@ -6638,8 +6902,8 @@ impl Editor {
             if pill(ui, "Manage Plugins", true) {
                 pending_action = Some("manage_plugins");
             }
-            #[cfg(target_arch = "wasm32")]
-            if pill(ui, "Import…", false) {
+            #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+            if pill(ui, "Import Local…", false) {
                 pending_action = Some("plugins_folder");
             }
             if pill(ui, "Save Local", false) {
@@ -6649,6 +6913,26 @@ impl Editor {
                 pending_action = Some("publish_plugin");
             }
         });
+
+        if let Some((msg, is_err)) = self.plugin_store.ui.import_status.clone() {
+            ui.add_space(4.0);
+            let tint = if is_err { theme::error() } else { theme::success() };
+            Frame::new()
+                .fill(tint.gamma_multiply(0.18))
+                .stroke(Stroke::new(1.0, tint.gamma_multiply(0.60)))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Label::new(RichText::new(msg).size(11.5).color(tint)).wrap());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("×").clicked() {
+                                self.plugin_store.ui.import_status = None;
+                            }
+                        });
+                    });
+                });
+        }
 
         if let Some(_active_id) = self.plugins.active_plugin() {
             ui.add_space(4.0);
@@ -6718,7 +7002,7 @@ impl Editor {
                     ui.label(RichText::new(msg).size(12.5).color(theme::text()).strong());
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("Install, enable, or browse Creator Store & built-in plugins in Plugin Management.")
+                        RichText::new("Install Creator Store plugins or import local .rbxm / .rbxmx / .lua / .luau plugin files.")
                             .size(11.5)
                             .color(theme::text_dim()),
                     );
@@ -6728,8 +7012,20 @@ impl Editor {
                     )
                     .fill(theme::accent())
                     .corner_radius(9.0);
-                    if ui.add_sized([196.0, 34.0], open_btn).clicked() {
+                    if ui.add_sized([210.0, 34.0], open_btn).clicked() {
                         pending_action = Some("manage_plugins");
+                    }
+                    #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+                    {
+                        ui.add_space(6.0);
+                        let imp_btn = egui::Button::new(
+                            RichText::new("Import Local Plugin…").size(12.5).color(theme::text()).strong(),
+                        )
+                        .fill(glass_ink(16))
+                        .corner_radius(9.0);
+                        if ui.add_sized([210.0, 34.0], imp_btn).clicked() {
+                            pending_action = Some("plugins_folder");
+                        }
                     }
                 });
                 return;
@@ -6826,6 +7122,7 @@ impl Editor {
         }
         if let Some(r) = pending_click {
             android_bridge::haptic(HapticKind::Tick);
+            self.mobile_ui.open_drawer = None;
             self.plugin_fire(r, "Click");
         }
         if let Some(act) = pending_action {
@@ -6867,13 +7164,35 @@ impl Editor {
                 continue;
             }
             let mut open = true;
-            let def_w = pref[0].max(220.0).min(max_w);
-            let def_h = pref[1].max(160.0).min(max_h);
+            let landscape = screen.width() > screen.height();
+            let is_wide_panel = pref[0] >= 480.0 && pref[0] > pref[1] * 1.35;
+            let def_w = if is_wide_panel {
+                (safe.width() - 12.0).min(pref[0].max(360.0)).min(max_w)
+            } else {
+                pref[0].max(220.0).min(max_w)
+            };
+            let def_h = if is_wide_panel && landscape {
+                pref[1].max(160.0).min((max_h * 0.48).max(160.0)).min(max_h)
+            } else {
+                pref[1].max(160.0).min(max_h)
+            };
+            let def_pos = if is_wide_panel {
+                Pos2::new(
+                    safe.min.x + ((safe.width() - def_w) * 0.5).max(4.0),
+                    (safe.max.y - def_h - 4.0).max(safe.min.y),
+                )
+            } else {
+                Pos2::new(
+                    safe.min.x + ((safe.width() - def_w) * 0.5).max(4.0),
+                    safe.min.y + ((safe.height() - def_h) * 0.5).max(4.0),
+                )
+            };
             egui::Window::new(title)
                 .id(egui::Id::new(("mobile_plugin_widget", slot_idx)))
                 .open(&mut open)
                 .collapsible(true)
                 .resizable(true)
+                .default_pos(def_pos)
                 .default_size([def_w, def_h])
                 .min_size([180.0f32.min(max_w), 120.0f32.min(max_h)])
                 .max_size([max_w, max_h])
@@ -7053,6 +7372,7 @@ impl Editor {
             ui.add_sized(
                 [search_w, 26.0],
                 egui::TextEdit::singleline(&mut self.mobile_ui.scripts_search)
+                    .id(egui::Id::new("mobile_scripts_search"))
                     .hint_text("Search scripts or path…"),
             );
             if has_query && icon_pill(ui, "x", 24.0, false, theme::text_dim(), "Clear search").clicked() {
@@ -7814,7 +8134,12 @@ impl Editor {
         }
 
         if let Some(r) = self.mobile_ui.active_script {
-            self.script_tab_ui(ui, r);
+            ui.scope_builder(
+                egui::UiBuilder::new().id(ui.id().with(("mobile_script_tab", r))),
+                |ui| {
+                    self.script_tab_ui(ui, r);
+                },
+            );
         }
         // Re-assert focus AFTER `script_tab_ui` so `TextEdit`'s own
         // `clicked_elsewhere()` on pointer-down/up over the snippet/clipboard
@@ -8135,6 +8460,14 @@ impl Editor {
                                             }
                                             if menu_tile(ui, col_w, th, "plug", "Manage Plugins") {
                                                 action = Some("manage_plugins");
+                                                close = true;
+                                            }
+                                        });
+                                        #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = gap;
+                                            if menu_tile(ui, inner_w, th, "file-plus", "Import Local Plugin (.rbxm / .lua)…") {
+                                                action = Some("plugins_folder");
                                                 close = true;
                                             }
                                         });
@@ -8881,5 +9214,64 @@ mod tests {
         assert!(port_sw);
         assert_eq!(port_per_page, 6);
         assert_eq!(port_pages, 2);
+    }
+
+    #[test]
+    fn explicit_drawer_body_id_keeps_text_focus_when_compact_ime_chrome_collapses() {
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+
+        let mut run = |compact_chrome: bool, request_focus: bool| {
+            let mut has_focus = false;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                if !compact_chrome {
+                    ui.horizontal(|ui| {
+                        ui.label("Toolbox");
+                    });
+                    ui.separator();
+                }
+                let body_rect = ui.available_rect_before_wrap();
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .id(egui::Id::new(("mobile_drawer_body", super::MobileDrawer::Toolbox as u8)))
+                        .max_rect(body_rect),
+                    |ui| {
+                        if !compact_chrome {
+                            ui.horizontal(|ui| {
+                                ui.label("Creator Store");
+                            });
+                        }
+                        let row_id = ui.id().with("tb_search_row");
+                        let edit_id = ui.id().with("tb_search_edit");
+                        ui.scope_builder(egui::UiBuilder::new().id(row_id), |ui| {
+                            ui.horizontal(|ui| {
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut text)
+                                        .id(edit_id)
+                                        .hint_text("Search"),
+                                );
+                                if request_focus {
+                                    resp.request_focus();
+                                }
+                                has_focus = resp.has_focus();
+                            });
+                        });
+                    },
+                );
+            });
+            out.textures_delta.clear();
+            (has_focus, out.platform_output.ime.is_some())
+        };
+
+        // Frame 1: IME closed (`compact_chrome = false`), tap focuses Search.
+        let _ = run(false, true);
+        // Frame 2: Search is focused with IME closed.
+        let (f2, ime2) = run(false, false);
+        assert!(f2 && ime2, "expected Search to be focused before IME opens");
+        // Frame 3: Android soft keyboard opens -> compact chrome hides both headers.
+        // Focus and IME must survive untouched so Android does not dismiss the keyboard.
+        let (f3, ime3) = run(true, false);
+        assert!(f3, "Search TextEdit lost focus when compact IME chrome collapsed headers");
+        assert!(ime3, "PlatformOutput::ime dropped when compact IME chrome collapsed headers");
     }
 }

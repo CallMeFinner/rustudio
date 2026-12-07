@@ -40,6 +40,10 @@ pub struct UiState {
     pub deep_inserts: Vec<u64>,
     pub deep_waits: HashMap<u64, u32>,
     pub search_focused: bool,
+    /// Last frame's rendered rect of the search autocomplete popup (`tbsuggest`),
+    /// kept so a pointer-down / touch-tap on a suggestion row isn't dropped when
+    /// the Search `TextEdit` surrenders focus before `suggestions_popup` draws.
+    pub suggest_rect: Option<Rect>,
     pub more_menu: bool,
     pub restored: HashSet<String>,
     pub show_tree: bool,
@@ -300,7 +304,7 @@ impl Editor {
 
     fn toolbox_tabs(&mut self, ui: &mut egui::Ui) {
         let w = ui.available_width();
-        let h = 32.0;
+        let h = if ui.available_height() < 180.0 { 26.0 } else { 32.0 };
         let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
         let n = Tab::ALL.len() as f32;
         let icons = ["shopping-bag", "layout-grid", "clock", "bulb"];
@@ -326,9 +330,34 @@ impl Editor {
     // ---------------------------------------------------------------- store
 
     fn toolbox_store(&mut self, ui: &mut egui::Ui, cmds: &mut Vec<Cmd>) {
-        // Header: ≡ Creator Store
-        let ham_anchor = ui
-            .horizontal(|ui| {
+        // Keep the autocomplete popup alive while a click/tap is targeting it,
+        // even though the Search `TextEdit` surrenders focus earlier in the frame
+        // (or on mobile Web `touchstart` blur a few frames before `touchend`).
+        let pointer_in_suggest = self.toolbox.ui.suggest_rect.is_some_and(|sr| {
+            ui.ctx().input(|i| {
+                i.pointer.interact_pos().is_some_and(|p| sr.contains(p))
+                    || i.pointer.press_origin().is_some_and(|p| sr.contains(p))
+                    || i.pointer.latest_pos().is_some_and(|p| {
+                        sr.contains(p)
+                            && (i.pointer.any_down()
+                                || i.pointer.any_released()
+                                || i.any_touches())
+                    })
+                    || i.events.iter().any(|ev| match ev {
+                        egui::Event::Touch { pos, .. }
+                        | egui::Event::PointerButton { pos, .. } => sr.contains(*pos),
+                        _ => false,
+                    })
+            })
+        });
+        // Header: ≡ Creator Store (collapse while typing in compact landscape IME view
+        // so the search box and results remain visible above the soft keyboard).
+        let compact_ime_header =
+            ui.available_height() < 165.0 && (self.toolbox.ui.search_focused || pointer_in_suggest);
+        let ham_anchor = if compact_ime_header {
+            ui.cursor().left_top()
+        } else {
+            ui.horizontal(|ui| {
                 ui.add_space(4.0);
                 if icon_button(ui, "menu-2", 24.0, self.toolbox.ui.hamburger, "Categories").clicked() {
                     self.toolbox.ui.hamburger = !self.toolbox.ui.hamburger;
@@ -337,26 +366,63 @@ impl Editor {
             })
             .response
             .rect
-            .left_bottom();
-        // Search row
+            .left_bottom()
+        };
+        // Search row (explicit ID so collapsing `compact_ime_header` above never
+        // shifts the Search TextEdit's egui::Id and drops focus / dismisses IME).
         let mut submit = None;
+        let search_row_id = ui.id().with("tb_search_row");
+        let search_edit_id = ui.id().with("tb_search_edit");
         let search_rect = ui
-            .horizontal(|ui| {
+            .scope_builder(egui::UiBuilder::new().id(search_row_id), |ui| {
+                ui.horizontal(|ui| {
                 ui.add_space(4.0);
                 let w = (ui.available_width() - 70.0).max(60.0);
                 let (r, _) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::hover());
                 ui.painter().rect(r, 4.0, theme::panel_dark(), Stroke::new(1.0, if self.toolbox.ui.search_focused { theme::select() } else { theme::divider() }), StrokeKind::Inside);
-                icon(ui.painter(), Rect::from_center_size(Pos2::new(r.min.x + 14.0, r.center().y), Vec2::splat(15.0)), "search", theme::text_dim());
+                let go_r = Rect::from_center_size(Pos2::new(r.min.x + 14.0, r.center().y), Vec2::splat(22.0));
+                let go_resp = ui.interact(go_r, ui.id().with("tbsearchgo"), Sense::click());
+                icon(
+                    ui.painter(),
+                    Rect::from_center_size(go_r.center(), Vec2::splat(15.0)),
+                    "search",
+                    if go_resp.hovered() { theme::text() } else { theme::text_dim() },
+                );
+                let was_focused = self.toolbox.ui.search_focused;
                 let text_r = Rect::from_min_max(Pos2::new(r.min.x + 26.0, r.min.y + 2.0), Pos2::new(r.max.x - 26.0, r.max.y - 2.0));
-                let te = egui::TextEdit::singleline(&mut self.toolbox.st.query).hint_text("Search").frame(egui::Frame::NONE).desired_width(text_r.width()).vertical_align(egui::Align::Center);
+                let te = egui::TextEdit::singleline(&mut self.toolbox.st.query)
+                    .id(search_edit_id)
+                    .hint_text("Search")
+                    .frame(egui::Frame::NONE)
+                    .desired_width(text_r.width())
+                    .vertical_align(egui::Align::Center);
                 let resp = ui.put(text_r, te);
                 self.toolbox.ui.search_focused = resp.has_focus();
+                if resp.gained_focus() {
+                    crate::android_bridge::show_keyboard_now();
+                }
+                if resp.has_focus() {
+                    ui.ctx().output_mut(|o| {
+                        if o.ime.is_none() {
+                            o.ime = Some(egui::output::IMEOutput {
+                                rect: resp.rect,
+                                cursor_rect: resp.rect,
+                                should_interrupt_composition: false,
+                                purpose: egui::IMEPurpose::Normal,
+                            });
+                        }
+                    });
+                }
                 if resp.changed() {
                     let (cat, q) = (self.toolbox.current_cat(), self.toolbox.st.query.clone());
                     self.toolbox.want_suggestions(cat.as_deref(), &q);
                 }
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if go_resp.clicked() || ((resp.lost_focus() || resp.has_focus() || was_focused) && enter_pressed) {
                     submit = Some(self.toolbox.st.query.clone());
+                    resp.surrender_focus();
+                    self.toolbox.ui.search_focused = false;
+                    crate::android_bridge::hide_keyboard_now();
                 }
                 if !self.toolbox.st.query.is_empty() {
                     let xr = Rect::from_center_size(Pos2::new(r.max.x - 13.0, r.center().y), Vec2::splat(18.0));
@@ -382,6 +448,8 @@ impl Editor {
                     self.toolbox.ui.filters_open = !self.toolbox.ui.filters_open;
                 }
                 r
+                })
+                .inner
             })
             .inner;
         if let Some(q) = submit {
@@ -398,11 +466,15 @@ impl Editor {
             Nav::Asset(id) => self.store_asset(ui, id, cmds),
         }
         // Over the body: suggestions, the category tree, the filter sheet.
-        if (self.toolbox.ui.search_focused || self.toolbox.ui.force_suggest) && !self.toolbox.st.query.trim().is_empty() {
+        if (self.toolbox.ui.search_focused || self.toolbox.ui.force_suggest || pointer_in_suggest)
+            && !self.toolbox.st.query.trim().is_empty()
+        {
             // (asked again when the category changed under the same text)
             let (cat, q) = (self.toolbox.current_cat(), self.toolbox.st.query.clone());
             self.toolbox.want_suggestions(cat.as_deref(), &q);
             self.suggestions_popup(ui, search_rect, cmds);
+        } else {
+            self.toolbox.ui.suggest_rect = None;
         }
         if self.toolbox.ui.hamburger {
             self.hamburger_popup(ui, ham_anchor, cmds);
@@ -415,9 +487,11 @@ impl Editor {
     fn suggestions_popup(&mut self, ui: &mut egui::Ui, anchor: Rect, cmds: &mut Vec<Cmd>) {
         let rows = self.toolbox.suggestions_for(&self.toolbox.st.query).to_vec();
         if rows.is_empty() {
+            self.toolbox.ui.suggest_rect = None;
             return;
         }
-        toolbox_popup(ui, "tbsuggest", anchor.left_bottom() + Vec2::new(0.0, 2.0), |ui| {
+        let mut chosen = false;
+        let area = toolbox_popup(ui, "tbsuggest", anchor.left_bottom() + Vec2::new(0.0, 2.0), |ui| {
             ui.set_width(anchor.width() - 12.0);
             for s in rows.iter().take(8) {
                 let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
@@ -430,13 +504,22 @@ impl Editor {
                 ui.painter().galley(Pos2::new(r.min.x + 28.0, r.min.y + 3.0), q, theme::text());
                 let under = clipped(ui, &format!("in {}", s.label), FontId::proportional(11.5), theme::text_dim(), tw, 1);
                 ui.painter().galley(Pos2::new(r.min.x + 28.0, r.max.y - 3.0 - under.size().y), under, theme::text_dim());
-                // (pressed while the text field still has focus)
                 if resp.is_pointer_button_down_on() || resp.clicked() {
+                    chosen = true;
                     self.toolbox.suggest = Default::default();
+                    self.toolbox.ui.search_focused = false;
+                    ui.ctx().memory_mut(|m| {
+                        if let Some(id) = m.focused() {
+                            m.surrender_focus(id);
+                        }
+                    });
+                    crate::android_bridge::hide_keyboard_now();
                     cmds.push(Cmd::Choose(s.clone()));
+                    break;
                 }
             }
         });
+        self.toolbox.ui.suggest_rect = if chosen { None } else { Some(area.response.rect) };
     }
 
     fn hamburger_popup(&mut self, ui: &mut egui::Ui, anchor: Pos2, cmds: &mut Vec<Cmd>) {
@@ -1444,8 +1527,30 @@ impl Editor {
                 }
             });
             if tab == Tab::Inventory {
-                let te = egui::TextEdit::singleline(&mut self.toolbox.st.inv_query).hint_text("Search").desired_width(ui.available_width() - 8.0);
-                ui.add(te);
+                let te = egui::TextEdit::singleline(&mut self.toolbox.st.inv_query)
+                    .id(ui.id().with("tb_inv_search"))
+                    .hint_text("Search")
+                    .desired_width(ui.available_width() - 8.0);
+                let resp = ui.add(te);
+                if resp.gained_focus() {
+                    crate::android_bridge::show_keyboard_now();
+                }
+                if resp.has_focus() {
+                    ui.ctx().output_mut(|o| {
+                        if o.ime.is_none() {
+                            o.ime = Some(egui::output::IMEOutput {
+                                rect: resp.rect,
+                                cursor_rect: resp.rect,
+                                should_interrupt_composition: false,
+                                purpose: egui::IMEPurpose::Normal,
+                            });
+                        }
+                    });
+                }
+                if (resp.lost_focus() || resp.has_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    resp.surrender_focus();
+                    crate::android_bridge::hide_keyboard_now();
+                }
             }
         });
         match tab {
@@ -1674,12 +1779,26 @@ impl Editor {
                     });
                     ui.radio_value(&mut f.creators, CreatorFilter::All, "All Creators");
                     ui.radio_value(&mut f.creators, CreatorFilter::Roblox, "Roblox");
-                    ui.add(egui::TextEdit::singleline(&mut self.toolbox.ui.creator_text).hint_text("Search by Creator").desired_width(f32::INFINITY));
+                    let cr = ui.add(
+                        egui::TextEdit::singleline(&mut self.toolbox.ui.creator_text)
+                            .id(ui.id().with("tb_creator_search"))
+                            .hint_text("Search by Creator")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if cr.gained_focus() {
+                        crate::android_bridge::show_keyboard_now();
+                    }
+                    let creator_enter = (cr.lost_focus() || cr.has_focus())
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(egui::Button::new(egui::RichText::new("Search").color(Color32::WHITE)).fill(theme::accent())).clicked() {
+                            if creator_enter
+                                || ui.add(egui::Button::new(egui::RichText::new("Search").color(Color32::WHITE)).fill(theme::accent())).clicked()
+                            {
                                 f.creator_name = self.toolbox.ui.creator_text.trim().to_string();
                                 f.creators = CreatorFilter::All;
+                                cr.surrender_focus();
+                                crate::android_bridge::hide_keyboard_now();
                             }
                             if !f.creator_name.is_empty() {
                                 ui.label(egui::RichText::new(format!("Creator: {}", f.creator_name)).size(11.5));

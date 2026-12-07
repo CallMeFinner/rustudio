@@ -132,7 +132,7 @@ pub fn note_body_part_write(lua: &Lua, desc: Ref, key: &str, value: &Value) -> m
     use rbx_dom_weak::{types::Enum, ustr, InstanceBuilder};
     let Some(n) = BODY_PARTS.iter().position(|p| *p == key) else { return Ok(()) };
     let id = match value {
-        Value::Integer(i) => *i,
+        Value::Integer(i) => *i as i64,
         Value::Number(f) if f.is_finite() => *f as i64,
         Value::String(s) => match s.to_str()?.trim().parse::<i64>() {
             Ok(v) => v,

@@ -58,6 +58,7 @@ public class RustudioActivity extends NativeActivity {
     private static final String TAG = "RustudioActivity";
     private static final int REQ_FILE_DIALOG = 41001;
     private static final int REQ_FOLDER_DIALOG = 41002;
+    private static final int REQ_SAVE_DIALOG = 41003;
     private static final String ACTION_INSTALL_STATUS = "io.github.rippelz.rustudio.ACTION_INSTALL_STATUS";
 
     private final AtomicBoolean lowMemoryFlag = new AtomicBoolean(false);
@@ -67,6 +68,7 @@ public class RustudioActivity extends NativeActivity {
 
     private ImeBridgeView imeView = null;
     private volatile boolean imeDesired = false;
+    private volatile long lastShowKeyboardUptimeMs = 0L;
     private volatile float lastImeHeightDp = 0.0f;
     private volatile boolean isTestLoopLaunch = false;
     private volatile int testLoopScenario = 1;
@@ -74,6 +76,7 @@ public class RustudioActivity extends NativeActivity {
     private final Object fileDialogLock = new Object();
     private CountDownLatch fileDialogLatch = null;
     private volatile String fileDialogResult = null;
+    private volatile String pendingSaveDefaultName = "place.rbxl";
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -119,6 +122,51 @@ public class RustudioActivity extends NativeActivity {
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        if (!isTestLoopLaunch) {
+            startKeepAliveService();
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (isFinishing()) {
+            stopKeepAliveService();
+        }
+        super.onDestroy();
+    }
+
+    private void startKeepAliveService() {
+        if (KeepAliveService.isRunning()) {
+            return;
+        }
+        try {
+            Intent svc = new Intent(this, KeepAliveService.class);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(svc);
+            } else {
+                startService(svc);
+            }
+        } catch (Throwable t) {
+            // Android 12+ may refuse FGS start if the Activity was already backgrounded
+            // mid-transition; never crash the editor over keep-alive setup.
+            Log.w(TAG, "startKeepAliveService skipped", t);
+        }
+    }
+
+    private void stopKeepAliveService() {
+        try {
+            stopService(new Intent(this, KeepAliveService.class));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public boolean isKeepAliveRunning() {
+        return KeepAliveService.isRunning();
+    }
+
+    @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus && !imeDesired && lastImeHeightDp <= 10.0f) {
@@ -134,12 +182,15 @@ public class RustudioActivity extends NativeActivity {
         // fire on every normal app switch even when plenty of RAM is free.
         if (level == TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_COMPLETE) {
             lowMemoryFlag.set(true);
-        } else if (level == TRIM_MEMORY_RUNNING_LOW) {
+        } else if (level == TRIM_MEMORY_RUNNING_LOW || level == TRIM_MEMORY_MODERATE) {
             ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
             if (am != null) {
                 ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
                 am.getMemoryInfo(mi);
-                if (mi.lowMemory || mi.availMem < 512L * 1024L * 1024L) {
+                long threshold = (level == TRIM_MEMORY_MODERATE)
+                    ? 384L * 1024L * 1024L
+                    : 512L * 1024L * 1024L;
+                if (mi.lowMemory || mi.availMem < threshold) {
                     lowMemoryFlag.set(true);
                 }
             }
@@ -362,9 +413,15 @@ public class RustudioActivity extends NativeActivity {
             }
         }
         if (lastImeHeightDp > 40.0f && heightDp <= 10.0f) {
-            if (imeDesired) {
+            long sinceShowMs = android.os.SystemClock.uptimeMillis() - lastShowKeyboardUptimeMs;
+            if (imeDesired && sinceShowMs > 450L) {
                 inputBlurred.set(true);
                 imeDesired = false;
+                runOnUiThread(() -> {
+                    if (imeView != null && !imeDesired) {
+                        imeView.setImeActive(false);
+                    }
+                });
             }
         }
         lastImeHeightDp = heightDp;
@@ -391,7 +448,13 @@ public class RustudioActivity extends NativeActivity {
     }
 
     public void showKeyboard() {
+        imeDesired = true;
+        lastShowKeyboardUptimeMs = android.os.SystemClock.uptimeMillis();
+        inputBlurred.set(false);
         runOnUiThread(() -> {
+            if (!imeDesired) {
+                return;
+            }
             InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
             if (imm == null) {
                 return;
@@ -399,22 +462,22 @@ public class RustudioActivity extends NativeActivity {
             if (imeView == null) {
                 View decor = getWindow() != null ? getWindow().getDecorView() : null;
                 if (decor != null) {
-                    imeDesired = true;
                     decor.setFocusableInTouchMode(true);
                     decor.requestFocus();
                     imm.showSoftInput(decor, InputMethodManager.SHOW_IMPLICIT);
                 }
                 return;
             }
-            if (imeDesired && imeView.hasFocus() && lastImeHeightDp > 40.0f) {
+            if (imeView.hasFocus() && lastImeHeightDp > 40.0f) {
                 return;
             }
-            imeDesired = true;
+            imeView.setImeActive(true);
             imeView.resetComposition();
             imeView.requestFocus();
             if (!imm.showSoftInput(imeView, 0)) {
                 imeView.postDelayed(() -> {
                     if (imeDesired && imeView != null) {
+                        imeView.setImeActive(true);
                         imeView.requestFocus();
                         imm.showSoftInput(imeView, 0);
                     }
@@ -424,18 +487,19 @@ public class RustudioActivity extends NativeActivity {
     }
 
     public void hideKeyboard() {
+        imeDesired = false;
+        inputBlurred.set(false);
         runOnUiThread(() -> {
-            imeDesired = false;
+            if (imeDesired) {
+                return;
+            }
             InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
             View target = imeView != null ? imeView : (getWindow() != null ? getWindow().getDecorView() : null);
-            if (imeView != null) {
-                imeView.resetComposition();
-            }
             if (imm != null && target != null && target.getWindowToken() != null) {
                 imm.hideSoftInputFromWindow(target.getWindowToken(), 0);
             }
             if (imeView != null) {
-                imeView.clearFocus();
+                imeView.setImeActive(false);
             }
             if (target != null) {
                 target.postDelayed(() -> {
@@ -454,11 +518,25 @@ public class RustudioActivity extends NativeActivity {
         ImeBridgeView(Context context, ConcurrentLinkedQueue<String> queue) {
             super(context);
             this.queue = queue;
-            setFocusable(true);
-            setFocusableInTouchMode(true);
+            // Start non-focusable so hardware keyboards (e.g. Chromebooks / Bluetooth
+            // keyboards) route WASD/shortcuts straight to NativeActivity when no text
+            // input is active.
+            setFocusable(false);
+            setFocusableInTouchMode(false);
             setClickable(false);
             setLongClickable(false);
             setAlpha(0.0f);
+        }
+
+        void setImeActive(boolean active) {
+            setFocusable(active);
+            setFocusableInTouchMode(active);
+            if (!active) {
+                resetComposition();
+                if (hasFocus()) {
+                    clearFocus();
+                }
+            }
         }
 
         void resetComposition() {
@@ -467,11 +545,14 @@ public class RustudioActivity extends NativeActivity {
 
         @Override
         public boolean onCheckIsTextEditor() {
-            return true;
+            return isFocusable();
         }
 
         @Override
         public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
+            if (!isFocusable()) {
+                return null;
+            }
             outAttrs.inputType = EditorInfo.TYPE_CLASS_TEXT | EditorInfo.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
             outAttrs.imeOptions = EditorInfo.IME_ACTION_DONE
                 | EditorInfo.IME_FLAG_NO_EXTRACT_UI
@@ -485,11 +566,18 @@ public class RustudioActivity extends NativeActivity {
                         composingLen = 0;
                     }
                     if (text != null && text.length() > 0) {
-                        String s = text.toString();
-                        if ("\n".equals(s)) {
+                        String s = text.toString().replace("\r\n", "\n").replace('\r', '\n');
+                        int start = 0;
+                        int nl;
+                        while ((nl = s.indexOf('\n', start)) >= 0) {
+                            if (nl > start) {
+                                queue.add("T:" + s.substring(start, nl));
+                            }
                             queue.add("E");
-                        } else {
-                            queue.add("T:" + s);
+                            start = nl + 1;
+                        }
+                        if (start < s.length()) {
+                            queue.add("T:" + s.substring(start));
                         }
                     }
                     return true;
@@ -674,12 +762,28 @@ public class RustudioActivity extends NativeActivity {
             return;
         }
         runOnUiThread(() -> {
+            Uri uri = Uri.parse(url);
+            String scheme = uri.getScheme();
+            boolean isWeb = "http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme);
             try {
-                Intent view = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
-                view.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                Intent view = new Intent(Intent.ACTION_VIEW, uri);
+                if (isWeb) {
+                    // Use Chrome Custom Tabs protocol extras (no AndroidX dependency) so
+                    // Quick Sign-In stays in Rustudio's task stack without backgrounding.
+                    Bundle extras = new Bundle();
+                    extras.putBinder("android.support.customtabs.extra.SESSION", null);
+                    view.putExtras(extras);
+                    view.putExtra("android.support.customtabs.extra.TITLE_VISIBILITY", 1);
+                }
                 startActivity(view);
-            } catch (Exception e) {
-                Log.w(TAG, "openUrl failed: " + url, e);
+            } catch (Exception first) {
+                try {
+                    Intent fallback = new Intent(Intent.ACTION_VIEW, uri);
+                    fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(fallback);
+                } catch (Exception e) {
+                    Log.w(TAG, "openUrl failed: " + url, e);
+                }
             }
         });
     }
@@ -725,34 +829,45 @@ public class RustudioActivity extends NativeActivity {
         });
     }
 
-    public String runFileDialog(int mode, String title, String defaultName, String extensionsCsv) {
-        // Save mode (3): write directly into app-accessible Exports folder so
-        // standard Rust filesystem writes succeed without content:// indirection.
-        if (mode == 3) {
-            File base = getExternalFilesDir("Exports");
-            if (base == null) {
-                base = new File(getFilesDir(), "exports");
-            }
-            if (!base.exists()) {
-                base.mkdirs();
-            }
-            String safeName = (defaultName != null && !defaultName.isEmpty()) ? defaultName : "place.rbxl";
-            return new File(base, safeName).getAbsolutePath();
+    private File exportsBase() {
+        File base = getExternalFilesDir("Exports");
+        if (base == null) {
+            base = new File(getFilesDir(), "exports");
         }
-        // Open single (0), multiple (1) files, or folder (2) via Storage Access Framework.
+        if (!base.exists()) {
+            base.mkdirs();
+        }
+        return base;
+    }
+
+    private String fallbackExportPath(String defaultName) {
+        String safeName = (defaultName != null && !defaultName.isEmpty()) ? defaultName : "place.rbxl";
+        safeName = safeName.replace('/', '_').replace('\\', '_');
+        return new File(exportsBase(), safeName).getAbsolutePath();
+    }
+
+    public String runFileDialog(int mode, String title, String defaultName, String extensionsCsv) {
+        // Open single (0), multiple (1), folder (2), or save/export (3) via Storage Access Framework.
         CountDownLatch latch;
         synchronized (fileDialogLock) {
             if (fileDialogLatch != null) {
                 return null;
             }
             fileDialogResult = null;
+            pendingSaveDefaultName = (defaultName != null && !defaultName.isEmpty()) ? defaultName : "place.rbxl";
             fileDialogLatch = new CountDownLatch(1);
             latch = fileDialogLatch;
         }
 
         runOnUiThread(() -> {
             try {
-                if (mode == 2) {
+                if (mode == 3) {
+                    Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.setType("application/octet-stream");
+                    intent.putExtra(Intent.EXTRA_TITLE, pendingSaveDefaultName);
+                    startActivityForResult(intent, REQ_SAVE_DIALOG);
+                } else if (mode == 2) {
                     Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
                     intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
                     startActivityForResult(intent, REQ_FOLDER_DIALOG);
@@ -766,8 +881,12 @@ public class RustudioActivity extends NativeActivity {
                     startActivityForResult(intent, REQ_FILE_DIALOG);
                 }
             } catch (Exception e) {
-                Log.w(TAG, "Failed to launch SAF picker", e);
-                finishFileDialog(null);
+                Log.w(TAG, "Failed to launch SAF picker (mode=" + mode + ")", e);
+                if (mode == 3) {
+                    finishFileDialog(fallbackExportPath(pendingSaveDefaultName));
+                } else {
+                    finishFileDialog(null);
+                }
             }
         });
 
@@ -781,6 +900,45 @@ public class RustudioActivity extends NativeActivity {
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQ_SAVE_DIALOG) {
+            if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+                finishFileDialog(null);
+                return;
+            }
+            final Uri saveUri = data.getData();
+            String defName = pendingSaveDefaultName;
+            String chosenName = queryDisplayName(saveUri);
+            if (chosenName == null || chosenName.trim().isEmpty()) {
+                chosenName = defName;
+            }
+            chosenName = chosenName.replace('/', '_').replace('\\', '_');
+            int defDot = defName.lastIndexOf('.');
+            if (defDot > 0 && defDot + 1 < defName.length()) {
+                String defExt = defName.substring(defDot);
+                // DocumentsUI often appends ".bin" for application/octet-stream (e.g. "place.rbxl.bin").
+                if (!defExt.equalsIgnoreCase(".bin")
+                        && chosenName.length() > 4
+                        && chosenName.regionMatches(true, chosenName.length() - 4, ".bin", 0, 4)) {
+                    chosenName = chosenName.substring(0, chosenName.length() - 4);
+                }
+                if (chosenName.indexOf('.') < 0) {
+                    chosenName = chosenName + defExt;
+                }
+            }
+            final File stageDir = new File(exportsBase(), "saf_" + System.currentTimeMillis());
+            if (!stageDir.exists()) {
+                stageDir.mkdirs();
+            }
+            final File staged = new File(stageDir, chosenName);
+            final String expectedStem = chosenName.indexOf('.') > 0
+                ? chosenName.substring(0, chosenName.lastIndexOf('.'))
+                : chosenName;
+            Thread flusher = new Thread(() -> flushStagedExportToUri(stageDir, staged, expectedStem, saveUri), "saf-export-flush");
+            flusher.setDaemon(true);
+            flusher.start();
+            finishFileDialog(staged.getAbsolutePath());
+            return;
+        }
         if (requestCode == REQ_FOLDER_DIALOG) {
             if (resultCode != RESULT_OK || data == null || data.getData() == null) {
                 finishFileDialog(null);
@@ -839,6 +997,111 @@ public class RustudioActivity extends NativeActivity {
         }
     }
 
+    private void flushStagedExportToUri(File stageDir, File primary, String expectedStem, Uri dstUri) {
+        long deadline = System.currentTimeMillis() + 300_000L;
+        File ready = null;
+        long prevLen = -1L;
+        long prevMod = -1L;
+        int stablePolls = 0;
+        while (System.currentTimeMillis() < deadline) {
+            try {
+                Thread.sleep(200L);
+            } catch (InterruptedException e) {
+                return;
+            }
+            File[] files = stageDir.listFiles();
+            if (files == null || files.length == 0) {
+                continue;
+            }
+            boolean hasTmp = false;
+            File candidate = primary.isFile() && primary.length() > 0 ? primary : null;
+            for (File f : files) {
+                if (!f.isFile()) {
+                    continue;
+                }
+                String n = f.getName();
+                if (n.endsWith(".tmp")) {
+                    hasTmp = true;
+                } else if (candidate == null && f.length() > 0 && n.startsWith(expectedStem)) {
+                    candidate = f;
+                }
+            }
+            if (hasTmp || candidate == null) {
+                stablePolls = 0;
+                continue;
+            }
+            long len = candidate.length();
+            long mod = candidate.lastModified();
+            if (len > 0 && len == prevLen && mod == prevMod) {
+                stablePolls++;
+                if (stablePolls >= 2) {
+                    ready = candidate;
+                    break;
+                }
+            } else {
+                prevLen = len;
+                prevMod = mod;
+                stablePolls = 0;
+            }
+        }
+        if (ready == null) {
+            return;
+        }
+        OutputStream out = null;
+        try {
+            try {
+                out = getContentResolver().openOutputStream(dstUri, "wt");
+            } catch (Exception ignored) {
+                out = getContentResolver().openOutputStream(dstUri);
+            }
+            if (out == null) {
+                return;
+            }
+            try (InputStream in = new java.io.FileInputStream(ready)) {
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                }
+                out.flush();
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to flush staged export to SAF URI " + dstUri, e);
+        } finally {
+            if (out != null) {
+                try {
+                    out.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private boolean hasRootProjectJson(Uri treeUri, String rootDocId) {
+        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, rootDocId);
+        String[] proj = new String[] {
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE
+        };
+        try (Cursor c = getContentResolver().query(childrenUri, proj, null, null, null)) {
+            if (c == null) {
+                return false;
+            }
+            while (c.moveToNext()) {
+                String name = c.getString(0);
+                String mime = c.getString(1);
+                if (name != null
+                        && !DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)
+                        && name.endsWith(".project.json")) {
+                    return true;
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "hasRootProjectJson query failed", e);
+        }
+        return false;
+    }
+
     private String copyTreeUriToImports(Uri treeUri) {
         try {
             String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
@@ -855,6 +1118,10 @@ public class RustudioActivity extends NativeActivity {
             deleteRecursive(base);
             if (!base.exists() && !base.mkdirs()) {
                 return null;
+            }
+            if (!hasRootProjectJson(treeUri, rootDocId)) {
+                Log.w(TAG, "Picked SAF folder has no *.project.json; skipping recursive copy");
+                return base.getAbsolutePath();
             }
             copyDocTreeNode(treeUri, rootDocId, base, 0);
             return base.getAbsolutePath();
@@ -977,16 +1244,47 @@ public class RustudioActivity extends NativeActivity {
         return isTestLoopLaunch;
     }
 
+    public boolean isChromeOs() {
+        try {
+            android.content.pm.PackageManager pm = getPackageManager();
+            if (pm != null && (pm.hasSystemFeature("org.chromium.arc")
+                    || pm.hasSystemFeature("org.chromium.arc.device_management"))) {
+                return true;
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    public boolean hasHardwareKeyboard() {
+        try {
+            android.content.res.Configuration cfg = getResources().getConfiguration();
+            if (cfg != null
+                    && cfg.keyboard == android.content.res.Configuration.KEYBOARD_QWERTY
+                    && cfg.hardKeyboardHidden != android.content.res.Configuration.HARDKEYBOARDHIDDEN_YES) {
+                return true;
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
     public float getSmallestScreenWidthDp() {
+        float dp;
         android.content.res.Configuration cfg = getResources().getConfiguration();
         if (cfg != null
                 && cfg.smallestScreenWidthDp != android.content.res.Configuration.SMALLEST_SCREEN_WIDTH_DP_UNDEFINED
                 && cfg.smallestScreenWidthDp > 0) {
-            return (float) cfg.smallestScreenWidthDp;
+            dp = (float) cfg.smallestScreenWidthDp;
+        } else {
+            DisplayMetrics dm = getResources().getDisplayMetrics();
+            float density = dm.density > 0.0f ? dm.density : 1.0f;
+            dp = Math.min(dm.widthPixels, dm.heightPixels) / density;
         }
-        DisplayMetrics dm = getResources().getDisplayMetrics();
-        float density = dm.density > 0.0f ? dm.density : 1.0f;
-        return Math.min(dm.widthPixels, dm.heightPixels) / density;
+        if (isChromeOs()) {
+            return Math.max(dp, 800.0f);
+        }
+        return dp;
     }
 
     public int getTestLoopScenario() {

@@ -561,7 +561,9 @@ pub(super) struct LocalHit {
     pub sink: bool,
     pub scrolling: bool,
     pub page_layout: Option<Ref>,
-    /// Draggable, or holds an enabled UIDragDetector.
+    /// Legacy `GuiObject.Draggable` (requires `Active == true`, suppresses button click/Activated).
+    pub draggable: bool,
+    /// Draggable (with Active), or holds an enabled UIDragDetector.
     pub drag: bool,
     /// Drew something of its own (background, image, text, stroke…); an
     /// empty transparent container isn't picked by edit-mode clicks.
@@ -2483,6 +2485,7 @@ impl Walk<'_, '_> {
             })
             .flatten();
         let active = boolp(d, r, "Active", false);
+        let draggable = interactable && active && boolp(d, r, "Draggable", false);
         if !self.input.playing || interactable || active {
             self.hits.push(LocalHit {
                 z: me.z,
@@ -2495,9 +2498,10 @@ impl Walk<'_, '_> {
                 sink: (interactable && (is_button || textbox)) || active,
                 scrolling: scrolling_enabled,
                 page_layout,
-                drag: interactable
-                    && (boolp(d, r, "Draggable", false)
-                        || child_of_class(d, r, "UIDragDetector")
+                draggable,
+                drag: draggable
+                    || (interactable
+                        && child_of_class(d, r, "UIDragDetector")
                             .is_some_and(|dd| boolp(d, dd, "Enabled", true))),
                 painted: self.items.len() > items_before,
             });

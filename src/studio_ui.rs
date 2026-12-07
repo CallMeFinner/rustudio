@@ -210,6 +210,30 @@ pub struct UiState {
     pub recent: Vec<PathBuf>,
 }
 
+pub fn default_ui_zoom_for_sw_dp(sw_dp: f32) -> f32 {
+    if sw_dp > 0.0 && sw_dp < 360.0 {
+        0.8
+    } else if sw_dp > 0.0 && sw_dp < 420.0 {
+        0.85
+    } else {
+        1.0
+    }
+}
+
+fn default_ui_zoom() -> f32 {
+    #[cfg(target_os = "android")]
+    {
+        return default_ui_zoom_for_sw_dp(rustudio_core::android_ffi::smallest_screen_width_dp());
+    }
+    #[cfg(target_os = "ios")]
+    {
+        if !rustudio_core::ios_ffi::is_ipad() {
+            return 0.85;
+        }
+    }
+    1.0
+}
+
 impl Default for UiState {
     fn default() -> Self {
         UiState {
@@ -234,7 +258,7 @@ impl Default for UiState {
             viewport_group: Vec::new(),
             viewport_hidden: false,
             popped_class: None,
-            zoom: 1.0,
+            zoom: default_ui_zoom(),
             show_gui: true,
             show_core_gui: true,
             show_core_gui_saved: None,
@@ -419,9 +443,9 @@ pub const VIEW: &[M] = &[
 
 pub const PLUGINS: &[M] = &[
     I("Manage Plugins", "", "manage_plugins"),
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
     I("Import Local Plugin…", "", "plugins_folder"),
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
     I("Plugins Folder", "", "plugins_folder"),
     S,
     I("Save as Local Plugin", "", "save_local_plugin"),
@@ -676,5 +700,15 @@ mod tests {
             walk(items, &mut bad);
         }
         assert!(bad.is_empty(), "unparsed shortcuts: {bad:?}");
+    }
+
+    #[test]
+    fn compact_phone_default_ui_zoom() {
+        assert_eq!(default_ui_zoom_for_sw_dp(0.0), 1.0);
+        assert_eq!(default_ui_zoom_for_sw_dp(320.0), 0.8);
+        assert_eq!(default_ui_zoom_for_sw_dp(360.0), 0.85);
+        assert_eq!(default_ui_zoom_for_sw_dp(412.0), 0.85);
+        assert_eq!(default_ui_zoom_for_sw_dp(420.0), 1.0);
+        assert_eq!(default_ui_zoom_for_sw_dp(600.0), 1.0);
     }
 }

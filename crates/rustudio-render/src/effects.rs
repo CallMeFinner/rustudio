@@ -1155,6 +1155,7 @@ fn explosion_cfgs(d: &Document, r: Ref) -> ([EmitterCfg; 5], Xform, f32, bool) {
     let pos = vec3_of(d.prop(r, "Position")).unwrap_or(Vec3::ZERO);
     let radius = num(d, r, "BlastRadius", 4.0).clamp(0.0, mech::EXPLOSION_BLAST_RADIUS_MAX);
     let visible = flag(d, r, "Visible", true);
+    // Studio renderer clamps TimeScale to [0, 1].
     let time_scale = num(d, r, "TimeScale", 1.0).clamp(0.0, 1.0);
     let xf = Xform { pos, rot: Mat3::IDENTITY };
 
@@ -4642,6 +4643,8 @@ mod texture_tests {
             _ => Some(TextureId::User(99)),
         };
 
+        // First frame spawns Studio's 5-layer burst (100+50+3+60+2 = 215 particles)
+        // for the visible explosion, and none for Visible=false.
         fx.frame(FrameIn {
             quality: None,
             doc: &mut d,
@@ -4687,7 +4690,7 @@ mod texture_tests {
     }
 
     #[test]
-    fn explosion_five_layers_match_studio_and_cull_negative_size() {
+    fn explosion_five_layers_match_studio_re_and_cull_negative_size() {
         let mut d = Document::new_place();
         let ws = d.workspace().unwrap();
         let e1 = d.dom.insert(

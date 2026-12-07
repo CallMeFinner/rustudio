@@ -21,7 +21,171 @@ use super::{
 
 const OK_GREEN: Color32 = Color32::from_rgb(78, 201, 120);
 pub(crate) const ASSISTANT_INPUT_ID: &str = "assistant_composer_input";
+pub(crate) const ASSISTANT_INPUT_RECT_KEY: &str = "assistant_composer_input_rect";
 pub(crate) const ASSISTANT_FOCUS_FRAME_KEY: &str = "assistant_input_focus_frame";
+pub(crate) const ASSISTANT_SELECT_EDIT_ID: &str = "assistant_msg_select_edit";
+pub(crate) const ASSISTANT_SELECT_RECT_KEY: &str = "assistant_msg_select_rect";
+const ASSISTANT_SELECT_MSG_KEY: &str = "assistant_msg_select_key";
+
+fn assistant_copy_text(ctx: &egui::Context, text: String) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::{JsCast, JsValue};
+        let copied = web_sys::window()
+            .and_then(|w| js_sys::Reflect::get(&w, &JsValue::from_str("__rswCopyText")).ok())
+            .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
+            .and_then(|f| f.call1(&JsValue::NULL, &JsValue::from_str(&text)).ok())
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if copied {
+            return;
+        }
+    }
+    ctx.copy_text(text);
+}
+
+fn assistant_mark_copied(ctx: &egui::Context, key: &str) {
+    let now = ctx.input(|i| i.time);
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(("assistant_copied_at", key.to_string())), now));
+    ctx.request_repaint_after(std::time::Duration::from_millis(1600));
+}
+
+fn assistant_is_copied(ctx: &egui::Context, key: &str) -> bool {
+    let now = ctx.input(|i| i.time);
+    ctx.data(|d| d.get_temp::<f64>(egui::Id::new(("assistant_copied_at", key.to_string()))))
+        .is_some_and(|t| now >= t && (now - t) < 1.5)
+}
+
+fn render_selectable_message_box(ui: &mut egui::Ui, msg_key: &str, text: &str) {
+    let select_id = egui::Id::new(ASSISTANT_SELECT_EDIT_ID);
+    let mut close_select = false;
+    let mut copy_selected = false;
+    let mut select_all = false;
+
+    Frame::new()
+        .fill(composer_bg())
+        .corner_radius(CornerRadius::same(8))
+        .stroke(Stroke::new(1.0, composer_border_focus()))
+        .inner_margin(Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width().max(100.0));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let copied = assistant_is_copied(ui.ctx(), msg_key);
+                let copy_lbl = if copied { "Copied!" } else { "Copy Selection" };
+                if pill_button(ui, copy_lbl, theme::accent(), Color32::WHITE).clicked() {
+                    copy_selected = true;
+                }
+                if pill_button(ui, "Select All", pill_bg(), text_bright()).clicked() {
+                    select_all = true;
+                }
+                if pill_button(ui, "Done", pill_bg(), text_muted()).clicked() {
+                    close_select = true;
+                }
+            });
+            ui.add_space(6.0);
+            let mut ro: &str = text;
+            let resp = ui.add(
+                egui::TextEdit::multiline(&mut ro)
+                    .id(select_id)
+                    .drag_to_select(Some(true))
+                    .frame(Frame::NONE)
+                    .font(FontId::proportional(13.0))
+                    .text_color(text_bright())
+                    .desired_width(f32::INFINITY),
+            );
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(egui::Id::new(ASSISTANT_SELECT_RECT_KEY), resp.rect);
+            });
+            if select_all {
+                let mut state = egui::TextEdit::load_state(ui.ctx(), select_id).unwrap_or_default();
+                let chars = text.chars().count();
+                state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(chars),
+                )));
+                egui::TextEdit::store_state(ui.ctx(), select_id, state);
+                ui.ctx().memory_mut(|m| m.request_focus(select_id));
+            }
+            if copy_selected {
+                let selected_slice = egui::TextEdit::load_state(ui.ctx(), select_id)
+                    .and_then(|st| st.cursor.char_range())
+                    .and_then(|range| {
+                        let [min, max] = range.sorted_cursors();
+                        if min.index < max.index {
+                            let s: String = text
+                                .chars()
+                                .skip(min.index.into())
+                                .take((max.index - min.index).into())
+                                .collect();
+                            (!s.is_empty()).then_some(s)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| text.to_string());
+                assistant_copy_text(ui.ctx(), selected_slice);
+                assistant_mark_copied(ui.ctx(), msg_key);
+            }
+        });
+
+    if close_select {
+        ui.ctx().data_mut(|d| {
+            d.remove_temp::<String>(egui::Id::new(ASSISTANT_SELECT_MSG_KEY));
+            d.remove::<Rect>(egui::Id::new(ASSISTANT_SELECT_RECT_KEY));
+        });
+        ui.ctx().memory_mut(|m| {
+            if m.focused() == Some(select_id) {
+                m.surrender_focus(select_id);
+            }
+        });
+    }
+}
+
+fn render_message_actions(ui: &mut egui::Ui, msg_key: &str, text: &str, align_right: bool) {
+    if text.trim().is_empty() {
+        return;
+    }
+    let copied = assistant_is_copied(ui.ctx(), msg_key);
+    let draw_btns = |ui: &mut egui::Ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let copy_lbl = if copied { "Copied" } else { "Copy" };
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new(copy_lbl)
+                        .size(10.5)
+                        .color(if copied { OK_GREEN } else { text_faint() }),
+                )
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(4)),
+            )
+            .clicked()
+        {
+            assistant_copy_text(ui.ctx(), text.to_string());
+            assistant_mark_copied(ui.ctx(), msg_key);
+        }
+        if ui
+            .add(
+                egui::Button::new(RichText::new("Select").size(10.5).color(text_faint()))
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(4)),
+            )
+            .clicked()
+        {
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(egui::Id::new(ASSISTANT_SELECT_MSG_KEY), msg_key.to_string());
+            });
+        }
+    };
+    if align_right {
+        ui.with_layout(Layout::right_to_left(Align::Center), draw_btns);
+    } else {
+        ui.horizontal(draw_btns);
+    }
+}
 
 fn ensure_assistant_ime_output(ctx: &egui::Context, rect: Rect, clip: Rect) {
     let clipped = if rect.is_positive() {
@@ -428,6 +592,12 @@ impl Editor {
                             }
                         } else {
                             let active_id = self.assistant.active_thread_id.clone();
+                            ui.ctx().data_mut(|d| {
+                                d.remove::<Rect>(egui::Id::new(ASSISTANT_SELECT_RECT_KEY));
+                            });
+                            let active_select_key = ui
+                                .ctx()
+                                .data(|d| d.get_temp::<String>(egui::Id::new(ASSISTANT_SELECT_MSG_KEY)));
                             let streaming_msg_idx = self
                                 .assistant
                                 .stream
@@ -449,16 +619,28 @@ impl Editor {
                                     );
                                     match seg {
                                         TranscriptSegment::User { msg_idx } => {
-                                            render_user_bubble(
-                                                ui,
-                                                &thread.messages[*msg_idx].text,
-                                                content_w,
-                                            );
-                                            ui.add_space(14.0);
+                                            let msg_key = format!("u:{}:{}", thread.id, msg_idx);
+                                            let msg_text = &thread.messages[*msg_idx].text;
+                                            if active_select_key.as_deref() == Some(msg_key.as_str()) {
+                                                render_selectable_message_box(ui, &msg_key, msg_text);
+                                            } else {
+                                                render_user_bubble(ui, msg_text, content_w);
+                                                render_message_actions(ui, &msg_key, msg_text, true);
+                                            }
+                                            ui.add_space(10.0);
                                         }
                                         TranscriptSegment::AssistantText { msg_idx } => {
-                                            render_markdown(ui, &thread.messages[*msg_idx].text);
-                                            ui.add_space(if next_is_activity { 8.0 } else { 14.0 });
+                                            let msg_key = format!("a:{}:{}", thread.id, msg_idx);
+                                            let msg_text = &thread.messages[*msg_idx].text;
+                                            if active_select_key.as_deref() == Some(msg_key.as_str()) {
+                                                render_selectable_message_box(ui, &msg_key, msg_text);
+                                            } else {
+                                                render_markdown(ui, msg_text);
+                                                if streaming_msg_idx != Some(*msg_idx) {
+                                                    render_message_actions(ui, &msg_key, msg_text, false);
+                                                }
+                                            }
+                                            ui.add_space(if next_is_activity { 8.0 } else { 12.0 });
                                         }
                                         TranscriptSegment::AssistantWaiting => {
                                             ui.horizontal(|ui| {
@@ -1103,9 +1285,18 @@ impl Editor {
                         // Frameless multiline input with a stable explicit ID so
                         // layout changes above (mobile keyboard opening, banners,
                         // transcript collapse) never drop focus.
+                        let composer_id = egui::Id::new(ASSISTANT_INPUT_ID);
+                        let enter_submit = ui.memory(|m| m.has_focus(composer_id))
+                            && ui.input_mut(|i| {
+                                !i.modifiers.shift
+                                    && !i.modifiers.ctrl
+                                    && !i.modifiers.command
+                                    && !i.modifiers.alt
+                                    && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                            });
                         let input_resp = ui.add(
                             egui::TextEdit::multiline(&mut self.assistant.input)
-                                .id(egui::Id::new(ASSISTANT_INPUT_ID))
+                                .id(composer_id)
                                 .frame(Frame::NONE)
                                 .font(FontId::proportional(13.0))
                                 .text_color(text_bright())
@@ -1116,6 +1307,13 @@ impl Editor {
                                 ),
                         );
                         let focused = input_resp.has_focus();
+                        ui.ctx().data_mut(|d| {
+                            if focused {
+                                d.insert_temp(egui::Id::new(ASSISTANT_INPUT_RECT_KEY), input_resp.rect);
+                            } else {
+                                d.remove::<Rect>(egui::Id::new(ASSISTANT_INPUT_RECT_KEY));
+                            }
+                        });
                         if input_resp.gained_focus() || input_resp.clicked() {
                             ui.ctx().data_mut(|d| {
                                 d.insert_temp(
@@ -1129,8 +1327,9 @@ impl Editor {
                         }
                         ui.data_mut(|d| d.insert_temp(focus_id, focused));
 
-                        let enter_pressed = focused
-                            && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+                        let enter_pressed = enter_submit
+                            || (focused
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift));
                         if enter_pressed {
                             if self.assistant.input.ends_with('\n') {
                                 self.assistant.input.pop();

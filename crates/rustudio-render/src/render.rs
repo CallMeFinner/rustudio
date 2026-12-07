@@ -8956,8 +8956,13 @@ impl Renderer {
             // shader): every opaque part's depth first (see
             // ViewportPipelines::depth_prepass), so the shading below runs
             // about once per covered sample instead of once per layer drawn.
-            // (Low profiles' parts use vs_part_opaque_low; water may discard.)
-            if low_opaque.is_none() {
+            // (Low profiles' parts use vs_part_opaque_low; water may discard;
+            // skipped on mobile TBDR GPUs and GL/GLES via caps.use_depth_prepass.)
+            static NO_DEPTH_PREPASS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if low_opaque.is_none()
+                && self.caps.use_depth_prepass()
+                && !*NO_DEPTH_PREPASS.get_or_init(|| std::env::var_os("RUSTUDIO_NO_DEPTH_PREPASS").is_some())
+            {
                 let water = |inst: &[InstanceRaw]| inst.iter().any(|p| (p.extra[0] as u32 & 7) == 5);
                 unbind();
                 pass.set_vertex_buffer(1, self.static_buf.slice(..));

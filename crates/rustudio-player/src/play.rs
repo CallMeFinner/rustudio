@@ -503,7 +503,7 @@ impl ServerPhase {
 /// in multi-client Play (`client_count > 1`). The active client (`active_client`)
 /// always resides directly in `PlaySession`'s live fields so single-client Play
 /// Solo has zero overhead and multi-client code swaps slots in O(1).
-struct ClientSlot {
+pub(super) struct ClientSlot {
     side: Option<SideState>,
     doc: Option<Document>,
     map: RepMap,
@@ -860,7 +860,7 @@ pub struct PlaySession {
     /// Player UserIds per client slot (used in multi-client mode: -1, -2, ...).
     pub client_user_ids: Vec<i64>,
     /// Inactive client slots (`client_slots[active_client]` is always `None`).
-    client_slots: Vec<Option<ClientSlot>>,
+    pub(super) client_slots: Vec<Option<ClientSlot>>,
     /// Accumulated dt while this client is an unfocused background window in
     /// interactive `multi_window` mode (flushed on its next paced step).
     pub(crate) bg_accum_dt: f32,
@@ -1978,17 +1978,21 @@ impl Game {
             .unwrap_or(0);
         rustudio_engine::runtime::domains::data::PLAY_UNIVERSE
             .store(universe, std::sync::atomic::Ordering::Relaxed);
-        if rustudio_engine::runtime::domains::data::local_mode_for(universe) && universe != 0 {
+        let local_data = rustudio_engine::runtime::domains::data::local_mode_for(universe);
+        if local_data && universe != 0 {
+            let reason = if rustudio_core::experience_security::studio_access_to_apis_allowed_for(universe) == Some(false) {
+                "Enable Studio Access to API Services is off in Experience Settings"
+            } else {
+                "Studio Settings > rustudio > Use live DataStores or Experience Settings > Security > Enable Studio Access to API Services uses its real data"
+            };
             self.push_log(
                 rustudio_core::log::Level::Warn,
                 format!(
                     "DataStores, MemoryStores and Messaging stay in memory for this Play \
-                     (universe {universe} is a published game; Studio Settings > rustudio > \
-                     Use live DataStores uses its real data)"
+                     (universe {universe}: {reason})"
                 ),
             );
-        }
-        if rustudio_core::rustudio_settings::live_data() {
+        } else if !local_data && universe != 0 {
             self.info("DataStores: live");
         }
         let play_doc = teleport.as_ref().map_or(&self.doc, |destination| &destination.doc);
@@ -2099,7 +2103,7 @@ impl Game {
             }
         }
         rustudio_core::load_trace::mark("play: server DataModel copied");
-        let defaults = if two {
+        let mut defaults = if two {
             match rustudio_core::default_scripts::insert_player_scripts(&mut server_doc) {
                 Ok(added) => added,
                 Err(error) => {
@@ -2110,6 +2114,12 @@ impl Game {
         } else {
             Vec::new()
         };
+        match rustudio_core::default_scripts::insert_platform_libraries(&mut server_doc) {
+            Ok(libs) => defaults.extend(libs),
+            Err(error) => {
+                self.warn(format!("Could not load Roblox PlatformLibraries for Play: {error}"));
+            }
+        }
         // Tools saved in an NPC's hand: gripped as the session's DataModel loads (Handle
         // CanCollide false, tool_grip.rs), before the client's copy is made from it.
         rustudio_engine::tool_grip::grip_at_load(&mut server_doc);
@@ -3645,11 +3655,20 @@ impl Game {
         if client_count == 0 {
             return;
         }
+        let server_authority = self.play.as_ref().is_some_and(|p| p.authority.server);
+        let control_schemas = if server_authority {
+            self.with_side(Side::Server, |rt, _, _| {
+                rustudio_engine::runtime::domains::world::controls::export_schemas(&rt.lua)
+            })
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         // Single-client fast path: zero op cloning.
         if client_count == 1 {
             let Some(play) = self.play.as_ref().filter(|p| p.client.is_some()) else { return };
             let streaming = play.map.streaming();
-            if !streaming && ops.is_empty() && play.map.backlog() == 0 {
+            if !streaming && ops.is_empty() && play.map.backlog() == 0 && control_schemas.is_empty() {
                 return;
             }
             let player = play.player;
@@ -3674,6 +3693,9 @@ impl Game {
                     if streaming {
                         replicate::finish_streaming(server, rt, map);
                     }
+                }
+                if !control_schemas.is_empty() {
+                    rustudio_engine::runtime::domains::world::controls::import_schemas(&rt.lua, &control_schemas, &map.s2c);
                 }
                 let _sc = rustudio_core::bench::scope("rep_dispatch");
                 rt.dispatch();
@@ -3708,7 +3730,7 @@ impl Game {
                     .cloned()
                     .collect()
             };
-            if !streaming && c_ops.is_empty() && play.map.backlog() == 0 {
+            if !streaming && c_ops.is_empty() && play.map.backlog() == 0 && control_schemas.is_empty() {
                 continue;
             }
             self.with_side(Side::Client, |rt, server, map| {
@@ -3732,6 +3754,9 @@ impl Game {
                     if streaming {
                         replicate::finish_streaming(server, rt, map);
                     }
+                }
+                if !control_schemas.is_empty() {
+                    rustudio_engine::runtime::domains::world::controls::import_schemas(&rt.lua, &control_schemas, &map.s2c);
                 }
                 let _sc = rustudio_core::bench::scope("rep_dispatch");
                 rt.dispatch();
@@ -5764,6 +5789,8 @@ impl Game {
                 p.input.buttons.extend(events.buttons);
                 p.input.chat.extend(events.chat);
                 p.input.slots.extend(events.slots);
+                p.input.slot_moves.extend(events.slot_moves);
+                p.input.drop_tool |= events.drop_tool;
                 p.gui_events.extend(gui_events);
                 s.mouse_delta += mouse_delta;
                 s.mouse_moved |= mouse_moved;
@@ -6566,6 +6593,18 @@ impl Game {
             })
             .unwrap_or_default();
         self.game_requests(Side::Server);
+        // Server scripts may have moved an equipped tool out of a character
+        // (e.g. to Workspace or nil) without routing through Backpack.
+        for idx in 0..client_count {
+            self.swap_client(idx);
+            self.check_server_tool();
+        }
+        // Loose Workspace Tool touch pickup (Roblox TouchInterest / TouchTransmitter
+        // auto-equip on character touch).
+        self.process_workspace_tool_pickups(&phase.part_touches);
+        if client_count > 1 {
+            self.swap_client(0);
+        }
 
         drop(sc);
         // 5. Replicate to all clients, then client scripts.
@@ -6941,6 +6980,7 @@ impl Game {
             }
             None => (None, None),
         };
+        self.tell_client_equipped();
         if is_focused {
             self.game_client_inputs();
         }
@@ -8030,6 +8070,39 @@ impl Game {
                 }
             }
         }
+        // Workspace loose Tool handles: Roblox auto-equips loose Workspace Tools on
+        // character touch even when no Lua script connected `Handle.Touched`.
+        if let Some(ws) = self.doc.workspace() {
+            for inst in self.doc.dom.descendants_of(ws) {
+                if !doc::is_a(&inst.class, "Tool") {
+                    continue;
+                }
+                let parent = inst.parent();
+                let held_by_character = self
+                    .doc
+                    .dom
+                    .get_by_ref(parent)
+                    .filter(|p| doc::is_a(&p.class, "Model"))
+                    .is_some_and(|m| {
+                        m.children().iter().any(|c| {
+                            self.doc
+                                .class_of(*c)
+                                .is_some_and(|k| doc::is_a(&k, "Humanoid"))
+                        })
+                    });
+                if held_by_character {
+                    continue;
+                }
+                if let Some(handle) = inst.children().iter().copied().find(|c| {
+                    self.doc
+                        .dom
+                        .get_by_ref(*c)
+                        .is_some_and(|i| i.name == "Handle" && doc::is_a(&i.class, "BasePart"))
+                }) {
+                    parts.insert(handle);
+                }
+            }
+        }
         s.physics.set_touch_interest(parts);
     }
 }
@@ -8060,13 +8133,13 @@ fn fire_touch_event(rt: &Runtime, e: &crate::touch::TouchEvent, gpe: bool) {
     });
     let nil = Value::Nil;
     let args = match e {
-        T::Began { id, pos } => vec![s("Began"), Value::Integer(*id as i64), n(pos.x), n(pos.y), n(0.0), n(0.0), Value::Boolean(gpe)],
-        T::Moved { id, pos, delta } => vec![s("Moved"), Value::Integer(*id as i64), n(pos.x), n(pos.y), n(delta.x), n(delta.y), Value::Boolean(gpe)],
-        T::Ended { id, pos } => vec![s("Ended"), Value::Integer(*id as i64), n(pos.x), n(pos.y), n(0.0), n(0.0), Value::Boolean(gpe)],
+        T::Began { id, pos } => vec![s("Began"), rustudio_engine::lua_int(*id as i64), n(pos.x), n(pos.y), n(0.0), n(0.0), Value::Boolean(gpe)],
+        T::Moved { id, pos, delta } => vec![s("Moved"), rustudio_engine::lua_int(*id as i64), n(pos.x), n(pos.y), n(delta.x), n(delta.y), Value::Boolean(gpe)],
+        T::Ended { id, pos } => vec![s("Ended"), rustudio_engine::lua_int(*id as i64), n(pos.x), n(pos.y), n(0.0), n(0.0), Value::Boolean(gpe)],
         T::Tap { positions } => vec![s("Tap"), nil.clone(), nil.clone(), nil.clone(), nil.clone(), nil.clone(), Value::Boolean(gpe), list(positions)],
         T::LongPress { positions, state } => vec![s("LongPress"), nil.clone(), nil.clone(), nil.clone(), nil.clone(), nil.clone(), Value::Boolean(gpe), list(positions), st(state)],
         T::Pan { positions, translation, velocity, state } => vec![s("Pan"), nil.clone(), nil.clone(), nil.clone(), nil.clone(), nil.clone(), Value::Boolean(gpe), list(positions), pair(*translation), pair(*velocity), st(state)],
-        T::Swipe { direction, touches } => vec![s("Swipe"), nil.clone(), nil.clone(), nil.clone(), nil.clone(), nil.clone(), Value::Boolean(gpe), s(&format!("{direction:?}")), Value::Integer(*touches as i64)],
+        T::Swipe { direction, touches } => vec![s("Swipe"), nil.clone(), nil.clone(), nil.clone(), nil.clone(), nil.clone(), Value::Boolean(gpe), s(&format!("{direction:?}")), rustudio_engine::lua_int(*touches as i64)],
         T::Pinch { positions, scale, velocity, state } => vec![s("Pinch"), nil.clone(), nil.clone(), nil.clone(), nil.clone(), nil.clone(), Value::Boolean(gpe), list(positions), n(*scale), n(*velocity), st(state)],
         T::Rotate { positions, rotation, velocity, state } => vec![s("Rotate"), nil.clone(), nil.clone(), nil.clone(), nil.clone(), nil.clone(), Value::Boolean(gpe), list(positions), n(*rotation), n(*velocity), st(state)],
     };

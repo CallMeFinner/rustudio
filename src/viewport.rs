@@ -2072,37 +2072,64 @@ impl Editor {
                 .open_drawer
                 .is_some_and(crate::mobile_ui::MobileDrawer::is_wide_bottom_in_landscape)
                 && self.mobile_ui.wide_drawer_fullscreen));
-        let is_viewport_layer = |p: Pos2| -> bool {
+        let joy_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("edit_fly_joystick_area"));
+        let alt_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("edit_fly_altitude_area"));
+        let mobile_ui_on = rustudio_core::rustudio_settings::mobile_ui();
+        let is_viewport_layer = |ed: &Editor, p: Pos2| -> bool {
             if modal_open && !immersive {
                 return false;
             }
             match ctx.layer_id_at(p) {
                 None => true,
-                Some(l) => l == vp_layer || l.order == egui::Order::Background,
+                Some(l) => {
+                    l == vp_layer
+                        || l.order == egui::Order::Background
+                        || ((l == joy_layer || l == alt_layer)
+                            && !ed.mobile_ui.joystick_active
+                            && ed.mobile_ui.altitude_touch.is_none()
+                            && ((!mobile_ui_on && (ed.drag.is_some() || ed.part_drag.is_some()))
+                                || ed.plugin_ui.core_gui_at(p)
+                                || ed.plugin_ui.core_adornment_at(p, 14.0)))
+                }
             }
         };
-        let (ptr_hover, ptr_interact, ptr_press_origin) = ctx.input(|i| {
+        let (ptr_hover, ptr_interact, ptr_press_origin, raw_touch_pos) = ctx.input(|i| {
+            let touch_p = i.events.iter().rev().find_map(|ev| match *ev {
+                egui::Event::Touch {
+                    phase: egui::TouchPhase::Start | egui::TouchPhase::Move,
+                    pos,
+                    ..
+                } => Some(pos),
+                _ => None,
+            });
             (
                 i.pointer.hover_pos(),
                 i.pointer.interact_pos(),
                 i.pointer.press_origin(),
+                touch_p,
             )
         });
+        // On iOS/Android `Event::PointerGone` is stripped so `ptr_hover` stays
+        // pinned to the last tapped Ribbon/Explorer button until overwritten.
+        // Prefer live press/touch positions over stale hover so touching the 3D
+        // viewport after clicking Move/Scale/Rotate never locks into `Sense::hover()`.
+        let active_ptr = ptr_press_origin
+            .or(raw_touch_pos)
+            .or(ptr_interact)
+            .or(ptr_hover);
         let vp_drag_active = self.drag.is_some()
             || self.pinch_scale.is_some()
             || self.part_drag.is_some()
             || self.marquee.is_some()
             || self.mobile_ui.look_touch.is_some();
         let over_ui_layer = ui_popup_open
-            || ptr_press_origin.is_some_and(|p| !is_viewport_layer(p))
-            || (!vp_drag_active && ptr_hover.or(ptr_interact).is_some_and(|p| !is_viewport_layer(p)));
+            || ptr_press_origin.is_some_and(|p| !is_viewport_layer(self, p))
+            || (!vp_drag_active && active_ptr.is_some_and(|p| !is_viewport_layer(self, p)));
         let over_selector = native_view_selector
             && !driving_play
             && !over_ui_layer
-            && ptr_hover
-                .or(ptr_interact)
-                .or(ptr_press_origin)
-                .is_some_and(|p| selector.contains(p));
+            && active_ptr
+                .is_some_and(|p| selector.contains(p) && !self.plugin_ui.core_gui_at(p));
         let resp = ui.allocate_rect(
             rect,
             if over_selector || over_ui_layer {
@@ -2281,9 +2308,9 @@ impl Editor {
         let pointer = if over_ui_layer {
             None
         } else {
-            resp.hover_pos()
-                .or_else(|| resp.interact_pointer_pos())
-                .filter(|&p| is_viewport_layer(p))
+            resp.interact_pointer_pos()
+                .or_else(|| resp.hover_pos())
+                .filter(|&p| is_viewport_layer(self, p))
         };
         let has_touch = !over_ui_layer && ctx.input(|i| i.any_touches() || i.pointer.any_down());
         let plugin_owns_viewport = self.native_plugins_own_viewport();
@@ -2598,6 +2625,7 @@ impl Editor {
             && !context_menu_open
             && !brushing
             && !picking_ref
+            && !self.plugin_ui.adorn_or_gui_taken
             && !gui_gizmo_took
             && !self.gui_gizmo.is_dragging()
             && !self.gui_gizmo.is_editing_text()
@@ -2618,16 +2646,32 @@ impl Editor {
                 }
                 match phase {
                     egui::TouchPhase::Start => {
+                        let pad_busy = self.mobile_ui.joystick_active || self.mobile_ui.altitude_touch.is_some();
                         if !rect.contains(pos)
-                            || !is_viewport_layer(pos)
-                            || in_pad_zone(pos)
-                            || self.gui_gizmo_wants_pointer(rect, pos)
                             || self.plugin_ui.core_gui_at(pos)
+                            || self.plugin_ui.core_adornment_at(pos, 14.0)
+                            || self.gui_gizmo_wants_pointer(rect, pos)
                         {
                             continue;
                         }
+                        // Allow grabbing a visible Move/Scale/Rotate gizmo handle even if it
+                        // overlaps the idle fly pad zone in a compact Desktop viewport.
+                        let hit_handle = (self.drag.is_none() && self.pinch_scale.is_none())
+                            .then(|| self.handle_at(rect, &handles, pos))
+                            .flatten();
+                        if let Some(h) = hit_handle.filter(|_| !pad_busy && (is_viewport_layer(self, pos) || in_pad_zone(pos))) {
+                            self.mobile_ui.context_popover = None;
+                            self.mobile_ui.look_touch = None;
+                            self.mobile_ui.long_press = None;
+                            self.start_drag_with_touch(rect, h, pos, Some(id));
+                            gizmo_touch_ids_used.push(id);
+                            continue;
+                        }
+                        if !is_viewport_layer(self, pos) || in_pad_zone(pos) {
+                            continue;
+                        }
                         if self.drag.is_none() && self.pinch_scale.is_none() {
-                            if let Some(h) = self.handle_at(rect, &handles, pos) {
+                            if let Some(h) = hit_handle {
                                 self.mobile_ui.context_popover = None;
                                 self.mobile_ui.look_touch = None;
                                 self.mobile_ui.long_press = None;
@@ -2834,6 +2878,9 @@ impl Editor {
         let mut suppress_click_after_long_press = false;
         // Touch / Mobile UI Edit camera look-around, pinch-to-scale (main editing),
         // 2-finger pan, and stationary long-press Quick Context Popover.
+        // Only lock touch look when the press hit a plugin's 3D adornment or 2D
+        // CoreGui (`adorn_or_gui_taken`), NOT on `press_taken` (which is true for
+        // any active PluginMouse like SelectDragger even on empty sky).
         let plugin_adorn_dragging = self.plugin_ui.adorn_or_gui_taken;
         if ui_popup_open
             || native_plugin_dragging
@@ -2879,12 +2926,12 @@ impl Editor {
             // the fly joystick, it stays Cancelled until lifted so pausing mid-camera-move
             // never opens the menu.
             use crate::mobile_ui::LongPressPhase;
-            if mobile_on
-                && self.mobile_ui.layout.long_press_menu
-                && !box_select_active
-                && !self.mobile_ui.hud_hidden
-                && !plugin_owns_viewport
-            {
+            let allow_long_press = if mobile_on {
+                self.mobile_ui.layout.long_press_menu && !self.mobile_ui.hud_hidden
+            } else {
+                rustudio_core::rustudio_settings::touch_device() || !raw_touch_events.is_empty()
+            };
+            if allow_long_press && !box_select_active && !plugin_owns_viewport {
                 let (primary_down, primary_pressed, cur_pos, multi_touch) = ctx.input(|i| (
                     i.pointer.primary_down(),
                     i.pointer.primary_pressed(),
@@ -2932,21 +2979,28 @@ impl Editor {
                                         self.game.doc.selection = vec![r];
                                     }
                                 }
-                                let ray = self.game.cam.ray(rect, pos);
-                                let dist = self.ray_distance(&ray).unwrap_or_else(|| {
-                                    if ray.dir.y.abs() > 1e-3 && (0.0 - ray.origin.y) / ray.dir.y > 0.0 {
-                                        ((0.0 - ray.origin.y) / ray.dir.y).min(80.0)
-                                    } else {
-                                        18.0
-                                    }
-                                });
-                                let world_pos = ray.origin + ray.dir * dist.clamp(4.0, 80.0);
-                                self.mobile_ui.context_popover = Some(crate::mobile_ui::TouchContextPopover {
-                                    screen_pos: pos,
-                                    hit_part: hit,
-                                    world_pos,
-                                });
-                                log::info!("mobile_ctx: popover opened (hit={})", hit.is_some());
+                                if mobile_on {
+                                    let ray = self.game.cam.ray(rect, pos);
+                                    let dist = self.ray_distance(&ray).unwrap_or_else(|| {
+                                        if ray.dir.y.abs() > 1e-3 && (0.0 - ray.origin.y) / ray.dir.y > 0.0 {
+                                            ((0.0 - ray.origin.y) / ray.dir.y).min(80.0)
+                                        } else {
+                                            18.0
+                                        }
+                                    });
+                                    let world_pos = ray.origin + ray.dir * dist.clamp(4.0, 80.0);
+                                    self.mobile_ui.context_popover = Some(crate::mobile_ui::TouchContextPopover {
+                                        screen_pos: pos,
+                                        hit_part: hit,
+                                        world_pos,
+                                    });
+                                    log::info!("mobile_ctx: popover opened (hit={})", hit.is_some());
+                                } else {
+                                    // Desktop UI on touchscreen: open Studio's full right-click
+                                    // context menu (Cut/Copy/Paste/Duplicate/Delete/Group/Insert...).
+                                    self.ui.viewport_menu_pos = Some(pos);
+                                    self.ui.viewport_menu_rect = None;
+                                }
                             } else {
                                 ctx.request_repaint_after(std::time::Duration::from_millis(40));
                             }
@@ -2954,10 +3008,11 @@ impl Editor {
                     } else if primary_pressed && !gesture_busy && resp.is_pointer_button_down_on() {
                         if let Some(pos) = cur_pos {
                             if rect.contains(pos)
-                                && is_viewport_layer(pos)
+                                && is_viewport_layer(self, pos)
                                 && !in_pad_zone(pos)
-                                && !self.gui_gizmo_wants_pointer(rect, pos)
                                 && !self.plugin_ui.core_gui_at(pos)
+                                && !self.plugin_ui.core_adornment_at(pos, 14.0)
+                                && !self.gui_gizmo_wants_pointer(rect, pos)
                                 && self.handle_at(rect, &handles, pos).is_none()
                             {
                                 self.mobile_ui.long_press = Some((
@@ -3001,10 +3056,11 @@ impl Editor {
                 match phase {
                     egui::TouchPhase::Start => {
                         if rect.contains(pos)
-                            && is_viewport_layer(pos)
+                            && is_viewport_layer(self, pos)
                             && !in_pad_zone(pos)
-                            && !self.gui_gizmo_wants_pointer(rect, pos)
                             && !self.plugin_ui.core_gui_at(pos)
+                            && !self.plugin_ui.core_adornment_at(pos, 14.0)
+                            && !self.gui_gizmo_wants_pointer(rect, pos)
                             && self.drag.is_none()
                             && self.part_drag.is_none()
                             && self.handle_at(rect, &handles, pos).is_none()
@@ -3028,6 +3084,7 @@ impl Editor {
                                 && self.mobile_ui.viewport_touches.len() == 1
                                 && !self.mobile_ui.suppress_look_until_no_touches
                                 && !on_selected_part
+                                && !self.plugin_ui.adorn_or_gui_taken
                             {
                                 self.mobile_ui.look_touch = Some((id, pos));
                             }
@@ -3062,7 +3119,7 @@ impl Editor {
             let two_finger_viewport_gesture = !self.mobile_ui.joystick_active
                 && self.mobile_ui.altitude_touch.is_none()
                 && self.drag.is_none()
-                && multi_touch.is_some_and(|mt| is_viewport_layer(mt.center_pos));
+                && multi_touch.is_some_and(|mt| is_viewport_layer(self, mt.center_pos));
             let split_cam = self.mobile_anim_split_active();
             let raw_two_fingers = !self.mobile_ui.joystick_active
                 && self.mobile_ui.altitude_touch.is_none()
@@ -3139,6 +3196,7 @@ impl Editor {
                         && secondary_look_delta != Vec2::ZERO
                         && !long_press_fired
                         && !long_press_holding_still
+                        && !self.plugin_ui.adorn_or_gui_taken
                         && self.drag.is_none()
                         && self.part_drag.is_none()
                         && self.marquee.is_none()
@@ -3170,9 +3228,12 @@ impl Editor {
                     && delta != Vec2::ZERO
                 {
                     let press_on_pad = ptr_press_origin.is_some_and(in_pad_zone);
-                    let press_on_ui = ptr_press_origin.is_some_and(|p| !is_viewport_layer(p));
+                    let press_on_ui = ptr_press_origin.is_some_and(|p| !is_viewport_layer(self, p));
+                    let press_on_plugin = ptr_press_origin.is_some_and(|p| {
+                        self.plugin_ui.core_gui_at(p) || self.plugin_ui.core_adornment_at(p, 14.0)
+                    });
                     let press_on_gui = ptr_press_origin.is_some_and(|p| self.gui_gizmo_wants_pointer(rect, p));
-                    if !press_on_pad && !press_on_ui && !press_on_gui {
+                    if !press_on_pad && !press_on_ui && !press_on_plugin && !press_on_gui {
                         self.mobile_ui.context_popover = None;
                         let prefs = crate::studio_settings::camera_prefs();
                         if split_cam {
@@ -3781,6 +3842,12 @@ impl Editor {
             self.draw_drag_overlays(&painter, rect);
             self.draw_viewport_hud(ui, rect);
             self.draw_drag_hotkeys(&painter, rect);
+        }
+        // Paint CoreGui 2D ScreenGuis (floating plugin windows, dialogs, menus)
+        // above Studio's 3D gizmos, selection boxes, and ViewCube, matching
+        // Roblox Studio's layer order.
+        if !immersive && !playing && show_gui {
+            self.plugin_ui.flush_core_gui(&painter);
         }
         // A Toolbox card dragged here: preview and drop (src/toolbox/glue.rs).
         if !driving
@@ -4948,7 +5015,9 @@ impl Editor {
             k[10] = center.y.to_bits();
             k
         };
-        let pointer = ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()));
+        let pointer = ui
+            .input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()))
+            .filter(|p| !self.plugin_ui.core_gui_at(*p));
         let selector_bytes = |id: &str| -> Option<Vec<u8>> {
             if let Some(b) = rustudio_core::assets::read_local_bytes(id, None) {
                 return Some(b.as_ref().clone());

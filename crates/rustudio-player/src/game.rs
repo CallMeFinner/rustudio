@@ -83,6 +83,14 @@ pub struct Game {
     pub multi_touch: crate::touch::MultiTouchTracker,
     pub(crate) multi_touch_active_frame: bool,
     pub(crate) multi_touch_frame_events: Vec<(crate::touch::TouchEvent, bool)>,
+    /// Native hotbar slot captured by an active touch finger (`touch_id -> (start_slot, cur_pos)`).
+    pub(crate) hotbar_touch_slot: std::collections::HashMap<u32, (usize, egui::Pos2)>,
+    /// Native hotbar slots tapped via direct touch this frame (drained in `game_viewport`).
+    pub(crate) pending_hotbar_touch_slots: Vec<usize>,
+    /// Native hotbar slot drag-to-reorder moves `(from, to)` queued via touch this frame.
+    pub(crate) pending_hotbar_slot_moves: Vec<(usize, usize)>,
+    /// Active mouse drag source slot index on the native hotbar.
+    pub(crate) hotbar_mouse_drag: Option<usize>,
     /// A key (or a console's mouse) was used on a device without them.
     pub input_flip: InputFlip,
     /// The modifier keys last frame (LeftAlt, Shift and Ctrl count as keys
@@ -271,6 +279,17 @@ impl Game {
         if self.device.is_none() && self.force_native_touch {
             return true;
         }
+        #[cfg(target_os = "android")]
+        if rustudio_core::android_ffi::is_chromeos() && !rustudio_core::rustudio_settings::mobile_ui() {
+            return false;
+        }
+        #[cfg(target_os = "ios")]
+        if rustudio_core::ios_ffi::is_ipad()
+            && rustudio_core::ios_ffi::has_hardware_keyboard()
+            && !rustudio_core::rustudio_settings::mobile_ui()
+        {
+            return false;
+        }
         self.device.is_none()
             && (cfg!(any(target_os = "android", target_os = "ios"))
                 || (cfg!(target_arch = "wasm32")
@@ -315,7 +334,7 @@ impl Game {
             }
             None => Default::default(),
         };
-        if d.simulated && !(d.flags.keyboard && d.flags.mouse) && self.input_flip != InputFlip::None {
+        if (d.simulated || self.native_touch_mode()) && !(d.flags.keyboard && d.flags.mouse) && self.input_flip != InputFlip::None {
             d.flip = true;
             d.flags.keyboard = true;
             d.flags.mouse = true;
@@ -435,6 +454,10 @@ impl Game {
             multi_touch: Default::default(),
             multi_touch_active_frame: false,
             multi_touch_frame_events: Vec::new(),
+            hotbar_touch_slot: std::collections::HashMap::new(),
+            pending_hotbar_touch_slots: Vec::new(),
+            pending_hotbar_slot_moves: Vec::new(),
+            hotbar_mouse_drag: None,
             input_flip: InputFlip::None,
             mods_prev: egui::Modifiers::NONE,
             controller_on: false,
@@ -610,7 +633,9 @@ impl Game {
             let pressed = |on: bool, was: bool| on && !was;
             let mod_down = pressed(mods.alt, self.mods_prev.alt) || pressed(mods.shift, self.mods_prev.shift) || pressed(mods.ctrl, self.mods_prev.ctrl);
             self.mods_prev = mods;
-            if (!taps.is_empty() || mod_down) && !self.controller_on && self.device.as_ref().is_some_and(|v| !v.device.flags().keyboard) {
+            let can_flip = self.device.as_ref().is_some_and(|v| !v.device.flags().keyboard)
+                || self.native_touch_mode();
+            if (!taps.is_empty() || mod_down) && !self.controller_on && can_flip {
                 self.input_flip = InputFlip::Key;
             }
             // The open menu takes the keys (R, L); the game hears none.
@@ -1179,5 +1204,21 @@ mod native_safe_inset_tests {
         };
         let xf = rustudio_render::scene::xform_of(&g.doc, cam_ref).expect("Camera CFrame");
         assert!((xf.pos - Vec3::new(-12.0, 34.0, 56.0)).length() < 1e-3);
+    }
+
+    #[test]
+    fn native_touch_mode_allows_keyboard_input_flip() {
+        let mut g = Game::new(None);
+        g.force_native_touch = true;
+        g.viewport_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        assert!(g.native_touch_mode());
+        let d0 = g.device_input();
+        assert!(d0.flags.touch && !d0.flags.keyboard);
+
+        g.input_flip = InputFlip::Key;
+        let d1 = g.device_input();
+        assert!(d1.flip);
+        assert!(d1.flags.keyboard && d1.flags.mouse);
+        assert_eq!(d1.flags.preferred, rustudio_core::devices::Preferred::KeyboardAndMouse);
     }
 }

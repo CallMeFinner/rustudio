@@ -122,8 +122,16 @@ fn is_poll_timeout(err: &tungstenite::Error) -> bool {
     )
 }
 
+fn sid_prefix(sid: &str) -> &str {
+    &sid[..sid.len().min(6)]
+}
+
 fn relay_worker(ws_url: String, shared: Arc<Mutex<SharedState>>, rx: Receiver<OutMsg>) {
     let mut attempt: u32 = 0;
+    let sid_tag = {
+        let st = shared.lock().unwrap();
+        sid_prefix(&st.session_id).to_string()
+    };
 
     loop {
         {
@@ -133,6 +141,7 @@ fn relay_worker(ws_url: String, shared: Arc<Mutex<SharedState>>, rx: Receiver<Ou
             }
             st.repaint();
         }
+        log::info!(target: "rustudio::mcp", "relay connecting (sid={sid_tag}, attempt={attempt}, url={ws_url})");
 
         let conn = tungstenite::connect(&ws_url);
         let mut ws = match conn {
@@ -152,6 +161,7 @@ fn relay_worker(ws_url: String, shared: Arc<Mutex<SharedState>>, rx: Receiver<Ou
                 };
                 if let Err(e) = ws.send(Message::Text(reg.into())) {
                     attempt = attempt.saturating_add(1);
+                    log::warn!(target: "rustudio::mcp", "relay register send failed (sid={sid_tag}, attempt={attempt}): {e}");
                     let mut st = shared.lock().unwrap();
                     st.state = WebState::Reconnecting {
                         attempt,
@@ -167,6 +177,7 @@ fn relay_worker(ws_url: String, shared: Arc<Mutex<SharedState>>, rx: Receiver<Ou
             }
             Err(e) => {
                 attempt = attempt.saturating_add(1);
+                log::warn!(target: "rustudio::mcp", "relay connect failed (sid={sid_tag}, attempt={attempt}): {e}");
                 {
                     let mut st = shared.lock().unwrap();
                     st.state = WebState::Reconnecting {
@@ -191,13 +202,23 @@ fn relay_worker(ws_url: String, shared: Arc<Mutex<SharedState>>, rx: Receiver<Ou
             loop {
                 match rx.try_recv() {
                     Ok(OutMsg::Shutdown) => {
+                        log::info!(target: "rustudio::mcp", "relay shutting down (sid={sid_tag})");
                         let _ = ws.close(None);
                         return;
                     }
                     Ok(OutMsg::ReconnectNow) => {
-                        let _ = ws.close(None);
-                        reconnect_now = true;
-                        break 'connected;
+                        // Probe an already-open socket with a ping instead of
+                        // tearing it down: closing a healthy socket on mobile
+                        // resume would abort any in-flight MCP tool call. If the
+                        // OS dropped the TCP stream while asleep, the send fails
+                        // immediately and triggers an immediate reconnect.
+                        last_ping = Instant::now();
+                        let ping = json!({ "type": "ping" }).to_string();
+                        if let Err(e) = ws.send(Message::Text(ping.into())) {
+                            log::info!(target: "rustudio::mcp", "relay probe on resume failed, reconnecting (sid={sid_tag}): {e}");
+                            reconnect_now = true;
+                            break 'connected;
+                        }
                     }
                     Ok(OutMsg::SendJson(payload)) => {
                         if let Err(e) = ws.send(Message::Text(payload.into())) {
@@ -283,14 +304,13 @@ fn relay_worker(ws_url: String, shared: Arc<Mutex<SharedState>>, rx: Receiver<Ou
                 true
             } else {
                 attempt = attempt.saturating_add(1);
-                st.state = WebState::Reconnecting {
-                    attempt,
-                    reason: if disconnect_reason.is_empty() {
-                        "disconnected".to_string()
-                    } else {
-                        disconnect_reason
-                    },
+                let reason = if disconnect_reason.is_empty() {
+                    "disconnected".to_string()
+                } else {
+                    disconnect_reason
                 };
+                log::warn!(target: "rustudio::mcp", "relay disconnected (sid={sid_tag}, attempt={attempt}): {reason}");
+                st.state = WebState::Reconnecting { attempt, reason };
                 st.repaint();
                 false
             }
@@ -345,6 +365,12 @@ fn handle_relay_frame(text: &str, shared: &Arc<Mutex<SharedState>>, attempt: &mu
             if let Some(u) = msg.get("mcp_url").and_then(|v| v.as_str()) {
                 st.mcp_url = Some(u.to_string());
             }
+            log::info!(
+                target: "rustudio::mcp",
+                "relay registered (sid={}, url={})",
+                sid_prefix(&st.session_id),
+                st.mcp_url.as_deref().unwrap_or("")
+            );
             st.repaint();
             None
         }
@@ -384,6 +410,11 @@ fn handle_relay_frame(text: &str, shared: &Arc<Mutex<SharedState>>, attempt: &mu
             let client_id = msg.get("client_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
             if !auth_id.is_empty() {
                 let mut st = shared.lock().unwrap();
+                log::info!(
+                    target: "rustudio::mcp",
+                    "oauth request received (sid={}, client={client_name})",
+                    sid_prefix(&st.session_id)
+                );
                 st.auth_requests.push_back(PendingAuth {
                     auth_id,
                     client_name,
@@ -420,6 +451,11 @@ fn handle_relay_frame(text: &str, shared: &Arc<Mutex<SharedState>>, attempt: &mu
                 }
                 let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
                 let mut st = shared.lock().unwrap();
+                log::info!(
+                    target: "rustudio::mcp",
+                    "tool call queued (sid={}, tool={name}, client={client})",
+                    sid_prefix(&st.session_id)
+                );
                 st.incoming_jobs.push_back(Job {
                     tool: name.to_string(),
                     args,
@@ -450,6 +486,11 @@ fn handle_relay_frame(text: &str, shared: &Arc<Mutex<SharedState>>, attempt: &mu
                 .unwrap_or("relay error")
                 .to_string();
             let mut st = shared.lock().unwrap();
+            log::warn!(
+                target: "rustudio::mcp",
+                "relay error (sid={}): {message}",
+                sid_prefix(&st.session_id)
+            );
             st.state = WebState::Error(message);
             st.repaint();
             None
@@ -560,6 +601,11 @@ impl WebTransport {
     /// Triggers an immediate reconnect when returning from mobile background.
     pub fn on_resumed(&self) {
         let _ = self.tx.send(OutMsg::ReconnectNow);
+    }
+
+    pub fn has_pending_work(&self) -> bool {
+        let st = self.shared.lock().unwrap();
+        !st.incoming_jobs.is_empty() || !st.auth_requests.is_empty()
     }
 
     pub fn drain_jobs(&mut self) -> Vec<Job> {
@@ -777,6 +823,83 @@ mod tests {
             thread::sleep(Duration::from_millis(15));
         }
         assert!(got_auth && got_job);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn on_resumed_probes_connected_socket_without_closing() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_url = format!("ws://{addr}/__mcp_ws");
+
+        let server = thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut ws = tungstenite::accept(sock).unwrap();
+
+            let Message::Text(reg_txt) = ws.read().unwrap() else {
+                panic!("expected register text");
+            };
+            let reg: J = serde_json::from_str(reg_txt.as_str()).unwrap();
+            assert_eq!(reg["type"], "register");
+
+            ws.send(Message::Text(
+                json!({
+                    "type": "registered",
+                    "session": "resumesession123",
+                    "mcp_url": "https://web.rustudio.org/__mcp/resumesession123"
+                })
+                .to_string()
+                .into(),
+            ))
+            .unwrap();
+
+            // After client calls on_resumed(), it must probe with a ping rather
+            // than closing the live WebSocket.
+            let Message::Text(ping_txt) = ws.read().unwrap() else {
+                panic!("expected ping text frame, got close/other");
+            };
+            let ping: J = serde_json::from_str(ping_txt.as_str()).unwrap();
+            assert_eq!(ping["type"], "ping");
+            ws.send(Message::Text(json!({ "type": "pong" }).to_string().into()))
+                .unwrap();
+            // Send a clients update on the SAME socket to prove it stayed open.
+            ws.send(Message::Text(
+                json!({
+                    "type": "clients",
+                    "clients": [{ "name": "Still Alive" }],
+                    "oauth_clients": []
+                })
+                .to_string()
+                .into(),
+            ))
+            .unwrap();
+            // Keep socket open briefly until the client drops.
+            let _ = ws.read();
+        });
+
+        let ctx = egui::Context::default();
+        let t = WebTransport::start_with_url(
+            ws_url,
+            "resumesession123".into(),
+            "tok_secret_123456".into(),
+            true,
+            json!({"title": "Baseplate"}),
+            ctx,
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && t.state() != WebState::Connected {
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(t.state(), WebState::Connected);
+        t.on_resumed();
+        while Instant::now() < deadline && t.clients().is_empty() {
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(t.state(), WebState::Connected);
+        assert_eq!(t.clients()[0].name, "Still Alive");
+        drop(t);
         server.join().unwrap();
     }
 

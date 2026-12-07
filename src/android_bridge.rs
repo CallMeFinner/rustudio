@@ -145,18 +145,127 @@ pub fn sync_keyboard(_wants_keyboard: bool) -> bool {
     false
 }
 
+#[cfg(target_os = "android")]
+mod android_ime_state {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    pub struct State {
+        pub shown: bool,
+        pub shown_at: Option<Instant>,
+        pub hide_since: Option<Instant>,
+    }
+
+    pub static STATE: Mutex<State> = Mutex::new(State {
+        shown: false,
+        shown_at: None,
+        hide_since: None,
+    });
+
+    pub fn note_shown() {
+        if let Ok(mut st) = STATE.lock() {
+            st.shown = true;
+            st.shown_at = Some(Instant::now());
+            st.hide_since = None;
+        }
+    }
+
+    pub fn note_hidden() {
+        if let Ok(mut st) = STATE.lock() {
+            st.shown = false;
+            st.shown_at = None;
+            st.hide_since = None;
+        }
+    }
+
+    pub fn recently_shown(within: Duration) -> bool {
+        STATE
+            .lock()
+            .ok()
+            .and_then(|st| st.shown_at)
+            .is_some_and(|t| t.elapsed() <= within)
+    }
+}
+
+pub fn keyboard_recently_shown(within: std::time::Duration) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        return android_ime_state::recently_shown(within);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = within;
+        false
+    }
+}
+
+/// Edge-triggered, debounced Android soft-keyboard controller backed by
+/// `RustudioActivity`'s `ImeBridgeView`. Shares state with `show_keyboard_now`
+/// and `hide_keyboard_now` so manual show/hide calls never desync debounce
+/// tracking, and syncs user-initiated keyboard dismissal back to egui focus.
+#[cfg(target_os = "android")]
+pub fn sync_android_keyboard(ctx: &eframe::egui::Context) {
+    let focused_is_readonly_select = ctx.memory(|m| {
+        m.focused() == Some(eframe::egui::Id::new(crate::assistant::ui::ASSISTANT_SELECT_EDIT_ID))
+    });
+    let wants_ime = !focused_is_readonly_select
+        && (ctx.output(|o| o.ime.is_some()) || ctx.text_edit_focused());
+    let blurred = rustudio_core::android_ffi::take_input_blurred();
+
+    let Ok(mut st) = android_ime_state::STATE.lock() else { return };
+    if blurred && st.shown && st.shown_at.is_none_or(|t| t.elapsed() > std::time::Duration::from_millis(450)) {
+        st.shown = false;
+        st.shown_at = None;
+        st.hide_since = None;
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
+        return;
+    }
+
+    if wants_ime {
+        st.hide_since = None;
+        if !st.shown {
+            st.shown = true;
+            st.shown_at = Some(std::time::Instant::now());
+            rustudio_core::android_ffi::show_keyboard();
+        }
+        // Keep draining `ImeBridgeView` commits promptly even on static screens (e.g. Start Page).
+        ctx.request_repaint_after(std::time::Duration::from_millis(33));
+    } else if st.shown {
+        let now = std::time::Instant::now();
+        let since = *st.hide_since.get_or_insert(now);
+        if now.duration_since(since) >= std::time::Duration::from_millis(180) {
+            st.shown = false;
+            st.shown_at = None;
+            st.hide_since = None;
+            rustudio_core::android_ffi::hide_keyboard();
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        }
+    }
+}
+
 pub fn keep_keyboard_alive() {}
 pub fn show_keyboard_now() {
     #[cfg(target_os = "ios")]
     rustudio_core::ios_ffi::show_keyboard();
     #[cfg(target_os = "android")]
-    rustudio_core::android_ffi::show_keyboard();
+    {
+        android_ime_state::note_shown();
+        rustudio_core::android_ffi::show_keyboard();
+    }
 }
 pub fn hide_keyboard_now() {
     #[cfg(target_os = "ios")]
     rustudio_core::ios_ffi::hide_keyboard();
     #[cfg(target_os = "android")]
-    rustudio_core::android_ffi::hide_keyboard();
+    {
+        android_ime_state::note_hidden();
+        rustudio_core::android_ffi::hide_keyboard();
+    }
     #[cfg(target_arch = "wasm32")]
     {
         if let Some(win) = web_sys::window() {

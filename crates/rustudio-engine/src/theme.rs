@@ -549,6 +549,9 @@ pub fn dock_style(style: &egui::Style) -> egui_dock::Style {
     s.tab.tab_body.bg_fill = panel();
     s.tab.tab_body.inner_margin = egui::Margin::same(4);
     s.separator.width = f32::from_bits(SLOT_DOCK_SEPARATOR_WIDTH.load(Ordering::Relaxed));
+    if rustudio_core::rustudio_settings::touch_device() {
+        s.separator.extra_interact_width = 22.0;
+    }
     s.separator.color_idle = divider();
     s.separator.color_hovered = accent();
     s.separator.color_dragged = select();

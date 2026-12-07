@@ -2,6 +2,7 @@ use egui::{Event, Modifiers, MouseWheelUnit, Pos2, TouchId, TouchPhase, Vec2};
 use rustudio_core::time::Instant;
 
 const START_DISTANCE: f32 = 10.0;
+const HOLD_PASS_S: f32 = 0.16;
 const MIN_FLING: f32 = 240.0;
 const STOP_SPEED: f32 = 40.0;
 const FRICTION: f32 = 3.2;
@@ -16,13 +17,14 @@ enum Mode {
 
 /// Converts single-finger vertical touch drags over scrollable UI into
 /// `Event::MouseWheel` deltas with fling inertia, while passing short taps,
-/// horizontal drags, multi-touch gestures, and ineligible regions (viewport,
-/// joystick, customizer) through unchanged.
+/// stationary long-press holds, horizontal drags, multi-touch gestures, and
+/// ineligible regions (viewport, joystick, customizer) through unchanged.
 pub struct TouchScroll {
     mode: Mode,
     id: Option<TouchId>,
     start: Pos2,
     last: Pos2,
+    hold_elapsed: f32,
     held: Vec<Event>,
     velocity: Vec2,
     fling: bool,
@@ -36,6 +38,7 @@ impl Default for TouchScroll {
             id: None,
             start: Pos2::ZERO,
             last: Pos2::ZERO,
+            hold_elapsed: 0.0,
             held: Vec::new(),
             velocity: Vec2::ZERO,
             fling: false,
@@ -54,6 +57,12 @@ fn wheel(delta: Vec2) -> Event {
 }
 
 impl TouchScroll {
+    /// True while a single finger is held still awaiting either a scroll drag
+    /// or the stationary long-press timeout (`HOLD_PASS_S`).
+    pub fn pending_hold(&self) -> bool {
+        self.mode == Mode::Pending
+    }
+
     pub fn process(&mut self, raw: &mut egui::RawInput, eligible: impl Fn(Pos2) -> bool) -> bool {
         let now = Instant::now();
         let dt = now.duration_since(self.tick).as_secs_f32().clamp(0.008, 0.1);
@@ -70,6 +79,7 @@ impl TouchScroll {
         let events = std::mem::take(&mut raw.events);
         let mut out = Vec::with_capacity(events.len() + 2);
         let mut moved = Vec2::ZERO;
+        let mut started_this_frame = false;
         for event in events {
             match &event {
                 Event::Touch { id, phase, pos, .. } => {
@@ -78,6 +88,8 @@ impl TouchScroll {
                             self.id = Some(*id);
                             self.start = *pos;
                             self.last = *pos;
+                            self.hold_elapsed = 0.0;
+                            started_this_frame = true;
                             self.held.clear();
                             self.velocity = Vec2::ZERO;
                             self.fling = false;
@@ -143,6 +155,17 @@ impl TouchScroll {
             }
         }
         let mut repaint = false;
+        // A finger held stationary longer than `HOLD_PASS_S` is a long-press
+        // (e.g. Explorer context menu / drag hold), not a vertical scroll —
+        // release the buffered `PointerButton { pressed: true }` into egui.
+        if self.mode == Mode::Pending && !started_this_frame {
+            self.hold_elapsed += dt;
+            if self.hold_elapsed >= HOLD_PASS_S {
+                self.mode = Mode::Passing;
+                out.append(&mut self.held);
+                repaint = true;
+            }
+        }
         if moved != Vec2::ZERO {
             out.push(wheel(moved));
             self.velocity = self.velocity * 0.5 + (moved / dt) * 0.5;
@@ -278,6 +301,28 @@ mod tests {
             ..Default::default()
         };
         assert!(!ts.process_with_dt(&mut raw, 0.016, |_| false));
+        assert!(raw.events.iter().any(|e| matches!(e, Event::PointerButton { pressed: true, .. })));
+    }
+
+    #[test]
+    fn stationary_hold_flushes_pointer_down_for_long_press() {
+        let mut ts = TouchScroll::default();
+        let mut raw = egui::RawInput {
+            events: vec![touch(1, TouchPhase::Start, 50.0, 50.0), ptr_btn(true, 50.0, 50.0)],
+            ..Default::default()
+        };
+        assert!(!ts.process_with_dt(&mut raw, 0.016, |_| true));
+        assert!(ts.pending_hold());
+        assert!(!raw.events.iter().any(|e| matches!(e, Event::PointerButton { .. })));
+
+        // Advance time while finger stays stationary until HOLD_PASS_S is reached.
+        let mut raw = egui::RawInput::default();
+        assert!(!ts.process_with_dt(&mut raw, 0.08, |_| true));
+        assert!(ts.pending_hold());
+
+        let mut raw = egui::RawInput::default();
+        assert!(ts.process_with_dt(&mut raw, 0.09, |_| true));
+        assert!(!ts.pending_hold());
         assert!(raw.events.iter().any(|e| matches!(e, Event::PointerButton { pressed: true, .. })));
     }
 }
