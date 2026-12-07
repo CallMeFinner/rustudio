@@ -2594,7 +2594,7 @@ impl Editor {
             }
         }
         // -------------------------------------------------- select & gizmo
-        let customizing = self.mobile_ui.customize_mode;
+        let customizing = self.mobile_ui.customize_mode || self.mobile_ui.desktop_fly_customize;
         let gui_gizmo_took = self.gui_gizmo_input(
             &ctx,
             rect,

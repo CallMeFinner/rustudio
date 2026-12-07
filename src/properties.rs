@@ -3059,6 +3059,16 @@ impl Editor {
         }
     }
 
+    /// Drives the floating "Select Color" dialog when opened from the Mobile
+    /// Tool Settings bar while the Properties drawer is closed.
+    pub(crate) fn mobile_color_dialog_ui(&mut self, ctx: &egui::Context) {
+        if self.props.color_dialog.is_none() {
+            return;
+        }
+        let mut edits = Vec::new();
+        self.color_editors_ui(ctx, &mut edits);
+    }
+
     /// The BrickColor popup and the Select Color dialog, when open.
     fn color_editors_ui(&mut self, ctx: &egui::Context, edits: &mut Vec<Edit>) {
         use crate::color_editors::{brick_popup_ui, color_dialog_ui, BrickPick, DialogOut};

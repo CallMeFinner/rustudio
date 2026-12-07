@@ -4576,12 +4576,17 @@ impl eframe::App for RustudioApp {
             let explorer_dragging = crate::explorer::explorer_drag_active(ctx);
             let desktop_dock = !rustudio_core::rustudio_settings::mobile_ui();
             let block_scroll = self.ed.mobile_ui.customize_mode
+                || self.ed.mobile_ui.desktop_fly_customize
                 || self.ed.mobile_ui.script_touch_select
                 || explorer_dragging;
+            let tools_bar_rect = self.ed.mobile_ui.widget_rects.get("tools").copied();
+            let tools_dots_rect = self.ed.mobile_ui.widget_rects.get("tools_dots").copied();
             let scrolling = self.touch_scroll.process(raw, |pos| {
                 if block_scroll
                     || stick_zone.contains(pos)
                     || alt_zone.contains(pos)
+                    || tools_bar_rect.is_some_and(|r| r.expand(6.0).contains(pos))
+                    || tools_dots_rect.is_some_and(|r| r.expand(6.0).contains(pos))
                     || self.ed.plugin_ui.open_widget_contains(pos)
                     || self.ed.plugin_ui.core_gui_at(pos)
                     || self.ed.plugin_ui.core_adornment_at(pos, 14.0)
@@ -5472,18 +5477,20 @@ impl RustudioApp {
                     let _p = rustudio_core::bench::scope("ribbon");
                     ed.studio_ribbon(ui);
                 });
-            egui::Panel::bottom("status")
-                .frame(
-                    egui::Frame::new()
-                        .fill(theme::panel_dark())
-                        .inner_margin(egui::Margin {
-                            left: to_i8(8.0 + side_l.max(bot_corner)),
-                            right: to_i8(8.0 + side_r.max(bot_corner)),
-                            top: 3,
-                            bottom: to_i8(3.0 + bot_pad),
-                        }),
-                )
-                .show(ui, |ui| ed.status_bar(ui));
+            if ed.ui.show_status_bar {
+                egui::Panel::bottom("status")
+                    .frame(
+                        egui::Frame::new()
+                            .fill(theme::panel_dark())
+                            .inner_margin(egui::Margin {
+                                left: to_i8(8.0 + side_l.max(bot_corner)),
+                                right: to_i8(8.0 + side_r.max(bot_corner)),
+                                top: 3,
+                                bottom: to_i8(3.0 + bot_pad),
+                            }),
+                    )
+                    .show(ui, |ui| ed.status_bar(ui));
+            }
             ed.native_plugins_bottom_bars(ui);
         }
 

@@ -312,6 +312,8 @@ impl Editor {
             "show_grid" => (true, Some(self.show_grid)),
             "mobile_ui" => (true, Some(rustudio_core::rustudio_settings::mobile_ui())),
             "fly_pad" => (true, Some(rustudio_core::rustudio_settings::desktop_fly_pad())),
+            "customize_fly_pad" => (!rustudio_core::rustudio_settings::mobile_ui(), Some(self.mobile_ui.desktop_fly_customize)),
+            "show_status_bar" => (true, Some(self.ui.show_status_bar)),
             "show_welds" => (true, Some(self.show_welds)),
             "constraint_details" => (true, Some(self.show_constraint_details)),
             "draw_constraints_on_top" => (true, Some(self.draw_constraints_on_top)),
@@ -858,6 +860,20 @@ impl Editor {
             "fly_pad" => {
                 let on = !rustudio_core::rustudio_settings::desktop_fly_pad();
                 rustudio_core::rustudio_settings::set_desktop_fly_pad(on);
+                if !on {
+                    self.mobile_ui.desktop_fly_customize = false;
+                }
+            }
+            "customize_fly_pad" => {
+                if !rustudio_core::rustudio_settings::desktop_fly_pad() {
+                    rustudio_core::rustudio_settings::set_desktop_fly_pad(true);
+                }
+                self.mobile_ui.desktop_fly_customize = !self.mobile_ui.desktop_fly_customize;
+                self.mobile_ui.desktop_fly_drag = None;
+            }
+            "show_status_bar" => {
+                self.ui.show_status_bar = !self.ui.show_status_bar;
+                self.ui.layout_dirty = true;
             }
             "show_welds" => {
                 self.show_welds = !self.show_welds;

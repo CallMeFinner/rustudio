@@ -181,6 +181,7 @@ pub struct UiState {
     /// layout. A toggle in the session drops it.
     pub show_core_gui_saved: Option<bool>,
     pub show_view_selector: bool,
+    pub show_status_bar: bool,
     /// Set by UI toggles persisted in `layout_store` to flush immediately (important on mobile).
     pub layout_dirty: bool,
     pub grid_size: f32,
@@ -263,6 +264,7 @@ impl Default for UiState {
             show_core_gui: true,
             show_core_gui_saved: None,
             show_view_selector: true,
+            show_status_bar: true,
             layout_dirty: false,
             grid_size: rustudio_core::mech::GRID_SPACING,
             about: false,
@@ -410,8 +412,12 @@ pub const VIEW: &[M] = &[
     I("Zoom Out", "Ctrl+-", "zoom_out"),
     I("Viewport Fullscreen", "F11", "full_screen"),
     I("Mobile UI", "", "mobile_ui"),
-    I("Movement Gizmos", "", "fly_pad"),
+    Sub("Movement Gizmos", &[
+        I("Show Movement Gizmos", "", "fly_pad"),
+        I("Customize Movement Gizmos…", "", "customize_fly_pad"),
+    ]),
     S,
+    I("Show Status Bar", "", "show_status_bar"),
     I("Show View Selector", "", "view_selector"),
     I("Show Wind Direction", "", "wind_direction"),
     Sub("Show Grid", &[
