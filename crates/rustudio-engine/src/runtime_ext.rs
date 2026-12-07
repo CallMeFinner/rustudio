@@ -1452,6 +1452,10 @@ struct QueryCache {
     /// The shared grid `terrain` copies (`rustudio_core::terrain_store`) and
     /// the revision the copy is at, when the SmoothGrid stands for one.
     terrain_shared: Option<(std::sync::Arc<rustudio_core::terrain_store::Shared>, u64)>,
+    /// The voxel bounds of each chunk of `terrain` while it follows a shared
+    /// grid: an update rescans only the chunks that changed for the grid's
+    /// bounds, not every voxel of the grid.
+    terrain_chunk_bounds: rustc_hash::FxHashMap<[i32; 3], ([i32; 3], [i32; 3])>,
     terrain_valid: bool,
     /// The material of the last ray that hit terrain (for its RaycastResult).
     terrain_material: Option<u8>,
@@ -2918,8 +2922,9 @@ fn terrain_state(lua: &Lua) -> mlua::Result<Option<(Ref, std::sync::Arc<rustudio
     let terrain = match lua.app_data_mut::<QueryCache>() {
         Some(c) if c.terrain_valid => c.terrain.clone(),
         Some(mut c) => {
-            use rustudio_core::terrain::Voxels;
+            use rustudio_core::terrain::{bounds_union, voxel_bounds_to_world, Voxels};
             use rustudio_core::terrain_store::{resolve, Update};
+            let all_bounds = |v: &Voxels| v.chunk_keys().filter_map(|k| Some((k, v.chunk_bounds(k)?))).collect();
             let c = &mut *c;
             let w = world(lua)?;
             let d = w.d();
@@ -2932,6 +2937,7 @@ fn terrain_state(lua: &Lua) -> mlua::Result<Option<(Ref, std::sync::Arc<rustudio
                 && c.terrain.as_ref().map(|t| t.0) == r;
             if let (true, Some(shared), Some((_, synced)), Some(t)) = (follows, &shared, c.terrain_shared.as_mut(), c.terrain.as_mut()) {
                 let voxels = std::sync::Arc::make_mut(&mut t.1);
+                let bounds = &mut c.terrain_chunk_bounds;
                 match shared.update(voxels, synced) {
                     Update::Same => {}
                     Update::Chunks(changed) => {
@@ -2939,31 +2945,41 @@ fn terrain_state(lua: &Lua) -> mlua::Result<Option<(Ref, std::sync::Arc<rustudio
                             c.terrain_tris.remove(k);
                             c.terrain_water.remove(k);
                             c.terrain_index.remove(k);
+                            match voxels.chunk_bounds(*k) {
+                                Some(b) => bounds.insert(*k, b),
+                                None => bounds.remove(k),
+                            };
                         }
                     }
                     Update::Whole => {
                         c.terrain_tris.clear();
                         c.terrain_water.clear();
                         c.terrain_index.clear();
+                        *bounds = all_bounds(&*voxels);
                     }
                 }
-                t.2 = voxels.world_bounds();
+                t.2 = bounds.values().copied().reduce(bounds_union).map(voxel_bounds_to_world);
                 c.terrain_source = source.map(<[u8]>::to_vec);
             } else if c.terrain.as_ref().map(|t| t.0) != r || c.terrain_source.as_deref() != source {
                 let decoded = match &shared {
                     Some(s) => {
                         let (v, rev) = s.snapshot();
                         c.terrain_shared = Some((s.clone(), rev));
+                        c.terrain_chunk_bounds = all_bounds(&v);
                         Ok(v)
                     }
                     None => {
                         c.terrain_shared = None;
+                        c.terrain_chunk_bounds.clear();
                         source.map_or(Err(String::new()), Voxels::decode)
                     }
                 };
                 c.terrain = match (r, decoded) {
                     (Some(r), Ok(v)) if v.count() > 0 || shared.is_some() => {
-                        let bounds = v.world_bounds();
+                        let bounds = match &shared {
+                            Some(_) => c.terrain_chunk_bounds.values().copied().reduce(bounds_union).map(voxel_bounds_to_world),
+                            None => v.world_bounds(),
+                        };
                         Some((r, std::sync::Arc::new(v), bounds))
                     }
                     _ => None,

@@ -167,6 +167,17 @@ pub fn voxel_center(v: [i32; 3]) -> [f32; 3] {
     v.map(|c| (c as f32 + 0.5) * VOXEL)
 }
 
+/// The box enclosing two inclusive voxel boxes.
+pub fn bounds_union(a: ([i32; 3], [i32; 3]), b: ([i32; 3], [i32; 3])) -> ([i32; 3], [i32; 3]) {
+    (std::array::from_fn(|i| a.0[i].min(b.0[i])), std::array::from_fn(|i| a.1[i].max(b.1[i])))
+}
+
+/// The world box (studs) of inclusive voxel bounds, as `Voxels::world_bounds`
+/// gives it.
+pub fn voxel_bounds_to_world((lo, hi): ([i32; 3], [i32; 3])) -> ([f32; 3], [f32; 3]) {
+    (lo.map(|c| c as f32 * VOXEL), hi.map(|c| (c + 1) as f32 * VOXEL))
+}
+
 #[inline]
 fn lidx(x: usize, y: usize, z: usize) -> usize {
     x + CS * (z + CS * y)
@@ -807,23 +818,29 @@ impl Voxels {
 
     /// Inclusive min/max voxel coordinates of non-Air voxels.
     pub fn bounds(&self) -> Option<([i32; 3], [i32; 3])> {
+        self.chunks.keys().filter_map(|&k| self.chunk_bounds(k)).reduce(bounds_union)
+    }
+
+    /// Inclusive min/max voxel coordinates of chunk `key`'s non-Air voxels
+    /// (a reader keeping the grid's bounds by chunk rescans only the chunks
+    /// that changed).
+    pub fn chunk_bounds(&self, key: [i32; 3]) -> Option<([i32; 3], [i32; 3])> {
+        let c = self.chunks.get(&key)?;
+        let base = key.map(|c| c << CHUNK_SHIFT);
         let mut lo = [i32::MAX; 3];
         let mut hi = [i32::MIN; 3];
-        for (k, c) in &self.chunks {
-            let base = k.map(|c| c << CHUNK_SHIFT);
-            for y in 0..CS {
-                for z in 0..CS {
-                    let row = &c.from(lidx(0, y, z)).0[..CS];
-                    let Some(x0) = row.iter().position(|&m| m != 0) else {
-                        continue;
-                    };
-                    let x1 = row.iter().rposition(|&m| m != 0).unwrap_or(x0);
-                    let a = [base[0] + x0 as i32, base[1] + y as i32, base[2] + z as i32];
-                    let b = [base[0] + x1 as i32, a[1], a[2]];
-                    for i in 0..3 {
-                        lo[i] = lo[i].min(a[i]);
-                        hi[i] = hi[i].max(b[i]);
-                    }
+        for y in 0..CS {
+            for z in 0..CS {
+                let row = &c.from(lidx(0, y, z)).0[..CS];
+                let Some(x0) = row.iter().position(|&m| m != 0) else {
+                    continue;
+                };
+                let x1 = row.iter().rposition(|&m| m != 0).unwrap_or(x0);
+                let a = [base[0] + x0 as i32, base[1] + y as i32, base[2] + z as i32];
+                let b = [base[0] + x1 as i32, a[1], a[2]];
+                for i in 0..3 {
+                    lo[i] = lo[i].min(a[i]);
+                    hi[i] = hi[i].max(b[i]);
                 }
             }
         }
@@ -832,12 +849,7 @@ impl Voxels {
 
     /// World-space (studs) box enclosing every non-Air voxel.
     pub fn world_bounds(&self) -> Option<([f32; 3], [f32; 3])> {
-        self.bounds().map(|(lo, hi)| {
-            (
-                lo.map(|c| c as f32 * VOXEL),
-                hi.map(|c| (c + 1) as f32 * VOXEL),
-            )
-        })
+        self.bounds().map(voxel_bounds_to_world)
     }
 
     /// Coarse world-space (studs) box enclosing every stored 32³ chunk.
