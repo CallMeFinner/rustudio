@@ -41,7 +41,297 @@ fn assistant_copy_text(ctx: &egui::Context, text: String) {
             return;
         }
     }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    crate::android_bridge::clipboard_set(&text);
     ctx.copy_text(text);
+}
+
+#[derive(Clone, Default)]
+struct TextEditLongPressState {
+    /// `(start_time_s, origin, already_fired)` while finger is held on the field.
+    hold: Option<(f64, Pos2, bool)>,
+    /// Anchor position of the floating Paste/Copy/Cut/Select All pill when open.
+    open_at: Option<Pos2>,
+}
+
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(s.len())
+}
+
+fn paste_text_into_edit(
+    ctx: &egui::Context,
+    edit_id: egui::Id,
+    text: &mut String,
+    clip: &str,
+    single_line: bool,
+) -> bool {
+    let mut normalized = clip.replace("\r\n", "\n").replace('\r', "\n");
+    if single_line {
+        normalized = normalized.replace('\n', " ");
+    }
+    if normalized.is_empty() {
+        return false;
+    }
+    let total_chars = text.chars().count();
+    let mut state = egui::TextEdit::load_state(ctx, edit_id).unwrap_or_default();
+    let (start_c, end_c) = state
+        .cursor
+        .char_range()
+        .map(|r| {
+            let [a, b] = r.sorted_cursors();
+            (usize::from(a.index).min(total_chars), usize::from(b.index).min(total_chars))
+        })
+        .unwrap_or((total_chars, total_chars));
+    let start_b = char_to_byte_idx(text, start_c);
+    let end_b = char_to_byte_idx(text, end_c);
+    text.replace_range(start_b..end_b, &normalized);
+    let new_cursor = start_c + normalized.chars().count();
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(
+            new_cursor,
+        ))));
+    egui::TextEdit::store_state(ctx, edit_id, state);
+    ctx.memory_mut(|m| m.request_focus(edit_id));
+    true
+}
+
+/// Touch long-press (and desktop right-click) floating `Paste | Copy | Cut | Select All`
+/// menu for AI Assistant `TextEdit` fields. Returns `true` if `text` was modified.
+fn assistant_text_edit_long_press_menu(
+    ui: &mut egui::Ui,
+    resp: &egui::Response,
+    text: &mut String,
+    single_line: bool,
+    password: bool,
+) -> bool {
+    const HOLD_SECS: f64 = 0.42;
+    const MAX_DRIFT_DP: f32 = 10.0;
+
+    let ctx = ui.ctx();
+    let state_key = egui::Id::new(("assistant_text_lp", resp.id));
+    let mut st: TextEditLongPressState = ctx
+        .data(|d| d.get_temp::<TextEditLongPressState>(state_key))
+        .unwrap_or_default();
+
+    let (now, primary_down, primary_pressed, press_origin, cur_pos, esc) = ctx.input(|i| {
+        (
+            i.time,
+            i.pointer.primary_down(),
+            i.pointer.primary_pressed(),
+            i.pointer.press_origin(),
+            i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
+            i.key_pressed(egui::Key::Escape),
+        )
+    });
+
+    if resp.secondary_clicked() {
+        let anchor = cur_pos.unwrap_or_else(|| resp.rect.center_top());
+        st.open_at = Some(anchor);
+        st.hold = None;
+    } else if primary_down {
+        let inside = resp.is_pointer_button_down_on()
+            || press_origin.is_some_and(|o| resp.rect.contains(o));
+        if inside {
+            match st.hold {
+                Some((started, origin, fired)) => {
+                    if !fired {
+                        if cur_pos.is_some_and(|p| p.distance(origin) > MAX_DRIFT_DP) {
+                            st.hold = None;
+                        } else if now - started >= HOLD_SECS {
+                            st.hold = Some((started, origin, true));
+                            st.open_at = Some(origin);
+                            crate::android_bridge::haptic(crate::android_bridge::HapticKind::Click);
+                            ctx.request_repaint();
+                        } else {
+                            ctx.request_repaint_after(std::time::Duration::from_millis(32));
+                        }
+                    }
+                }
+                None => {
+                    if let Some(origin) = press_origin.or(cur_pos).filter(|o| resp.rect.contains(*o)) {
+                        st.hold = Some((now, origin, false));
+                        ctx.request_repaint_after(std::time::Duration::from_millis(40));
+                    }
+                }
+            }
+        } else {
+            st.hold = None;
+        }
+    } else {
+        st.hold = None;
+    }
+
+    let mut modified = false;
+    if let Some(anchor) = st.open_at {
+        let screen = ctx.content_rect();
+        let pill_h = 34.0;
+        let est_w = if text.is_empty() { 82.0 } else { 236.0 };
+        let pos = Pos2::new(
+            (anchor.x - est_w * 0.5).clamp(screen.min.x + 8.0, (screen.max.x - est_w - 8.0).max(screen.min.x + 8.0)),
+            (anchor.y - pill_h - 14.0).clamp(screen.min.y + 8.0, (screen.max.y - pill_h - 8.0).max(screen.min.y + 8.0)),
+        );
+
+        let mut close_menu = esc;
+        let area_resp = egui::Area::new(egui::Id::new(("assistant_text_lp_popup", resp.id)))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .interactable(true)
+            .show(ctx, |ui| {
+                Frame::popup(ui.style())
+                    .fill(composer_bg())
+                    .stroke(Stroke::new(1.0, composer_border_focus()))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(6, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let btn_h = 26.0;
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Paste")
+                                            .size(12.5)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(theme::accent())
+                                    .corner_radius(CornerRadius::same(7))
+                                    .min_size(Vec2::new(54.0, btn_h)),
+                                )
+                                .clicked()
+                            {
+                                if let Some(clip) = crate::android_bridge::clipboard_get() {
+                                    if paste_text_into_edit(ctx, resp.id, text, &clip, single_line) {
+                                        modified = true;
+                                        crate::android_bridge::haptic(
+                                            crate::android_bridge::HapticKind::Tick,
+                                        );
+                                    }
+                                }
+                                close_menu = true;
+                            }
+                            if !text.is_empty() && !password {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Copy").size(12.5).color(text_bright()),
+                                        )
+                                        .fill(pill_bg())
+                                        .corner_radius(CornerRadius::same(7))
+                                        .min_size(Vec2::new(48.0, btn_h)),
+                                    )
+                                    .clicked()
+                                {
+                                    let slice = egui::TextEdit::load_state(ctx, resp.id)
+                                        .and_then(|s| s.cursor.char_range())
+                                        .and_then(|range| {
+                                            let [a, b] = range.sorted_cursors();
+                                            let ai = usize::from(a.index);
+                                            let bi = usize::from(b.index);
+                                            if ai < bi {
+                                                let total = text.chars().count();
+                                                let sb = char_to_byte_idx(text, ai.min(total));
+                                                let eb = char_to_byte_idx(text, bi.min(total));
+                                                Some(text[sb..eb].to_string())
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .unwrap_or_else(|| text.clone());
+                                    assistant_copy_text(ctx, slice);
+                                    crate::android_bridge::haptic(
+                                        crate::android_bridge::HapticKind::Tick,
+                                    );
+                                    close_menu = true;
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Cut").size(12.5).color(text_bright()),
+                                        )
+                                        .fill(pill_bg())
+                                        .corner_radius(CornerRadius::same(7))
+                                        .min_size(Vec2::new(42.0, btn_h)),
+                                    )
+                                    .clicked()
+                                {
+                                    let total = text.chars().count();
+                                    let mut edit_st =
+                                        egui::TextEdit::load_state(ctx, resp.id).unwrap_or_default();
+                                    let (sc, ec) = edit_st
+                                        .cursor
+                                        .char_range()
+                                        .and_then(|r| {
+                                            let [a, b] = r.sorted_cursors();
+                                            let ai = usize::from(a.index);
+                                            let bi = usize::from(b.index);
+                                            (ai < bi).then_some((ai.min(total), bi.min(total)))
+                                        })
+                                        .unwrap_or((0, total));
+                                    let sb = char_to_byte_idx(text, sc);
+                                    let eb = char_to_byte_idx(text, ec);
+                                    let cut = text[sb..eb].to_string();
+                                    assistant_copy_text(ctx, cut);
+                                    text.replace_range(sb..eb, "");
+                                    edit_st.cursor.set_char_range(Some(
+                                        egui::text::CCursorRange::one(egui::text::CCursor::new(sc)),
+                                    ));
+                                    egui::TextEdit::store_state(ctx, resp.id, edit_st);
+                                    modified = true;
+                                    crate::android_bridge::haptic(
+                                        crate::android_bridge::HapticKind::Tick,
+                                    );
+                                    close_menu = true;
+                                }
+                            }
+                            if !text.is_empty() {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("All").size(12.5).color(text_bright()),
+                                        )
+                                        .fill(pill_bg())
+                                        .corner_radius(CornerRadius::same(7))
+                                        .min_size(Vec2::new(36.0, btn_h)),
+                                    )
+                                    .clicked()
+                                {
+                                    let mut edit_st =
+                                        egui::TextEdit::load_state(ctx, resp.id).unwrap_or_default();
+                                    let chars = text.chars().count();
+                                    edit_st.cursor.set_char_range(Some(
+                                        egui::text::CCursorRange::two(
+                                            egui::text::CCursor::new(0),
+                                            egui::text::CCursor::new(chars),
+                                        ),
+                                    ));
+                                    egui::TextEdit::store_state(ctx, resp.id, edit_st);
+                                    ctx.memory_mut(|m| m.request_focus(resp.id));
+                                    close_menu = true;
+                                }
+                            }
+                        });
+                    });
+            });
+
+        let popup_rect = area_resp.response.rect;
+        if primary_pressed
+            && st.hold.is_none_or(|(_, _, fired)| !fired)
+            && cur_pos.is_some_and(|p| !popup_rect.contains(p))
+        {
+            close_menu = true;
+        }
+        if close_menu {
+            st.open_at = None;
+        }
+    }
+
+    ctx.data_mut(|d| d.insert_temp(state_key, st));
+    modified
 }
 
 fn assistant_mark_copied(ctx: &egui::Context, key: &str) {
@@ -331,9 +621,11 @@ impl Editor {
         let mut switch_to_agent_and_implement = false;
 
         // When the panel height is very tight (e.g. mobile soft keyboard open in
-        // landscape), hide redundant header/footer chrome so the composer stays
-        // inside the clip rect and egui/eframe never drops IME focus.
-        let compact_ime = !self.assistant.settings_open && panel_rect.height() < 200.0;
+        // landscape), hide redundant header/plan/footer chrome so the composer
+        // stays inside the clip rect and egui/eframe never drops IME focus.
+        let ime_open = crate::android_bridge::ime_height_dp(ui.ctx().pixels_per_point()) > 40.0;
+        let compact_ime = !self.assistant.settings_open
+            && (panel_rect.height() < 240.0 || (ime_open && panel_rect.height() < 320.0));
 
         // ── 1. Clean full-width single-row header ────────────────────────────
         if !compact_ime {
@@ -431,8 +723,15 @@ impl Editor {
         }
 
         // ── 3. Optional active Plan card ─────────────────────────────────────
-        let plan_opt = self.assistant.active_thread().and_then(|t| t.plan.clone());
+        // Hide the pinned Plan card when vertical space is tight (e.g. landscape
+        // mobile keyboard open) so a long checklist never pushes the composer
+        // off-screen, and auto-collapse its body while the soft keyboard is up.
+        let plan_opt = (!compact_ime)
+            .then(|| self.assistant.active_thread().and_then(|t| t.plan.clone()))
+            .flatten();
         if let Some(plan) = plan_opt {
+            let show_plan_body =
+                self.assistant.plan_expanded && !ime_open && ui.available_height() >= 280.0;
             Frame::new()
                 .inner_margin(Margin {
                     left: 12,
@@ -451,7 +750,7 @@ impl Editor {
                             let done_cnt = plan.items.iter().filter(|i| i.done).count();
                             let total = plan.items.len();
                             ui.horizontal(|ui| {
-                                let chev = if self.assistant.plan_expanded {
+                                let chev = if show_plan_body {
                                     "chevron-down"
                                 } else {
                                     "chevron-right"
@@ -487,7 +786,7 @@ impl Editor {
                                     });
                                 }
                             });
-                            if self.assistant.plan_expanded {
+                            if show_plan_body {
                                 if !plan.summary.is_empty() {
                                     ui.add_space(4.0);
                                     ui.label(RichText::new(&plan.summary).size(12.0).color(text_muted()));
@@ -526,11 +825,12 @@ impl Editor {
         // immediately blurs the hidden input and dismisses the mobile keyboard.
         let max_lines = if compact_ime { 2 } else { 5 };
         let line_est = (self.assistant.input.lines().count().max(1)).min(max_lines) as f32;
-        let composer_card_h = 74.0 + (line_est - 1.0) * 18.0;
-        let footer_h = if compact_ime {
-            composer_card_h + 6.0
+        let composer_card_h = 84.0 + (line_est - 1.0) * 18.0;
+        let hide_footer_caption = compact_ime || ime_open;
+        let footer_h = if hide_footer_caption {
+            composer_card_h + 10.0
         } else {
-            composer_card_h + 34.0
+            composer_card_h + 38.0
         };
         let avail_h = ui.available_height();
         let transcript_h = (avail_h - footer_h).max(0.0);
@@ -722,10 +1022,17 @@ impl Editor {
                                                     });
                                                 }
                                                 ui.add_space(4.0);
-                                                ui.add(
+                                                let q_resp = ui.add(
                                                     egui::TextEdit::singleline(&mut q.answer)
                                                         .desired_width(f32::INFINITY)
                                                         .hint_text("Type an answer…"),
+                                                );
+                                                assistant_text_edit_long_press_menu(
+                                                    ui,
+                                                    &q_resp,
+                                                    &mut q.answer,
+                                                    true,
+                                                    false,
                                                 );
                                             }
                                             ui.add_space(8.0);
@@ -1140,15 +1447,16 @@ impl Editor {
                                         AssistantProvider::Gemini => "AIza…",
                                         AssistantProvider::Roblox => "",
                                     };
-                                    if ui
-                                        .add_sized(
-                                            Vec2::new(inner_w, 26.0),
-                                            egui::TextEdit::singleline(key_ref)
-                                                .password(true)
-                                                .hint_text(hint),
-                                        )
-                                        .changed()
-                                    {
+                                    let key_resp = ui.add_sized(
+                                        Vec2::new(inner_w, 26.0),
+                                        egui::TextEdit::singleline(key_ref)
+                                            .password(true)
+                                            .hint_text(hint),
+                                    );
+                                    let key_edited = assistant_text_edit_long_press_menu(
+                                        ui, &key_resp, key_ref, true, true,
+                                    );
+                                    if key_resp.changed() || key_edited {
                                         changed = true;
                                         if self.assistant.byok.provider == AssistantProvider::Roblox
                                             && self.game.account.active_id().is_none()
@@ -1167,16 +1475,21 @@ impl Editor {
                                             .color(text_muted()),
                                         );
                                         ui.add_space(3.0);
-                                        if ui
-                                            .add_sized(
-                                                Vec2::new(inner_w, 24.0),
-                                                egui::TextEdit::singleline(
-                                                    &mut self.assistant.byok.openai_base_url,
-                                                )
-                                                .hint_text("https://api.openai.com/v1"),
+                                        let url_resp = ui.add_sized(
+                                            Vec2::new(inner_w, 24.0),
+                                            egui::TextEdit::singleline(
+                                                &mut self.assistant.byok.openai_base_url,
                                             )
-                                            .changed()
-                                        {
+                                            .hint_text("https://api.openai.com/v1"),
+                                        );
+                                        let url_edited = assistant_text_edit_long_press_menu(
+                                            ui,
+                                            &url_resp,
+                                            &mut self.assistant.byok.openai_base_url,
+                                            true,
+                                            false,
+                                        );
+                                        if url_resp.changed() || url_edited {
                                             changed = true;
                                         }
                                     }
@@ -1305,6 +1618,13 @@ impl Editor {
                                 .hint_text(
                                     RichText::new("Ask Assistant").color(text_faint()).size(13.0),
                                 ),
+                        );
+                        assistant_text_edit_long_press_menu(
+                            ui,
+                            &input_resp,
+                            &mut self.assistant.input,
+                            false,
+                            false,
                         );
                         let focused = input_resp.has_focus();
                         ui.ctx().data_mut(|d| {
@@ -1795,7 +2115,9 @@ impl Editor {
                 card_rect = card_resp.response.rect;
 
                 // Subtle caption below composer (matching Studio)
-                if !compact_ime {
+                let ime_open_footer =
+                    crate::android_bridge::ime_height_dp(ui.ctx().pixels_per_point()) > 40.0;
+                if !compact_ime && !ime_open_footer {
                 ui.add_space(4.0);
                 ui.vertical_centered(|ui| {
                     let footer = if self.assistant.byok.provider.is_byok() {
@@ -3944,5 +4266,28 @@ mod tests {
             TranscriptSegment::ActivityGroup { steps, .. } => assert_eq!(steps.len(), 5),
             _ => panic!("expected ActivityGroup at index 2"),
         }
+    }
+
+    #[test]
+    fn paste_text_into_edit_replaces_selection_and_handles_unicode() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("test_assistant_paste_edit");
+        let mut buf = "hello 🌟 world".to_string();
+        // Select "🌟" (char indices 6..7)
+        let mut st = egui::TextEdit::load_state(&ctx, id).unwrap_or_default();
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(6),
+            egui::text::CCursor::new(7),
+        )));
+        egui::TextEdit::store_state(&ctx, id, st);
+
+        assert!(paste_text_into_edit(&ctx, id, &mut buf, "sword\r\nscript", false));
+        assert_eq!(buf, "hello sword\nscript world");
+
+        // Single-line mode collapses newlines to spaces.
+        let mut single = "prefix".to_string();
+        let id2 = egui::Id::new("test_assistant_paste_single");
+        assert!(paste_text_into_edit(&ctx, id2, &mut single, " a\nb", true));
+        assert_eq!(single, "prefix a b");
     }
 }

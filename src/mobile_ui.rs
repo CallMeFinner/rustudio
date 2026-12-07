@@ -6429,7 +6429,7 @@ impl Editor {
                 .map(|r| r.min.y - 6.0)
                 .unwrap_or(screen.max.y - insets[3].max(8.0) - 58.0);
             let bottom = if ime_open {
-                (screen.max.y - ime_h).max(safe_top + 110.0)
+                (screen.max.y - ime_h - 6.0).max(safe_top + 110.0)
             } else {
                 dock_top.max(safe_top + 180.0)
             };
@@ -6460,7 +6460,7 @@ impl Editor {
             };
             let right = (screen.max.x - insets[2].max(6.0) - right_dock_reserve).max(left + 260.0);
             let bottom = if ime_open {
-                (screen.max.y - ime_h).max(safe_top + 96.0)
+                (screen.max.y - ime_h - 6.0).max(safe_top + 96.0)
             } else {
                 (screen.max.y - insets[3].max(8.0)).max(safe_top + 160.0)
             };
@@ -6484,7 +6484,7 @@ impl Editor {
                 + insets[1].max(2.0)
                 + if scripts_expanded || assistant_typing_ime || ime_open { 2.0 } else { 46.0 };
             let bottom = if ime_open {
-                (screen.max.y - ime_h).max(top + 84.0)
+                (screen.max.y - ime_h - 6.0).max(top + 84.0)
             } else {
                 (screen.max.y - insets[3].max(8.0)).max(top + 160.0)
             };
