@@ -688,7 +688,7 @@ export function createMcpRelay(opts = {}) {
             session: sid,
             mcp_url: `${origin}/__mcp/${sid}`,
           });
-          logRelay(`register sid=${sidShort(sid)} ip=${ip} active=${[...sessions.values()].filter((x) => x.ws).length}`);
+          logRelay(`register sid=${sidShort(sid)} ip=${clientIp} active=${[...sessions.values()].filter((x) => x.ws).length}`);
           // Wake any calls waiting briefly for reconnect (e.g. iOS Safari tab resume)
           for (const w of s.reconnectWaiters.splice(0)) {
             w.resolve(true);

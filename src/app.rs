@@ -398,6 +398,7 @@ pub struct Editor {
     pub harness: Harness,
     pub last_frame: Instant,
     pub fps: f32,
+    pub fps_counter: FpsCounter,
     pub confirm_discard: Option<PendingAction>,
     /// Deferred action waiting for an async save (Roblox upload or Save As dialog)
     /// triggered from `confirm_discard`.
@@ -878,6 +879,7 @@ impl RustudioApp {
             harness,
             last_frame: Instant::now(),
             fps: 0.0,
+            fps_counter: FpsCounter::default(),
             confirm_discard: None,
             confirm_saving: None,
             last_selection: Vec::new(),
@@ -4636,6 +4638,66 @@ const HIDDEN_PLAY_INTERVAL: std::time::Duration = std::time::Duration::from_micr
 /// Team Create alone: often enough that edits keep arriving in order.
 const HIDDEN_LIVE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// Sliding-window frame-rate tracker using true wall-time harmonic mean
+/// (`frames / elapsed`) over the last 0.5 s rather than an arithmetic EMA of
+/// `1 / dt` (which over-reports FPS under frame-time jitter and lags behind
+/// sudden frame drops).
+#[derive(Default)]
+pub struct FpsCounter {
+    stamps: std::collections::VecDeque<Instant>,
+    fps: f32,
+}
+
+impl FpsCounter {
+    const WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+    const MAX_SAMPLES: usize = 256;
+
+    pub fn reset(&mut self) {
+        self.stamps.clear();
+    }
+
+    /// Records a completed primary display frame at `now` (`last_work_ms` is
+    /// the previous frame's CPU/GPU submission work in milliseconds, used to
+    /// distinguish an idle on-demand sleep from an actual multi-hundred-ms stall).
+    pub fn record(&mut self, now: Instant, last_work_ms: f32, active: bool) -> f32 {
+        // Ignore sub-millisecond duplicate passes in the same display frame.
+        if let Some(&prev) = self.stamps.back() {
+            let delta = now.saturating_duration_since(prev);
+            if delta < std::time::Duration::from_micros(500) {
+                return self.fps;
+            }
+            // If the editor was idle in on-demand Edit mode (long sleep with low
+            // work time), start a fresh window so the idle gap doesn't skew FPS.
+            if !active && delta > Self::WINDOW && last_work_ms < 200.0 {
+                self.stamps.clear();
+                self.stamps.push_back(now);
+                return self.fps;
+            }
+        }
+        self.stamps.push_back(now);
+        while self.stamps.len() > Self::MAX_SAMPLES {
+            self.stamps.pop_front();
+        }
+        while self.stamps.len() > 2
+            && self
+                .stamps
+                .front()
+                .is_some_and(|&oldest| now.saturating_duration_since(oldest) > Self::WINDOW)
+        {
+            self.stamps.pop_front();
+        }
+        if self.stamps.len() >= 2 {
+            let span = now
+                .saturating_duration_since(*self.stamps.front().unwrap())
+                .as_secs_f32();
+            if span > 0.0 {
+                self.fps = ((self.stamps.len() - 1) as f32 / span).clamp(0.0, 999.0);
+            }
+        }
+        self.fps
+    }
+}
+
 impl RustudioApp {
     /// Resets frame timing and pacing state when the OS brings the app back
     /// to the foreground (e.g. after switching apps on iOS) to avoid a
@@ -4646,7 +4708,7 @@ impl RustudioApp {
         self.ed.last_frame = now;
         self.last_hidden_tick = now;
         self.last_mcp_bg_tick = now;
-        self.ed.fps = 60.0;
+        self.ed.fps_counter.reset();
         self.ed.mcp.on_resumed();
         if let Some(ctx) = &self.egui_ctx {
             ctx.request_repaint();
@@ -4989,8 +5051,8 @@ impl RustudioApp {
         let dt = now.duration_since(ed.last_frame).as_secs_f32();
         ed.last_frame = now;
         rustudio_core::load_trace::frame(ed.game.frame_no.saturating_sub(1) as u64, dt as f64 * 1000.0);
-        if dt > 0.0 {
-            ed.fps = ed.fps * 0.9 + (1.0 / dt) * 0.1;
+        if ctx.current_pass_index() == 0 {
+            ed.fps = ed.fps_counter.record(now, ed.last_work_ms, ed.game.is_playing());
         }
         ed.hud = HudStats::default();
         ed.game.poll_assets();
@@ -7109,5 +7171,36 @@ mod mobile_max_texture_side_tests {
                 ..
             } if modifiers.command && modifiers.mac_cmd
         ));
+    }
+
+    #[test]
+    fn fps_counter_reports_true_wall_fps_under_jitter_and_drops() {
+        use super::{FpsCounter, Instant};
+        use std::time::Duration;
+        let mut c = FpsCounter::default();
+        let mut t = Instant::now();
+        // Steady 60 fps -> ~60
+        let mut fps: f32 = 0.0;
+        for _ in 0..40 {
+            fps = c.record(t, 4.0, true);
+            t += Duration::from_micros(16_667);
+        }
+        assert!((fps - 60.0).abs() < 2.0, "expected ~60 fps, got {fps}");
+
+        // Alternating 5 ms / 95 ms hitches -> true average is 20 fps, NOT 105 fps!
+        for _ in 0..16 {
+            t += Duration::from_millis(5);
+            fps = c.record(t, 5.0, true);
+            t += Duration::from_millis(95);
+            fps = c.record(t, 95.0, true);
+        }
+        assert!((fps - 20.0).abs() < 3.0, "expected ~20 fps under jitter, got {fps}");
+
+        // Sudden drop to 5 fps (200 ms/frame) converges within ~0.6 s.
+        for _ in 0..5 {
+            t += Duration::from_millis(200);
+            fps = c.record(t, 180.0, true);
+        }
+        assert!((fps - 5.0).abs() < 1.5, "expected ~5 fps during slow frames, got {fps}");
     }
 }

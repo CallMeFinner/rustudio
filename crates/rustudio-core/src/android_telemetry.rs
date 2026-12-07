@@ -247,6 +247,7 @@ pub fn record_log(level: ::log::Level, target: &str, text: &str) {
                 | "rustudio::android"
                 | "rustudio::ios"
                 | "rustudio::mcp"
+                | "rustudio::assistant"
                 | "rustudio::play"
                 | "rustudio_core::load_trace"
         )
