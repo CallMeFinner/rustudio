@@ -734,7 +734,7 @@ pub fn update_streaming(
         let _sc = rustudio_core::bench::scope("rep_str_step");
         state.step(server, time, requests)
     };
-    let terrain = state.terrain_blob.take();
+    let terrain = state.terrain_stand_in.take();
     // The client holds the join's GameplayPaused until it is ready; the
     // server's copy follows it from the client (play.rs
     // `replicate_owner_props`).
@@ -771,10 +771,16 @@ pub fn update_streaming(
             }
         }
     }
-    if let Some(blob) = terrain {
+    if let Some(stand_in) = terrain {
         let terrain = server.workspace().and_then(|ws| server.find_child(ws, "Terrain"));
-        if let Some(c) = terrain.and_then(|r| map.s2c.get(&r).copied()) {
-            client.apply_prop(c, "SmoothGrid", Variant::BinaryString(blob.into()));
+        match terrain.and_then(|r| map.s2c.get(&r).copied()) {
+            Some(c) => client.apply_prop(c, "SmoothGrid", Variant::BinaryString(stand_in.into())),
+            // (the client's Terrain isn't there yet: it takes the grid once it is)
+            None => {
+                if let Some(state) = &mut map.streaming {
+                    state.terrain_stand_in.get_or_insert(stand_in);
+                }
+            }
         }
     }
     if let Some(&c) = map.s2c.get(&player) {

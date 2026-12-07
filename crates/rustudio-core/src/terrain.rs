@@ -3173,6 +3173,36 @@ impl Voxels {
         let water = water_near.into_iter().filter(|&c| wet_before.contains(&c) || self.has_water_near(c)).collect();
         ChunkChanges { solid: around(solid, |_| true), water }
     }
+
+    /// Makes chunks `keys` what they are in `src` where `keep` accepts them
+    /// and gone where it doesn't (a grid holding some of another's chunks:
+    /// streamed terrain), comparing and copying only those chunks. The
+    /// chunks whose voxels changed, sorted.
+    pub fn mirror_chunks(&mut self, src: &Voxels, keys: impl IntoIterator<Item = [i32; 3]>, keep: impl Fn([i32; 3]) -> bool) -> Vec<[i32; 3]> {
+        let mut changed = Vec::new();
+        for k in keys {
+            let want = if keep(k) { src.chunks.get(&k) } else { None };
+            let same = match (self.chunks.get(&k), want) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.same_as(b, true),
+                _ => false,
+            };
+            if same {
+                continue;
+            }
+            if let Some(old) = self.chunks.remove(&k) {
+                self.count -= old.voxel_count();
+            }
+            if let Some(c) = want {
+                self.count += c.voxel_count();
+                self.chunks.insert(k, c.clone());
+            }
+            changed.push(k);
+        }
+        changed.sort_unstable();
+        changed.dedup();
+        changed
+    }
 }
 
 impl Voxels {

@@ -1,9 +1,10 @@
 //! Terrain voxels shared in place of a SmoothGrid blob, for a grid that
 //! changes a few chunks at a time while it is large: a networked session's
-//! terrain arriving chunk by chunk. Re-encoding the whole grid for every
-//! arrival, and decoding it again in each reader, cost tens of ms a frame
-//! on a big map, as Roblox's terrain is changed and read by chunk, not as a
-//! whole.
+//! terrain arriving chunk by chunk, or Play's streamed terrain gaining and
+//! losing chunks as the character moves. Re-encoding the whole grid for
+//! every change, and decoding it again in each reader, cost tens of ms a
+//! frame on a big map, as Roblox's terrain is changed and read by chunk, not
+//! as a whole.
 //!
 //! The grid lives in one [`Shared`]; the Terrain's `SmoothGrid` holds a
 //! small stand-in naming it and its revision ([`Shared::stand_in`]), which
@@ -74,6 +75,23 @@ impl Shared {
     pub fn write(&self, cells: impl IntoIterator<Item = ([i32; 3], (u8, u8, u16))>) -> bool {
         let mut voxels = self.voxels.write().unwrap();
         let keys = voxels.write_raw_cells(cells);
+        self.log(keys)
+    }
+
+    /// Makes chunks `keys` what they are in `src` where `keep` accepts them
+    /// and gone where it doesn't (`Voxels::mirror_chunks`): a grid holding
+    /// the chunks of another that are streamed in. The chunks that changed
+    /// are listed under a new revision. Whether any did.
+    pub fn mirror(&self, src: &Voxels, keys: impl IntoIterator<Item = [i32; 3]>, keep: impl Fn([i32; 3]) -> bool) -> bool {
+        let mut voxels = self.voxels.write().unwrap();
+        let keys = voxels.mirror_chunks(src, keys, keep);
+        self.log(keys)
+    }
+
+    /// Lists `keys`, the chunks a write changed, under a new revision (the
+    /// grid's write lock held, so readers see the chunks and their listing
+    /// together).
+    fn log(&self, keys: Vec<[i32; 3]>) -> bool {
         if keys.is_empty() {
             return false;
         }
