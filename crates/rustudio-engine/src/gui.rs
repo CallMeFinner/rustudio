@@ -283,6 +283,8 @@ pub enum GuiArg {
         x: f32,
         y: f32,
     },
+    /// Array of Vector2 positions for `GuiObject.TouchTap(touchPositions)`.
+    TouchPositions(Vec<[f32; 2]>),
 }
 
 /// Cached layout of a drawn `TextBox` so pointer clicks, double-clicks, and drags
@@ -311,8 +313,6 @@ struct Hit {
     sink: bool,
     scrolling: bool,
     page_layout: Option<Ref>,
-    /// Legacy `GuiObject.Draggable` (requires `Active == true`, suppresses button click/Activated).
-    draggable: bool,
     drag: bool,
     painted: bool,
 }
@@ -572,7 +572,7 @@ pub struct Gui {
     /// Whether the mouse wheel was over a sinking / scrolling GuiObject on the last `input` call.
     last_wheel_sunk: bool,
     /// The object being dragged with the left button.
-    dragging: Option<Ref>,
+    dragging: Option<(Ref, Pos2, bool)>,
     /// ParticleEmitter2D particles (gui_fx.rs).
     p2d: HashMap<Ref, fx::Emitter>,
     p2d_clock: Option<rustudio_core::time::Instant>,
@@ -618,6 +618,10 @@ pub struct Gui {
     /// That character, to drop once if it arrives right after the focus.
     swallow: Option<(String, rustudio_core::time::Instant)>,
     pub events: Vec<GuiEvent>,
+    /// Per-instance mirror of `share().focus_events` so unit tests do not race
+    /// with parallel runtime tests draining the process-global queue.
+    #[cfg(test)]
+    test_focus_events: Vec<(Ref, bool, bool, Option<(u8, f32, f32)>)>,
     /// The last button clicked (the self-test reads it).
     pub last_click: Option<Ref>,
     /// Shapes drawn last frame (the self-test counts them).
