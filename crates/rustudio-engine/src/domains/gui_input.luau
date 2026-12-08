@@ -1077,13 +1077,67 @@ get["UIGridLayout.AbsoluteCellSize"] = function(g)
     if x ~= nil and wx >= 0 then return Vector2.new(wx, wy) end
     return select(2, grid_cells(g))
 end
--- Deprecated: the layout already re-applies itself every frame; a custom
--- sort function is what SortOrder Custom used to call.
-methods["UIGridStyleLayout.ApplyLayout"] = function() end
 local sort_fns = setmetatable({}, { __mode = "k" })
+local sort_conns = setmetatable({}, { __mode = "k" })
+local function sync_custom_sort(lay)
+    local fn = sort_fns[lay]
+    if not fn then
+        G.set_custom_sort(lay, nil)
+        return
+    end
+    local parent = lay.Parent
+    if not parent then
+        G.set_custom_sort(lay, nil)
+        return
+    end
+    local list = {}
+    for _, c in parent:GetChildren() do
+        if c:IsA("GuiObject") then table.insert(list, c) end
+    end
+    if #list > 1 then
+        pcall(function()
+            table.sort(list, function(a, b)
+                return fn(a, b) == true
+            end)
+        end)
+    end
+    G.set_custom_sort(lay, list)
+end
+local function watch_custom_sort(lay)
+    local prev = sort_conns[lay]
+    if prev then
+        for _, c in prev do pcall(function() c:Disconnect() end) end
+        sort_conns[lay] = nil
+    end
+    if not sort_fns[lay] then return end
+    local conns = {}
+    table.insert(conns, lay:GetPropertyChangedSignal("Parent"):Connect(function()
+        watch_custom_sort(lay)
+        sync_custom_sort(lay)
+    end))
+    local parent = lay.Parent
+    if parent then
+        table.insert(conns, parent.ChildAdded:Connect(function(ch)
+            sync_custom_sort(lay)
+            if ch:IsA("GuiObject") then
+                pcall(function()
+                    table.insert(conns, ch:GetPropertyChangedSignal("Name"):Connect(function() sync_custom_sort(lay) end))
+                    table.insert(conns, ch:GetPropertyChangedSignal("LayoutOrder"):Connect(function() sync_custom_sort(lay) end))
+                end)
+            end
+        end))
+        table.insert(conns, parent.ChildRemoved:Connect(function() sync_custom_sort(lay) end))
+    end
+    sort_conns[lay] = conns
+end
+methods["UIGridStyleLayout.ApplyLayout"] = function(self)
+    if sort_fns[self] then sync_custom_sort(self) end
+end
 methods["UIGridStyleLayout.SetCustomSortFunction"] = function(self, fn)
     if fn ~= nil and type(fn) ~= "function" then error("Unable to cast value to function", 0) end
     sort_fns[self] = fn
+    watch_custom_sort(self)
+    sync_custom_sort(self)
 end
 
 -------------------------------------------------------------- UIPageLayout
@@ -1103,6 +1157,11 @@ local function pages_of(pl)
     for i, c in list do idx[c] = i end
     if pl.SortOrder == Enum.SortOrder.Name then
         table.sort(list, function(a, b) return a.Name < b.Name end)
+    elseif pl.SortOrder == Enum.SortOrder.Custom and sort_fns[pl] then
+        local fn = sort_fns[pl]
+        pcall(function()
+            table.sort(list, function(a, b) return fn(a, b) == true end)
+        end)
     elseif pl.SortOrder == Enum.SortOrder.LayoutOrder then
         table.sort(list, function(a, b)
             if a.LayoutOrder ~= b.LayoutOrder then return a.LayoutOrder < b.LayoutOrder end
@@ -1128,7 +1187,24 @@ local function go(pl, page, dir)
     st.page = page
     changed(pl, "CurrentPage")
     if pl.Animated and pl.TweenTime > 0 then
-        tweening[pl] = { from = cur, to = page, t = 0, dir = dir, entered = false }
+        local intermediates = {}
+        local fi, ti = table.find(pages, cur), table.find(pages, page)
+        if fi and ti and math.abs(ti - fi) > 1 then
+            local step = ti > fi and 1 or -1
+            for k = fi + step, ti - step, step do
+                table.insert(intermediates, pages[k])
+            end
+        end
+        tweening[pl] = {
+            from = cur,
+            to = page,
+            t = 0,
+            dir = dir,
+            entered = false,
+            intermediates = intermediates,
+            mid_entered = {},
+            mid_left = {},
+        }
         G.set_page(pl, cur, page, 0, dir)
     else
         tweening[pl] = nil
@@ -1147,7 +1223,8 @@ end
 local function step_pages(dt)
     for _, ev in G.page_scrolls() do
         local pl = ev.layout
-        if pl and pl.Parent and pl.ScrollWheelInputEnabled then
+        local ok_input = pl and pl.Parent and ((ev.touch and pl.TouchInputEnabled) or (not ev.touch and pl.ScrollWheelInputEnabled))
+        if ok_input then
             if ev.dir > 0 then
                 methods["UIPageLayout.Next"](pl)
             elseif ev.dir < 0 then
@@ -1159,13 +1236,47 @@ local function step_pages(dt)
         tw.t += dt
         local dur = math.max(pl.TweenTime, 1e-3)
         local a = math.min(tw.t / dur, 1)
-        if not tw.entered and a > 0 then
+        local mids = tw.intermediates or {}
+        local n_mids = #mids
+        if n_mids > 0 then
+            local total = n_mids + 1
+            for k = 1, n_mids do
+                local enter_at = (k - 0.5) / total
+                local leave_at = (k + 0.5) / total
+                if a >= enter_at and not tw.mid_entered[k] then
+                    tw.mid_entered[k] = true
+                    fire(pl, "PageEnter", mids[k])
+                end
+                if a >= leave_at and not tw.mid_left[k] then
+                    tw.mid_left[k] = true
+                    fire(pl, "PageLeave", mids[k])
+                end
+            end
+            if not tw.entered and a >= (n_mids / total) then
+                tw.entered = true
+                fire(pl, "PageEnter", tw.to)
+            end
+        elseif not tw.entered and a > 0 then
             tw.entered = true
             fire(pl, "PageEnter", tw.to)
         end
         local ok, alpha = pcall(function() return svc("TweenService"):GetValue(a, pl.EasingStyle, pl.EasingDirection) end)
         G.set_page(pl, tw.from, tw.to, ok and alpha or a, tw.dir)
         if a >= 1 then
+            for k = 1, n_mids do
+                if not tw.mid_entered[k] then
+                    tw.mid_entered[k] = true
+                    fire(pl, "PageEnter", mids[k])
+                end
+                if not tw.mid_left[k] then
+                    tw.mid_left[k] = true
+                    fire(pl, "PageLeave", mids[k])
+                end
+            end
+            if not tw.entered then
+                tw.entered = true
+                fire(pl, "PageEnter", tw.to)
+            end
             tweening[pl] = nil
             fire(pl, "Stopped", tw.to)
             fire(pl, "PageLeave", tw.from)
@@ -1262,12 +1373,15 @@ local function drag_step(kind, x, y)
         local o = drag.obj
         drag.start_pos = o.Position
         drag.start_rot = o.Rotation
+        drag.start_abs = o.AbsolutePosition
         drag.x0, drag.y0 = x, y
         drag.last_x, drag.last_y = x, y
         drag.rem_x, drag.rem_y = 0, 0
         local dd = detector_of(o)
         drag.dd = dd
         if dd then
+            drag.prev_udim2 = dd.DragUDim2
+            drag.prev_rot = dd.DragRotation
             fire(dd, "DragStart", Vector2.new(x, y))
         elseif o.Draggable then
             fire(o, "DragBegin", o.Position)
@@ -1279,14 +1393,35 @@ local function drag_step(kind, x, y)
     local dx, dy = x - drag.x0, y - drag.y0
     if dd then
         local style = dd.DragStyle
-        local du, rot = UDim2.fromOffset(dx, dy), 0
+        local rs = dd.ResponseStyle
+        local use_scale = rs == Enum.UIDragDetectorResponseStyle.Scale or rs == Enum.UIDragDetectorResponseStyle.CustomScale
+        local is_relative = dd.DragRelativity == Enum.UIDragDetectorDragRelativity.Relative
+        local ps = o.Parent:IsA("GuiBase2d") and o.Parent.AbsoluteSize or Vector2.one
+        local ref = dd.ReferenceUIInstance
+        local has_ref = ref and ref:IsA("GuiObject")
+        -- Resolve drag space rotation (Parent / LayerCollector / Reference).
+        local space_rot = 0
+        local space = dd.DragSpace
+        if space == Enum.UIDragDetectorDragSpace.Reference and has_ref then
+            space_rot = ref.AbsoluteRotation
+        elseif space == Enum.UIDragDetectorDragSpace.Parent and o.Parent:IsA("GuiObject") then
+            space_rot = o.Parent.AbsoluteRotation
+        end
+        local ldx, ldy = dx, dy
+        if space_rot ~= 0 then
+            local rad = math.rad(-space_rot)
+            local cs, sn = math.cos(rad), math.sin(rad)
+            ldx, ldy = dx * cs - dy * sn, dx * sn + dy * cs
+        end
+        local du, rot = UDim2.fromOffset(ldx, ldy), 0
         if style == Enum.UIDragDetectorDragStyle.TranslateLine then
             local axis = dd.DragAxis
             local m = axis.Magnitude > 0 and axis.Unit or Vector2.xAxis
-            local along = dx * m.X + dy * m.Y
+            local along = ldx * m.X + ldy * m.Y
             du = UDim2.fromOffset(m.X * along, m.Y * along)
         elseif style == Enum.UIDragDetectorDragStyle.Rotate then
-            local c = o.AbsolutePosition + o.AbsoluteSize / 2
+            local pivot_obj = has_ref and ref or o
+            local c = pivot_obj.AbsolutePosition + pivot_obj.AbsoluteSize / 2
             local a0 = math.atan2(drag.y0 - c.Y, drag.x0 - c.X)
             local a1 = math.atan2(y - c.Y, x - c.X)
             rot = math.deg(a1 - a0)
@@ -1298,17 +1433,39 @@ local function drag_step(kind, x, y)
             elseif ok and type(r) == "number" then rot = r - drag.start_rot du = UDim2.new() end
         end
         if style == Enum.UIDragDetectorDragStyle.Rotate or (style == Enum.UIDragDetectorDragStyle.Scriptable and rot ~= 0) then
-            rot = run_constraints(dd, rot)
-            pcall(function() dd.DragRotation = rot end)
+            local base_rot = is_relative and 0 or (drag.prev_rot or 0)
+            local total_rot = base_rot + rot
+            local min_a, max_a = dd.MinDragAngle, dd.MaxDragAngle
+            if min_a < max_a then
+                total_rot = math.clamp(total_rot, min_a, max_a)
+            end
+            total_rot = run_constraints(dd, total_rot)
+            pcall(function() dd.DragRotation = total_rot end)
+            rot = total_rot - base_rot
         else
-            if dd.ResponseStyle == Enum.UIDragDetectorResponseStyle.Scale or dd.ResponseStyle == Enum.UIDragDetectorResponseStyle.CustomScale then
-                local ps = o.Parent:IsA("GuiBase2d") and o.Parent.AbsoluteSize or Vector2.one
+            if use_scale then
                 du = UDim2.fromScale(du.X.Offset / math.max(ps.X, 1), du.Y.Offset / math.max(ps.Y, 1))
             end
-            du = run_constraints(dd, du)
-            pcall(function() dd.DragUDim2 = du end)
+            local base_u = is_relative and UDim2.new() or (drag.prev_udim2 or UDim2.new())
+            local total_u = base_u + du
+            -- Clamp against MinDragTranslation / MaxDragTranslation when min < max on an axis.
+            local lo_u, hi_u = dd.MinDragTranslation, dd.MaxDragTranslation
+            local cur_px_x = total_u.X.Scale * ps.X + total_u.X.Offset
+            local cur_px_y = total_u.Y.Scale * ps.Y + total_u.Y.Offset
+            local lo_px_x = lo_u.X.Scale * ps.X + lo_u.X.Offset
+            local hi_px_x = hi_u.X.Scale * ps.X + hi_u.X.Offset
+            local lo_px_y = lo_u.Y.Scale * ps.Y + lo_u.Y.Offset
+            local hi_px_y = hi_u.Y.Scale * ps.Y + hi_u.Y.Offset
+            local clamped_x = lo_px_x < hi_px_x and math.clamp(cur_px_x, lo_px_x, hi_px_x) or cur_px_x
+            local clamped_y = lo_px_y < hi_px_y and math.clamp(cur_px_y, lo_px_y, hi_px_y) or cur_px_y
+            if clamped_x ~= cur_px_x or clamped_y ~= cur_px_y then
+                local fx, fy = clamped_x - cur_px_x, clamped_y - cur_px_y
+                total_u = total_u + (use_scale and UDim2.fromScale(fx / math.max(ps.X, 1), fy / math.max(ps.Y, 1)) or UDim2.fromOffset(fx, fy))
+            end
+            total_u = run_constraints(dd, total_u)
+            pcall(function() dd.DragUDim2 = total_u end)
+            du = total_u - base_u
         end
-        local rs = dd.ResponseStyle
         if rs == Enum.UIDragDetectorResponseStyle.Offset or rs == Enum.UIDragDetectorResponseStyle.Scale then
             if style == Enum.UIDragDetectorDragStyle.Rotate then
                 o.Rotation = drag.start_rot + rot
@@ -1316,13 +1473,34 @@ local function drag_step(kind, x, y)
                 local np = drag.start_pos + du
                 local b = dd.BoundingUI
                 if b and b:IsA("GuiObject") then
-                    -- Keep the object inside the bounding object.
-                    local bp, bs, os = b.AbsolutePosition, b.AbsoluteSize, o.AbsoluteSize
-                    local cur = o.AbsolutePosition
-                    local want = cur + Vector2.new((np.X.Offset - o.Position.X.Offset), (np.Y.Offset - o.Position.Y.Offset))
-                    local cx = math.clamp(want.X, bp.X, bp.X + bs.X - os.X) - want.X
-                    local cy = math.clamp(want.Y, bp.Y, bp.Y + bs.Y - os.Y) - want.Y
-                    np = np + UDim2.fromOffset(cx, cy)
+                    local bp, bs = b.AbsolutePosition, b.AbsoluteSize
+                    local du_px_x = du.X.Scale * ps.X + du.X.Offset
+                    local du_px_y = du.Y.Scale * ps.Y + du.Y.Offset
+                    local cx, cy = 0, 0
+                    if dd.BoundingBehavior == Enum.UIDragDetectorBoundingBehavior.HitPoint then
+                        local want_x = drag.x0 + du_px_x
+                        local want_y = drag.y0 + du_px_y
+                        cx = math.clamp(want_x, bp.X, bp.X + bs.X) - want_x
+                        cy = math.clamp(want_y, bp.Y, bp.Y + bs.Y) - want_y
+                    else
+                        -- EntireObject / Automatic: account for rotated object AABB.
+                        local os = o.AbsoluteSize
+                        local rot_rad = math.rad(o.AbsoluteRotation)
+                        local ac, as = math.abs(math.cos(rot_rad)), math.abs(math.sin(rot_rad))
+                        local bw = os.X * ac + os.Y * as
+                        local bh = os.X * as + os.Y * ac
+                        local pad_x = (bw - os.X) * 0.5
+                        local pad_y = (bh - os.Y) * 0.5
+                        local want_x = drag.start_abs.X + du_px_x - pad_x
+                        local want_y = drag.start_abs.Y + du_px_y - pad_y
+                        local max_x = math.max(bp.X, bp.X + bs.X - bw)
+                        local max_y = math.max(bp.Y, bp.Y + bs.Y - bh)
+                        cx = math.clamp(want_x, bp.X, max_x) - want_x
+                        cy = math.clamp(want_y, bp.Y, max_y) - want_y
+                    end
+                    if cx ~= 0 or cy ~= 0 then
+                        np = np + (use_scale and UDim2.fromScale(cx / math.max(ps.X, 1), cy / math.max(ps.Y, 1)) or UDim2.fromOffset(cx, cy))
+                    end
                 end
                 o.Position = np
             end

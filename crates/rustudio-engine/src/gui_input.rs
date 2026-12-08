@@ -114,8 +114,9 @@ pub(super) struct CacheWith {
 enum Target {
     /// Screen: canvas (0,0) at this point.
     Screen(Pos2),
-    /// A part's face: canvas corners top-left, top-right, bottom-left (world).
-    Surface { tl: Vec3, tr: Vec3, bl: Vec3 },
+    /// A part's face: canvas corners top-left, top-right, bottom-left (world),
+    /// plus optional horizontal curvature angle in degrees (> 0 for CurvedHorizontally).
+    Surface { tl: Vec3, tr: Vec3, bl: Vec3, curvature_deg: f32 },
     /// Billboard: canvas centred on this screen point (its world anchor).
     Billboard(Pos2, Vec3),
 }
@@ -1135,6 +1136,7 @@ impl Gui {
         self.memo_frames += 1;
         if self.memo_frames % 600 == 0 {
             self.memo.retain(|r, _| d.exists(*r));
+            self.canvas_groups.retain(|r, _| d.exists(*r));
             self.text_fit.retain_drawn(|r| d.exists(r));
         }
         // egui's atlas only grew taller (it doubles): the kept triangles'
@@ -1225,6 +1227,18 @@ impl Gui {
                     }
                 }
             }
+        }
+        // Path2D control points and SortOrder.Custom orders mutate GuiShare outside the DOM.
+        let (p2d_rev, cs_rev) = {
+            let sh = super::share();
+            (sh.path2d_rev, sh.custom_sorts_rev)
+        };
+        if p2d_rev != self.path2d_rev || cs_rev != self.custom_sorts_rev {
+            self.path2d_rev = p2d_rev;
+            self.custom_sorts_rev = cs_rev;
+            self.cache.clear();
+            self.memo.clear();
+            self.clear_billboard_canvases();
         }
     }
 
@@ -1571,7 +1585,7 @@ impl Gui {
                     world_gui_light(light_props, || {
                         let terms = *light_terms.get_or_insert_with(|| SceneLight::of(d));
                         match target {
-                            Target::Surface { tl, tr, bl } => terms.on(Some((bl - tl).cross(tr - tl).normalize_or_zero())),
+                            Target::Surface { tl, tr, bl, .. } => terms.on(Some((bl - tl).cross(tr - tl).normalize_or_zero())),
                             _ => *billboard_light.get_or_insert_with(|| terms.on(Some(-inp.cam.forward()))),
                         }
                     })
@@ -1713,8 +1727,8 @@ impl Gui {
             // (off to the side, or too far to cover a pixel centre) isn't
             // walked: scripts keep reading its last layout (its canvas
             // doesn't depend on the camera).
-            if let Target::Surface { tl, tr, bl } = root.target {
-                if clip != Rect::EVERYTHING && !surface_in_view(&view_proj, rect, ppp_out, tl, tr, bl) {
+            if let Target::Surface { tl, tr, bl, curvature_deg } = root.target {
+                if clip != Rect::EVERYTHING && curvature_deg <= 0.1 && !surface_in_view(&view_proj, rect, ppp_out, tl, tr, bl) {
                     // (its entries from its last walk stay in `layout`)
                     rustudio_core::bench::add("gui_unseen", 0.0, 1);
                     continue;
@@ -1801,12 +1815,30 @@ impl Gui {
                 let dist = (w - inp.cam.pos).length();
                 (if c.w <= 1e-6 { 1.0 } else { c.z / c.w }, dist)
             };
-            // A SurfaceGui canvas point's world point.
+            // A SurfaceGui canvas point's world point (flat or CurvedHorizontally).
             let surface_point = |p: Pos2| -> Option<Vec3> {
-                let Target::Surface { tl, tr, bl } = target else {
+                let Target::Surface { tl, tr, bl, curvature_deg } = target else {
                     return None;
                 };
                 let (u, v) = (p.x / canvas[0].max(1.0), p.y / canvas[1].max(1.0));
+                if curvature_deg.abs() > 0.1 {
+                    let right_vec = tr - tl;
+                    let w_studs = right_vec.length();
+                    if w_studs > 1e-4 {
+                        let theta = curvature_deg.to_radians();
+                        let r = w_studs / theta;
+                        let r_hat = right_vec / w_studs;
+                        let n_hat = (bl - tl).cross(right_vec).normalize_or_zero();
+                        let top_center = (tl + tr) * 0.5;
+                        let alpha = (u - 0.5) * theta;
+                        return Some(
+                            top_center
+                                + r_hat * (r * alpha.sin())
+                                + n_hat * (r * (1.0 - alpha.cos()))
+                                + (bl - tl) * v,
+                        );
+                    }
+                }
                 Some(tl + (tr - tl) * u + (bl - tl) * v)
             };
             let depth_of = |p: Pos2| -> (f32, f32) {
@@ -2117,27 +2149,38 @@ impl Gui {
             };
             let mut projected: Vec<Pos2> = Vec::new();
             let mut world_part: Vec<rustudio_render::world_gui::GuiBatch> = Vec::new();
-            // (world SurfaceGuis: their kept meshes are placed on the GPU,
-            // `SurfaceView::push` after the loop)
-            let surface_items: &[(Rect, Arc<Mesh>)] = if let (true, true, Target::Surface { tl, tr, bl }) = (perspective, world, target) {
-                world_parts.push(WorldPart::Job(surface_jobs.len()));
-                surface_jobs.push(SurfaceJob { root: g, tl, tr, bl, canvas, light, items: citems.clone() });
-                &[]
+            let curved_surface = matches!(target, Target::Surface { curvature_deg, .. } if curvature_deg.abs() > 0.1);
+            // (flat world SurfaceGuis: their kept meshes are placed on the GPU,
+            // `SurfaceView::push` after the loop; curved ones tessellate via CPU)
+            let surface_items: &[(Rect, Arc<Mesh>)] = if let (true, true, Target::Surface { tl, tr, bl, curvature_deg }) = (perspective, world, target) {
+                if curvature_deg.abs() <= 0.1 {
+                    world_parts.push(WorldPart::Job(surface_jobs.len()));
+                    surface_jobs.push(SurfaceJob { root: g, tl, tr, bl, canvas, light, items: citems.clone() });
+                    &[]
+                } else {
+                    &citems
+                }
             } else {
                 &citems
             };
             for (bounds, retained) in surface_items {
-                if !screen_root && !on_screen(*bounds) {
+                if !screen_root && !curved_surface && !on_screen(*bounds) {
                     continue;
                 }
                 n_in += retained.indices.len() as u64 / 3;
-                let (front, subdivided);
+                let (curved_sliced, front, subdivided);
                 // (the vertices' screen positions when subdivide already
                 // projected them for its test)
                 projected.clear();
                 let mesh = if perspective {
+                    let src_mesh = if curved_surface {
+                        curved_sliced = slice_mesh_horizontal(retained.as_ref(), canvas[0].max(1.0), 16);
+                        &curved_sliced
+                    } else {
+                        retained.as_ref()
+                    };
                     // (reaching behind the camera: cut at the near plane)
-                    front = clip_mesh_front(retained, |p| surface_point(p).map_or(f32::INFINITY, |w| (view_proj * w.extend(1.0)).w), mech::NEAR);
+                    front = clip_mesh_front(src_mesh, |p| surface_point(p).map_or(f32::INFINITY, |w| (view_proj * w.extend(1.0)).w), mech::NEAR);
                     subdivided = subdivide(front.as_ref(), mech::GUI_SURFACE_AFFINE_ERR_PX, rect, &surface, &mut projected);
                     subdivided.as_ref()
                 } else {
@@ -2228,6 +2271,11 @@ impl Gui {
             triangle_counts[2] += n_out;
             drop(project_scope);
             let hit_scope = (!lhits.is_empty()).then(|| rustudio_core::bench::scope("gui_project_hits"));
+            let screen_or_bb_origin = match target {
+                Target::Screen(o) => Some(o),
+                Target::Billboard(..) => Some(billboard_origin),
+                Target::Surface { .. } => None,
+            };
             for h in &lhits {
                 let corners = [
                     h.rect.left_top(),
@@ -2241,14 +2289,23 @@ impl Gui {
                 let clip = h.clip.and_then(|c| {
                     project_quad([c.left_top(), c.right_top(), c.right_bottom(), c.left_bottom()])
                 });
+                let inv_aff = screen_or_bb_origin.and_then(|origin| {
+                    let shift = Aff::translate(-origin.to_vec2());
+                    h.aff.inverse().map(|inv| shift.then(&inv))
+                });
                 self.hits.push(Hit {
                     r: h.r,
                     quad,
                     clip,
+                    corner: h.corner,
+                    local_rect: h.rect,
+                    inv_aff,
                     button: h.button,
                     textbox: h.textbox,
                     sink: h.sink,
                     scrolling: h.scrolling,
+                    scroll_left: h.scroll_left,
+                    scroll_thickness: h.scroll_thickness,
                     page_layout: h.page_layout,
                     drag: h.drag,
                     painted: h.painted,
@@ -2497,11 +2554,13 @@ impl Gui {
     /// consumes scroll / pointer input (an Active/sink object, ScrollingFrame, or UIPageLayout).
     pub fn sinks_wheel_at(&self, p: Pos2) -> bool {
         let p = self.pointer_map.map_or(p, |m| m * p);
-        self.hits.iter().rev().any(|h| {
-            (h.sink || h.scrolling || h.page_layout.is_some())
-                && point_in_quad(&h.quad, p)
-                && h.clip.is_none_or(|c| point_in_quad(&c, p))
-        })
+        self.hits
+            .iter()
+            .rev()
+            .any(|h| {
+                (h.sink || h.scrolling || h.page_layout.is_some_and(|(_, wheel, _, _)| wheel))
+                    && point_in_hit(h, p)
+            })
     }
 
     /// A drag from elsewhere (Explorer instances) let go at `p` over this
@@ -2514,7 +2573,7 @@ impl Gui {
             .hits
             .iter()
             .rev()
-            .find(|h| h.sink && point_in_quad(&h.quad, p) && h.clip.is_none_or(|c| point_in_quad(&c, p)))
+            .find(|h| h.sink && point_in_hit(h, p))
             .cloned()
         else {
             return;
@@ -2548,9 +2607,7 @@ impl Gui {
             let under: Vec<Hit> = if in_bounds {
                 self.hits
                     .iter()
-                    .filter(|h| {
-                        point_in_quad(&h.quad, p) && h.clip.is_none_or(|c| point_in_quad(&c, p))
-                    })
+                    .filter(|h| point_in_hit(h, p))
                     .cloned()
                     .collect()
             } else {
@@ -2610,15 +2667,18 @@ impl Gui {
                         .map(|(_, h)| h.r);
                     let mut thumb_grab = false;
                     if let Some(sf) = &top_scroll {
+                        let min_x = sf.quad.iter().map(|q| q.x).fold(f32::INFINITY, f32::min);
                         let max_x = sf.quad.iter().map(|q| q.x).fold(f32::NEG_INFINITY, f32::max);
                         let max_y = sf.quad.iter().map(|q| q.y).fold(f32::NEG_INFINITY, f32::max);
+                        let hit_th = sf.scroll_thickness.max(24.0);
+                        let in_vbar = if sf.scroll_left { p.x <= min_x + hit_th } else { p.x >= max_x - hit_th };
                         let mode = if let Some(b) = self.layout.get(&sf.r) {
                             let win = b.window.unwrap_or(b.size);
                             let canvas = b.canvas.unwrap_or(win);
-                            if canvas[1] > win[1] + 1.0 && p.x >= max_x - 24.0 {
+                            if canvas[1] > win[1] + 1.0 && in_vbar {
                                 thumb_grab = true;
                                 TouchScrollMode::ThumbY((canvas[1] / win[1].max(1.0)).clamp(1.0, 20.0))
-                            } else if canvas[0] > win[0] + 1.0 && p.y >= max_y - 24.0 {
+                            } else if canvas[0] > win[0] + 1.0 && p.y >= max_y - hit_th {
                                 thumb_grab = true;
                                 TouchScrollMode::ThumbX((canvas[0] / win[0].max(1.0)).clamp(1.0, 20.0))
                             } else {
@@ -2639,6 +2699,23 @@ impl Gui {
                                     last: p,
                                     dragging: thumb_grab,
                                     mode,
+                                },
+                            );
+                        }
+                    } else if drag_target.is_none() {
+                        if let Some((host, pl, vertical)) = under.iter().rev().find_map(|h| {
+                            h.page_layout
+                                .filter(|&(_, _, touch, _)| touch)
+                                .map(|(pl, _, _, vertical)| (h.r, pl, vertical))
+                        }) {
+                            self.touch_scroll.insert(
+                                id,
+                                TouchScroll {
+                                    sf: host,
+                                    start: p,
+                                    last: p,
+                                    dragging: false,
+                                    mode: TouchScrollMode::PageSwipe { pl, vertical },
                                 },
                             );
                         }
@@ -2753,6 +2830,12 @@ impl Gui {
                                     scroll_delta = Some((ts.sf, [-step.x, -step.y]));
                                 }
                             }
+                            TouchScrollMode::PageSwipe { .. } => {
+                                if !ts.dragging && (p - ts.start).length() >= 12.0 {
+                                    ts.dragging = true;
+                                    cancel_press = true;
+                                }
+                            }
                         }
                         ts.last = p;
                     }
@@ -2802,6 +2885,17 @@ impl Gui {
                         sh.drags.push((d, 2, x, y));
                     }
                     let scroll_entry = self.touch_scroll.remove(&id);
+                    if let Some(TouchScroll {
+                        start,
+                        mode: TouchScrollMode::PageSwipe { pl, vertical },
+                        ..
+                    }) = scroll_entry
+                    {
+                        let delta = if vertical { p.y - start.y } else { p.x - start.x };
+                        if delta.abs() >= 24.0 {
+                            super::share().page_scrolls.push((pl, if delta < 0.0 { 1 } else { -1 }, true));
+                        }
+                    }
                     let was_scrolling = scroll_entry.is_some_and(|s| s.dragging);
                     let pressed_entry = self.touch_pressed.remove(&id);
                     let pressed_r = pressed_entry.map(|(r, _)| r);
@@ -2963,9 +3057,7 @@ impl Gui {
             Some(p) => self
                 .hits
                 .iter()
-                .filter(|h| {
-                    point_in_quad(&h.quad, p) && h.clip.is_none_or(|c| point_in_quad(&c, p))
-                })
+                .filter(|h| point_in_hit(h, p))
                 .cloned()
                 .collect(),
             None => Vec::new(),
@@ -3024,6 +3116,18 @@ impl Gui {
         }
         let (lx, ly) = pointer.map(gui_xy).unwrap_or((0.0, 0.0));
         if moved {
+            if let (Some((sf_r, horiz, ratio, last_p)), Some(p)) = (self.mouse_scroll_drag.as_mut(), pointer) {
+                if ctx.input(|i| i.pointer.primary_down()) {
+                    let step = p - *last_p;
+                    let delta = if *horiz { [step.x * *ratio, 0.0] } else { [0.0, step.y * *ratio] };
+                    if delta[0].abs() > 0.01 || delta[1].abs() > 0.01 {
+                        self.events.push(GuiEvent::TouchScroll(*sf_r, delta));
+                    }
+                    *last_p = p;
+                } else {
+                    self.mouse_scroll_drag = None;
+                }
+            }
             if let (Some((d, start, drag_moved)), Some(p)) = (self.dragging.as_mut(), pointer) {
                 if (p - *start).length() > 6.0 {
                     *drag_moved = true;
@@ -3149,9 +3253,35 @@ impl Gui {
                     self.events
                         .push(GuiEvent::Fire(h.r, "InputBegan", vec![input.clone()]));
                 }
+                // A left press on a ScrollingFrame's scrollbar starts a desktop thumb drag.
+                let mut started_scroll_drag = false;
+                if b == 1 && raw_touches.is_empty() {
+                    if let Some(sf) = under.iter().rev().find(|h| h.scrolling && h.scroll_thickness > 0.0) {
+                        if let Some(gb) = self.layout.get(&sf.r) {
+                            let win = gb.window.unwrap_or(gb.size);
+                            let canvas = gb.canvas.unwrap_or(win);
+                            let min_x = sf.quad.iter().map(|q| q.x).fold(f32::INFINITY, f32::min);
+                            let max_x = sf.quad.iter().map(|q| q.x).fold(f32::NEG_INFINITY, f32::max);
+                            let max_y = sf.quad.iter().map(|q| q.y).fold(f32::NEG_INFINITY, f32::max);
+                            let hit_th = sf.scroll_thickness.max(8.0);
+                            let in_vbar = if sf.scroll_left { p.x <= min_x + hit_th } else { p.x >= max_x - hit_th };
+                            if canvas[1] > win[1] + 1.0 && in_vbar {
+                                let ratio = (canvas[1] / win[1].max(1.0)).clamp(1.0, 40.0);
+                                self.mouse_scroll_drag = Some((sf.r, false, ratio, p));
+                                started_scroll_drag = true;
+                                took = true;
+                            } else if canvas[0] > win[0] + 1.0 && p.y >= max_y - hit_th {
+                                let ratio = (canvas[0] / win[0].max(1.0)).clamp(1.0, 40.0);
+                                self.mouse_scroll_drag = Some((sf.r, true, ratio, p));
+                                started_scroll_drag = true;
+                                took = true;
+                            }
+                        }
+                    }
+                }
                 // A left press starts dragging the top-most draggable object
                 // that nothing in front of it took.
-                if b == 1 {
+                if b == 1 && !started_scroll_drag {
                     let top_i = under.iter().rposition(|h| h.sink);
                     let drag = under
                         .iter()
@@ -3253,6 +3383,7 @@ impl Gui {
                 let mut was_mouse_dragging = false;
                 if b == 1 {
                     self.tb_selecting = None;
+                    self.mouse_scroll_drag = None;
                     if let Some((d, start, drag_moved)) = self.dragging.take() {
                         was_mouse_dragging = drag_moved || (p - start).length() > 6.0;
                         super::share().drags.push((d, 2, x, y));
@@ -3342,11 +3473,14 @@ impl Gui {
                                     let can_y = canvas[1] > win[1] + 1.0;
                                     let can_x = canvas[0] > win[0] + 1.0;
                                     if can_y || can_x {
+                                        let min_x = sf.quad.iter().map(|q| q.x).fold(f32::INFINITY, f32::min);
                                         let max_x = sf.quad.iter().map(|q| q.x).fold(f32::NEG_INFINITY, f32::max);
                                         let max_y = sf.quad.iter().map(|q| q.y).fold(f32::NEG_INFINITY, f32::max);
-                                        let mode = if can_y && p.x >= max_x - 24.0 {
+                                        let hit_th = sf.scroll_thickness.max(24.0);
+                                        let in_vbar = if sf.scroll_left { p.x <= min_x + hit_th } else { p.x >= max_x - hit_th };
+                                        let mode = if can_y && in_vbar {
                                             TouchScrollMode::ThumbY((canvas[1] / win[1].max(1.0)).clamp(1.0, 20.0))
-                                        } else if can_x && p.y >= max_y - 24.0 {
+                                        } else if can_x && p.y >= max_y - hit_th {
                                             TouchScrollMode::ThumbX((canvas[0] / win[0].max(1.0)).clamp(1.0, 20.0))
                                         } else {
                                             TouchScrollMode::Content
@@ -3446,6 +3580,7 @@ impl Gui {
                                             ts.last = p;
                                         }
                                     }
+                                    TouchScrollMode::PageSwipe { .. } => {}
                                 }
                             }
                         }
@@ -3473,31 +3608,35 @@ impl Gui {
             let _ = had_press;
         }
         // The wheel over a ScrollingFrame scrolls it: ScrollWheelDeltaAmount
-        // (100) pixels per notch.
-        let wheel: f32 = ctx.input(|i| {
-            i.raw
-                .events
-                .iter()
-                .filter_map(|e| match e {
-                    egui::Event::MouseWheel { unit, delta, .. } => Some(
-                        mech::GUI_SCROLL_PX_PER_NOTCH
-                            * match unit {
-                                egui::MouseWheelUnit::Line => delta.y,
-                                egui::MouseWheelUnit::Point => {
-                                    delta.y / mech::WHEEL_POINTS_PER_NOTCH
-                                }
-                                egui::MouseWheelUnit::Page => delta.y * 3.0,
-                            },
-                    ),
-                    _ => None,
-                })
-                .sum()
+        // (100) pixels per notch (supports both vertical and horizontal wheel / Shift+wheel).
+        let (wheel_x, wheel_y, shift_held): (f32, f32, bool) = ctx.input(|i| {
+            let mut wx = 0.0f32;
+            let mut wy = 0.0f32;
+            for e in &i.raw.events {
+                if let egui::Event::MouseWheel { unit, delta, .. } = e {
+                    let scale = mech::GUI_SCROLL_PX_PER_NOTCH
+                        * match unit {
+                            egui::MouseWheelUnit::Line => 1.0,
+                            egui::MouseWheelUnit::Point => 1.0 / mech::WHEEL_POINTS_PER_NOTCH,
+                            egui::MouseWheelUnit::Page => 3.0,
+                        };
+                    wx += delta.x * scale;
+                    wy += delta.y * scale;
+                }
+            }
+            (wx, wy, i.modifiers.shift)
         });
-        if moved || had_press || wheel != 0.0 {
+        let (wheel_x, wheel_y) = if shift_held && wheel_x == 0.0 && wheel_y != 0.0 {
+            (wheel_y, 0.0)
+        } else {
+            (wheel_x, wheel_y)
+        };
+        let wheel = if wheel_y != 0.0 { wheel_y } else { wheel_x };
+        if moved || had_press || wheel_x != 0.0 || wheel_y != 0.0 {
             // Mouse activity hides the keyboard/gamepad selection cursor (matching Roblox).
             super::share().selection_visible = false;
         }
-        if wheel != 0.0 && (resp.hovered() || pointer.is_some()) {
+        if (wheel_x != 0.0 || wheel_y != 0.0) && (resp.hovered() || pointer.is_some()) {
             // Every object under the pointer hears the notch (MouseWheelForward
             // / Backward and InputChanged with a MouseWheel InputObject).
             if let Some(p) = pointer {
@@ -3517,11 +3656,26 @@ impl Gui {
                 }
             }
             if let Some(sf) = under.iter().rev().find(|h| h.scrolling) {
-                self.events.push(GuiEvent::Scroll(sf.r, [0.0, -wheel]));
+                let (mut sx, mut sy) = (-wheel_x, -wheel_y);
+                if sx == 0.0 && sy != 0.0 {
+                    if let Some(gb) = self.layout.get(&sf.r) {
+                        let win = gb.window.unwrap_or(gb.size);
+                        let canvas = gb.canvas.unwrap_or(win);
+                        if canvas[1] <= win[1] + 0.5 && canvas[0] > win[0] + 0.5 {
+                            sx = sy;
+                            sy = 0.0;
+                        }
+                    }
+                }
+                self.events.push(GuiEvent::Scroll(sf.r, [sx, sy]));
                 took = true;
                 self.last_wheel_sunk = true;
-            } else if let Some(pl) = under.iter().rev().find_map(|h| h.page_layout) {
-                super::share().page_scrolls.push((pl, if wheel > 0.0 { -1 } else { 1 }));
+            } else if let Some((pl, _, _, _)) = under
+                .iter()
+                .rev()
+                .find_map(|h| h.page_layout.filter(|&(_, wheel, _, _)| wheel))
+            {
+                super::share().page_scrolls.push((pl, if wheel > 0.0 { -1 } else { 1 }, false));
                 took = true;
                 self.last_wheel_sunk = true;
             } else if top.is_some() {
@@ -3540,11 +3694,10 @@ impl Gui {
         }
         let origin = layout.screen_origin?;
         let canvas_p = Pos2::new(p.x - origin.x, p.y - origin.y);
-        // (For unrotated ScreenGui TextBoxes, aff is identity; for rotated, invert 2x2)
         let local_p = if layout.aff.is_id() {
             canvas_p
         } else {
-            canvas_p
+            layout.aff.inverse().map_or(canvas_p, |inv| inv.apply(canvas_p))
         };
         let rel = local_p - layout.text_origin;
         let cc = layout.galley.cursor_from_pos(rel);
@@ -4016,6 +4169,37 @@ impl Gui {
         let Some(from) = self.layout.get(&sel).copied() else {
             return;
         };
+        let behavior_prop = match prop {
+            "NextSelectionUp" => "SelectionBehaviorUp",
+            "NextSelectionDown" => "SelectionBehaviorDown",
+            "NextSelectionLeft" => "SelectionBehaviorLeft",
+            _ => "SelectionBehaviorRight",
+        };
+        let mut stop_container: Option<Ref> = None;
+        let mut anc = doc.dom.get_by_ref(sel).map(|i| i.parent());
+        while let Some(a) = anc {
+            if a.is_none() {
+                break;
+            }
+            if enum_u32(doc.prop(a, behavior_prop)) == Some(1) {
+                stop_container = Some(a);
+                break;
+            }
+            anc = doc.dom.get_by_ref(a).map(|i| i.parent());
+        }
+        let is_inside = |cand: Ref, container: Ref| -> bool {
+            let mut cur = Some(cand);
+            while let Some(c) = cur {
+                if c == container {
+                    return true;
+                }
+                if c.is_none() {
+                    break;
+                }
+                cur = doc.dom.get_by_ref(c).map(|i| i.parent());
+            }
+            false
+        };
         let c0 = (
             from.pos[0] + from.size[0] * 0.5,
             from.pos[1] + from.size[1] * 0.5,
@@ -4024,6 +4208,11 @@ impl Gui {
         for h in &self.hits {
             if h.r == sel {
                 continue;
+            }
+            if let Some(container) = stop_container {
+                if !is_inside(h.r, container) {
+                    continue;
+                }
             }
             let Some(b) = self.layout.get(&h.r) else {
                 continue;
@@ -4068,11 +4257,7 @@ impl Gui {
         self.hits
             .iter()
             .rev()
-            .find(|h| {
-                h.painted
-                    && point_in_quad(&h.quad, p)
-                    && h.clip.is_none_or(|c| point_in_quad(&c, p))
-            })
+            .find(|h| h.painted && point_in_hit(h, p))
             .map(|h| h.r)
     }
 
@@ -4095,11 +4280,7 @@ impl Gui {
         self.hits
             .iter()
             .rev()
-            .find(|h| {
-                (h.button || h.textbox || h.sink || h.scrolling || h.drag)
-                    && point_in_quad(&h.quad, p)
-                    && h.clip.is_none_or(|c| point_in_quad(&c, p))
-            })
+            .find(|h| (h.button || h.textbox || h.sink || h.scrolling || h.drag) && point_in_hit(h, p))
             .map(|h| h.r)
     }
 
@@ -4899,11 +5080,25 @@ fn place_3d(
         pxf.apply(cf.pos)
     } else if doc::is_a(&host_class, "Model") {
         (*model_centers.entry(host).or_insert_with(|| {
-            let (sum, count) = d.dom.descendants_of(host)
-                .filter(|i| doc::is_a(&i.class, "BasePart"))
-                .filter_map(|i| part_position(i.referent()))
-                .fold((Vec3::ZERO, 0u32), |(sum, count), pos| (sum + pos, count + 1));
-            (count > 0).then(|| sum / count as f32)
+            let mut lo = Vec3::splat(f32::INFINITY);
+            let mut hi = Vec3::splat(f32::NEG_INFINITY);
+            for inst in d.dom.descendants_of(host) {
+                if !doc::is_a(&inst.class, "BasePart") {
+                    continue;
+                }
+                if let Some(Variant::CFrame(cf)) = d.prop(inst.referent(), "CFrame") {
+                    let xf = Xform::from_cframe(&cf);
+                    let h = vec3_of(d.prop(inst.referent(), "Size")).unwrap_or(Vec3::ONE) * 0.5;
+                    let ext = Vec3::new(
+                        xf.rot.x_axis.x.abs() * h.x + xf.rot.y_axis.x.abs() * h.y + xf.rot.z_axis.x.abs() * h.z,
+                        xf.rot.x_axis.y.abs() * h.x + xf.rot.y_axis.y.abs() * h.y + xf.rot.z_axis.y.abs() * h.z,
+                        xf.rot.x_axis.z.abs() * h.x + xf.rot.y_axis.z.abs() * h.y + xf.rot.z_axis.z.abs() * h.z,
+                    );
+                    lo = lo.min(xf.pos - ext);
+                    hi = hi.max(xf.pos + ext);
+                }
+            }
+            (lo.is_finite() && hi.is_finite()).then(|| (lo + hi) * 0.5)
         }))?
     } else {
         return None;
@@ -4913,48 +5108,81 @@ fn place_3d(
     let ext_cam = vec3_of(d.prop(g, "ExtentsOffset")).unwrap_or(Vec3::ZERO);
     let ext_world = vec3_of(d.prop(g, "ExtentsOffsetWorldSpace")).unwrap_or(Vec3::ZERO);
     let extents_off = if ext_cam != Vec3::ZERO || ext_world != Vec3::ZERO {
-        let half = if doc::is_a(&host_class, "BasePart") {
+        let obb_half_along = |rot: Mat3, h: Vec3, axis: Vec3| -> f32 {
+            rot.x_axis.dot(axis).abs() * h.x
+                + rot.y_axis.dot(axis).abs() * h.y
+                + rot.z_axis.dot(axis).abs() * h.z
+        };
+        let (half_world, half_cam) = if doc::is_a(&host_class, "BasePart") {
             let sz = vec3_of(d.prop(host, "Size")).unwrap_or(Vec3::new(2.0, 1.0, 2.0));
             let rot = match d.prop(host, "CFrame") {
                 Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf).rot,
                 _ => Mat3::IDENTITY,
             };
             let h = sz * 0.5;
-            Vec3::new(
+            let hw = Vec3::new(
                 rot.x_axis.x.abs() * h.x + rot.y_axis.x.abs() * h.y + rot.z_axis.x.abs() * h.z,
                 rot.x_axis.y.abs() * h.x + rot.y_axis.y.abs() * h.y + rot.z_axis.y.abs() * h.z,
                 rot.x_axis.z.abs() * h.x + rot.y_axis.z.abs() * h.y + rot.z_axis.z.abs() * h.z,
-            )
+            );
+            let hc = Vec3::new(
+                obb_half_along(rot, h, cam.right()),
+                obb_half_along(rot, h, cam.up()),
+                obb_half_along(rot, h, -cam.forward()),
+            );
+            (hw, hc)
         } else if doc::is_a(&host_class, "Model") {
-            let mut lo = Vec3::splat(f32::INFINITY);
-            let mut hi = Vec3::splat(f32::NEG_INFINITY);
+            let mut w_lo = Vec3::splat(f32::INFINITY);
+            let mut w_hi = Vec3::splat(f32::NEG_INFINITY);
+            let mut c_lo = Vec3::splat(f32::INFINITY);
+            let mut c_hi = Vec3::splat(f32::NEG_INFINITY);
+            let cr = cam.right();
+            let cu = cam.up();
+            let cb = -cam.forward();
             for inst in d.dom.descendants_of(host) {
                 if !doc::is_a(&inst.class, "BasePart") {
                     continue;
                 }
                 if let Some(Variant::CFrame(cf)) = d.prop(inst.referent(), "CFrame") {
-                    let pos = Vec3::new(cf.position.x, cf.position.y, cf.position.z);
+                    let xf = Xform::from_cframe(&cf);
                     let h = vec3_of(d.prop(inst.referent(), "Size")).unwrap_or(Vec3::ONE) * 0.5;
-                    lo = lo.min(pos - h);
-                    hi = hi.max(pos + h);
+                    let w_ext = Vec3::new(
+                        xf.rot.x_axis.x.abs() * h.x + xf.rot.y_axis.x.abs() * h.y + xf.rot.z_axis.x.abs() * h.z,
+                        xf.rot.x_axis.y.abs() * h.x + xf.rot.y_axis.y.abs() * h.y + xf.rot.z_axis.y.abs() * h.z,
+                        xf.rot.x_axis.z.abs() * h.x + xf.rot.y_axis.z.abs() * h.y + xf.rot.z_axis.z.abs() * h.z,
+                    );
+                    w_lo = w_lo.min(xf.pos - w_ext);
+                    w_hi = w_hi.max(xf.pos + w_ext);
+                    let rel = xf.pos - base;
+                    let c_pos = Vec3::new(rel.dot(cr), rel.dot(cu), rel.dot(cb));
+                    let c_ext = Vec3::new(
+                        obb_half_along(xf.rot, h, cr),
+                        obb_half_along(xf.rot, h, cu),
+                        obb_half_along(xf.rot, h, cb),
+                    );
+                    c_lo = c_lo.min(c_pos - c_ext);
+                    c_hi = c_hi.max(c_pos + c_ext);
                 }
             }
-            if lo.is_finite() && hi.is_finite() { (hi - lo) * 0.5 } else { Vec3::ZERO }
+            let hw = if w_lo.is_finite() && w_hi.is_finite() { (w_hi - w_lo) * 0.5 } else { Vec3::ZERO };
+            let hc = if c_lo.is_finite() && c_hi.is_finite() { (c_hi - c_lo) * 0.5 } else { Vec3::ZERO };
+            (hw, hc)
         } else {
-            Vec3::ZERO
+            (Vec3::ZERO, Vec3::ZERO)
         };
-        ext_world * half
-            + cam.right() * (ext_cam.x * half.x)
-            + cam.up() * (ext_cam.y * half.y)
-            - cam.forward() * (ext_cam.z * half.z)
+        ext_world * half_world
+            + cam.right() * (ext_cam.x * half_cam.x)
+            + cam.up() * (ext_cam.y * half_cam.y)
+            - cam.forward() * (ext_cam.z * half_cam.z)
     } else {
         Vec3::ZERO
     };
     let p = base + world_off + extents_off + cam.right() * cam_off.x + cam.up() * cam_off.y
         - cam.forward() * cam_off.z;
     let dist = (p - cam.pos).length();
+    let depth = (p - cam.pos).dot(cam.forward());
     let max = num(d, g, "MaxDistance", 0.0);
-    if max > 0.0 && max.is_finite() && dist > max {
+    if max > 0.0 && max.is_finite() && depth > max {
         return None;
     }
     let clip = *view_proj * p.extend(1.0);
@@ -4970,9 +5198,21 @@ fn place_3d(
     // Size: scale in studs, offset in pixels.
     // (by view-space depth, not distance: Studio's 230 px at 10 studs
     // off-axis is depth's 229.76, distance's would be 229.46)
-    let depth = (p - cam.pos).dot(cam.forward());
+    let mut eff_depth = depth.max(0.01);
+    let d_lo = num(d, g, "DistanceLowerLimit", 0.0);
+    let d_hi = num(d, g, "DistanceUpperLimit", -1.0);
+    let d_step = num(d, g, "DistanceStep", 0.0);
+    if d_lo > 0.0 {
+        eff_depth = eff_depth.max(d_lo);
+    }
+    if d_hi >= 0.0 && d_hi >= d_lo {
+        eff_depth = eff_depth.min(d_hi.max(0.01));
+    }
+    if d_step > 0.0 {
+        eff_depth = ((eff_depth / d_step).floor() * d_step).max(d_lo.max(0.01));
+    }
     let px_per_stud =
-        rect.height() / (2.0 * depth.max(0.01) * (cam.fov_deg.to_radians() * 0.5).tan());
+        rect.height() / (2.0 * eff_depth * (cam.fov_deg.to_radians() * 0.5).tan());
     // Whole pixels, rounded, as Studio's AbsoluteSize (Studio 2026-11-16, a
     // 4 x 0.75-stud tag: 80x15 at 30 studs, 7.5 → 8, 2.25 → 2, 0.9 → 1;
     // descendants lay out in the rounded box, and sub-pixel motion changes
@@ -5008,6 +5248,20 @@ fn light_props(d: &Document, g: Ref) -> [f32; 2] {
     [num(d, g, "LightInfluence", 1.0).clamp(0.0, 1.0), num(d, g, "Brightness", 1.0).max(0.0)]
 }
 
+/// Shortest Euclidean distance from `point` to the rectangular SurfaceGui face
+/// defined by its `(tl, tr, bl)` corners.
+fn distance_from_surface_face(tl: Vec3, tr: Vec3, bl: Vec3, point: Vec3) -> f32 {
+    let u_vec = tr - tl;
+    let v_vec = bl - tl;
+    let u_len2 = u_vec.length_squared().max(1e-8);
+    let v_len2 = v_vec.length_squared().max(1e-8);
+    let rel = point - tl;
+    let u = (rel.dot(u_vec) / u_len2).clamp(0.0, 1.0);
+    let v = (rel.dot(v_vec) / v_len2).clamp(0.0, 1.0);
+    let closest = tl + u_vec * u + v_vec * v;
+    (point - closest).length()
+}
+
 /// What a SurfaceGui's placement reads from itself and which part it is on
 /// (`place_3d`). Kept from frame to frame (Gui::surface_specs, dropped by
 /// the journal): a game's ~970 world SurfaceGuis read ~15 properties each a
@@ -5023,6 +5277,8 @@ pub(crate) struct SurfaceSpec {
     /// SizingMode PixelsPerStud: the PixelsPerStud; FixedSize: None.
     pixels_per_stud: Option<f32>,
     canvas_size: [f32; 2],
+    /// Horizontal curvature in degrees when `Shape == CurvedHorizontally (1)`, else `0.0`.
+    curvature_deg: f32,
     on_top: bool,
     light_props: [f32; 2],
     z_offset: i64,
@@ -5046,6 +5302,11 @@ impl SurfaceSpec {
             return None;
         }
         let on_top = boolp(d, g, "AlwaysOnTop", false);
+        let curvature_deg = if enum_u32(d.prop(g, "Shape")).unwrap_or(0) == 1 {
+            num(d, g, "HorizontalCurvature", 0.0).clamp(-360.0, 360.0)
+        } else {
+            0.0
+        };
         Some(SurfaceSpec {
             enabled: boolp(d, g, "Enabled", true),
             host,
@@ -5055,6 +5316,7 @@ impl SurfaceSpec {
             pixels_per_stud: (enum_u32(d.prop(g, "SizingMode")).unwrap_or(0) == 1)
                 .then(|| num(d, g, "PixelsPerStud", 50.0)),
             canvas_size: vec2(d, g, "CanvasSize", [800.0, 600.0]),
+            curvature_deg,
             on_top,
             light_props: if on_top { [0.0; 2] } else { light_props(d, g) },
             z_offset: num(d, g, "ZOffset", 0.0) as i64,
@@ -5078,13 +5340,16 @@ impl SurfaceSpec {
         let (wr, hu) = ((right * h).length(), (up * h).length());
         let centre = n * (n * h).length() + n * mech::GUI_SURFACE_LIFT;
         let mid = xf.apply(centre);
-        // Only seen from in front of the face.
-        if (xf.rot * n).dot(cam.pos - mid) <= 0.0 {
+        let tl = xf.apply(centre - right * wr + up * hu);
+        let tr = xf.apply(centre + right * wr + up * hu);
+        let bl = xf.apply(centre - right * wr - up * hu);
+        // Only seen from in front of the face (curved surfaces may wrap past the flat plane).
+        if self.curvature_deg.abs() <= 0.1 && (xf.rot * n).dot(cam.pos - mid) <= 0.0 {
             return None;
         }
         let max = self.max_distance;
         let dist = (mid - cam.pos).length();
-        if max > 0.0 && dist > max {
+        if max > 0.0 && distance_from_surface_face(tl, tr, bl, cam.pos) > max {
             return None;
         }
         // SizingMode: FixedSize 0 (CanvasSize), PixelsPerStud 1.
@@ -5092,10 +5357,7 @@ impl SurfaceSpec {
             Some(pps) => [wr * 2.0 * pps, hu * 2.0 * pps],
             None => self.canvas_size,
         };
-        let tl = xf.apply(centre - right * wr + up * hu);
-        let tr = xf.apply(centre + right * wr + up * hu);
-        let bl = xf.apply(centre - right * wr - up * hu);
-        Some((Target::Surface { tl, tr, bl }, canvas, dist))
+        Some((Target::Surface { tl, tr, bl, curvature_deg: self.curvature_deg }, canvas, dist))
     }
 
     /// `place`, from `geo` while the host part's CFrame and Size are the
@@ -5125,16 +5387,20 @@ impl SurfaceSpec {
             *geo = SurfaceGeo::new(self, d, key);
         }
         let g = geo.as_ref()?;
-        // Only seen from in front of the face.
-        if g.facing.dot(cam.pos - g.mid) <= 0.0 {
+        // Only seen from in front of the face (curved surfaces may wrap past the flat plane).
+        if self.curvature_deg.abs() <= 0.1 && g.facing.dot(cam.pos - g.mid) <= 0.0 {
             return None;
         }
         let max = self.max_distance;
         let dist = (g.mid - cam.pos).length();
-        if max > 0.0 && dist > max {
+        if max > 0.0 && distance_from_surface_face(g.tl, g.tr, g.bl, cam.pos) > max {
             return None;
         }
-        Some((Target::Surface { tl: g.tl, tr: g.tr, bl: g.bl }, g.canvas, dist))
+        Some((
+            Target::Surface { tl: g.tl, tr: g.tr, bl: g.bl, curvature_deg: self.curvature_deg },
+            g.canvas,
+            dist,
+        ))
     }
 }
 
@@ -5386,7 +5652,7 @@ mod surface_spec_tests {
         // In front of the Front face (−Z).
         cam.pos = Vec3::new(0.0, 0.0, -10.0);
         let spec = SurfaceSpec::read(&d, sg).unwrap();
-        let Some((Target::Surface { tl, tr, bl }, canvas, dist)) = spec.place(&d, &cam) else { panic!() };
+        let Some((Target::Surface { tl, tr, bl, .. }, canvas, dist)) = spec.place(&d, &cam) else { panic!() };
         assert_eq!(canvas, [800.0, 600.0]);
         assert!((dist - (10.0 - 0.5 - mech::GUI_SURFACE_LIFT)).abs() < 1e-4);
         assert!((tl - Vec3::new(2.0, 1.0, -0.5 - mech::GUI_SURFACE_LIFT)).length() < 1e-4, "{tl}");
@@ -5412,7 +5678,7 @@ mod surface_spec_tests {
         // `place_kept` gives `place`'s result bit for bit, its kept corners
         // following the part's CFrame and Size.
         let bits = |p: Option<(Target, [f32; 2], f32)>| p.map(|(t, c, dist)| {
-            let Target::Surface { tl, tr, bl } = t else { panic!() };
+            let Target::Surface { tl, tr, bl, .. } = t else { panic!() };
             ([tl, tr, bl].map(|v| v.to_array().map(f32::to_bits)), c.map(f32::to_bits), dist.to_bits())
         });
         let mut geo = None;
@@ -5468,7 +5734,7 @@ mod surface_spec_tests {
             let spec = SurfaceSpec::read(&d, sg).unwrap();
             let mut cam = Camera::default();
             cam.pos = eye;
-            let Some((Target::Surface { tl, tr, bl }, _, _)) = spec.place(&d, &cam) else { panic!("face {face}") };
+            let Some((Target::Surface { tl, tr, bl, .. }, _, _)) = spec.place(&d, &cam) else { panic!("face {face}") };
             [tl, tr, bl]
         };
         let near = |a: [Vec3; 3], b: [Vec3; 3]| a.iter().zip(b).all(|(a, b)| (*a - b).length() < 1e-4);
@@ -7031,10 +7297,15 @@ mod image_waiter_tests {
                 r: sf,
                 quad: quad(sf_rect),
                 clip: None,
+                corner: [0.0; 4],
+                local_rect: sf_rect,
+                inv_aff: None,
                 button: false,
                 textbox: false,
                 sink: true,
                 scrolling: true,
+                scroll_left: false,
+                scroll_thickness: 12.0,
                 page_layout: None,
                 drag: false,
                 painted: true,
@@ -7043,10 +7314,15 @@ mod image_waiter_tests {
                 r: slot,
                 quad: quad(slot_rect),
                 clip: Some(quad(sf_rect)),
+                corner: [0.0; 4],
+                local_rect: slot_rect,
+                inv_aff: None,
                 button: true,
                 textbox: false,
                 sink: true,
                 scrolling: false,
+                scroll_left: false,
+                scroll_thickness: 0.0,
                 page_layout: None,
                 drag: true,
                 painted: true,
@@ -7144,7 +7420,7 @@ mod image_waiter_tests {
             pg,
             InstanceBuilder::new("ScreenGui")
                 .with_name("AdminWindow")
-                .with_property("ScreenInsets", Variant::Enum(Enum::from_u32(0)))
+                .with_property("IgnoreGuiInset", Variant::Bool(true))
                 .with_property("ZIndexBehavior", Variant::Enum(Enum::from_u32(0))),
         );
         let drag_bar = d.insert(
@@ -7205,5 +7481,141 @@ mod image_waiter_tests {
             "Close button inside lower-ZIndex container must win equal-ZIndex hit over earlier DragBar ({drag_bar:?}): {:?}",
             gui.events
         );
+    }
+
+    #[test]
+    fn rounded_corner_hit_test_excludes_transparent_corners() {
+        use rbx_dom_weak::{InstanceBuilder, types::{UDim, UDim2, Variant}};
+        use rustudio_render::camera::Camera;
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let players = d
+            .find_child(root, "Players")
+            .unwrap_or_else(|| d.insert(root, InstanceBuilder::new("Players").with_name("Players")));
+        let lp = d.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+        d.dom.get_by_ref_mut(players).unwrap().properties.insert("LocalPlayer".into(), Variant::Ref(lp));
+        let pg = d.insert(lp, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let sg = d.insert(
+            pg,
+            InstanceBuilder::new("ScreenGui")
+                .with_property("IgnoreGuiInset", Variant::Bool(true)),
+        );
+        let btn = d.insert(
+            sg,
+            InstanceBuilder::new("TextButton")
+                .with_property("Position", Variant::UDim2(UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 100))))
+                .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 100)))),
+        );
+        d.insert(
+            btn,
+            InstanceBuilder::new("UICorner")
+                .with_property("CornerRadius", Variant::UDim(UDim::new(0.5, 0))),
+        );
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 400.0));
+        let cam = Camera::default();
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        gui.input_inset = Some(0.0);
+        gui.sync_roots(&mut d);
+        let mut store = rustudio_core::assets::AssetStore::default();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+            let painter = ui.painter_at(rect);
+            gui.draw(
+                ui.ctx(),
+                &painter,
+                DrawIn {
+                    render_state: None,
+                    doc: &d,
+                    cam: &cam,
+                    rect,
+                    store: &mut store,
+                    doc_dir: None,
+                    playing: true,
+                    fixed_step: true,
+                    roots: Roots::View,
+                },
+            );
+        });
+        out.textures_delta.clear();
+        // Center (150, 150) is inside the circle; corner (102, 102) is outside the 50px radius circle!
+        assert_eq!(gui.object_at(Pos2::new(150.0, 150.0)), Some(btn));
+        assert_eq!(gui.object_at(Pos2::new(102.0, 102.0)), None);
+    }
+
+    #[test]
+    fn surface_gui_max_distance_uses_closest_point_and_curved_shape() {
+        use rbx_dom_weak::{InstanceBuilder, types::{CFrame, Enum, Matrix3, Variant, Vector3}};
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        let ws = d.insert(root, InstanceBuilder::new("Workspace"));
+        let part = d.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_property("Size", Vector3::new(20.0, 4.0, 1.0))
+                .with_property("CFrame", CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::identity())),
+        );
+        let sg = d.insert(
+            part,
+            InstanceBuilder::new("SurfaceGui")
+                .with_property("MaxDistance", Variant::Float32(5.0))
+                .with_property("Shape", Variant::Enum(Enum::from_u32(1)))
+                .with_property("HorizontalCurvature", Variant::Float32(60.0)),
+        );
+        let spec = SurfaceSpec::read(&d, sg).unwrap();
+        let mut cam = Camera::default();
+        // Near the right edge (x=9.5, z=-3.5): 3 studs from the face, >10 studs from center (0,0,-0.5).
+        cam.pos = Vec3::new(9.5, 0.0, -3.5);
+        let Some((Target::Surface { curvature_deg, .. }, _, _)) = spec.place(&d, &cam) else {
+            panic!("wide SurfaceGui must stay visible when camera is within MaxDistance of the face edge");
+        };
+        assert!((curvature_deg - 60.0).abs() < 1e-3);
+        // Farther than MaxDistance from the entire face: hidden.
+        cam.pos = Vec3::new(9.5, 0.0, -8.0);
+        assert!(spec.place(&d, &cam).is_none());
+    }
+
+    #[test]
+    fn billboard_gui_model_obb_center_and_distance_limits() {
+        use rbx_dom_weak::{InstanceBuilder, types::{CFrame, Matrix3, UDim, UDim2, Variant, Vector3}};
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        let ws = d.insert(root, InstanceBuilder::new("Workspace"));
+        let mdl = d.insert(ws, InstanceBuilder::new("Model"));
+        // 3 parts at x=0 and 1 big part at x=10: unweighted mean is x=2.5, OBB center is x=5.0.
+        for _ in 0..3 {
+            d.insert(
+                mdl,
+                InstanceBuilder::new("Part")
+                    .with_property("Size", Vector3::new(2.0, 2.0, 2.0))
+                    .with_property("CFrame", CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::identity())),
+            );
+        }
+        d.insert(
+            mdl,
+            InstanceBuilder::new("Part")
+                .with_property("Size", Vector3::new(2.0, 2.0, 2.0))
+                .with_property("CFrame", CFrame::new(Vector3::new(10.0, 0.0, 0.0), Matrix3::identity())),
+        );
+        let bb = d.insert(
+            mdl,
+            InstanceBuilder::new("BillboardGui")
+                .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(4.0, 0), UDim::new(2.0, 0))))
+                .with_property("DistanceUpperLimit", Variant::Float32(10.0)),
+        );
+        let mut cam = Camera::default();
+        cam.pos = Vec3::new(5.0, 0.0, 20.0);
+        cam.yaw = 0.0;
+        cam.pitch = 0.0;
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let vp = cam.view_proj(rect);
+        let mut centers = HashMap::new();
+        let (Target::Billboard(_, p), canvas_clamped, _) = place_3d(&d, &cam, &vp, rect, bb, &mut centers).unwrap() else {
+            panic!("expected Billboard");
+        };
+        assert!((p.x - 5.0).abs() < 1e-3, "Model BillboardGui must anchor at OBB center x=5, got {}", p.x);
+        // With DistanceUpperLimit=10 at depth=20, rendered size matches depth=10 (2x larger than unclamped).
+        d.dom.get_by_ref_mut(bb).unwrap().properties.insert(rbx_dom_weak::ustr("DistanceUpperLimit"), Variant::Float32(-1.0));
+        let (_, canvas_unclamped, _) = place_3d(&d, &cam, &vp, rect, bb, &mut centers).unwrap();
+        assert!(canvas_clamped[0] > canvas_unclamped[0] * 1.8, "clamped={canvas_clamped:?} unclamped={canvas_unclamped:?}");
     }
 }

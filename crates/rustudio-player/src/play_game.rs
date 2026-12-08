@@ -519,11 +519,12 @@ fn scroll_by(rt: &rustudio_engine::runtime::Runtime, r: Ref, d: [f32; 2]) {
         return;
     };
     let delta = glam::Vec2::new(d[0], d[1]) * mech::GUI_SCROLL_PX_PER_POINT;
+    let clamped = cur.clamp(glam::Vec2::ZERO, max);
     let mut m = scrolls_mut(&rt.lua);
-    let fresh = SmoothScroll { pos: cur, vel: glam::Vec2::ZERO, target: cur, written: cur, acc: 0.0 };
+    let fresh = SmoothScroll { pos: clamped, vel: glam::Vec2::ZERO, target: clamped, written: cur, acc: 0.0 };
     let s = m.0.entry(r).or_insert(fresh);
-    if s.written != cur {
-        *s = SmoothScroll { pos: cur, vel: glam::Vec2::ZERO, target: cur, written: cur, acc: 0.0 };
+    if (s.written - cur).abs().max_element() > 1e-3 {
+        *s = SmoothScroll { pos: clamped, vel: glam::Vec2::ZERO, target: clamped, written: cur, acc: 0.0 };
     }
     s.target = (s.target + delta).clamp(glam::Vec2::ZERO, max);
 }
@@ -561,7 +562,7 @@ pub fn step_smooth_scrolls(rt: &rustudio_engine::runtime::Runtime, dt: f32) {
         let next = {
             let mut m = scrolls_mut(lua);
             let Some(s) = m.0.get_mut(&r) else { continue };
-            let Some((_, max)) = range.filter(|(now, _)| *now == s.written) else {
+            let Some((_, max)) = range.filter(|(now, _)| (*now - s.written).abs().max_element() <= 1e-3) else {
                 // Gone, or a script moved the canvas.
                 m.0.remove(&r);
                 continue;
@@ -569,8 +570,10 @@ pub fn step_smooth_scrolls(rt: &rustudio_engine::runtime::Runtime, dt: f32) {
             s.target = s.target.clamp(glam::Vec2::ZERO, max);
             s.acc += dt.max(0.0);
             let frame = 1.0 / 60.0;
+            let mut stepped = false;
             while s.acc >= frame * 0.999 {
                 s.acc -= frame;
+                stepped = true;
                 let want = (s.target - s.pos) * mech::GUI_SCROLL_EASE_PULL;
                 s.vel += (want - s.vel) * mech::GUI_SCROLL_EASE_BLEND;
                 s.pos += s.vel;
@@ -580,17 +583,34 @@ pub fn step_smooth_scrolls(rt: &rustudio_engine::runtime::Runtime, dt: f32) {
                 s.pos = held;
             }
             let done = (s.target - s.pos).abs().max_element() < 0.5 && s.vel.abs().max_element() < 0.5;
-            let out = if done { s.target } else { s.pos.round() };
-            let changed = out != s.written;
-            s.written = out;
-            if done {
-                m.0.remove(&r);
+            if !stepped && !done {
+                // At >60 Hz, don't round and write an unstepped fractional pos (e.g. max=348.5 -> 349.0),
+                // which would clamp back to max and make the next frame think a script cancelled the scroll.
+                None
+            } else {
+                let out = if done {
+                    s.target.clamp(glam::Vec2::ZERO, max)
+                } else {
+                    s.pos.round().clamp(glam::Vec2::ZERO, max)
+                };
+                let changed = (out - s.written).abs().max_element() > 1e-4;
+                s.written = out;
+                if done {
+                    m.0.remove(&r);
+                }
+                changed.then_some(out)
             }
-            changed.then_some(out)
         };
         if let Some(v) = next {
             if let Ok(u) = lua.create_userdata(rustudio_engine::ltypes::LVector2(v)) {
                 rt.set(r, "CanvasPosition", Value::UserData(u));
+            }
+            // Keep `s.written` synced with the clamped DOM CanvasPosition so a subtle
+            // range clamp never falsely cancels the active glide on the next frame.
+            if let Some((actual, _)) = scroll_range(rt, r) {
+                if let Some(s) = scrolls_mut(lua).0.get_mut(&r) {
+                    s.written = actual;
+                }
             }
         }
     }
@@ -4847,6 +4867,52 @@ mod world_mouse_tests {
             Some(Variant::BrickColor(BrickColor::BrightRed))
         );
         assert_eq!(game.doc.prop(player, "Team"), Some(Variant::Ref(stage2_team)));
+        game.stop_play(&mut ());
+    }
+
+    #[test]
+    fn smooth_scroll_up_from_fractional_bottom_at_high_hz() {
+        use rbx_dom_weak::types::{UDim, UDim2, Vector2};
+
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        let cp = game.with_side(rustudio_engine::runtime::Side::Client, |client_rt, _, _| {
+            let sf_ref = {
+                let mut w = rustudio_engine::runtime::world(&client_rt.lua).unwrap();
+                let root = w.d().dom.root_ref();
+                let sg = w.d().find_child(root, "StarterGui").unwrap();
+                let screen = w.doc.as_mut().unwrap().dom.insert(sg, InstanceBuilder::new("ScreenGui").with_name("ScrollTest"));
+                let r = w.doc.as_mut().unwrap().dom.insert(
+                    screen,
+                    InstanceBuilder::new("ScrollingFrame")
+                        .with_name("SF")
+                        .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(0.0, 409), UDim::new(0.0, 258))))
+                        .with_property("CanvasSize", Variant::UDim2(UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 607))))
+                        .with_property("CanvasPosition", Variant::Vector2(Vector2::new(0.0, 348.5))),
+                );
+                w.input.gui_layout.insert(
+                    r,
+                    rustudio_engine::gui::GuiBox {
+                        size: [409.0, 258.3],
+                        canvas: Some([409.0, 606.8]),
+                        window: Some([409.0, 258.3]),
+                        ..Default::default()
+                    },
+                );
+                r
+            };
+            // Scroll up 200 px from fractional bottom (348.5) at 144 Hz (dt < 1/60): must NOT get stuck!
+            scroll_by(client_rt, sf_ref, [0.0, -200.0]);
+            for _ in 0..180 {
+                step_smooth_scrolls(client_rt, 1.0 / 144.0);
+            }
+            let w = rustudio_engine::runtime::world(&client_rt.lua).unwrap();
+            match w.d().prop(sf_ref, "CanvasPosition") {
+                Some(Variant::Vector2(v)) => v.y,
+                other => panic!("unexpected CanvasPosition: {other:?}"),
+            }
+        }).unwrap();
+        assert!((cp - 148.5).abs() < 0.5, "ScrollingFrame did not reach target 148.5 from 348.5 (got cp.y={cp})");
         game.stop_play(&mut ());
     }
 }

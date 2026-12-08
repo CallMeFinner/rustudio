@@ -5020,7 +5020,11 @@ fn scroll_geometry(
     let canvas = if auto == 0 {
         nominal
     } else {
-        crate::gui::grow_axes(d, r, nominal, scale, auto, nominal[0])
+        let grown = crate::gui::grow_axes(d, r, size, scale, auto, size[0]);
+        [
+            if auto & 1 != 0 { nominal[0].max(grown[0]) } else { nominal[0] },
+            if auto & 2 != 0 { nominal[1].max(grown[1]) } else { nominal[1] },
+        ]
     };
     let direction = enum_u32(d.prop(r, "ScrollingDirection")).unwrap_or(4);
     let vbar = direction != 1 && canvas[1] > size[1] + 0.5;
