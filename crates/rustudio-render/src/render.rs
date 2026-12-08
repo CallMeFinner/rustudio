@@ -1423,6 +1423,136 @@ mod cull_tests {
         r.stats.clone()
     }
 
+    #[test]
+    fn pixel_probe_captures_passes_and_shader_fragments() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else {
+            return;
+        };
+        let r_opaque = Ref::new();
+        let r_trans = Ref::new();
+        let opaque = PartDraw {
+            color: [0.8, 0.1, 0.1],
+            alpha: 1.0,
+            ..part(block, MeshKind::Block, Vec3::new(0.0, 0.0, -10.0), Vec3::new(8.0, 8.0, 2.0))
+        };
+        let trans = PartDraw {
+            color: [0.1, 0.2, 0.9],
+            alpha: 0.5,
+            ..part(block, MeshKind::Block, Vec3::new(0.0, 0.0, -6.0), Vec3::new(8.0, 8.0, 1.0))
+        };
+        r.set_item(r_opaque, vec![opaque]);
+        r.set_item(r_trans, vec![trans]);
+
+        let (backend, tier, samples) = r.pixel_inspect_env_info();
+        let armed = r.begin_pixel_capture(
+            &rs,
+            crate::pixel_probe::CaptureMeta {
+                seq: 1,
+                viewport_pos: [160.0, 90.0],
+                viewport_rect: [0.0, 0.0, 320.0, 180.0],
+                uv: [0.5, 0.5],
+                texel: [160, 90],
+                display_size: [320, 180],
+                include_shader_probe: true,
+                backend,
+                binding_tier: tier,
+                msaa_samples: samples,
+                lighting_style: "Realistic".into(),
+                tonemap: "Default".into(),
+                exposure: 1.0,
+                world_hits: Vec::new(),
+                lighting: None,
+                gui_layers: Vec::new(),
+            },
+        );
+        assert!(armed);
+
+        let mut cam = crate::camera::Camera::default();
+        cam.pos = Vec3::ZERO;
+        cam.yaw = 0.0;
+        cam.pitch = 0.0;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 180.0));
+        let vp_cull = cam.view_proj(rect);
+        let vp_gpu = cam.view_proj_reverse_z(rect);
+        let dir = cam.forward();
+        let mut globals: Globals = bytemuck::Zeroable::zeroed();
+        globals.view_proj = vp_gpu.to_cols_array_2d();
+        globals.inv_view_proj = cam.inv_view_proj_rel(rect).to_cols_array_2d();
+        globals.cam_pos = [cam.pos.x, cam.pos.y, cam.pos.z, 0.0];
+        globals.sun_dir = [0.0, 1.0, 0.0, 1.5];
+        globals.sun_color = [1.0, 1.0, 1.0, 0.0];
+        globals.ambient = [0.2, 0.2, 0.2, 1.0];
+        globals.outdoor = [0.3, 0.3, 0.3, 1.0];
+        globals.params = [0.0, 1.0, 0.0, 0.0];
+        globals.perf = [2.0, 0.0, 0.0, 0.0];
+        let cascades = crate::sun_shadow::cascades(cam.pos, dir, [0.5 * 16.0 / 9.0, 0.5], Vec3::Y, 0.2);
+        let frame = Frame {
+            globals,
+            postfx: Default::default(),
+            quality: None,
+            cull_view_proj: vp_cull,
+            fov_y: cam.fov_deg.to_radians(),
+            lights: &[],
+            shadows: false,
+            immediate_shadows: true,
+            sun_cascades: cascades,
+            lines: &[],
+            sky: true,
+            water: Default::default(),
+            clouds: None,
+            probe: None,
+        };
+        r.render(&rs, [320, 180], &frame);
+        r.finish_frame(&rs);
+        r.finish_pixel_capture(&rs);
+        crate::render_thread::wait();
+
+        let mut res = None;
+        for _ in 0..20 {
+            let _ = rs.device.poll(wgpu::PollType::wait_indefinitely());
+            if let Some(got) = r.poll_pixel_capture(&rs) {
+                res = Some(got);
+                break;
+            }
+        }
+        let res = res.expect("pixel capture result should arrive");
+        assert_eq!(res.loupe_size, crate::pixel_probe::LOUPE_SIZE);
+        assert_eq!(res.loupe_rgba.len(), (9 * 9 * 4) as usize);
+
+        let scene_tap = res.passes.iter().find(|p| p.id == "scene").expect("scene tap");
+        assert!(scene_tap.ran, "scene pass should run");
+        let post_tap = res.passes.iter().find(|p| p.id == "postfx_image").expect("post tap");
+        assert!(post_tap.ran && post_tap.changed, "postfx_image should run and write display");
+
+        // Verify final_srgb matches actual display buffer pixel at (160, 90)
+        if let Some((w, _h, px)) = r.read_frame(&rs) {
+            let i = (90 * w as usize + 160) * 4;
+            assert_eq!(res.final_srgb, [px[i], px[i + 1], px[i + 2], px[i + 3]]);
+        }
+
+        if r.pixel_probe.shader_probe_supported() {
+            let probe = res.shader_probe.as_ref().expect("shader probe should be present");
+            assert!(
+                probe.overdraw_count >= 2,
+                "expected >= 2 fragments (opaque + transparent), got {}",
+                probe.overdraw_count
+            );
+            let part_frags: Vec<_> = probe.fragments.iter().filter(|f| f.stage == "part").collect();
+            assert!(part_frags.len() >= 2, "expected opaque + transparent part fragments, got {part_frags:?}");
+            let red = part_frags
+                .iter()
+                .find(|f| (f.albedo[0] - 0.8).abs() < 0.02 && f.alpha > 0.99)
+                .expect("opaque red part fragment");
+            assert!((red.output_linear[0] - 0.4).abs() < 0.02, "expected 0.8*(0.2+0.3)=0.4, got {:?}", red.output_linear);
+            let blue = part_frags
+                .iter()
+                .find(|f| (f.albedo[2] - 0.9).abs() < 0.02 && (f.alpha - 0.5).abs() < 0.02)
+                .expect("transparent blue part fragment");
+            assert!(blue.flags.iter().any(|fl| fl == "Transparent"));
+        }
+    }
+
     /// A moving part above the view (the camera looks down at the floor
     /// under it) is not drawn, but its shadow falls in view: it is drawn
     /// into the sun's cascades all the same.
@@ -2865,6 +2995,7 @@ impl ViewportPipelines {
         bias_clamp: bool,
         storage_lights: bool,
         full_mat: bool,
+        probe_bgl: Option<&wgpu::BindGroupLayout>,
     ) -> Self {
         crate::with_shader_stack(|| {
             Self::new_inner(
@@ -2880,6 +3011,7 @@ impl ViewportPipelines {
                 bias_clamp,
                 storage_lights,
                 full_mat,
+                probe_bgl,
             )
         })
     }
@@ -2898,28 +3030,54 @@ impl ViewportPipelines {
         bias_clamp: bool,
         storage_lights: bool,
         full_mat: bool,
+        probe_bgl: Option<&wgpu::BindGroupLayout>,
     ) -> Self {
-        let source = shader_source(reduced, tight, storage_lights, full_mat).replace("const VIEWPORT_SAMPLES: i32 = 4;", &format!("const VIEWPORT_SAMPLES: i32 = {samples};"));
+        let source = shader_source_opt(reduced, tight, storage_lights, full_mat, probe_bgl.is_some())
+            .replace("const VIEWPORT_SAMPLES: i32 = 4;", &format!("const VIEWPORT_SAMPLES: i32 = {samples};"));
         let spec_base = std::sync::Arc::new(crate::gpu_caps::shader_for(device, &if samples == 1 { single_sample_shader(source) } else { source }));
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("viewport color and depth"),
+            label: Some(if probe_bgl.is_some() { "viewport pixel probe" } else { "viewport color and depth" }),
             source: wgpu::ShaderSource::Wgsl(spec_base.as_str().into()),
         });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("viewport"),
-            bind_group_layouts: &[Some(&bgl), Some(&tex_layout)],
-            immediate_size: 0,
-        });
-        let part_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("parts with glass scene"),
-            bind_group_layouts: &[Some(&bgl), Some(&tex_layout), Some(&glass_layout)],
-            immediate_size: 0,
-        });
-        let terrain_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("terrain"),
-            bind_group_layouts: &[Some(&bgl), Some(&terrain_bgl)],
-            immediate_size: 0,
-        });
+        let layout = if let Some(pb) = probe_bgl {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("viewport probe"),
+                bind_group_layouts: &[Some(bgl), Some(tex_layout), None, Some(pb)],
+                immediate_size: 0,
+            })
+        } else {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("viewport"),
+                bind_group_layouts: &[Some(bgl), Some(tex_layout)],
+                immediate_size: 0,
+            })
+        };
+        let part_layout = if let Some(pb) = probe_bgl {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("parts with glass scene probe"),
+                bind_group_layouts: &[Some(bgl), Some(tex_layout), Some(glass_layout), Some(pb)],
+                immediate_size: 0,
+            })
+        } else {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("parts with glass scene"),
+                bind_group_layouts: &[Some(bgl), Some(tex_layout), Some(glass_layout)],
+                immediate_size: 0,
+            })
+        };
+        let terrain_layout = if let Some(pb) = probe_bgl {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("terrain probe"),
+                bind_group_layouts: &[Some(bgl), Some(terrain_bgl), None, Some(pb)],
+                immediate_size: 0,
+            })
+        } else {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("terrain"),
+                bind_group_layouts: &[Some(bgl), Some(terrain_bgl)],
+                immediate_size: 0,
+            })
+        };
         let ssao_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ssao"),
             entries: &[
@@ -2986,8 +3144,9 @@ impl ViewportPipelines {
         let water = crate::water::WaterPass::new(
             device,
             queue,
-            &bgl,
-            &tex_layout,
+            bgl,
+            tex_layout,
+            probe_bgl,
             SCENE_FORMAT,
             samples,
         );
@@ -3874,6 +4033,10 @@ pub struct Renderer {
     /// passes use `probe_samples` (4x when sampled MSAA is supported, 1x on
     /// OpenGL); a set is some thirty pipelines through the driver's compiler.
     pipelines: [Option<ViewportPipelines>; 3],
+    /// Lazily-built `@group(3)` pixel-probe variant of `pipelines` (zero cost when unused).
+    probe_pipelines: [Option<ViewportPipelines>; 3],
+    /// Pixel Path Inspector capture/readback state (`pixel_probe.rs`).
+    pixel_probe: crate::pixel_probe::PixelProbe,
     /// Sample count used by the env probe faces and ViewportFrame targets
     /// (`startup_samples(&caps)`: 4 with sampled MSAA, 1 on OpenGL).
     probe_samples: u32,
@@ -4955,8 +5118,11 @@ impl Renderer {
 
         let instance_cap = 1024;
         let line_cap = 4096;
+        let pixel_probe = crate::pixel_probe::PixelProbe::new(&caps);
         let mut r = Renderer {
             pipelines: [None, None, None],
+            probe_pipelines: [None, None, None],
+            pixel_probe,
             probe_samples,
             pipelines_pending: [None, None, None],
             terrain_layout: terrain_bgl,
@@ -5138,7 +5304,7 @@ impl Renderer {
                     .spawn(move || {
                     let Some(_gpu) = crate::render_thread::gpu_work() else { return };
                     let (device, queue, g, t, gl, tr, tx) = (device, queue, g, t, gl, tr, tx);
-                    let made = ViewportPipelines::new(&device, &queue, &g, &t, &gl, &tr, samples, reduced, tight, clamp, storage_lights, full_mat);
+                    let made = ViewportPipelines::new(&device, &queue, &g, &t, &gl, &tr, samples, reduced, tight, clamp, storage_lights, full_mat, None);
                     made.warm_all(&device);
                     let _ = tx.send(made);
                 });
@@ -6768,7 +6934,7 @@ impl Renderer {
                 let made = ViewportPipelines::new(
                     &rs.device, &rs.queue, &self.globals_layout, &self.tex_layout, &self.glass_layout,
                     &self.terrain_layout, samples, self.reduced, self.tight, self.caps.depth_bias_clamp(),
-                    self.caps.storage_buffers(), full_mat_params(&self.caps),
+                    self.caps.storage_buffers(), full_mat_params(&self.caps), None,
                 );
                 #[cfg(target_arch = "wasm32")]
                 log::info!(target: "rustudio::gpu", "viewport_init: base pipelines ready samples={samples} ms={}", t0.elapsed().as_millis());
@@ -6779,6 +6945,250 @@ impl Renderer {
             }
         }
         self.pipelines[slot].as_ref().expect("just made")
+    }
+
+    /// Lazily builds the `@group(3)` pixel-probe variant of `ViewportPipelines`
+    /// on first inspect capture (zero startup or steady-state overhead).
+    fn ensure_probe_pipelines(&mut self, rs: &egui_wgpu::RenderState, samples: u32) {
+        let slot = sample_slot(samples);
+        if self.probe_pipelines[slot].is_some() {
+            return;
+        }
+        let probe_bgl = self.pixel_probe.bind_group_layout(&rs.device).clone();
+        let made = ViewportPipelines::new(
+            &rs.device,
+            &rs.queue,
+            &self.globals_layout,
+            &self.tex_layout,
+            &self.glass_layout,
+            &self.terrain_layout,
+            samples,
+            self.reduced,
+            self.tight,
+            self.caps.depth_bias_clamp(),
+            self.caps.storage_buffers(),
+            full_mat_params(&self.caps),
+            Some(&probe_bgl),
+        );
+        self.probe_pipelines[slot] = Some(made);
+    }
+
+    /// Arms a one-shot Pixel Path Inspector capture for the upcoming frame.
+    pub fn begin_pixel_capture(
+        &mut self,
+        rs: &egui_wgpu::RenderState,
+        meta: crate::pixel_probe::CaptureMeta,
+    ) -> bool {
+        self.pixel_probe.begin_capture(&rs.device, &rs.queue, meta)
+    }
+
+    pub fn pixel_probe_busy(&self) -> bool {
+        self.pixel_probe.busy()
+    }
+
+    pub fn pixel_probe_recording(&self) -> bool {
+        self.pixel_probe.is_recording()
+    }
+
+    pub fn release_pixel_probe(&mut self) {
+        self.pixel_probe.release();
+        for p in &mut self.probe_pipelines {
+            *p = None;
+        }
+    }
+
+    /// Finalizes a recording pixel capture after all post-display passes
+    /// (`draw_adorn`, `draw_highlights`) have run: copies the `9×9` loupe patch
+    /// from `target.display` and schedules the non-blocking `map_async`.
+    pub fn finish_pixel_capture(&mut self, rs: &egui_wgpu::RenderState) {
+        if !self.pixel_probe.is_recording() {
+            return;
+        }
+        let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("pixel probe finish"),
+        });
+        if let Some(t) = self.target.as_ref() {
+            self.pixel_probe.copy_loupe(&mut enc, &t.display, t.size);
+        }
+        let after = self.pixel_probe.finish_recording();
+        crate::render_thread::perform(&rs.queue, vec![enc], after);
+    }
+
+    /// Non-blocking poll for a completed Pixel Path Inspector capture.
+    pub fn poll_pixel_capture(
+        &mut self,
+        rs: &egui_wgpu::RenderState,
+    ) -> Option<rustudio_core::profiler::pixel_inspect::PixelInspectResult> {
+        self.pixel_probe.poll(&rs.device)
+    }
+
+    /// Returns `(backend_name, binding_tier, current_msaa_samples)` for metadata.
+    pub fn pixel_inspect_env_info(&self) -> (String, String, u32) {
+        let backend = format!("{:?}", self.caps.backend);
+        let tier = if self.tight {
+            "Tight (<=13 tex)"
+        } else if self.reduced {
+            "Reduced (<=16 tex)"
+        } else {
+            "Full"
+        }
+        .to_string();
+        let samples = self.target.as_ref().map_or(1, |t| t.samples);
+        (backend, tier, samples)
+    }
+
+    /// CPU-side lighting, shadow cascade, lightgrid, local light cluster, and
+    /// active PostFX attribution at `world_pos`.
+    pub fn attribute_lighting(
+        &self,
+        doc: &rustudio_core::doc::Document,
+        world_pos: Vec3,
+        lights: &[LightRaw],
+        light_refs: &[Ref],
+        lightgrid: Option<&crate::lightgrid::LightGrid>,
+    ) -> rustudio_core::profiler::pixel_inspect::LightingAttribution {
+        use rustudio_core::profiler::pixel_inspect::{LightingAttribution, LocalLightHit};
+
+        let g: Globals = self.vf.base.unwrap_or_else(bytemuck::Zeroable::zeroed);
+        let pf = &self.last_postfx;
+
+        // Which sun shadow cascade sphere contains world_pos (innermost first)?
+        let mut sun_cascade = None;
+        for ci in 0..4 {
+            let s = g.sun_sphere[ci];
+            let r2 = s[3];
+            if r2 > 0.0 {
+                let dx = world_pos.x - s[0];
+                let dy = world_pos.y - s[1];
+                let dz = world_pos.z - s[2];
+                if dx * dx + dy * dy + dz * dz <= r2 {
+                    sun_cascade = Some(ci as u8);
+                    break;
+                }
+            }
+        }
+
+        // LightGrid trilinear sample at world_pos (reusing effects::SceneLight math).
+        let (lightgrid_skylight, lightgrid_sun) = if let Some(grid) = lightgrid {
+            let origin = Vec3::new(
+                grid.origin[0] as f32,
+                grid.origin[1] as f32,
+                grid.origin[2] as f32,
+            );
+            let dims = crate::lightgrid::dims();
+            let p = (world_pos - origin) / 4.0 - Vec3::splat(0.5);
+            let ix = p.x.floor() as i32;
+            let iy = p.y.floor() as i32;
+            let iz = p.z.floor() as i32;
+            if ix >= 0
+                && iy >= 0
+                && iz >= 0
+                && (ix as usize) < dims[0]
+                && (iy as usize) < dims[1]
+                && (iz as usize) < dims[2]
+            {
+                let idx = ((iy as usize * dims[2] + iz as usize) * dims[0] + ix as usize) * 2;
+                if idx + 1 < grid.data.len() {
+                    (
+                        Some(grid.data[idx] as f32 / 255.0),
+                        Some(grid.data[idx + 1] as f32 / 255.0),
+                    )
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
+        // Local lights whose reach covers world_pos.
+        let mut local_lights = Vec::new();
+        for (i, l) in lights.iter().enumerate() {
+            let pos = Vec3::new(l.pos_range[0], l.pos_range[1], l.pos_range[2]);
+            let range = l.pos_range[3];
+            let mut reach = range;
+            if l.color[3] > 1.5 {
+                reach += (l.surface_u[3] * l.surface_u[3] + l.surface_v[3] * l.surface_v[3]).sqrt();
+            }
+            let dist = (world_pos - pos).length();
+            if dist > reach {
+                continue;
+            }
+            let r = light_refs.get(i).copied();
+            let path = r.map_or_else(
+                || format!("Light #{i}"),
+                |rf| rustudio_core::profiler::pixel_inspect::instance_path(doc, rf),
+            );
+            let kind = if l.color[3] < 0.5 {
+                "PointLight"
+            } else if l.color[3] < 1.5 {
+                "SpotLight"
+            } else {
+                "SurfaceLight"
+            }
+            .to_string();
+            let shadow_mode = if l.extra[2] <= 0.5 {
+                "Unshadowed".to_string()
+            } else if l.extra[3] >= 0.0 {
+                format!("ShadowMap (slot {})", l.extra[3].round() as i32)
+            } else {
+                "VoxelOcc raymarch".to_string()
+            };
+            let rgb = [l.color[0], l.color[1], l.color[2]];
+            let brightness = rgb[0].max(rgb[1]).max(rgb[2]);
+            local_lights.push(LocalLightHit {
+                instance_ref: r,
+                path,
+                kind,
+                distance: dist,
+                range,
+                brightness,
+                color: rgb,
+                shadow_mode,
+            });
+        }
+        local_lights.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+
+        let mut active_postfx = Vec::new();
+        if pf.dof[3] > 0.0 || pf.dof[2] > 0.0 {
+            active_postfx.push(format!("DepthOfField (far={:.2}, near={:.2})", pf.dof[3], pf.dof[2]));
+        }
+        if pf.bloom_allowed && pf.bloom_intensity > 0.0001 {
+            active_postfx.push(format!(
+                "Bloom (int={:.2}, thresh={:.2}, size={:.0})",
+                pf.bloom_intensity, pf.bloom_threshold, pf.bloom_size
+            ));
+        }
+        if pf.sun_rays_enabled && pf.sun_rays_intensity > 0.0 {
+            active_postfx.push(format!("SunRays (int={:.2})", pf.sun_rays_intensity));
+        }
+        if pf.blur_size > 0.0 {
+            active_postfx.push(format!("Blur (size={:.1})", pf.blur_size));
+        }
+        if pf.cc_enabled {
+            active_postfx.push(format!(
+                "ColorCorrection (br={:.2}, ct={:.2}, sat={:.2})",
+                pf.cc_brightness, pf.cc_contrast, pf.cc_saturation
+            ));
+        }
+
+        LightingAttribution {
+            world_pos: world_pos.to_array(),
+            sun_cascade,
+            sun_irradiance: g.sun_dir[3],
+            sun_shadows_enabled: g.bloom[2] > 0.5,
+            lightgrid_skylight,
+            lightgrid_sun,
+            env_diffuse_scale: g.sky_grad[0][3],
+            env_specular_scale: g.env_spec[0],
+            env_probe_blend: g.env_spec[3],
+            fog_enabled: g.fog[2] > 0.5,
+            atmosphere_density: g.atmos[3],
+            local_lights,
+            active_postfx,
+        }
     }
 
     fn ensure_target(&mut self, rs: &egui_wgpu::RenderState, size: [u32; 2], samples: u32) {
@@ -7046,6 +7456,16 @@ impl Renderer {
             .post_encoder
             .get_or_insert_with(|| rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport post") }));
         pass.effects(rs, encoder, &t.hdr_view, t.size, &t.depth, batches, fx, tone_curve, self.gui_fog.0, self.gui_fog.1, self.gui_exposure);
+        if self.pixel_probe.is_recording() && (!batches.is_empty() || fx.is_some()) {
+            self.pixel_probe.tap_tex(
+                encoder,
+                crate::pixel_probe::TAP_WORLD_GUI,
+                &t.hdr,
+                t.size,
+                crate::pixel_probe::TapFormat::SceneRgb10a2,
+                format!("{} world gui batch(es)", batches.len()),
+            );
+        }
     }
 
     /// Draws visible `ForceField` instances into the scene HDR target before
@@ -7094,6 +7514,16 @@ impl Renderer {
             self.gui_exposure,
             list,
         );
+        if self.pixel_probe.is_recording() {
+            self.pixel_probe.tap_tex(
+                encoder,
+                crate::pixel_probe::TAP_FORCEFIELD,
+                &t.hdr,
+                t.size,
+                crate::pixel_probe::TapFormat::SceneRgb10a2,
+                format!("{} forcefield(s)", list.len()),
+            );
+        }
     }
 
     /// Records the post chain of the frame `render` recorded (PostFx:
@@ -7112,7 +7542,17 @@ impl Renderer {
         if let Some(target) = self.target.as_ref() {
             // (its uniforms are written to the queue here, and land before
             // the submit that carries these commands)
-            self.postfx.encode(&rs.device, &rs.queue, &mut encoder, &target.display_view, &self.last_postfx, true);
+            let probe = self.pixel_probe.is_recording().then_some(&self.pixel_probe);
+            self.postfx.encode(
+                &rs.device,
+                &rs.queue,
+                &mut encoder,
+                &target.display,
+                &target.display_view,
+                &self.last_postfx,
+                true,
+                probe,
+            );
         }
         crate::render_thread::perform(&rs.queue, vec![encoder], None);
     }
@@ -7276,6 +7716,20 @@ impl Renderer {
             work.push((h, runs, insts));
         }
         pass.draw(&rs.device, &rs.queue, t.size, t.samples, &t.depth, &t.display_view, self.last_view_proj, &work);
+        if self.pixel_probe.is_recording() && !work.is_empty() {
+            let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("pixel probe tap highlights"),
+            });
+            self.pixel_probe.tap_tex(
+                &mut enc,
+                crate::pixel_probe::TAP_HIGHLIGHTS,
+                &t.display,
+                t.size,
+                crate::pixel_probe::TapFormat::DisplayRgba8,
+                format!("{} highlight group(s)", work.len()),
+            );
+            crate::render_thread::perform(&rs.queue, vec![enc], None);
+        }
     }
 
     /// 3D viewport adornments (collaborator camera gizmos, adorn.rs) drawn
@@ -7289,6 +7743,20 @@ impl Renderer {
             crate::with_shader_stack(|| crate::adorn::AdornPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, t.samples))
         });
         pass.draw(&rs.device, &rs.queue, &t.depth, &t.display_view, self.last_view_proj, list);
+        if self.pixel_probe.is_recording() {
+            let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("pixel probe tap adorn"),
+            });
+            self.pixel_probe.tap_tex(
+                &mut enc,
+                crate::pixel_probe::TAP_ADORN,
+                &t.display,
+                t.size,
+                crate::pixel_probe::TapFormat::DisplayRgba8,
+                format!("{} adornment(s)", list.len()),
+            );
+            crate::render_thread::perform(&rs.queue, vec![enc], None);
+        }
     }
 
     /// The last frame's fog (`Globals::fog`) and its linear colour, as
@@ -7355,6 +7823,9 @@ impl Renderer {
             return self.texture_id;
         };
         samples = t.samples;
+        if self.pixel_probe.shader_probe_active() {
+            self.ensure_probe_pipelines(rs, samples);
+        }
         if frame.probe.as_ref().is_some_and(|pf| pf.tasks.iter().any(|t| matches!(t, env_probe_gpu::Task::Face(_)))) {
             self.ensure_pipelines(rs, self.probe_samples);
         }
@@ -7927,8 +8398,45 @@ impl Renderer {
             }
         }
 
+        if self.pixel_probe.is_recording() {
+            let (backend, binding_tier, _) = self.pixel_inspect_env_info();
+            let lighting_style = if globals.sun_color[3] < 0.5 {
+                "Realistic".to_string()
+            } else {
+                "Soft".to_string()
+            };
+            let tonemap = if globals.params[2] > 0.5 {
+                "Retro".to_string()
+            } else {
+                "Default (Filmic/ACES)".to_string()
+            };
+            let disp_size = self.target.as_ref().map_or(size, |t| t.size);
+            self.pixel_probe.update_frame_meta(
+                backend,
+                binding_tier,
+                samples,
+                lighting_style,
+                tonemap,
+                self.gui_exposure,
+                disp_size,
+            );
+        }
+        let probe_active = self.pixel_probe.shader_probe_active();
+        let probe_bg = if probe_active {
+            self.pixel_probe.probe_bind_group().cloned()
+        } else {
+            None
+        };
+
         let target = self.target.as_ref()?;
-        let viewport = self.pipelines[sample_slot(samples)].as_ref()?;
+        let normal_viewport = self.pipelines[sample_slot(samples)].as_ref()?;
+        let viewport = if probe_active {
+            self.probe_pipelines[sample_slot(samples)]
+                .as_ref()
+                .unwrap_or(normal_viewport)
+        } else {
+            normal_viewport
+        };
         // (the probe's faces draw with the probe_samples set: below)
         let probe_viewport = self.pipelines[sample_slot(self.probe_samples)].as_ref();
         let cloud_slot = sample_slot(samples);
@@ -8983,6 +9491,9 @@ impl Renderer {
             pass.set_bind_group(2, &target.glass_bg, &[]);
             pass.set_bind_group(0, &self.globals_bg, &[]);
             pass.set_bind_group(1, &self.textures[0], &[]);
+            if let Some(bg) = probe_bg.as_ref() {
+                pass.set_bind_group(3, bg, &[]);
+            }
 
             // Loaded meshes are two-sided unless mesh_cull_slot culls them
             // (file meshes, unless a MeshPart is DoubleSided: as Studio).
@@ -9217,10 +9728,23 @@ impl Renderer {
             }
         }
         crate::gpu_timing::mark(&mut encoder, "gpu: scene (opaque, terrain, blends)");
+        if self.pixel_probe.is_recording() {
+            self.pixel_probe.tap_tex(
+                &mut encoder,
+                crate::pixel_probe::TAP_SCENE,
+                &target.hdr,
+                target.size,
+                crate::pixel_probe::TapFormat::SceneRgb10a2,
+                format!("{} draw call(s){}", calls, if split { "" } else { " (incl. transparents)" }),
+            );
+            if !split {
+                self.pixel_probe.copy_shader_probe(&mut encoder);
+            }
+        }
         drop(r_scope);
         if split {
-            let u = viewport.water.uniforms(&frame.water, target.size);
-            queue.write_buffer(&viewport.water.buf, 0, bytemuck::bytes_of(&u));
+            let u = normal_viewport.water.uniforms(&frame.water, target.size);
+            queue.write_buffer(&normal_viewport.water.buf, 0, bytemuck::bytes_of(&u));
             encoder.copy_texture_to_texture(
                 target.hdr.as_image_copy(),
                 target.scene_copy.as_image_copy(),
@@ -9258,6 +9782,9 @@ impl Renderer {
                 pass.set_pipeline(viewport.water_pipeline(device));
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 pass.set_bind_group(2, &target.water_bg, &[]);
+                if let Some(bg) = probe_bg.as_ref() {
+                    pass.set_bind_group(3, bg, &[]);
+                }
                 unbind();
                 if !water_runs.is_empty() {
                     pass.set_vertex_buffer(1, self.instance_buf.slice(..));
@@ -9293,7 +9820,7 @@ impl Renderer {
                         ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
                     depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
                 });
-                pass.set_pipeline(viewport.glass_resolve(device));
+                pass.set_pipeline(normal_viewport.glass_resolve(device));
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 pass.set_bind_group(1, &target.ssao_bgs[0], &[]);
                 pass.draw(0..3, 0..1);
@@ -9301,10 +9828,28 @@ impl Renderer {
             {
                 let mut pass = scene_pass(&mut encoder, "see-through", false, true, true);
                 pass.set_bind_group(0, &self.globals_bg, &[]);
+                if let Some(bg) = probe_bg.as_ref() {
+                    pass.set_bind_group(3, bg, &[]);
+                }
                 see_through(&mut pass, &mut calls);
                 lines(&mut pass);
             }
             crate::gpu_timing::mark(&mut encoder, "gpu: water, glass, split see-through");
+            if self.pixel_probe.is_recording() {
+                self.pixel_probe.tap_tex(
+                    &mut encoder,
+                    crate::pixel_probe::TAP_SPLIT,
+                    &target.hdr,
+                    target.size,
+                    crate::pixel_probe::TapFormat::SceneRgb10a2,
+                    format!(
+                        "water={}, glass={}",
+                        water_seen || !water_runs.is_empty() || has_chunk_water,
+                        has_glass
+                    ),
+                );
+                self.pixel_probe.copy_shader_probe(&mut encoder);
+            }
         }
         stats.draw_calls = calls;
         // SSAO, then its multiply into the scene.
@@ -9338,16 +9883,16 @@ impl Renderer {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                pass.set_pipeline(viewport.ssao_down(device));
+                pass.set_pipeline(normal_viewport.ssao_down(device));
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 pass.set_bind_group(1, &target.ssao_bgs[0], &[]);
                 pass.draw(0..3, 0..1);
             }
             let steps: [(&str, &wgpu::RenderPipeline, usize, &wgpu::TextureView, bool); 4] = [
-                ("ssao", viewport.ssao_main(device), 1, &target.ssao_views[0], true),
-                ("ssao blur across", viewport.ssao_blur_x(device), 2, &target.ssao_views[1], true),
-                ("ssao blur down", viewport.ssao_blur_y(device), 3, &target.ssao_views[0], true),
-                ("ssao apply", viewport.ssao_apply(device), 4, &target.hdr_view, false),
+                ("ssao", normal_viewport.ssao_main(device), 1, &target.ssao_views[0], true),
+                ("ssao blur across", normal_viewport.ssao_blur_x(device), 2, &target.ssao_views[1], true),
+                ("ssao blur down", normal_viewport.ssao_blur_y(device), 3, &target.ssao_views[0], true),
+                ("ssao apply", normal_viewport.ssao_apply(device), 4, &target.hdr_view, false),
             ];
             for (label, pipeline, bg, view, clear) in steps {
                 if label == "ssao apply" && (std::env::var_os("RUSTUDIO_TERRAIN_CAPTURE_NO_AO").is_some() || std::env::var_os("RUSTUDIO_TERRAIN_CAPTURE_ID").is_some()) { continue; }
@@ -9371,6 +9916,16 @@ impl Renderer {
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 pass.set_bind_group(1, &target.ssao_bgs[bg], &[]);
                 pass.draw(0..3, 0..1);
+            }
+            if self.pixel_probe.is_recording() {
+                self.pixel_probe.tap_tex(
+                    &mut encoder,
+                    crate::pixel_probe::TAP_SSAO,
+                    &target.hdr,
+                    target.size,
+                    crate::pixel_probe::TapFormat::SceneRgb10a2,
+                    String::new(),
+                );
             }
         }
         crate::gpu_timing::mark(&mut encoder, "gpu: ssao");
@@ -10567,7 +11122,14 @@ fn reduce_bindings<T>(reduced: bool, tight: bool, mut entries: Vec<T>, binding: 
 /// `//#if STORAGE_LIGHTS` / `//#if FULL_MAT_PARAMS` / `//#else` / `//#endif`
 /// blocks: the first branch when the flag is on, the second when off.
 /// The full source is shader.wgsl's code unchanged.
-fn select_bindings(src: &str, reduced: bool, tight: bool, storage_lights: bool, full_mat: bool) -> String {
+fn select_bindings(
+    src: &str,
+    reduced: bool,
+    tight: bool,
+    storage_lights: bool,
+    full_mat: bool,
+    pixel_probe: bool,
+) -> String {
     let mut out = String::with_capacity(src.len());
     // Active block: Some((flag_enabled, in_then_branch)).
     let mut branch: Option<(bool, bool)> = None;
@@ -10593,6 +11155,11 @@ fn select_bindings(src: &str, reduced: bool, tight: bool, storage_lights: bool, 
                 branch = Some((full_mat, true));
                 continue;
             }
+            "//#if PIXEL_PROBE" => {
+                assert!(branch.is_none(), "nested //#if");
+                branch = Some((pixel_probe, true));
+                continue;
+            }
             "//#else" => {
                 let (flag, in_then) = branch.expect("//#else without //#if");
                 assert!(in_then, "duplicate //#else");
@@ -10615,7 +11182,17 @@ fn select_bindings(src: &str, reduced: bool, tight: bool, storage_lights: bool, 
 }
 
 fn shader_source(reduced: bool, tight: bool, storage_lights: bool, full_mat: bool) -> String {
-    select_bindings(&shader_source_all(), reduced, tight, storage_lights, full_mat)
+    shader_source_opt(reduced, tight, storage_lights, full_mat, false)
+}
+
+fn shader_source_opt(
+    reduced: bool,
+    tight: bool,
+    storage_lights: bool,
+    full_mat: bool,
+    pixel_probe: bool,
+) -> String {
+    select_bindings(&shader_source_all(), reduced, tight, storage_lights, full_mat, pixel_probe)
 }
 
 fn shader_source_all() -> String {

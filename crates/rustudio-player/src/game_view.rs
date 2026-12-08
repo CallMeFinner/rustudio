@@ -2957,6 +2957,9 @@ impl Game {
             let ray = |o: Vec3, d: Vec3, len: f32| rustudio_engine::env_probe::world_ray(doc, scene, o, d, len);
             self.env_probe.update(self.cam.pos, self.cam.forward(), dt, now, revision, &ray)
         });
+        if !bg_server {
+            self.maybe_begin_pixel_inspect(rect, rrect, size, &lights, &[]);
+        }
         let vp_render = rustudio_core::bench::scope("vp_render");
         let tex = match (self.renderer.as_mut(), self.render_state.as_ref()) {
             (Some(r), Some(rs)) => {
@@ -3215,7 +3218,7 @@ impl Game {
         self.multi_touch_frame_events.clear();
         // (The open legacy egui menu covers the game's GUIs: they get no input.
         // CoreScripts' SettingsHub is drawn by `gui` itself, so `gui.input` must run.)
-        if playing && !menu_open {
+        if playing && !menu_open && !rustudio_core::profiler::pixel_inspect::armed() {
             let vp_layer = resp.layer_id;
             let modal_open = ctx.memory(|m| m.top_modal_layer()).is_some();
             let is_game_layer = |pos: Pos2| -> bool {
@@ -5056,11 +5059,32 @@ impl Game {
         let ctx = ui.ctx().clone();
         rustudio_render::grass_temporal::tick(&mut self.cam, &ctx);
         let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
-        if self.play_game_input() {
+        let inspecting_pixel = rustudio_core::profiler::pixel_inspect::armed();
+        if inspecting_pixel && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            rustudio_core::profiler::pixel_inspect::set_armed(false);
+            ctx.request_repaint();
+        }
+        let inspecting_pixel = rustudio_core::profiler::pixel_inspect::armed();
+        if self.play_game_input() && !inspecting_pixel {
             let delta = ctx.input(|i| i.pointer.delta());
             self.update_game_mouse(&ctx, &resp, delta, &wheel_events(&ctx));
         } else {
             self.release_game_mouse(&ctx);
+        }
+        if inspecting_pixel && resp.clicked_by(egui::PointerButton::Primary) {
+            if let Some(p) = resp.interact_pointer_pos().or_else(|| resp.hover_pos()) {
+                if rect.contains(p) && rect.width() > 0.0 && rect.height() > 0.0 {
+                    let u = ((p.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
+                    let v = ((p.y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
+                    rustudio_core::profiler::pixel_inspect::request_pick(
+                        rustudio_core::profiler::pixel_inspect::PixelPickRequest {
+                            uv: [u, v],
+                            include_shader_probe: rustudio_core::profiler::pixel_inspect::include_shader_probe(),
+                        },
+                    );
+                    ctx.request_repaint();
+                }
+            }
         }
         {
             let _scope = rustudio_core::bench::scope("vp_scene_sync");
@@ -5075,7 +5099,10 @@ impl Game {
         self.render_viewport_frames(&Default::default());
         let dt = self.fixed_dt.unwrap_or_else(|| ctx.input(|i| i.stable_dt).min(0.1));
         self.finish_view_gui(&ctx, rect, dt);
+        self.finish_pixel_inspect();
+        self.poll_pixel_inspect(&ctx);
         self.game_viewport(ui, rect, &resp, gui_took);
+        self.draw_pixel_inspect_overlay(&ctx, &painter, rect, resp.hover_pos());
     }
 
     /// Renders one Client window (native OS viewport or in-app floating window)

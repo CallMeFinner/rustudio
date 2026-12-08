@@ -875,8 +875,8 @@ impl PostFx {
             })
         };
         let mut owned_textures: Vec<wgpu::Texture> = Vec::with_capacity(5);
-        let mut mk_view = |label: &str, w: u32, h: u32, format: wgpu::TextureFormat| {
-            let t = mk_tex(label, w, h, format, false);
+        let mut mk_view = |label: &str, w: u32, h: u32, format: wgpu::TextureFormat, copy_src: bool| {
+            let t = mk_tex(label, w, h, format, copy_src);
             let v = t.create_view(&Default::default());
             owned_textures.push(t);
             v
@@ -939,7 +939,7 @@ impl PostFx {
             let bw = (w >> (level + 1)).max(1);
             let bh = (h >> (level + 1)).max(1);
             bloom_sizes[level] = [bw, bh];
-            bloom_textures.push(mk_tex("postfx bloom", bw, bh, self.hdr_format, level == 0));
+            bloom_textures.push(mk_tex("postfx bloom", bw, bh, self.hdr_format, level == 0 || level == 2));
         }
         let bloom_views: Vec<_> = bloom_textures
             .iter()
@@ -962,30 +962,34 @@ impl PostFx {
             })
         });
 
-        let sr_depth = mk_view("postfx sunrays depth", quarter_size[0], quarter_size[1], r16);
+        let sr_depth = mk_view("postfx sunrays depth", quarter_size[0], quarter_size[1], r16, false);
         let sr_march = mk_view(
             "postfx sunrays march",
             quarter_size[0],
             quarter_size[1],
             self.hdr_format,
+            false,
         );
         let sr_radial = mk_view(
             "postfx sunrays radial",
             quarter_size[0],
             quarter_size[1],
             self.hdr_format,
+            true,
         );
         let blur_a = mk_view(
             "postfx blur a",
             quarter_size[0],
             quarter_size[1],
             self.hdr_format,
+            true,
         );
         let blur_b = mk_view(
             "postfx blur b",
             quarter_size[0],
             quarter_size[1],
             self.hdr_format,
+            false,
         );
 
         let bg_scene_hdr = bg1("postfx scene", hdr_view);
@@ -1077,6 +1081,12 @@ impl PostFx {
         let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut owned_textures: Vec<wgpu::Texture> = Vec::with_capacity(15);
         let mut mk_view = |label: &str, w: u32, h: u32, format: wgpu::TextureFormat| {
+            let copy_src = label == "postfx dof scene a" || label == "postfx dof scene b";
+            let mut usage =
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+            if copy_src {
+                usage |= wgpu::TextureUsages::COPY_SRC;
+            }
             let t = device
                 .create_texture(&wgpu::TextureDescriptor {
                     label: Some(label),
@@ -1089,8 +1099,7 @@ impl PostFx {
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
                     format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    usage,
                     view_formats: &[],
                 });
             let v = t.create_view(&Default::default());
@@ -1254,14 +1263,17 @@ impl PostFx {
 
     /// Encodes all active post-processing passes into `encoder` and writes the
     /// final tone-mapped, color-corrected display image into `display_view`.
+    #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
+        display_tex: &wgpu::Texture,
         display_view: &wgpu::TextureView,
         params: &PostFxParams,
         with_gpu_timing: bool,
+        pixel_probe: Option<&crate::pixel_probe::PixelProbe>,
     ) {
         let epoch = crate::gpu_health::oom_epoch();
         if epoch != self.last_oom_epoch {
@@ -1750,6 +1762,21 @@ impl PostFx {
         if with_gpu_timing {
             crate::gpu_timing::mark(encoder, "gpu: dof");
         }
+        if scene_idx > 0 {
+            if let (Some(probe), Some(dof)) = (pixel_probe, t.dof.as_ref()) {
+                // owned_textures[1] = dof_scene_a (scene_idx 1), [2] = dof_scene_b (scene_idx 2)
+                if let Some(tex) = dof.owned_textures.get(scene_idx) {
+                    probe.tap_tex(
+                        encoder,
+                        crate::pixel_probe::TAP_DOF,
+                        tex,
+                        size,
+                        crate::pixel_probe::TapFormat::Rgba16Float,
+                        format!("far={far_i:.2}, near={near_i:.2}"),
+                    );
+                }
+            }
+        }
 
         // ----------------------------------------------------------- Stage 2: Bloom
         let bloom_on = !bypass && params.bloom_allowed && params.bloom_intensity > 0.0001;
@@ -1816,6 +1843,22 @@ impl PostFx {
         if with_gpu_timing {
             crate::gpu_timing::mark(encoder, "gpu: bloom");
         }
+        if bloom_slot != 0 {
+            if let Some(probe) = pixel_probe {
+                let b_idx = if bloom_slot == 1 { 0 } else { 2 };
+                probe.tap_tex(
+                    encoder,
+                    crate::pixel_probe::TAP_BLOOM,
+                    &t.bloom_textures[b_idx],
+                    t.bloom_sizes[b_idx],
+                    crate::pixel_probe::TapFormat::Rgba16Float,
+                    format!(
+                        "int={:.2}, thresh={:.2}, mip={b_idx}",
+                        params.bloom_intensity, params.bloom_threshold
+                    ),
+                );
+            }
+        }
 
         // ----------------------------------------------------------- Stage 3: SunRays
         let sr_on = !bypass
@@ -1865,6 +1908,18 @@ impl PostFx {
                 &t.bg_sr_radial,
                 None,
             );
+            if let Some(probe) = pixel_probe {
+                if let Some(tex) = t.owned_textures.get(2) {
+                    probe.tap_tex(
+                        encoder,
+                        crate::pixel_probe::TAP_SUNRAYS,
+                        tex,
+                        t.quarter_size,
+                        crate::pixel_probe::TapFormat::Rgba16Float,
+                        format!("int={sr_cb_intensity:.2}"),
+                    );
+                }
+            }
         }
 
         // ----------------------------------------------------------- Stage 4: Blur + FXCompositing
@@ -1932,6 +1987,18 @@ impl PostFx {
                 &t.bg_blur_v,
                 None,
             );
+            if let Some(probe) = pixel_probe {
+                if let Some(tex) = t.owned_textures.get(3) {
+                    probe.tap_tex(
+                        encoder,
+                        crate::pixel_probe::TAP_BLUR,
+                        tex,
+                        t.quarter_size,
+                        crate::pixel_probe::TapFormat::Rgba16Float,
+                        format!("weight={blur_weight:.2}, sigma={blur_sigma:.1}"),
+                    );
+                }
+            }
         }
 
         // ----------------------------------------------------------- Stage 5: ImageProcess
@@ -1949,6 +2016,16 @@ impl PostFx {
         );
         if with_gpu_timing {
             crate::gpu_timing::mark(encoder, "gpu: post");
+        }
+        if let Some(probe) = pixel_probe {
+            probe.tap_tex(
+                encoder,
+                crate::pixel_probe::TAP_POST,
+                display_tex,
+                size,
+                crate::pixel_probe::TapFormat::DisplayRgba8,
+                String::new(),
+            );
         }
 
         // Upload all uniform slots for this frame in a single write before submission.

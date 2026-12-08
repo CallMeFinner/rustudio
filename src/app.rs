@@ -3931,6 +3931,11 @@ impl TabViewer for Viewer<'_> {
                 if let Some((path, line)) = p.take_open_script() {
                     self.ed.open_script_named(&path, line);
                 }
+                if let Some(r) = rustudio_core::profiler::pixel_inspect::take_select_instance() {
+                    if self.ed.game.doc.dom.get_by_ref(r).is_some() {
+                        self.ed.select(vec![r]);
+                    }
+                }
                 ui.allocate_rect(rect, egui::Sense::hover());
             }
             Tab::Script(r) => {
@@ -5272,7 +5277,7 @@ impl RustudioApp {
         ed.game.poll_assets();
         ed.flush_output_changes();
         self.watchdog.stage("asset polling", "Play tick: scripts/physics");
-        if ed.game.play.is_some() {
+        if ed.game.play.is_some() && !rustudio_core::profiler::pixel_inspect::freeze_frame() {
             let step = ed.game.play_step(dt);
             if ed.game.fixed_dt.is_some() && ed.harness.run.play_started.is_some() {
                 *ed.harness.run.play_game_time.get_or_insert(0.0) += step;
@@ -5800,6 +5805,10 @@ impl RustudioApp {
         // Closing the MicroProfiler stops recording.
         if self.ed.profiler.is_some() && !self.ed.ui.panels_open.contains("MicroProfiler") {
             self.ed.profiler = None;
+            if let Some(r) = self.ed.game.renderer.as_mut() {
+                r.release_pixel_probe();
+            }
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
         let doc_rev_before = self.ed.game.doc.revision;
         self.ed.native_plugins_tick();

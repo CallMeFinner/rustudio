@@ -3302,7 +3302,11 @@ impl Game {
         let Some(side) = self
             .play
             .as_ref()
-            .filter(|p| p.mode == RunMode::Play && p.showing == Side::Client)
+            .filter(|p| {
+                p.mode == RunMode::Play
+                    && p.showing == Side::Client
+                    && !rustudio_core::profiler::pixel_inspect::armed()
+            })
             .map(|p| p.showing)
         else {
             if let Some(s) = self.play.as_mut() {

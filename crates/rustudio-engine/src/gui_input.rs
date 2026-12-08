@@ -4301,6 +4301,126 @@ impl Gui {
         out
     }
 
+    /// Detailed 2D/3D GUI layer stack under screen point `p`, topmost first,
+    /// for the Pixel Path Inspector. When `include_unpainted` is true, also
+    /// includes transparent container frames (`BackgroundTransparency == 1`).
+    pub fn inspect_hits_at(
+        &self,
+        doc: &Document,
+        p: Pos2,
+        layer_override: Option<&str>,
+        include_unpainted: bool,
+    ) -> Vec<rustudio_core::profiler::pixel_inspect::GuiLayerHit> {
+        use rustudio_core::profiler::pixel_inspect::GuiLayerHit;
+        let p = self.pointer_map.map_or(p, |m| m * p);
+        let mut seen = Vec::new();
+        let mut out = Vec::new();
+        let prop_i32 = |r: Ref, k: &str, d: i32| match doc.prop(r, k) {
+            Some(Variant::Int32(n)) => n,
+            Some(Variant::Int64(n)) => n as i32,
+            Some(Variant::Float32(f)) => f as i32,
+            Some(Variant::Float64(f)) => f as i32,
+            _ => d,
+        };
+        let prop_bool = |r: Ref, k: &str, d: bool| match doc.prop(r, k) {
+            Some(Variant::Bool(b)) => b,
+            _ => d,
+        };
+        for h in self.hits.iter().rev() {
+            if (!include_unpainted && !h.painted)
+                || !point_in_quad(&h.quad, p)
+                || !h.clip.is_none_or(|c| point_in_quad(&c, p))
+                || seen.contains(&h.r)
+            {
+                continue;
+            }
+            seen.push(h.r);
+            let Some(inst) = doc.dom.get_by_ref(h.r) else { continue };
+            let class_name = inst.class.to_string();
+            let path = rustudio_core::profiler::pixel_inspect::instance_path(doc, h.r);
+            let z_index = prop_i32(h.r, "ZIndex", 1);
+            let bg_transparency = num(doc, h.r, "BackgroundTransparency", 0.0);
+            let blocks_input = h.button || h.textbox || h.sink || h.scrolling || h.drag;
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for pt in h.quad {
+                min_x = min_x.min(pt.x);
+                min_y = min_y.min(pt.y);
+                max_x = max_x.max(pt.x);
+                max_y = max_y.max(pt.y);
+            }
+            let layer = if let Some(ov) = layer_override {
+                ov.to_string()
+            } else {
+                let mut cur = h.r;
+                let mut found = "ScreenGui".to_string();
+                let mut in_core = false;
+                while let Some(c) = doc.dom.get_by_ref(cur) {
+                    let cls = c.class.as_str();
+                    if cls == "CoreGui" {
+                        in_core = true;
+                        break;
+                    }
+                    match cls {
+                        "ViewportFrame" => {
+                            found = "ViewportFrame".to_string();
+                        }
+                        "ScreenGui" => {
+                            let order = prop_i32(cur, "DisplayOrder", 0);
+                            if found != "ViewportFrame" {
+                                found = format!("ScreenGui (DisplayOrder={order})");
+                            }
+                        }
+                        "BillboardGui" => {
+                            let top = prop_bool(cur, "AlwaysOnTop", false);
+                            found = if top {
+                                "BillboardGui (AlwaysOnTop)".to_string()
+                            } else {
+                                "BillboardGui (World)".to_string()
+                            };
+                            break;
+                        }
+                        "SurfaceGui" => {
+                            let top = prop_bool(cur, "AlwaysOnTop", false);
+                            found = if top {
+                                "SurfaceGui (AlwaysOnTop)".to_string()
+                            } else {
+                                "SurfaceGui (World)".to_string()
+                            };
+                            break;
+                        }
+                        _ => {}
+                    }
+                    let parent = c.parent();
+                    if parent.is_none() {
+                        break;
+                    }
+                    cur = parent;
+                }
+                if in_core {
+                    format!("CoreGui · {found}")
+                } else {
+                    found
+                }
+            };
+            out.push(GuiLayerHit {
+                instance_ref: Some(h.r),
+                path,
+                class_name,
+                layer,
+                z_index,
+                painted: h.painted,
+                blocks_input,
+                bg_transparency,
+                occluded: false,
+                bounds: [min_x, min_y, (max_x - min_x).max(0.0), (max_y - min_y).max(0.0)],
+            });
+        }
+        out
+    }
+
     /// Maps a canvas-space position `canvas_p` into a 1-based UTF-8 byte offset inside `tb`'s text.
     pub fn textbox_pos_from_canvas(&self, tb: Ref, canvas_p: Pos2) -> Option<usize> {
         let layout = self.tb_layouts.get(&tb)?;
