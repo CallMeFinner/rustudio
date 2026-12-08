@@ -1069,11 +1069,8 @@ impl Game {
                     // scale by current Size / stored InitialSize (MeshSize).
                     // The upload normalized by extent, so restore that factor.
                     if asset.fit_to_part && self.doc.class_of(sp.r).is_some_and(|c| c == "MeshPart") {
-                        if let Some(rbx_dom_weak::types::Variant::Vector3(v)) = self.doc.prop(sp.r, "InitialSize") {
-                            let initial = glam::Vec3::new(v.x, v.y, v.z);
-                            if initial.is_finite() && initial.min_element() > 1e-4 {
-                                d.size *= m.extent / initial;
-                            }
+                        if let Some(initial) = rustudio_render::skin::initial_size_of(&self.doc, sp.r) {
+                            d.size *= m.extent / initial;
                         }
                     }
                     if !asset.fit_to_part {
@@ -3234,31 +3231,75 @@ impl Game {
                     Some(l) => l == vp_layer || l.order == egui::Order::Background,
                 }
             };
+            let hotbar_rects = self.native_hotbar_rects(rect);
             let took = if use_multi_touch {
                 let t = ctx.input(|i| i.time);
                 let mut gui_touches = Vec::with_capacity(real_touches.len());
                 let mut resolved = Vec::with_capacity(real_touches.len());
+                let mut hotbar_claimed: std::collections::HashSet<u32> =
+                    std::collections::HashSet::new();
                 for (tid, phase, pos) in &real_touches {
                     if matches!(phase, egui::TouchPhase::Start) && !is_game_layer(*pos) {
                         continue;
                     }
                     if let Some(id) = self.multi_touch.resolve_id(*tid, *phase) {
-                        let phase_u8 = match phase {
-                            egui::TouchPhase::Start => 0u8,
-                            egui::TouchPhase::Move => 1u8,
-                            egui::TouchPhase::End | egui::TouchPhase::Cancel => 2u8,
+                        let slot_hit = hotbar_rects.iter().position(|r| r.contains(*pos));
+                        let claimed_by_hotbar = match phase {
+                            egui::TouchPhase::Start => {
+                                if let Some(slot) = slot_hit {
+                                    self.hotbar_touch_slot.insert(id, (slot, *pos));
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            egui::TouchPhase::Move => {
+                                if let Some(entry) = self.hotbar_touch_slot.get_mut(&id) {
+                                    entry.1 = *pos;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            egui::TouchPhase::End => {
+                                if let Some((start_slot, _)) = self.hotbar_touch_slot.remove(&id) {
+                                    if slot_hit == Some(start_slot) {
+                                        self.pending_hotbar_touch_slots.push(start_slot);
+                                    } else if let Some(end_slot) = slot_hit {
+                                        self.pending_hotbar_slot_moves.push((start_slot, end_slot));
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            egui::TouchPhase::Cancel => {
+                                self.hotbar_touch_slot.remove(&id).is_some()
+                            }
                         };
-                        gui_touches.push((id, phase_u8, *pos));
+                        if claimed_by_hotbar {
+                            hotbar_claimed.insert(id);
+                        } else {
+                            let phase_u8 = match phase {
+                                egui::TouchPhase::Start => 0u8,
+                                egui::TouchPhase::Move => 1u8,
+                                egui::TouchPhase::End | egui::TouchPhase::Cancel => 2u8,
+                            };
+                            gui_touches.push((id, phase_u8, *pos));
+                        }
                         resolved.push((*tid, *phase, *pos, id));
                     }
                 }
                 let gui_hits = self.gui.input_touches(&ctx, gui_rect, &gui_touches);
                 let mut hit_by_id: std::collections::HashMap<u32, bool> =
-                    std::collections::HashMap::with_capacity(gui_hits.len());
-                let mut any_took = false;
+                    std::collections::HashMap::with_capacity(gui_hits.len() + hotbar_claimed.len());
+                let mut any_took = !hotbar_claimed.is_empty();
                 for (id, hit) in gui_hits {
                     hit_by_id.insert(id, hit);
                     any_took |= hit;
+                }
+                for id in hotbar_claimed {
+                    hit_by_id.insert(id, true);
                 }
                 for (tid, phase, win_pos, id) in resolved {
                     let xy = self.view_xy(win_pos);
@@ -3295,7 +3336,11 @@ impl Game {
                 }
                 any_took
             } else {
-                self.gui.input(&ctx, &resp, gui_rect)
+                let over_hotbar = resp
+                    .hover_pos()
+                    .or_else(|| ctx.input(|i| i.pointer.interact_pos()))
+                    .is_some_and(|p| hotbar_rects.iter().any(|r| r.contains(p)));
+                self.gui.input(&ctx, &resp, gui_rect) || over_hotbar
             };
             if self.gui.wheel_sunk() {
                 if let Some(s) = self.play.as_mut() {
@@ -3308,6 +3353,10 @@ impl Game {
         } else {
             if menu_open {
                 self.multi_touch.clear();
+                self.hotbar_touch_slot.clear();
+                self.pending_hotbar_touch_slots.clear();
+                self.pending_hotbar_slot_moves.clear();
+                self.hotbar_mouse_drag = None;
             }
             false
         }
@@ -5654,6 +5703,8 @@ impl Game {
                     for &(k, _) in &win.pending_key_taps {
                         if let Some(slot_idx) = keys.iter().position(|&cand| cand == k) {
                             win.pending_input.slots.push(slot_idx);
+                        } else if k == Backspace {
+                            win.pending_input.drop_tool = true;
                         }
                     }
                 }

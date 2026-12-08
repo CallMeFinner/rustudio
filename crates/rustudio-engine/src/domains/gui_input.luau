@@ -952,6 +952,9 @@ local function step_focus()
             if e.button == 0 then
                 io = input_object({ UserInputType = Enum.UserInputType.Keyboard, UserInputState = Enum.UserInputState.Begin,
                     KeyCode = e.enter and Enum.KeyCode.Return or Enum.KeyCode.Escape })
+                if e.enter and svc("UserInputService").TouchEnabled then
+                    fire(e.box, "ReturnPressedFromOnScreenKeyboard")
+                end
             elseif e.button then
                 io = input_object({ UserInputType = Enum.UserInputType["MouseButton" .. e.button],
                     UserInputState = Enum.UserInputState.Begin, Position = Vector3.new(e.x, e.y, 0) })
@@ -1228,6 +1231,8 @@ local function drag_step(kind, x, y)
         drag.start_pos = o.Position
         drag.start_rot = o.Rotation
         drag.x0, drag.y0 = x, y
+        drag.last_x, drag.last_y = x, y
+        drag.rem_x, drag.rem_y = 0, 0
         local dd = detector_of(o)
         drag.dd = dd
         if dd then
@@ -1293,9 +1298,23 @@ local function drag_step(kind, x, y)
         fire(dd, kind == 2 and "DragEnd" or "DragContinue", Vector2.new(x, y))
     elseif o.Draggable then
         if kind == 1 then
-            o.Position = drag.start_pos + UDim2.fromOffset(dx, dy)
+            -- Match Studio's `GuiObject::handleDrag`: incremental integer-offset delta
+            -- on the current `o.Position` with fractional remainder accumulator.
+            if x ~= drag.last_x or y ~= drag.last_y then
+                local ax = (drag.rem_x or 0) + (x - drag.last_x)
+                local ay = (drag.rem_y or 0) + (y - drag.last_y)
+                local ix = math.modf(ax)
+                local iy = math.modf(ay)
+                drag.rem_x = ax - ix
+                drag.rem_y = ay - iy
+                local cur = o.Position
+                o.Position = UDim2.new(cur.X.Scale, cur.X.Offset + ix, cur.Y.Scale, cur.Y.Offset + iy)
+                drag.last_x, drag.last_y = x, y
+            end
         else
-            fire(o, "DragStopped", x, y)
+            local ix = math.modf(x)
+            local iy = math.modf(y)
+            fire(o, "DragStopped", ix, iy)
         end
     end
 end
@@ -1308,7 +1327,7 @@ local function step_drags()
             if e.kind == 2 then drag = nil end
         end
     end
-    if drag and not G.buttons() then
+    if drag and not G.drag_held() then
         local _, _, mx, my = G.view()
         pcall(drag_step, 2, mx, my - 58)
         drag = nil
@@ -2794,9 +2813,11 @@ local function on_input(state, uit, key, x, y, z, gpe, dx, dy, pointer)
     local mouse = G.mouse()
     if uit == "Keyboard" then
         local kc = Enum.KeyCode[key]
-        if kc and not gpe then
+        if kc and (state == "Begin" or state == "End") then
             local down = state == "Begin"
-            if state == "Begin" or state == "End" then
+            -- Never swallow a release of a key we already tracked as held,
+            -- even if focus/hover shifted onto GUI before the key came up.
+            if not gpe or (not down and held[kc]) then
                 actions_input(kc, down)
                 if prompt_key then prompt_key(kc, down) end
             end
@@ -2811,8 +2832,12 @@ local function on_input(state, uit, key, x, y, z, gpe, dx, dy, pointer)
         end
         last_device = "Keyboard"
     elseif mouse_keys[uit] then
-        if not gpe and (state == "Begin" or state == "End") then
-            actions_input(Enum.KeyCode[mouse_keys[uit]], state == "Begin")
+        if state == "Begin" or state == "End" then
+            local kc = Enum.KeyCode[mouse_keys[uit]]
+            local down = state == "Begin"
+            if not gpe or (not down and held[kc]) then
+                actions_input(kc, down)
+            end
         end
         if uit == "MouseButton1" and state == "End" then release_ui_buttons(false) end
         last_device = "Keyboard"

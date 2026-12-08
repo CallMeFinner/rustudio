@@ -455,6 +455,36 @@ impl Mcp {
         self.settings.enabled || self.env_port.is_some()
     }
 
+    /// True when MCP has an active transport or pending work that should keep
+    /// being serviced while the window is hidden or Android is suspended.
+    pub fn is_background_active(&self) -> bool {
+        if self.wanted() || !self.pending.is_empty() || !self.confirm.is_empty() {
+            return true;
+        }
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        if self.server.is_some() {
+            return true;
+        }
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+        if self.web.is_some() || !self.auth_requests.is_empty() {
+            return true;
+        }
+        false
+    }
+
+    /// True when MCP has incoming jobs or in-flight ops that should be ticked
+    /// immediately rather than waiting for the idle background poll cadence.
+    pub fn has_urgent_work(&self) -> bool {
+        if !self.pending.is_empty() {
+            return true;
+        }
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        if self.web.as_ref().is_some_and(|w| w.has_pending_work()) {
+            return true;
+        }
+        false
+    }
+
     /// Saves the settings (when this run keeps them).
     pub fn save_settings(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]

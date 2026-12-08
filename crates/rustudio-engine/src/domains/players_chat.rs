@@ -497,7 +497,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
                 Some(Variant::Int32(n)) => n as i64,
                 _ => 0,
             };
-            one(Value::Integer(uid))
+            one(crate::lua_int(uid))
         }
         "GetSeatRequested" | "GetToolRequested" => one(Value::Nil),
         "SetRobloxLocaleId"
@@ -558,7 +558,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
                     .map(|i| i.children().iter().filter(|c| d.class_of(**c).as_deref() == Some("Player")).count())
                     .unwrap_or(1)
             };
-            one(Value::Integer(n as i64))
+            one(crate::lua_int(n as i64))
         }
         "GetPlayerFromCharacter" | "getPlayerFromCharacter" | "playerFromCharacter" => {
             let found = opt_inst(&arg(args, 1)).and_then(|ch| {
@@ -575,7 +575,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
         "GetUserThumbnailAsync" => {
             let id = match arg(args, 1) {
                 Value::Number(n) => n as i64,
-                Value::Integer(n) => n,
+                Value::Integer(n) => n as i64,
                 _ => return Err(rt_err("Argument 1 missing or nil")),
             };
             let kind = opt_ud::<LEnumItem>(&arg(args, 2)).ok_or_else(|| rt_err("Argument 2 missing or nil"))?;
@@ -615,7 +615,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
         "GetCharacterAppearanceInfoAsync" => {
             let uid = match arg(args, 1) {
                 Value::Number(n) => n as i64,
-                Value::Integer(n) => n,
+                Value::Integer(n) => n as i64,
                 _ => return Err(rt_err("Argument 1 missing or nil")),
             };
             let look = world(lua)?.avatar.clone().filter(|l| l.user_id as i64 == uid);
@@ -902,7 +902,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                         .unwrap_or(0) as i64
                 }
             };
-            Ok(Some(Value::Integer(idx)))
+            Ok(Some(crate::lua_int(idx)))
         }
         ("TextChannel", "DirectChatRequester") => Ok(Some(lua_prop(lua, r, key)?.unwrap_or(Value::Nil))),
         ("TextChannel", "IsDefaultTextChannel") => {
@@ -1389,7 +1389,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, (kind, a, b): (String, Value, Value)| {
             let int = |v: &Value| match v {
                 Value::Number(n) => *n as i64,
-                Value::Integer(n) => *n,
+                Value::Integer(n) => *n as i64,
                 _ => 0,
             };
             let text = |v: &Value| match v {

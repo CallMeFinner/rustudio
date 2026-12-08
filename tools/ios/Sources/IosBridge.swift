@@ -2,6 +2,7 @@ import AVFoundation
 import CoreText
 import Darwin
 import Foundation
+import GameController
 import Metal
 import ObjectiveC
 import os
@@ -15,6 +16,20 @@ private let iosTextTraitNo: @convention(c) (UnsafeRawPointer, Selector) -> Int =
     UITextAutocorrectionType.no.rawValue
 }
 
+private typealias OrigPressesImp = @convention(c) (
+    UnsafeMutableRawPointer,
+    Selector,
+    UnsafeMutableRawPointer,
+    UnsafeMutableRawPointer?
+) -> Void
+
+private typealias OrigCanPerformImp = @convention(c) (
+    UnsafeMutableRawPointer,
+    Selector,
+    Selector,
+    UnsafeMutableRawPointer?
+) -> Bool
+
 /// Native UIKit/AVFoundation bridge called from Rust (`crates/rustudio-core/src/ios_ffi.rs`).
 private final class RustudioIosBridge: NSObject {
     static let shared = RustudioIosBridge()
@@ -26,6 +41,15 @@ private final class RustudioIosBridge: NSObject {
     private var imeWasVisible = false
     private var inputBlurred = false
     private var textTraitsInstalled = false
+    private var windowInputHooksInstalled = false
+    private var editActionHooksInstalled = false
+    private var hardwareKeyboardConnected = false
+    private var sawHardwareKey = false
+    private var modifierMask: UInt32 = 0
+    private var heldModifierUsages = Set<Int>()
+    private var heldKeyUsages = Set<Int>()
+    private var pendingInputEvents: [String] = []
+    private var inputWakeCb: (@convention(c) () -> Void)?
     private var lastMemoryWarning: Date?
     private var pendingOpenPaths: [String] = []
     private var activeScopedURLs: [URL] = []
@@ -38,6 +62,10 @@ private final class RustudioIosBridge: NSObject {
             cachedIsIpad = pad
             lock.unlock()
         }
+        let hwKb = GCKeyboard.coalesced != nil
+        lock.lock()
+        hardwareKeyboardConnected = hwKb
+        lock.unlock()
         configureAudioSession()
         installObservers()
         ensureDocumentsDir()
@@ -157,7 +185,44 @@ private final class RustudioIosBridge: NSObject {
             queue: .main
         ) { [weak self] _ in
             self?.configureTextInputTraitsIfNeeded()
+            self?.installInputHooksIfNeeded()
             self?.scanInbox()
+        }
+
+        nc.addObserver(
+            forName: NSNotification.Name.GCKeyboardDidConnect,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.lock.lock()
+            self.hardwareKeyboardConnected = true
+            self.lock.unlock()
+            self.notifyInputWake()
+        }
+
+        nc.addObserver(
+            forName: NSNotification.Name.GCKeyboardDidDisconnect,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            let connected = GCKeyboard.coalesced != nil
+            self.lock.lock()
+            self.hardwareKeyboardConnected = connected
+            if !connected {
+                self.sawHardwareKey = false
+            }
+            self.lock.unlock()
+            self.notifyInputWake()
+        }
+
+        nc.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.releaseAllHardwareKeys()
         }
     }
 
@@ -165,7 +230,9 @@ private final class RustudioIosBridge: NSObject {
     /// smart dashes, and smart insert/delete on winit's `WinitView` so Luau
     /// scripts, identifiers, and chat inputs aren't mangled by the OS keyboard.
     func configureTextInputTraitsIfNeeded() {
-        guard Thread.isMainThread, !textTraitsInstalled else { return }
+        guard Thread.isMainThread else { return }
+        installInputHooksIfNeeded()
+        guard !textTraitsInstalled else { return }
         guard let root = activeWindow()?.rootViewController?.view else { return }
         textTraitsInstalled = true
         let cls: AnyClass = type(of: root)
@@ -180,6 +247,328 @@ private final class RustudioIosBridge: NSObject {
         if root.isFirstResponder {
             root.reloadInputViews()
         }
+    }
+
+    func setInputWakeCallback(_ cb: (@convention(c) () -> Void)?) {
+        lock.lock()
+        inputWakeCb = cb
+        lock.unlock()
+    }
+
+    private func notifyInputWake() {
+        lock.lock()
+        let cb = inputWakeCb
+        lock.unlock()
+        cb?()
+    }
+
+    func hasHardwareKeyboard() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return hardwareKeyboardConnected || sawHardwareKey
+    }
+
+    func currentModifierFlags() -> UInt32 {
+        lock.lock()
+        defer { lock.unlock() }
+        return modifierMask
+    }
+
+    func popInputEvent() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !pendingInputEvents.isEmpty else { return nil }
+        return pendingInputEvents.removeFirst()
+    }
+
+    func readPasteboardText() -> String? {
+        let read: () -> String? = {
+            let pb = UIPasteboard.general
+            if let s = pb.string, !s.isEmpty {
+                return s
+            }
+            if let u = pb.url {
+                return u.absoluteString
+            }
+            return nil
+        }
+        return Thread.isMainThread ? read() : DispatchQueue.main.sync(execute: read)
+    }
+
+    private func enqueueInputEvent(_ ev: String) {
+        lock.lock()
+        if pendingInputEvents.count < 512 {
+            pendingInputEvents.append(ev)
+        }
+        lock.unlock()
+        notifyInputWake()
+    }
+
+    fileprivate func enqueuePaste(shift: Bool) {
+        // Read UIPasteboard synchronously inside paste(_:) / Cmd+V so iOS 16+
+        // treats the read as a direct user paste action.
+        let text = readPasteboardText() ?? ""
+        enqueueInputEvent("P:\(shift ? 1 : 0):\(text)")
+    }
+
+    fileprivate func enqueueSimpleAction(_ action: String) {
+        enqueueInputEvent(action)
+    }
+
+    private func releaseAllHardwareKeys() {
+        lock.lock()
+        let held = heldKeyUsages
+        heldKeyUsages.removeAll()
+        heldModifierUsages.removeAll()
+        let hadMods = modifierMask != 0
+        modifierMask = 0
+        for usage in held {
+            if pendingInputEvents.count < 512 {
+                pendingInputEvents.append("U:\(usage):0:")
+            }
+        }
+        lock.unlock()
+        if !held.isEmpty || hadMods {
+            notifyInputWake()
+        }
+    }
+
+    fileprivate func shouldInterceptWindow(_ window: UIWindow) -> Bool {
+        guard window === activeWindow() else { return false }
+        return window.rootViewController?.presentedViewController == nil
+    }
+
+    fileprivate func canPerformEditAction(_ action: Selector) -> Bool {
+        if action == #selector(UIResponderStandardEditActions.paste(_:)) {
+            return UIPasteboard.general.hasStrings || UIPasteboard.general.hasURLs
+        }
+        return action == #selector(UIResponderStandardEditActions.copy(_:))
+            || action == #selector(UIResponderStandardEditActions.cut(_:))
+            || action == #selector(UIResponderStandardEditActions.selectAll(_:))
+    }
+
+    private func installInputHooksIfNeeded() {
+        guard Thread.isMainThread else { return }
+        guard let win = activeWindow() else { return }
+
+        if !editActionHooksInstalled, let root = win.rootViewController?.view {
+            editActionHooksInstalled = true
+            let viewCls: AnyClass = type(of: root)
+            let canPerformSel = #selector(UIResponder.canPerformAction(_:withSender:))
+            let origCanPerform = class_getMethodImplementation(viewCls, canPerformSel)
+            let canPerformBlock: @convention(block) (AnyObject, Selector, AnyObject?) -> Bool = { obj, action, sender in
+                if RustudioIosBridge.shared.canPerformEditAction(action) {
+                    return true
+                }
+                guard let origCanPerform else { return false }
+                let origFn = unsafeBitCast(origCanPerform, to: OrigCanPerformImp.self)
+                return origFn(
+                    Unmanaged.passUnretained(obj).toOpaque(),
+                    canPerformSel,
+                    action,
+                    sender.map { Unmanaged.passUnretained($0).toOpaque() }
+                )
+            }
+            class_replaceMethod(viewCls, canPerformSel, imp_implementationWithBlock(canPerformBlock), "B@::@")
+
+            let pasteBlock: @convention(block) (AnyObject, AnyObject?) -> Void = { _, _ in
+                RustudioIosBridge.shared.enqueuePaste(shift: false)
+            }
+            let copyBlock: @convention(block) (AnyObject, AnyObject?) -> Void = { _, _ in
+                RustudioIosBridge.shared.enqueueSimpleAction("A:copy")
+            }
+            let cutBlock: @convention(block) (AnyObject, AnyObject?) -> Void = { _, _ in
+                RustudioIosBridge.shared.enqueueSimpleAction("A:cut")
+            }
+            let selectAllBlock: @convention(block) (AnyObject, AnyObject?) -> Void = { _, _ in
+                RustudioIosBridge.shared.enqueueSimpleAction("A:select_all")
+            }
+            class_replaceMethod(viewCls, #selector(UIResponderStandardEditActions.paste(_:)), imp_implementationWithBlock(pasteBlock), "v@:@")
+            class_replaceMethod(viewCls, #selector(UIResponderStandardEditActions.copy(_:)), imp_implementationWithBlock(copyBlock), "v@:@")
+            class_replaceMethod(viewCls, #selector(UIResponderStandardEditActions.cut(_:)), imp_implementationWithBlock(cutBlock), "v@:@")
+            class_replaceMethod(viewCls, #selector(UIResponderStandardEditActions.selectAll(_:)), imp_implementationWithBlock(selectAllBlock), "v@:@")
+        }
+
+        if !windowInputHooksInstalled {
+            windowInputHooksInstalled = true
+            let winCls: AnyClass = type(of: win)
+            installPressHook(cls: winCls, selector: #selector(UIResponder.pressesBegan(_:with:)), phase: 0)
+            installPressHook(cls: winCls, selector: #selector(UIResponder.pressesEnded(_:with:)), phase: 1)
+            installPressHook(cls: winCls, selector: #selector(UIResponder.pressesCancelled(_:with:)), phase: 2)
+        }
+    }
+
+    private func installPressHook(cls: AnyClass, selector: Selector, phase: UInt8) {
+        let origImp = class_getMethodImplementation(cls, selector)
+        let block: @convention(block) (AnyObject, NSSet, UIPressesEvent?) -> Void = { obj, presses, event in
+            let forward: (NSSet) -> Void = { set in
+                guard let origImp else { return }
+                let origFn = unsafeBitCast(origImp, to: OrigPressesImp.self)
+                origFn(
+                    Unmanaged.passUnretained(obj).toOpaque(),
+                    selector,
+                    Unmanaged.passUnretained(set).toOpaque(),
+                    event.map { Unmanaged.passUnretained($0).toOpaque() }
+                )
+            }
+            guard let window = obj as? UIWindow, RustudioIosBridge.shared.shouldInterceptWindow(window) else {
+                forward(presses)
+                return
+            }
+            let unhandled = RustudioIosBridge.shared.handlePresses(window: window, presses: presses, phase: phase)
+            if !unhandled.isEmpty {
+                forward(unhandled as NSSet)
+            }
+        }
+        class_replaceMethod(cls, selector, imp_implementationWithBlock(block), "v@:@@")
+    }
+
+    private static func maskFromFlags(_ flags: UIKeyModifierFlags) -> UInt32 {
+        var m: UInt32 = 0
+        if flags.contains(.shift) { m |= 1 }
+        if flags.contains(.control) { m |= 2 }
+        if flags.contains(.alternate) { m |= 4 }
+        if flags.contains(.command) { m |= 8 }
+        return m
+    }
+
+    private static func maskFromModifierUsages(_ usages: Set<Int>) -> UInt32 {
+        var m: UInt32 = 0
+        if usages.contains(0xE1) || usages.contains(0xE5) { m |= 1 }
+        if usages.contains(0xE0) || usages.contains(0xE4) { m |= 2 }
+        if usages.contains(0xE2) || usages.contains(0xE6) { m |= 4 }
+        if usages.contains(0xE3) || usages.contains(0xE7) { m |= 8 }
+        return m
+    }
+
+    private static func isMappedHidUsage(_ u: Int) -> Bool {
+        (0x04...0x1D).contains(u)
+            || (0x1E...0x31).contains(u)
+            || (0x33...0x38).contains(u)
+            || (0x3A...0x45).contains(u)
+            || (0x49...0x52).contains(u)
+            || u == 0x54
+            || (0x56...0x63).contains(u)
+    }
+
+    private static func isTextControlKey(_ u: Int) -> Bool {
+        u == 0x29 || u == 0x2B || (0x3A...0x45).contains(u) || (0x49...0x52).contains(u)
+    }
+
+    private static func logicalTag(_ key: UIKey) -> String {
+        let s = key.charactersIgnoringModifiers
+        if s.count == 1, let sc = s.unicodeScalars.first, sc.isASCII, sc.value >= 0x21, sc.value <= 0x7E {
+            return s
+        }
+        return ""
+    }
+
+    fileprivate func handlePresses(window: UIWindow, presses: NSSet, phase: UInt8) -> Set<UIPress> {
+        var unhandled = Set<UIPress>()
+        let textFocused = window.rootViewController?.view?.isFirstResponder == true
+        var wakeNeeded = false
+
+        for case let press as UIPress in presses {
+            guard let key = press.key else {
+                unhandled.insert(press)
+                continue
+            }
+            let usage = Int(key.keyCode.rawValue)
+
+            // Pure modifier keys (Left/Right Ctrl, Shift, Alt, Command):
+            // Track live modifierMask and still forward to super so UIKeyInput
+            // knows Shift/Option state while typing into focused text fields.
+            if (0xE0...0xE7).contains(usage) {
+                lock.lock()
+                if phase == 0 {
+                    sawHardwareKey = true
+                    heldModifierUsages.insert(usage)
+                } else {
+                    heldModifierUsages.remove(usage)
+                }
+                modifierMask = Self.maskFromModifierUsages(heldModifierUsages)
+                lock.unlock()
+                wakeNeeded = true
+                unhandled.insert(press)
+                continue
+            }
+
+            // KeyUp / Cancelled: always match any key we consumed on KeyDown,
+            // even if focus changed in between, so keys never stick.
+            if phase != 0 {
+                let mods = Self.maskFromFlags(key.modifierFlags)
+                lock.lock()
+                let wasHeld = heldKeyUsages.remove(usage) != nil
+                modifierMask = mods
+                if wasHeld && pendingInputEvents.count < 512 {
+                    pendingInputEvents.append("U:\(usage):\(mods):\(Self.logicalTag(key))")
+                }
+                lock.unlock()
+                if wasHeld {
+                    wakeNeeded = true
+                } else {
+                    unhandled.insert(press)
+                }
+                continue
+            }
+
+            // KeyDown (phase == 0)
+            let mods = Self.maskFromFlags(key.modifierFlags)
+            lock.lock()
+            sawHardwareKey = true
+            modifierMask = mods
+            lock.unlock()
+
+            // Cmd+V / Cmd+Shift+V / Cmd+C / Cmd+X (regardless of text focus)
+            if (mods & 8) != 0 && (mods & (2 | 4)) == 0 {
+                let ch = key.charactersIgnoringModifiers.lowercased()
+                if ch == "v" || usage == 0x19 {
+                    enqueuePaste(shift: (mods & 1) != 0)
+                    continue
+                }
+                if (ch == "c" || usage == 0x06) && (mods & 1) == 0 {
+                    enqueueSimpleAction("A:copy")
+                    continue
+                }
+                if (ch == "x" || usage == 0x1B) && (mods & 1) == 0 {
+                    enqueueSimpleAction("A:cut")
+                    continue
+                }
+            }
+
+            guard Self.isMappedHidUsage(usage) else {
+                unhandled.insert(press)
+                continue
+            }
+
+            if textFocused {
+                // Let WinitView's UIKeyInput handle plain/Shift/Option typing,
+                // plain Return, and plain/Shift Backspace (preserves dead keys,
+                // accents, and OS key-repeat with zero double-input).
+                let interceptInText =
+                    (mods & (2 | 8)) != 0
+                    || Self.isTextControlKey(usage)
+                    || ((usage == 0x28 || usage == 0x58) && mods != 0)
+                    || (usage == 0x2A && (mods & (2 | 4 | 8)) != 0)
+                if !interceptInText {
+                    unhandled.insert(press)
+                    continue
+                }
+            }
+
+            lock.lock()
+            heldKeyUsages.insert(usage)
+            if pendingInputEvents.count < 512 {
+                pendingInputEvents.append("D:\(usage):\(mods):\(Self.logicalTag(key))")
+            }
+            lock.unlock()
+            wakeNeeded = true
+        }
+
+        if wakeNeeded {
+            notifyInputWake()
+        }
+        return unhandled
     }
 
     private func scanInbox() {
@@ -459,7 +848,7 @@ private final class RustudioIosBridge: NSObject {
             let allowMulti = (mode == 1)
             let isFolder = (mode == 2)
             let types: [UTType] = isFolder ? [.folder] : self.contentTypes(from: extensionsCsv)
-            let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: false)
+            let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: !isFolder)
             picker.allowsMultipleSelection = allowMulti
 
             let coord = DocumentPickerCoordinator { [weak self] urls in
@@ -547,18 +936,20 @@ private final class RustudioIosBridge: NSObject {
         }
         var out: [UTType] = []
         for ext in exts {
-            if let ut = UTType(filenameExtension: ext) {
-                if !out.contains(ut) {
-                    out.append(ut)
-                }
-            } else {
-                // Unknown custom extensions (e.g. .rbxl/.rsaddon): allow generic data so Files doesn't grey them out.
-                if !out.contains(.data) {
-                    out.append(.data)
-                }
+            if let ut = UTType(filenameExtension: ext), !out.contains(ut) {
+                out.append(ut)
             }
         }
-        return out.isEmpty ? [.item] : out
+        // Always include generic data/item UTIs: even declared Info.plist extensions
+        // (.rbxl/.rbxlx/.rbxm/.rbxmx/.luau) downloaded via Safari/Discord/iCloud
+        // frequently arrive tagged as public.data and would otherwise be greyed out.
+        if !out.contains(.data) {
+            out.append(.data)
+        }
+        if !out.contains(.item) {
+            out.append(.item)
+        }
+        return out
     }
 }
 
@@ -657,9 +1048,7 @@ public func rustudio_ios_clipboard_set(_ text: UnsafePointer<CChar>?) {
 
 @_cdecl("rustudio_ios_clipboard_get")
 public func rustudio_ios_clipboard_get() -> UnsafeMutablePointer<CChar>? {
-    let read: () -> String? = { UIPasteboard.general.string }
-    let s = Thread.isMainThread ? read() : DispatchQueue.main.sync(execute: read)
-    return dupCString(s)
+    dupCString(RustudioIosBridge.shared.readPasteboardText())
 }
 
 @_cdecl("rustudio_ios_share_text")
@@ -804,4 +1193,24 @@ public func rustudio_ios_fallback_fonts() -> UnsafeMutablePointer<CChar>? {
 @_cdecl("rustudio_ios_is_ipad")
 public func rustudio_ios_is_ipad() -> Bool {
     RustudioIosBridge.shared.isIpad()
+}
+
+@_cdecl("rustudio_ios_has_hardware_keyboard")
+public func rustudio_ios_has_hardware_keyboard() -> Bool {
+    RustudioIosBridge.shared.hasHardwareKeyboard()
+}
+
+@_cdecl("rustudio_ios_modifier_flags")
+public func rustudio_ios_modifier_flags() -> UInt32 {
+    RustudioIosBridge.shared.currentModifierFlags()
+}
+
+@_cdecl("rustudio_ios_pop_input_event")
+public func rustudio_ios_pop_input_event() -> UnsafeMutablePointer<CChar>? {
+    dupCString(RustudioIosBridge.shared.popInputEvent())
+}
+
+@_cdecl("rustudio_ios_set_input_wake_cb")
+public func rustudio_ios_set_input_wake_cb(_ cb: (@convention(c) () -> Void)?) {
+    RustudioIosBridge.shared.setInputWakeCallback(cb)
 }

@@ -1660,6 +1660,13 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     g.set(
+        "drag_held",
+        lua.create_function(|_, ()| {
+            let sh = crate::gui::share();
+            Ok(sh.buttons[0] || sh.touch_dragging)
+        })?,
+    )?;
+    g.set(
         "content_text",
         lua.create_function(|_, s: String| Ok(crate::gui::content_text(&s)))?,
     )?;
@@ -1817,7 +1824,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(match super::avatar::web::poll(id) {
                 None => MultiValue::new(),
                 Some(Ok((status, text))) => MultiValue::from_vec(vec![
-                    Value::Integer(status as i64),
+                    crate::lua_int(status as i64),
                     Value::String(lua.create_string(text)?),
                 ]),
                 Some(Err(e)) => MultiValue::from_vec(vec![Value::Integer(0), Value::String(lua.create_string(e)?)]),

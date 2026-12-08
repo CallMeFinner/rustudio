@@ -102,6 +102,8 @@ pub struct Inputs {
     pub mouse_target: Option<Ref>,
     pub mouse_ray: (Vec3, Vec3),
     pub mouse_xy: [f32; 2],
+    /// Held mouse buttons: `[MouseButton1, MouseButton2, MouseButton3]`.
+    pub mouse_buttons: [bool; 3],
     pub view_size: [f32; 2],
     /// The Player's Mouse object, once a script asked for it.
     pub mouse: Option<Ref>,
@@ -157,6 +159,45 @@ pub fn canonical(key: &str) -> Option<&'static str> {
         "GetModelCFrame" => return None,
         "lerp" => "Lerp",
         "getPluginPolicy" => "GetPluginPolicy",
+        _ => return None,
+    })
+}
+
+/// Returns the static deprecated method spelling when `key` is a separate
+/// deprecated descriptor in Roblox reflection (distinct C function from the
+/// PascalCase method, e.g. `getChildren ~= GetChildren`, `isA ~= IsA`).
+pub fn deprecated_name(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "findFirstChild" => "findFirstChild",
+        "getChildren" => "getChildren",
+        "children" => "children",
+        "clone" => "clone",
+        "destroy" => "destroy",
+        "remove" => "remove",
+        "isA" => "isA",
+        "isDescendantOf" => "isDescendantOf",
+        "getFullName" => "getFullName",
+        "clearAllChildren" => "clearAllChildren",
+        "getPlayers" => "getPlayers",
+        "playerFromCharacter" => "playerFromCharacter",
+        "getPlayerFromCharacter" => "getPlayerFromCharacter",
+        "breakJoints" => "breakJoints",
+        "makeJoints" => "makeJoints",
+        "move" => "move",
+        "moveTo" => "moveTo",
+        "takeDamage" => "takeDamage",
+        "loadAnimation" => "loadAnimation",
+        "addItem" => "addItem",
+        "service" => "service",
+        "getService" => "getService",
+        "findPartOnRay" => "findPartOnRay",
+        "findPartsInRegion3" => "findPartsInRegion3",
+        "getMouse" => "getMouse",
+        "isKeyDown" => "isKeyDown",
+        "resize" => "resize",
+        "getMass" => "getMass",
+        "lerp" => "lerp",
+        "getPluginPolicy" => "getPluginPolicy",
         _ => return None,
     })
 }
@@ -887,7 +928,7 @@ fn terrain_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Re
                                             .map(|e| crate::ltypes::enum_value(lua, e))
                                             .transpose()?
                                             .unwrap_or(Value::Nil),
-                                        "SolidMaterialIndex" => Value::Integer(m as i64),
+                                        "SolidMaterialIndex" => crate::lua_int(m as i64),
                                         "SolidOccupancy" => Value::Number(so as f64),
                                         "LiquidMaterial" => {
                                             let lm = if lo > 0.0 { "Water" } else { "Air" };
@@ -6815,10 +6856,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
     }
     if key == "LocalTransparencyModifier"
         && (doc::is_a(class, "BasePart")
-            || matches!(
-                class,
-                "Fire" | "Smoke" | "Sparkles" | "Explosion" | "ParticleEmitter" | "Beam" | "Trail"
-            ))
+            || matches!(class, "Fire" | "Smoke" | "Sparkles" | "Explosion" | "ParticleEmitter" | "Beam" | "Trail"))
     {
         // Client-only (never saved): 0 until a script sets it.
         let v = rustudio_render::scene::f32_of(
@@ -8195,7 +8233,18 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                         rustudio_core::doc::is_a(&i.class, "Model")
                             && i.children().iter().any(|c| d.class_of(*c).is_some_and(|k| k == "Humanoid"))
                     });
-                if !equipped || matches!(d.prop(this, "Enabled"), Some(Variant::Bool(false))) {
+                let requires_handle = !matches!(d.prop(this, "RequiresHandle"), Some(Variant::Bool(false)));
+                let has_handle = d.dom.get_by_ref(this).is_some_and(|i| {
+                    i.children().iter().any(|c| {
+                        d.dom
+                            .get_by_ref(*c)
+                            .is_some_and(|ch| ch.name == "Handle" && rustudio_core::doc::is_a(&ch.class, "BasePart"))
+                    })
+                });
+                if !equipped
+                    || matches!(d.prop(this, "Enabled"), Some(Variant::Bool(false)))
+                    || (requires_handle && !has_handle)
+                {
                     return none();
                 }
             }
@@ -8379,8 +8428,30 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 lua.create_userdata(LVector2(glam::Vec2::new(xy[0], xy[1])))?,
             ))
         }
-        "IsMouseButtonPressed" => one(Value::Boolean(false)),
-        "GetKeysPressed" => one(Value::Table(lua.create_table()?)),
+        "IsMouseButtonPressed" => {
+            let down = opt_ud::<LEnumItem>(&arg(args, 1))
+                .filter(|e| e.enum_type == "UserInputType")
+                .and_then(|e| match e.name.as_str() {
+                    "MouseButton1" => Some(0),
+                    "MouseButton2" => Some(1),
+                    "MouseButton3" => Some(2),
+                    _ => None,
+                })
+                .map(|i| world(lua).map(|w| w.input.mouse_buttons[i]).unwrap_or(false))
+                .unwrap_or(false);
+            one(Value::Boolean(down))
+        }
+        "GetKeysPressed" => {
+            let mut keys: Vec<String> = world(lua)?.keys_down.iter().cloned().collect();
+            keys.sort();
+            let out = lua.create_table_with_capacity(keys.len(), 0)?;
+            let make: Function = lua.globals().get("__rs_input_object")?;
+            for (i, k) in keys.into_iter().enumerate() {
+                let io: Value = make.call(("Begin", "Keyboard", k, 0.0f64, 0.0f64, 0.0f64))?;
+                out.raw_set(i + 1, io)?;
+            }
+            one(Value::Table(out))
+        }
         "RemoveDefaultLoadingScreen" => none(),
         "RegisterKeyframeSequence" | "RegisterActiveKeyframeSequence" => {
             // A temporary content id for the sequence (Studio hands out a hash id).
@@ -11261,12 +11332,11 @@ end
         );
     }
 
-    /// Roblox's Backpack CoreScript equips with `tool.Parent = Character`:
-    /// on the client that is the character's Humanoid equipping the tool, and
-    /// a move back to the Backpack its unequip, as EquipTool / UnequipTools
-    /// ask for them. Other moves, and the server side, ask for nothing.
+    /// Setting `tool.Parent = Character` on either Client or Server requests
+    /// that character's Humanoid to equip the tool, and moving it back to a
+    /// Backpack requests unequip — matching `Humanoid:EquipTool` / `UnequipTools`.
     #[test]
-    fn client_tool_parent_into_character_asks_to_equip() {
+    fn script_tool_parent_into_character_asks_to_equip_on_both_sides() {
         let run = |side: crate::runtime::Side| {
             let rt = Runtime::new().unwrap();
             let mut w = World::new(Document::new_place(), RunMode::Play);
@@ -11290,10 +11360,10 @@ end
             let requests = std::mem::take(&mut world(&rt.lua).unwrap().requests.equip);
             (requests, humanoid, tool)
         };
-        let (requests, humanoid, tool) = run(crate::runtime::Side::Client);
-        assert_eq!(requests, vec![(humanoid, Some(tool)), (humanoid, None)]);
-        let (requests, _, _) = run(crate::runtime::Side::Server);
-        assert!(requests.is_empty(), "{requests:?}");
+        for side in [crate::runtime::Side::Client, crate::runtime::Side::Server] {
+            let (requests, humanoid, tool) = run(side);
+            assert_eq!(requests, vec![(humanoid, Some(tool)), (humanoid, None)], "side={side:?}");
+        }
     }
 }
 
@@ -11342,7 +11412,7 @@ fn equip_now(lua: &Lua, humanoid: Ref, tool: Option<Ref>) -> mlua::Result<()> {
     Ok(())
 }
 
-/// A client script setting a Tool's Parent: into a character with a
+/// A script setting a Tool's Parent: into a character with a
 /// Humanoid it is that Humanoid's equip, from a character into a Backpack its
 /// unequip, as when the Humanoid itself did it (`Humanoid:EquipTool` /
 /// `UnequipTools`). The play session takes the request the same way: the
@@ -11355,7 +11425,7 @@ fn equip_now(lua: &Lua, humanoid: Ref, tool: Option<Ref>) -> mlua::Result<()> {
 /// the move; None when it is neither.
 pub(crate) fn script_tool_move(lua: &Lua, tool: Ref, new_parent: Ref) -> mlua::Result<Option<(Ref, Option<Ref>)>> {
     let w = world(lua)?;
-    if w.side != Side::Client || w.mode == RunMode::Edit {
+    if w.mode == RunMode::Edit {
         return Ok(None);
     }
     let d = w.d();

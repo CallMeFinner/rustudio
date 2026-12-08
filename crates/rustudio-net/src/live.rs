@@ -28,10 +28,8 @@ use rustudio_core::time::{Duration, Instant};
 use rustudio_core::time::{SystemTime, UNIX_EPOCH};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    mpsc, Arc,
+    mpsc, Arc, Mutex,
 };
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::Mutex;
 
 pub(crate) const REP_CONTROL: [u8; 7] = [0x83, 0x23, 0, 0, 0, 0, 0];
 // Studio grants an initial instance quota when the streaming join completes.
@@ -645,6 +643,14 @@ async fn read_frame(stream: &mut quinn::RecvStream) -> Result<Vec<u8>> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn sync_received_shared(decoder: &Decoder, known: &Mutex<crate::writer::SharedSent>) {
+    let mut guard = known.lock().unwrap();
+    for &hash in decoder.shared.keys() {
+        guard.insert(hash);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 async fn receive_lane(
     place: u64,
     mut stream: quinn::RecvStream,
@@ -655,6 +661,7 @@ async fn receive_lane(
     ready_done: Arc<AtomicBool>,
     lane_ended: Arc<AtomicBool>,
     shared_schema: Arc<Mutex<Option<Schema>>>,
+    shared_known: Arc<Mutex<crate::writer::SharedSent>>,
     next_id: Arc<AtomicU64>,
 ) {
     let Some((channel, tag)) = rtcio::read_header(&mut stream).await else {
@@ -662,6 +669,7 @@ async fn receive_lane(
     };
     let primary = channel == CH_REPLICATION && tag == lane_tag(1);
     let mut decoder = Decoder::new();
+    let mut known_shared_len = 0usize;
     let mut schema_frame = Vec::new();
     let mut warned_terrain = false;
     let mut capture = if primary {
@@ -778,6 +786,10 @@ async fn receive_lane(
         }
         let errors = decoder.errors.len();
         let ops = decoder.decode_frame(frame[0], &frame[1..]);
+        if decoder.shared.len() != known_shared_len {
+            sync_received_shared(&decoder, &shared_known);
+            known_shared_len = decoder.shared.len();
+        }
         if !decoder.skipped.is_empty() {
             let kinds: Vec<String> = decoder.skipped.drain(..).map(|k| format!("{k:#04x}")).collect();
             let saved = save_unknown_frame(&schema_frame, &frame, &kinds.join("-"));
@@ -1026,6 +1038,7 @@ async fn run(
         return Ok(());
     }
     let shared_schema = Arc::new(Mutex::new(None::<Schema>));
+    let shared_known = Arc::new(Mutex::new(crate::writer::SharedSent::default()));
     let seen_sync = Arc::new(AtomicBool::new(false));
     let lane_ended = Arc::new(AtomicBool::new(false));
     let builder = build_in_background.then(|| spawn_initial_builder(tx.clone(), cancel.clone()));
@@ -1071,7 +1084,7 @@ async fn run(
     let mut ready = false;
     let mut sent_stream_request = false;
     let mut rejected_document_edit = false;
-    let mut gate = EditGate::default();
+    let mut gate = EditGate::with_shared(shared_known.clone());
     // The last edits written, logged if the server ends the session, so a
     // reset ("Error while receiving data") can be traced to an item.
     let mut recent: std::collections::VecDeque<(Instant, String)> = Default::default();
@@ -1090,7 +1103,7 @@ async fn run(
             incoming = connection.accept_uni() => {
                 match incoming {
                     Ok(stream) => {
-                        tokio::spawn(receive_lane(place, stream, tx.clone(), cancel.clone(), seen_sync.clone(), initial.clone(), ready_done.clone(), lane_ended.clone(), shared_schema.clone(), next_id.clone()));
+                        tokio::spawn(receive_lane(place, stream, tx.clone(), cancel.clone(), seen_sync.clone(), initial.clone(), ready_done.clone(), lane_ended.clone(), shared_schema.clone(), shared_known.clone(), next_id.clone()));
                     }
                     Err(_) => {
                         emit(&tx, &cancel, LiveEvent::Disconnected("The Team Create connection ended".into())).await;
@@ -1249,11 +1262,20 @@ pub(crate) enum Outcome {
 #[derive(Default)]
 pub(crate) struct EditGate {
     failed: std::collections::HashSet<u64>,
-    /// Shared strings (script Source) already sent on this connection.
-    shared: crate::writer::SharedSent,
+    /// Shared strings (script Source, Tags, etc.) already received from or sent
+    /// to the server on this connection.
+    shared: Arc<Mutex<crate::writer::SharedSent>>,
 }
 
 impl EditGate {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn with_shared(shared: Arc<Mutex<crate::writer::SharedSent>>) -> Self {
+        Self {
+            failed: std::collections::HashSet::new(),
+            shared,
+        }
+    }
+
     pub(crate) fn encode(&mut self, schema: Option<&Schema>, edit: LiveEdit) -> Vec<Outcome> {
         let Some(schema) = schema else {
             let error = "The live schema is not ready".to_string();
@@ -1283,7 +1305,8 @@ impl EditGate {
                 if self.failed.contains(&id) || failed_ref(&self.failed, &value) {
                     return vec![Outcome::Failed { id, error: format!("{class}.{name} refers to an instance that was not created on the server") }];
                 }
-                vec![match crate::writer::property_with(schema, id, &class, &name, &value, &mut self.shared) {
+                let mut shared = self.shared.lock().unwrap();
+                vec![match crate::writer::property_with(schema, id, &class, &name, &value, &mut shared) {
                     Ok(frame) => Outcome::Frame(frame),
                     Err(error) if document => Outcome::Failed { id, error },
                     Err(error) => Outcome::Notice(error),
@@ -1302,7 +1325,8 @@ impl EditGate {
                     }
                     keep
                 });
-                match crate::writer::create_partial_with(schema, id, &class, parent, &props, &mut self.shared) {
+                let mut shared = self.shared.lock().unwrap();
+                match crate::writer::create_partial_with(schema, id, &class, parent, &props, &mut shared) {
                     Ok((frame, skipped)) => {
                         out.extend(skipped.into_iter().map(|(name, reason)| Outcome::Skipped { id, name, reason }));
                         out.insert(0, Outcome::Frame(frame));
@@ -1534,6 +1558,72 @@ mod tests {
         let LiveEvent::InitialModel(init) = &events[model_idx] else { unreachable!() };
         assert_eq!(init.model.instance_count(), 3);
         assert_eq!(init.selections, vec![(10, vec![3])]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn edit_gate_deduplicates_shared_strings_received_from_server() {
+        let s = schema();
+        let src = "print('hello from replicated script')\n".repeat(12);
+        let initial_frame = crate::writer::create(
+            &s,
+            10,
+            "ModuleScript",
+            1,
+            &[
+                ("Name".into(), PropValue::String("Orig".into())),
+                ("Source".into(), PropValue::String(src.clone())),
+            ],
+        )
+        .unwrap();
+        let mut dec = Decoder::new();
+        dec.schema = Some(s.clone());
+        let _ = dec.decode_frame(initial_frame[0], &initial_frame[1..]);
+        assert!(dec.errors.is_empty(), "{:?}", dec.errors);
+        assert!(!dec.shared.is_empty());
+
+        let shared_known = Arc::new(Mutex::new(crate::writer::SharedSent::default()));
+        sync_received_shared(&dec, &shared_known);
+
+        let mut gate = EditGate::with_shared(shared_known);
+        let out = gate.encode(
+            Some(&s),
+            create(
+                11,
+                "ModuleScript",
+                1,
+                vec![
+                    ("Name", PropValue::String("Copy".into())),
+                    ("Source", PropValue::String(src.clone())),
+                ],
+            ),
+        );
+        let Outcome::Frame(copy_frame) = &out[0] else {
+            panic!("expected Frame, got {out:?}");
+        };
+        assert!(
+            copy_frame.len() + 100 < initial_frame.len(),
+            "copy frame ({}) should omit already-replicated inline shared bytes (initial {})",
+            copy_frame.len(),
+            initial_frame.len()
+        );
+        let ops = dec.decode_frame(copy_frame[0], &copy_frame[1..]);
+        assert!(dec.errors.is_empty(), "decode errors: {:?}", dec.errors);
+        match &ops[0] {
+            RepOp::NewInstance { id: 11, props, .. } => {
+                assert!(
+                    props.iter().any(|(n, v)| n == "Source"
+                        && match v {
+                            PropValue::String(t) => t == &src,
+                            PropValue::CachedSharedString { bytes, .. }
+                            | PropValue::SharedString(bytes) => bytes.as_slice() == src.as_bytes(),
+                            _ => false,
+                        }),
+                    "decoded copy should resolve Source from shared table: {props:?}"
+                );
+            }
+            other => panic!("expected NewInstance, got {other:?}"),
+        }
     }
 }
 

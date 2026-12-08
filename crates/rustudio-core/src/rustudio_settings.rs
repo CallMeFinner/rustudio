@@ -794,10 +794,11 @@ pub fn debug_logging() -> bool {
     )
 }
 
-/// Early-release Android auto-upload of scrubbed diagnostics & perf heartbeats
-/// (`RUSTUDIO_AUTO_TELEMETRY`, then saved, defaulting to `true` on Android).
+/// Early-release mobile (Android / iOS) auto-upload of scrubbed diagnostics &
+/// perf heartbeats (`RUSTUDIO_AUTO_TELEMETRY`, then saved, defaulting to `true`
+/// on Android and iOS).
 pub fn android_auto_telemetry() -> bool {
-    if !cfg!(target_os = "android") {
+    if !cfg!(any(target_os = "android", target_os = "ios")) {
         return false;
     }
     resolve_bool_on_default(
@@ -1268,7 +1269,10 @@ pub fn bool_default(key: &str) -> bool {
     if key == "live_data" {
         return cfg!(target_arch = "wasm32");
     }
-    !matches!(key, "project_any_path" | "builtin_plugins" | "camera_invert_y" | "debug_logging" | "setup_done")
+    !matches!(
+        key,
+        "project_any_path" | "builtin_plugins" | "camera_invert_y" | "debug_logging" | "setup_done"
+    )
 }
 
 /// The dialog writes a value: defaults are removed from the file.
@@ -1563,7 +1567,17 @@ pub fn desktop_fly_pad() -> bool {
     match DESKTOP_FLY_PAD_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
         1 => false,
         2 => true,
-        _ => touch_device(),
+        _ => {
+            #[cfg(target_os = "ios")]
+            if crate::ios_ffi::has_hardware_keyboard() {
+                return false;
+            }
+            #[cfg(target_os = "android")]
+            if crate::android_ffi::has_hardware_keyboard() {
+                return false;
+            }
+            touch_device()
+        }
     }
 }
 
@@ -1811,6 +1825,11 @@ mod tests {
         assert_eq!(saved("debug_logging"), Some(json!(true)));
         set_bool("debug_logging", false);
         assert_eq!(saved("debug_logging"), None);
+        assert!(!bool_default("setup_done"));
+        set_bool("setup_done", true);
+        assert_eq!(saved("setup_done"), Some(json!(true)));
+        set_bool("setup_done", false);
+        assert_eq!(saved("setup_done"), None);
         assert!(!bool_default("setup_done"));
         set_bool("setup_done", true);
         assert_eq!(saved("setup_done"), Some(json!(true)));

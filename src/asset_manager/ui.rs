@@ -149,7 +149,11 @@ impl AssetManager {
         // Top toolbar (mezzanine).
         let toolbar_h = 34.0;
         let toolbar_rect = Rect::from_min_size(total_rect.min, Vec2::new(total_rect.width(), toolbar_h));
-        self.draw_toolbar(ui, toolbar_rect, dctx);
+        let narrow = total_rect.width() < 420.0;
+        let narrow_sidebar_id = ui.id().with("am_narrow_sidebar_open");
+        let mut narrow_sidebar_open = narrow
+            && ui.ctx().data(|d| d.get_temp::<bool>(narrow_sidebar_id).unwrap_or(false));
+        self.draw_toolbar(ui, toolbar_rect, dctx, narrow, &mut narrow_sidebar_open);
 
         let mut content_top = toolbar_rect.bottom();
 
@@ -171,7 +175,7 @@ impl AssetManager {
         let body_rect = Rect::from_min_max(Pos2::new(total_rect.min.x, content_top), Pos2::new(total_rect.max.x, status_rect.min.y));
 
         // Adaptive sidebar & details drawer layout.
-        let show_sidebar = self.persist.sidebar_open && body_rect.width() >= 420.0;
+        let show_sidebar = self.persist.sidebar_open && !narrow;
         let sidebar_w = if show_sidebar {
             self.persist.sidebar_width.clamp(140.0, (body_rect.width() * 0.42).max(140.0))
         } else {
@@ -215,6 +219,30 @@ impl AssetManager {
             self.draw_details(ui, det_rect, &visible, dctx);
         }
 
+        // Slide-over sidebar overlay in narrow layouts (e.g. mobile 360px drawer).
+        if narrow && narrow_sidebar_open && body_rect.height() > 20.0 {
+            let overlay_w = (body_rect.width() * 0.72).clamp(180.0, 260.0).min(body_rect.width());
+            let side_rect = Rect::from_min_size(body_rect.min, Vec2::new(overlay_w, body_rect.height()));
+            let scrim_rect = Rect::from_min_max(Pos2::new(side_rect.max.x, body_rect.min.y), body_rect.max);
+            if scrim_rect.width() > 1.0 {
+                ui.painter().rect_filled(scrim_rect, 0.0, Color32::from_black_alpha(120));
+                if ui.interact(scrim_rect, ui.id().with("am_narrow_scrim"), Sense::click()).clicked() {
+                    narrow_sidebar_open = false;
+                }
+            }
+            let scope_before = self.persist.scope.clone();
+            ui.painter().rect_filled(side_rect, 0.0, theme::panel_dark());
+            self.draw_sidebar(ui, side_rect, dctx);
+            ui.painter().line_segment(
+                [Pos2::new(side_rect.max.x, body_rect.min.y), Pos2::new(side_rect.max.x, body_rect.max.y)],
+                Stroke::new(1.0, theme::divider()),
+            );
+            if self.persist.scope != scope_before {
+                narrow_sidebar_open = false;
+            }
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(narrow_sidebar_id, narrow_sidebar_open));
+
         self.draw_status_bar(ui, status_rect, visible.len());
 
         // Allocate the whole rect so parent scroll/dock stays clean.
@@ -227,7 +255,14 @@ impl AssetManager {
 
     // ------------------------------------------------------------------ toolbar
 
-    fn draw_toolbar(&mut self, ui: &mut egui::Ui, rect: Rect, dctx: &DrawCtx<'_>) {
+    fn draw_toolbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        dctx: &DrawCtx<'_>,
+        narrow: bool,
+        narrow_sidebar_open: &mut bool,
+    ) {
         ui.painter().rect_filled(rect, 0.0, theme::panel_dark());
         ui.painter().line_segment(
             [Pos2::new(rect.min.x, rect.max.y), Pos2::new(rect.max.x, rect.max.y)],
@@ -239,10 +274,15 @@ impl AssetManager {
         child.spacing_mut().item_spacing.x = 4.0;
 
         // Sidebar toggle.
-        let side_icon = if self.persist.sidebar_open { "layout-sidebar-left-collapse" } else { "layout-sidebar-left-expand" };
+        let side_open = if narrow { *narrow_sidebar_open } else { self.persist.sidebar_open };
+        let side_icon = if side_open { "layout-sidebar-left-collapse" } else { "layout-sidebar-left-expand" };
         if icon_btn(&mut child, side_icon, 24.0, false, true, "Toggle Sidebar").clicked() {
-            self.persist.sidebar_open = !self.persist.sidebar_open;
-            self.mark_dirty();
+            if narrow {
+                *narrow_sidebar_open = !*narrow_sidebar_open;
+            } else {
+                self.persist.sidebar_open = !self.persist.sidebar_open;
+                self.mark_dirty();
+            }
         }
 
         // Back / Forward.

@@ -81,6 +81,8 @@ pub struct StartPage {
     search: String,
     url: String,
     url_error: Option<String>,
+    open_error: Option<String>,
+    open_log_cursor: Option<usize>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     jobs: usize,
@@ -147,6 +149,8 @@ impl Default for StartPage {
             search: String::new(),
             url: String::new(),
             url_error: None,
+            open_error: None,
+            open_log_cursor: None,
             tx,
             rx,
             jobs: 0,
@@ -358,6 +362,8 @@ impl Editor {
         self.start.visible = true;
         self.start.doc_id = self.game.doc.id;
         self.start.url_error = None;
+        self.start.open_error = None;
+        self.start.open_log_cursor = None;
     }
 
     fn start_client(&self) -> (Option<rustudio_core::assets::SharedClient>, rustudio_account::Endpoints) {
@@ -765,6 +771,19 @@ impl Editor {
         let ctx = ui.ctx().clone();
         self.game.account.restore();
         self.start.poll(&ctx);
+        if let Some(cursor) = self.start.open_log_cursor {
+            let start = cursor.min(self.game.log.len());
+            if let Some(err) = self.game.log[start..]
+                .iter()
+                .rev()
+                .find(|l| l.level == rustudio_core::log::Level::Error)
+            {
+                self.start.open_error = Some(err.text.clone());
+                self.start.open_log_cursor = Some(self.game.log.len());
+            } else if !self.dialogs.busy() && self.game.log.len() > start {
+                self.start.open_log_cursor = Some(self.game.log.len());
+            }
+        }
         if let Some(Ok(groups)) = &self.start.groups {
             // Only groups that list something (the others stay hidden).
             let shown = groups.iter().map(|g| g.id).filter(|id| {
@@ -924,8 +943,16 @@ impl Editor {
                     self.start.tpl_note = Some(("Roblox's templates are all back, in Roblox's order".into(), false));
                     self.start_save_templates();
                 }
-                Do::OpenFile(p) => self.request(PendingAction::Open(p)),
-                Do::OpenFolder => self.request(PendingAction::OpenFolder),
+                Do::OpenFile(p) => {
+                    self.start.open_error = None;
+                    self.start.open_log_cursor = Some(self.game.log.len());
+                    self.request(PendingAction::Open(p));
+                }
+                Do::OpenFolder => {
+                    self.start.open_error = None;
+                    self.start.open_log_cursor = Some(self.game.log.len());
+                    self.request(PendingAction::OpenFolder);
+                }
                 Do::Cloud(p, copy) => {
                     self.start.url_error = None;
                     self.open_cloud(p, None, copy);
@@ -1296,8 +1323,33 @@ impl Editor {
                 }
             });
         });
-        if let Some(e) = self.cloud.open_error.clone().or(self.start.url_error.clone()) {
-            ui.label(RichText::new(e).color(theme::warn()));
+        if let Some(e) = self
+            .cloud
+            .open_error
+            .clone()
+            .or_else(|| self.start.open_error.clone())
+            .or_else(|| self.start.url_error.clone())
+        {
+            ui.add_space(6.0);
+            egui::Frame::NONE
+                .fill(theme::error().gamma_multiply(0.16))
+                .stroke(Stroke::new(1.0, theme::error().gamma_multiply(0.55)))
+                .corner_radius(6.0)
+                .inner_margin(egui::Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(e).color(theme::warn())).wrap(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("×").on_hover_text("Dismiss").clicked() {
+                                self.cloud.open_error = None;
+                                self.start.open_error = None;
+                                self.start.url_error = None;
+                            }
+                        });
+                    });
+                });
         }
         ui.add_space(if touch { 8.0 } else { 10.0 });
         let scroll_src = if touch {
