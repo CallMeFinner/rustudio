@@ -3690,7 +3690,7 @@ impl Editor {
             self.mobile_ui.virtual_cursor.lmb_released = true;
             return true;
         }
-        if self.part_comments.open_target.is_some() {
+        if self.part_comments.is_popover_open() {
             self.part_comments.close_popover();
             return true;
         }

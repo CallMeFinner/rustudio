@@ -537,6 +537,30 @@ impl Editor {
         Some(if raw { r } else { self.selection_target(r) })
     }
 
+    /// Raycasts the 3D scene and returns both the hit instance and the exact
+    /// world-space surface intersection point (used by `C` Comment Cursor mode
+    /// so `WorkspaceAnnotation.AdorneeOffset` pins right where the user clicked).
+    pub fn pick_with_hit(&self, rect: Rect, p: Pos2, raw: bool) -> Option<(Ref, glam::Vec3)> {
+        let ray = self.game.cam.ray(rect, p);
+        let mut best: Option<(f32, Ref)> = None;
+        self.game.scene.raycast_candidates(ray.origin, ray.dir, f32::INFINITY, |_idx, sp, max_t| {
+            if sp.locked || sp.draw.alpha < 0.02 {
+                return max_t;
+            }
+            if let Some((t, _)) = self.ray_part(&ray, sp) {
+                if t < max_t && best.is_none_or(|(bt, _)| t < bt) {
+                    best = Some((t, sp.r));
+                    return t;
+                }
+            }
+            max_t
+        });
+        let (t, r) = best?;
+        let world_pos = ray.origin + ray.dir * t;
+        let target = if raw { r } else { self.selection_target(r) };
+        Some((target, world_pos))
+    }
+
     /// Raycast for the Lock Tool: hits both locked and unlocked `BasePart`s so
     /// locked parts (such as the Baseplate) can be hovered and unlocked.
     /// Holding Alt (`raw = true`) targets an individual part inside a Model.
@@ -2610,8 +2634,18 @@ impl Editor {
         if picking_ref && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.props.ref_pick = None;
         }
+        if self.part_comments.cursor_mode
+            && !ctx.egui_wants_keyboard_input()
+            && !self.plugin_ui.has_text_focus()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.part_comments.cursor_mode = false;
+            ctx.request_repaint();
+        }
         let picking_ref = self.props.ref_pick.is_some();
-        if !picking_ref
+        let comment_pick = self.part_comments.cursor_mode;
+        let modal_pick = picking_ref || comment_pick;
+        if !modal_pick
             && !in_game
             && self.tool == Tool::Lock
             && !ctx.egui_wants_keyboard_input()
@@ -2620,7 +2654,7 @@ impl Editor {
         {
             self.exit_lock_tool();
         }
-        if picking_ref && resp.hovered() && !in_game {
+        if modal_pick && resp.hovered() && !in_game {
             ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
         }
 
@@ -2656,7 +2690,7 @@ impl Editor {
         // the Animation Editor) get the left button before normal Studio tools.
         let native_plugin_dragging = !in_game
             && !alt
-            && !picking_ref
+            && !modal_pick
             && self.native_plugins_viewport_ui(&ctx, &painter, rect, &plugin_resp);
         let native_plugin_blocked = native_plugin_dragging || (!in_game && !alt && plugin_owns_viewport);
 
@@ -2665,7 +2699,7 @@ impl Editor {
         let terrain_brushing = !native_plugin_blocked
             && !in_game
             && (!alt || self.terrain_ed.stroke_active())
-            && !picking_ref
+            && !modal_pick
             && self.native_tool_loaded(crate::plugin_host::builtin_suite::TERRAIN_EDITOR_ID)
             && self.terrain_brush_ui(&ctx, rect, &resp, pointer, &painter);
         let brushing = native_plugin_blocked || terrain_brushing;
@@ -2682,13 +2716,22 @@ impl Editor {
                 crate::part_drag::HOTKEY_HELP_HIDDEN.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        // Studio Shift+C toggles Snap to Parts; Shift+X toggles Grid Snap (when not typing).
+        // Studio Shift+C toggles Snap to Parts; Shift+X toggles Grid Snap;
+        // plain C toggles Comment Cursor (Roblox Studio's Toggle Comment Cursor).
         if !ctx.egui_wants_keyboard_input() && !self.plugin_ui.has_text_focus() && !driving {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::C)) {
                 self.part_snap = !self.part_snap;
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::X)) {
                 self.game.snap_move = !self.game.snap_move;
+            }
+            if !in_game
+                && !exclusive_user_plugin
+                && !ctx.input(|i| i.pointer.secondary_down())
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::C))
+            {
+                self.part_comments.toggle_cursor_mode();
+                ctx.request_repaint();
             }
         }
         // -------------------------------------------------- select & gizmo
@@ -2698,7 +2741,7 @@ impl Editor {
             rect,
             &resp,
             pointer,
-            customizing || in_game || press_taken || brushing || picking_ref || self.tool == Tool::Lock,
+            customizing || in_game || press_taken || brushing || modal_pick || self.tool == Tool::Lock,
         );
         let box_select_active = touch_look_mode && self.mobile_ui.box_select_mode;
 
@@ -2728,7 +2771,7 @@ impl Editor {
             && !ui_popup_open
             && !context_menu_open
             && !brushing
-            && !picking_ref
+            && !modal_pick
             && !self.plugin_ui.adorn_or_gui_taken
             && !gui_gizmo_took
             && !self.gui_gizmo.is_dragging()
@@ -2863,7 +2906,7 @@ impl Editor {
             && (!alt || self.drag.is_some() || self.part_drag.is_some() || self.marquee.is_some())
             && (!in_game || self.drag.is_some())
             && !brushing
-            && !picking_ref;
+            && !modal_pick;
         // Grab gizmo handles immediately on LMB press (before egui's mouse-drag
         // distance threshold) so clicking a handle and flying with WASD without
         // moving the mouse first keeps the grab instead of losing the handle
@@ -2874,7 +2917,7 @@ impl Editor {
             && !matches!(self.tool, Tool::None | Tool::Lock)
             && !press_taken
             && !brushing
-            && !picking_ref
+            && !modal_pick
             && self.drag.is_none()
             && self.pinch_scale.is_none()
         {
@@ -2910,7 +2953,7 @@ impl Editor {
             && !matches!(self.tool, Tool::None | Tool::Lock)
             && !press_taken
             && !brushing
-            && !picking_ref
+            && !modal_pick
             && self.drag.is_none()
             && self.pinch_scale.is_none()
         {
@@ -3581,6 +3624,17 @@ impl Editor {
                     self.warn(format!("Cannot assign to {}: expected {}", pk.prop, pk.expected_class));
                 }
             }
+        } else if primary_clicked && !finished_gizmo_drag && !suppress_click_after_long_press && !customizing && !in_game && !press_taken && !brushing && comment_pick {
+            if let Some(p) = click_pointer {
+                if let Some((hit, world_pos)) = self.pick_with_hit(rect, p, true) {
+                    self.part_comments.open_composer_at(hit, Some(world_pos));
+                } else if let Some(hit) = self.pick(rect, p, true).or_else(|| self.pick(rect, p, false)) {
+                    self.part_comments.open_composer(hit);
+                } else {
+                    self.part_comments.cursor_mode = false;
+                }
+                ctx.request_repaint();
+            }
         } else if primary_clicked
             && !finished_gizmo_drag
             && !suppress_click_after_long_press
@@ -4163,6 +4217,7 @@ impl Editor {
                 .map(|(u, _)| u)
                 .unwrap_or_else(|| "Local".to_string());
             let author_id = self.game.account.user_id().unwrap_or(0);
+            let is_live_tc = self.is_live_annotations_active();
             if let Some(clicked_ref) = self.part_comments.draw_viewport_overlay(
                 ui,
                 rect,
@@ -4170,9 +4225,11 @@ impl Editor {
                 &self.game.cam,
                 &author_name,
                 author_id,
+                is_live_tc,
             ) {
                 self.select(vec![clicked_ref]);
             }
+            self.flush_annotation_rpcs();
         }
         // Paint CoreGui 2D ScreenGuis (floating plugin windows, dialogs, menus)
         // above Studio's 3D gizmos, selection boxes, and ViewCube, matching

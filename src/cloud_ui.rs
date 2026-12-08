@@ -149,6 +149,7 @@ enum Msg {
     TeamCreateOn(Box<CloudOrigin>),
     Status(u64, TeamCreateStatus),
     SaveFinished(SaveJob, Result<SaveOutcome, String>),
+    AnnotationUserNames(Vec<(u64, String)>),
     Done,
 }
 
@@ -250,6 +251,7 @@ struct LiveView {
     version_control_service: Option<u64>,
     remote_cursor_service: Option<u64>,
     collaborators_service: Option<u64>,
+    annotations_service: Option<u64>,
     script_configuration_sent: bool,
     next_script_request: i64,
     /// Pending `SendAtomicOperation` requests: `(server_id, sent_at, text, is_live_auto)`.
@@ -934,6 +936,10 @@ impl Editor {
                     self.finish_cloud_save(job, result);
                     ctx.request_repaint();
                 }
+                Msg::AnnotationUserNames(names) => {
+                    self.part_comments.insert_user_names(names);
+                    ctx.request_repaint();
+                }
                 Msg::Done => self.cloud.jobs = self.cloud.jobs.saturating_sub(1),
             }
         }
@@ -1077,7 +1083,7 @@ impl Editor {
                 self.cloud.live = Some(LiveView {
                     session, model: rustudio_net::model::LiveModel::new(),
                     origin: self.cloud.live_origin.take(), place, universe, document_id: None, requested_document_id: requested_doc_id,
-                    owner_user: None, own_player: None, publish_service: None, save_pending: None, sync_failed: false, backlogged: false, initial_model_used: false, drafts: crate::live_drafts::DraftStore::for_place(place), script_service: None, version_control_service: None, remote_cursor_service: None, collaborators_service: None, script_configuration_sent: false, next_script_request: 1, script_commits: HashMap::new(), live_ot_sessions: HashMap::new(), ot_by_session_id: HashMap::new(), next_ot_session_id: 1, remote_cursors: HashMap::new(), vc_script_editors: HashMap::new(), vc_editing_scripts: HashSet::new(), last_collab_status: None, last_remote_cursor_sent: HashMap::new(), deleted_drafts: HashMap::new(),
+                    owner_user: None, own_player: None, publish_service: None, save_pending: None, sync_failed: false, backlogged: false, initial_model_used: false, drafts: crate::live_drafts::DraftStore::for_place(place), script_service: None, version_control_service: None, remote_cursor_service: None, collaborators_service: None, annotations_service: None, script_configuration_sent: false, next_script_request: 1, script_commits: HashMap::new(), live_ot_sessions: HashMap::new(), ot_by_session_id: HashMap::new(), next_ot_session_id: 1, remote_cursors: HashMap::new(), vc_script_editors: HashMap::new(), vc_editing_scripts: HashSet::new(), last_collab_status: None, last_remote_cursor_sent: HashMap::new(), deleted_drafts: HashMap::new(),
                     last_presence: std::time::Instant::now(), last_camera: None, labels: HashMap::new(), deleted: HashMap::new(), sent: Default::default(), unsynced: Vec::new(), collaborators: HashSet::new(), players: HashMap::new(), selections: HashMap::new(), last_selection: None, last_activity: std::time::Instant::now(), last_active: None, saved_terrain: None, terrain_lods: HashMap::new(), terrain_shared: None,
                 });
                 if !auto_reconnect {
@@ -1390,6 +1396,355 @@ impl Editor {
             [0.96, 0.40, 0.52],
         ];
         FALLBACK[(user_id as usize) % FALLBACK.len()]
+    }
+
+    /// Whether the current document is in an active live Team Create session
+    /// backed by Roblox Studio's native `AnnotationsService`.
+    pub(crate) fn is_live_annotations_active(&self) -> bool {
+        self.cloud
+            .live
+            .as_ref()
+            .is_some_and(|l| l.document_id == Some(self.game.doc.id) && l.annotations_service.is_some())
+    }
+
+    /// Flushes queued native `AnnotationsService` RPCs and kicks off async
+    /// username lookups for any historical comment authors not in the session.
+    pub(crate) fn flush_annotation_rpcs(&mut self) {
+        use crate::part_comments::{
+            AnnotationAction, annotations_service_ref, new_annotation_unique_id, new_request_uuid,
+            now_unix, unique_id_to_dashed,
+        };
+        use rbx_dom_weak::InstanceBuilder;
+        use rbx_types::{Color3, Variant, Vector3};
+        use rustudio_net::model::typed_value;
+        use rustudio_net::replicator::PropValue;
+
+        let missing_ids = self.part_comments.take_missing_user_ids();
+        if !missing_ids.is_empty() {
+            let client = self.game.account.shared_client();
+            self.cloud.spawn(self.cloud.factory(client), move |api, tx| {
+                if let Some(api) = api {
+                    let body = serde_json::json!({
+                        "userIds": missing_ids,
+                        "excludeBannedUsers": false,
+                    });
+                    let payload = body.to_string();
+                    if let Ok((200..=299, text)) = api.session.post_csrf(
+                        "https://users.roblox.com/v1/users",
+                        "application/json",
+                        payload.as_bytes(),
+                    ) {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                            let names: Vec<(u64, String)> = v
+                                .get("data")
+                                .and_then(|d| d.as_array())
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|u| {
+                                    let id = u.get("id")?.as_u64()?;
+                                    let name = u
+                                        .get("name")
+                                        .and_then(|s| s.as_str())
+                                        .or_else(|| u.get("displayName").and_then(|s| s.as_str()))?
+                                        .to_string();
+                                    Some((id, name))
+                                })
+                                .collect();
+                            if !names.is_empty() {
+                                let _ = tx.send(Msg::AnnotationUserNames(names));
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        let actions = self.part_comments.take_pending_actions();
+        if actions.is_empty() {
+            return;
+        }
+        let Some(mut live) = self.cloud.live.take() else {
+            return;
+        };
+        if live.document_id != Some(self.game.doc.id) {
+            self.cloud.live = Some(live);
+            return;
+        }
+        let Some(svc_id) = live.annotations_service else {
+            self.cloud.live = Some(live);
+            return;
+        };
+        let author_id = live
+            .owner_user
+            .or_else(|| self.game.account.user_id())
+            .unwrap_or(0);
+        let author_color = self.collaborator_color_for_user(&live, author_id);
+
+        for action in actions {
+            match action {
+                AnnotationAction::CreateRoot {
+                    adornee,
+                    adornee_offset,
+                    contents,
+                } => {
+                    let Some(svc_ref) = annotations_service_ref(&self.game.doc) else {
+                        continue;
+                    };
+                    let Ok(ann_id) = live.session.allocate_id() else {
+                        self.warn("Team Create: could not allocate referent for comment.");
+                        continue;
+                    };
+                    let ann_uid = new_annotation_unique_id();
+                    let ann_uid_str = unique_id_to_dashed(&ann_uid);
+                    let req_id = new_request_uuid();
+                    let now = now_unix();
+
+                    let mut builder = InstanceBuilder::new("WorkspaceAnnotation")
+                        .with_name(ann_uid_str.clone())
+                        .with_property(
+                            "AdorneeOffset",
+                            Variant::Vector3(Vector3::new(
+                                adornee_offset[0],
+                                adornee_offset[1],
+                                adornee_offset[2],
+                            )),
+                        )
+                        .with_property("AuthorId", Variant::Int64(author_id as i64))
+                        .with_property(
+                            "AuthorColor3",
+                            Variant::Color3(Color3::new(
+                                author_color[0],
+                                author_color[1],
+                                author_color[2],
+                            )),
+                        )
+                        .with_property("ChannelId", Variant::String(String::new()))
+                        .with_property("Contents", Variant::String(contents.clone()))
+                        .with_property("CreationTimeUnix", Variant::Int64(now))
+                        .with_property("LastModifiedTimeUnix", Variant::Int64(now))
+                        .with_property("ReplyCount", Variant::Int64(0))
+                        .with_property("Resolved", Variant::Bool(false))
+                        .with_property("TaggedUsers", Variant::String(String::new()))
+                        .with_property("UniqueId", Variant::UniqueId(ann_uid));
+                    if let Some(target) = adornee {
+                        builder = builder.with_property("Adornee", Variant::Ref(target));
+                    }
+                    let local_ref = self.game.doc.dom.insert(svc_ref, builder);
+                    live.model.bind_local(ann_id, local_ref);
+                    self.game.doc.revision = self.game.doc.revision.wrapping_add(1);
+
+                    let mut wire_props = vec![
+                        ("Name".into(), PropValue::String("WorkspaceAnnotation".into())),
+                        ("AdorneeOffset".into(), PropValue::Vector3(adornee_offset)),
+                        ("AuthorColor3".into(), PropValue::Color3(author_color)),
+                        ("AuthorId".into(), PropValue::Int(author_id as i64)),
+                        ("ChannelId".into(), PropValue::String(String::new())),
+                        ("Contents".into(), PropValue::String(contents)),
+                        ("TaggedUsers".into(), PropValue::String(String::new())),
+                    ];
+                    if let Some(uid_prop) = typed_value(&Variant::UniqueId(ann_uid)) {
+                        wire_props.push(("UniqueId".into(), uid_prop));
+                    }
+                    if let Err(err) = live.session.send_create(
+                        ann_id,
+                        "WorkspaceAnnotation".into(),
+                        svc_id,
+                        wire_props,
+                    ) {
+                        self.warn(format!("Team Create: comment create failed: {err}"));
+                        continue;
+                    }
+                    if let Some(adornee_sid) = adornee.and_then(|r| live.model.server_id(r)) {
+                        let _ = live.session.send_property(
+                            ann_id,
+                            "WorkspaceAnnotation".into(),
+                            "Adornee".into(),
+                            PropValue::Ref(Some(adornee_sid)),
+                        );
+                    }
+                    if let Err(err) = live.session.send_event(
+                        svc_id,
+                        "AnnotationsService".into(),
+                        "AnnotationAdded".into(),
+                        vec![
+                            PropValue::String(req_id),
+                            PropValue::Ref(Some(ann_id)),
+                            PropValue::String(String::new()),
+                        ],
+                    ) {
+                        self.warn(format!("Team Create: AnnotationAdded failed: {err}"));
+                    } else {
+                        self.part_comments.open_annotation_thread(local_ref);
+                    }
+                }
+                AnnotationAction::CreateReply {
+                    parent_ann,
+                    contents,
+                } => {
+                    let Some(parent_sid) = live.model.server_id(parent_ann) else {
+                        continue;
+                    };
+                    let Ok(rep_id) = live.session.allocate_id() else {
+                        self.warn("Team Create: could not allocate referent for reply.");
+                        continue;
+                    };
+                    let rep_uid = new_annotation_unique_id();
+                    let rep_uid_str = unique_id_to_dashed(&rep_uid);
+                    let req_id = new_request_uuid();
+                    let now = now_unix();
+
+                    let builder = InstanceBuilder::new("WorkspaceAnnotation")
+                        .with_name(rep_uid_str)
+                        .with_property("AuthorId", Variant::Int64(author_id as i64))
+                        .with_property(
+                            "AuthorColor3",
+                            Variant::Color3(Color3::new(
+                                author_color[0],
+                                author_color[1],
+                                author_color[2],
+                            )),
+                        )
+                        .with_property("ChannelId", Variant::String(String::new()))
+                        .with_property("Contents", Variant::String(contents.clone()))
+                        .with_property("CreationTimeUnix", Variant::Int64(now))
+                        .with_property("LastModifiedTimeUnix", Variant::Int64(now))
+                        .with_property("TaggedUsers", Variant::String(String::new()))
+                        .with_property("UniqueId", Variant::UniqueId(rep_uid));
+                    let rep_ref = self.game.doc.dom.insert(parent_ann, builder);
+                    live.model.bind_local(rep_id, rep_ref);
+                    if let Some(parent_inst) = self.game.doc.dom.get_by_ref_mut(parent_ann) {
+                        let prev = match parent_inst.properties.get(&rbx_dom_weak::ustr("ReplyCount")) {
+                            Some(Variant::Int64(n)) => *n,
+                            Some(Variant::Int32(n)) => i64::from(*n),
+                            _ => 0,
+                        };
+                        parent_inst.properties.insert(
+                            rbx_dom_weak::ustr("ReplyCount"),
+                            Variant::Int64(prev.saturating_add(1)),
+                        );
+                    }
+                    self.game.doc.revision = self.game.doc.revision.wrapping_add(1);
+
+                    let mut wire_props = vec![
+                        ("Name".into(), PropValue::String("WorkspaceAnnotation".into())),
+                        ("AuthorColor3".into(), PropValue::Color3(author_color)),
+                        ("AuthorId".into(), PropValue::Int(author_id as i64)),
+                        ("ChannelId".into(), PropValue::String(String::new())),
+                        ("Contents".into(), PropValue::String(contents)),
+                        ("TaggedUsers".into(), PropValue::String(String::new())),
+                    ];
+                    if let Some(uid_prop) = typed_value(&Variant::UniqueId(rep_uid)) {
+                        wire_props.push(("UniqueId".into(), uid_prop));
+                    }
+                    if let Err(err) = live.session.send_create(
+                        rep_id,
+                        "WorkspaceAnnotation".into(),
+                        parent_sid,
+                        wire_props,
+                    ) {
+                        self.warn(format!("Team Create: reply create failed: {err}"));
+                        continue;
+                    }
+                    if let Err(err) = live.session.send_event(
+                        svc_id,
+                        "AnnotationsService".into(),
+                        "AnnotationAdded".into(),
+                        vec![
+                            PropValue::String(req_id),
+                            PropValue::Ref(Some(rep_id)),
+                            PropValue::String(String::new()),
+                        ],
+                    ) {
+                        self.warn(format!("Team Create: reply AnnotationAdded failed: {err}"));
+                    }
+                }
+                AnnotationAction::Edit { ann_ref, contents } => {
+                    let uid_str = crate::part_comments::annotation_unique_id_string(&self.game.doc, ann_ref);
+                    if uid_str.is_empty() {
+                        continue;
+                    }
+                    let req_id = new_request_uuid();
+                    if let Some(inst) = self.game.doc.dom.get_by_ref_mut(ann_ref) {
+                        inst.properties
+                            .insert(rbx_dom_weak::ustr("Contents"), Variant::String(contents.clone()));
+                        inst.properties.insert(
+                            rbx_dom_weak::ustr("LastModifiedTimeUnix"),
+                            Variant::Int64(now_unix()),
+                        );
+                    }
+                    self.game.doc.revision = self.game.doc.revision.wrapping_add(1);
+                    let _ = live.session.send_event(
+                        svc_id,
+                        "AnnotationsService".into(),
+                        "AnnotationEdited".into(),
+                        vec![
+                            PropValue::String(req_id),
+                            PropValue::String(uid_str),
+                            PropValue::String(contents),
+                            PropValue::String(String::new()),
+                        ],
+                    );
+                }
+                AnnotationAction::SetResolved { ann_ref, resolved } => {
+                    let Some(ann_sid) = live.model.server_id(ann_ref) else {
+                        continue;
+                    };
+                    let req_id = new_request_uuid();
+                    if let Some(inst) = self.game.doc.dom.get_by_ref_mut(ann_ref) {
+                        inst.properties
+                            .insert(rbx_dom_weak::ustr("Resolved"), Variant::Bool(resolved));
+                    }
+                    self.game.doc.revision = self.game.doc.revision.wrapping_add(1);
+                    let _ = live.session.send_event(
+                        svc_id,
+                        "AnnotationsService".into(),
+                        "AnnotationResolved".into(),
+                        vec![
+                            PropValue::String(req_id),
+                            PropValue::Ref(Some(ann_sid)),
+                            PropValue::Bool(resolved),
+                        ],
+                    );
+                }
+                AnnotationAction::Delete { ann_ref } => {
+                    let Some(ann_sid) = live.model.server_id(ann_ref) else {
+                        continue;
+                    };
+                    let req_id = new_request_uuid();
+                    let _ = live.session.send_event(
+                        svc_id,
+                        "AnnotationsService".into(),
+                        "AnnotationDeleted".into(),
+                        vec![PropValue::String(req_id), PropValue::Ref(Some(ann_sid))],
+                    );
+                }
+                AnnotationAction::LoadReplies { ann_ref } => {
+                    let Some(ann_sid) = live.model.server_id(ann_ref) else {
+                        continue;
+                    };
+                    let _ = live.session.send_event(
+                        svc_id,
+                        "AnnotationsService".into(),
+                        "ServerLoadAnnotationReplies".into(),
+                        vec![
+                            PropValue::Ref(Some(ann_sid)),
+                            PropValue::Bool(false),
+                            PropValue::Bool(true),
+                        ],
+                    );
+                }
+                AnnotationAction::LoadResolved { count } => {
+                    let _ = live.session.send_event(
+                        svc_id,
+                        "AnnotationsService".into(),
+                        "ServerLoadResolvedAnnotations".into(),
+                        vec![PropValue::Int(i64::from(count))],
+                    );
+                }
+            }
+        }
+
+        self.cloud.live = Some(live);
     }
 
     /// Returns `(peer_name, peer_color_rgb)` if an active remote collaborator
@@ -2833,6 +3188,21 @@ impl Editor {
                                     _=>{},
                                 }
                             }
+                            if matches!(
+                                name.as_str(),
+                                "WorkspaceAnnotation.RequestCompleted" | "Annotation.RequestCompleted"
+                            ) {
+                                use rustudio_net::replicator::PropValue as P;
+                                match args.get(2) {
+                                    Some(P::Enum(4)) => {
+                                        self.warn("Comment was moderated by Roblox.");
+                                    }
+                                    Some(P::Enum(2)) => {
+                                        self.warn("Team Create comment request failed.");
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
                         if let rustudio_net::replicator::RepOp::ChangeProperty { id, name, value } = &op {
                             if name == "UserId" {
@@ -3102,12 +3472,21 @@ impl Editor {
                         live.version_control_service = self.game.doc.dom.descendants().find(|i| i.class.as_str() == "VersionControlService").and_then(|i| live.model.server_id(i.referent()));
                         live.remote_cursor_service = self.game.doc.dom.descendants().find(|i| i.class.as_str() == "RemoteCursorService").and_then(|i| live.model.server_id(i.referent()));
                         live.collaborators_service = self.game.doc.dom.descendants().find(|i| i.class.as_str() == "CollaboratorsService").and_then(|i| live.model.server_id(i.referent()));
+                        live.annotations_service = self.game.doc.dom.descendants().find(|i| i.class.as_str() == "AnnotationsService").and_then(|i| live.model.server_id(i.referent()));
                         if let Some(vc) = live.version_control_service {
                             let _ = live.session.send_event(
                                 vc,
                                 "VersionControlService".into(),
                                 "RequestAllEditorsSignal".into(),
                                 rustudio_net::scripts::version_control_request_editors(),
+                            );
+                        }
+                        if let Some(ann_svc) = live.annotations_service {
+                            let _ = live.session.send_event(
+                                ann_svc,
+                                "AnnotationsService".into(),
+                                "ServerLoadAnnotations".into(),
+                                vec![rustudio_net::replicator::PropValue::Bool(false)],
                             );
                         }
                         Self::send_collab_status(&mut live, 1);

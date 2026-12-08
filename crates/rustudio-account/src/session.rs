@@ -359,6 +359,14 @@ fn read_cookie_file(path: &Path) -> Result<Option<Cookie>> {
 /// with the same file lost to whatever the keyring held (the file was seen),
 /// and silently signed in as the keyring's account instead.
 pub fn load_cookie(allow_file: bool) -> Result<Option<(Cookie, CookieSource)>> {
+    if let Some(uid) = std::env::var("RUSTUDIO_ACCOUNT_ID")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        if let Some(c) = account_cookie(uid) {
+            return Ok(Some((c, CookieSource::Keyring)));
+        }
+    }
     load_cookie_from(allow_file, &cookie_file(), std::env::var_os("RUSTUDIO_COOKIE_FILE").is_some())
 }
 

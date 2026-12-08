@@ -464,6 +464,248 @@ function sendAndroidOembedJson(req, res, manifest) {
   res.end(req.method === "HEAD" ? undefined : payload);
 }
 
+const GH_RELEASES_URL =
+  process.env.RUSTUDIO_RELEASES_API ||
+  "https://api.github.com/repos/rustudio-org/rustudio/releases?per_page=10";
+const GH_CACHE_TTL_MS = 5 * 60 * 1000;
+let ghReleasesCache = { fetchedAt: 0, releases: [], inflight: null };
+
+function detectApkAbi(name) {
+  const lower = String(name || "").toLowerCase();
+  if (!lower.endsWith(".apk")) return null;
+  if (lower.includes("arm64-v8a") || lower.includes("aarch64") || lower.includes("arm64")) return "arm64-v8a";
+  if (lower.includes("armeabi-v7a") || lower.includes("armv7") || lower.includes("arm32")) return "armeabi-v7a";
+  if (lower.includes("x86_64") || lower.includes("amd64")) return "x86_64";
+  return null;
+}
+
+function summarizeReleaseNotes(body) {
+  const lines = String(body || "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith("#") && !l.startsWith("---"));
+  const first = (lines[0] || "").replace(/\*\*([^*]+)\*\*/g, "$1").replace(/`([^`]+)`/g, "$1");
+  return first.length > 260 ? `${first.slice(0, 259).trimEnd()}…` : first;
+}
+
+async function fetchSha256Sums(url) {
+  const map = new Map();
+  if (!url) return map;
+  try {
+    const resp = await fetch(url, {
+      headers: { "User-Agent": "rustudio-web/1.0" },
+      signal: AbortSignal.timeout(3500),
+    });
+    if (!resp.ok) return map;
+    const text = await resp.text();
+    for (const line of text.split(/\r?\n/)) {
+      const m = /^([0-9a-f]{64})\s+\*?(.+)$/i.exec(line.trim());
+      if (m) map.set(m[2].trim(), m[1].toLowerCase());
+    }
+  } catch {}
+  return map;
+}
+
+async function refreshGithubReleases() {
+  if (ghReleasesCache.inflight) return ghReleasesCache.inflight;
+  ghReleasesCache.inflight = (async () => {
+    try {
+      const resp = await fetch(GH_RELEASES_URL, {
+        headers: {
+          Accept: "application/vnd.github+json",
+          "User-Agent": "rustudio-web/1.0",
+        },
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!resp.ok) return ghReleasesCache.releases;
+      const raw = await resp.json();
+      if (!Array.isArray(raw)) return ghReleasesCache.releases;
+
+      const parsed = [];
+      for (const rel of raw) {
+        if (!rel || rel.draft) continue;
+        const assets = Array.isArray(rel.assets) ? rel.assets : [];
+        const android = {};
+        let ios = null;
+        let sumsAsset = null;
+        for (const a of assets) {
+          const name = String(a?.name || "");
+          const dl = String(a?.browser_download_url || "");
+          if (!name || !dl) continue;
+          if (name === "SHA256SUMS") {
+            sumsAsset = dl;
+            continue;
+          }
+          const abi = detectApkAbi(name);
+          if (abi) {
+            android[abi] = { name, url: dl, size: Number(a.size) || 0, sha256: "" };
+          } else if (name.toLowerCase().endsWith(".ipa")) {
+            ios = { name, url: dl, size: Number(a.size) || 0, sha256: "" };
+          }
+        }
+        if (!ios && Object.keys(android).length === 0) continue;
+        const tag = String(rel.tag_name || "").trim();
+        const version = tag.replace(/^v/i, "");
+        parsed.push({
+          version,
+          label: tag || `v${version}`,
+          prerelease: Boolean(rel.prerelease),
+          published_at: rel.published_at || "",
+          html_url: rel.html_url || "https://github.com/rustudio-org/rustudio/releases",
+          notes: summarizeReleaseNotes(rel.body),
+          android,
+          ios,
+          _sumsUrl: sumsAsset,
+        });
+      }
+
+      // Populate SHA-256 checksums for the latest 3 mobile releases in parallel.
+      await Promise.all(
+        parsed.slice(0, 3).map(async (item) => {
+          if (!item._sumsUrl) return;
+          const sums = await fetchSha256Sums(item._sumsUrl);
+          for (const apk of Object.values(item.android)) {
+            if (sums.has(apk.name)) apk.sha256 = sums.get(apk.name);
+          }
+          if (item.ios && sums.has(item.ios.name)) {
+            item.ios.sha256 = sums.get(item.ios.name);
+          }
+        }),
+      );
+      for (const item of parsed) delete item._sumsUrl;
+
+      ghReleasesCache.releases = parsed;
+      ghReleasesCache.fetchedAt = Date.now();
+    } catch {}
+    return ghReleasesCache.releases;
+  })().finally(() => {
+    ghReleasesCache.inflight = null;
+  });
+  return ghReleasesCache.inflight;
+}
+
+async function buildMobileCatalog() {
+  const now = Date.now();
+  let gh = ghReleasesCache.releases;
+  if (gh.length === 0 && now - ghReleasesCache.fetchedAt > 15_000) {
+    gh = await refreshGithubReleases();
+  } else if (now - ghReleasesCache.fetchedAt > GH_CACHE_TTL_MS) {
+    refreshGithubReleases().catch(() => {});
+  }
+
+  const releases = gh.map((r) => ({
+    ...r,
+    android: { ...r.android },
+    ios: r.ios ? { ...r.ios } : null,
+  }));
+
+  const manifest = readAndroidManifest();
+  if (manifest && typeof manifest.version === "string" && manifest.version.trim()) {
+    const ver = manifest.version.trim().replace(/^v/i, "");
+    const localApks = {};
+    if (manifest.apks && typeof manifest.apks === "object") {
+      for (const [abi, entry] of Object.entries(manifest.apks)) {
+        if (entry && typeof entry.url === "string" && entry.url.trim()) {
+          localApks[abi] = {
+            name: entry.name || `rustudio-${ver}-${abi}.apk`,
+            url: entry.url.trim(),
+            size: Number(entry.size) || 0,
+            sha256: typeof entry.sha256 === "string" ? entry.sha256 : "",
+          };
+        }
+      }
+    }
+    const existingIdx = releases.findIndex((r) => r.version === ver);
+    if (existingIdx >= 0) {
+      const target = releases[existingIdx];
+      target.android = { ...target.android, ...localApks };
+      if (manifest.version_code) target.version_code = manifest.version_code;
+      if (!target.notes && manifest.notes) target.notes = String(manifest.notes);
+    } else if (Object.keys(localApks).length > 0) {
+      releases.unshift({
+        version: ver,
+        label: `v${ver}`,
+        version_code: manifest.version_code || null,
+        prerelease: false,
+        published_at: manifest.published_at || "",
+        html_url: "https://github.com/rustudio-org/rustudio/releases",
+        notes: typeof manifest.notes === "string" ? manifest.notes : "",
+        android: localApks,
+        ios: null,
+      });
+    }
+  }
+
+  return { generated_at: new Date().toISOString(), releases };
+}
+
+function readMobileTemplate() {
+  for (const candidate of [
+    path.join(DIST, "mobile.html"),
+    path.join(ROOT, "web", "mobile.html"),
+    path.join(ROOT, "scripts", "mobile.html"),
+  ]) {
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return fs.readFileSync(candidate, "utf8");
+      }
+    } catch {}
+  }
+  return null;
+}
+
+async function sendMobilePage(req, res) {
+  const tpl = readMobileTemplate();
+  if (!tpl) {
+    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("Mobile downloads page not installed");
+    return;
+  }
+  const origin = requestPublicOrigin(req);
+  const catalog = await buildMobileCatalog();
+  const latest = catalog.releases[0];
+  const verLabel = latest?.label || "Latest";
+  const title = `Rustudio Mobile — ${verLabel} Downloads (Android & iOS)`;
+  const description =
+    "Download official signed Rustudio builds for Android (64-bit, 32-bit, x86_64) and iOS / iPadOS (.ipa).";
+
+  let ogImage = `${origin}/rustudio-512.png`;
+  let ogWidth = "512";
+  let ogHeight = "512";
+  let twitterCard = "summary";
+  const ogFile = resolveStaticFile("android-og.png");
+  if (ogFile) {
+    try {
+      const st = fs.statSync(ogFile);
+      ogImage = `${origin}/android-og.png?v=${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}`;
+    } catch {
+      ogImage = `${origin}/android-og.png`;
+    }
+    ogWidth = "1200";
+    ogHeight = "630";
+    twitterCard = "summary_large_image";
+  }
+
+  const safeJson = JSON.stringify(catalog).replace(/</g, "\\u003c").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
+  const html = tpl
+    .replaceAll("__TITLE__", escapeHtmlAttr(title))
+    .replaceAll("__DESCRIPTION__", escapeHtmlAttr(description))
+    .replaceAll("__CANONICAL_URL__", escapeHtmlAttr(`${origin}/mobile`))
+    .replaceAll("__OG_IMAGE__", escapeHtmlAttr(ogImage))
+    .replaceAll("__OG_WIDTH__", ogWidth)
+    .replaceAll("__OG_HEIGHT__", ogHeight)
+    .replaceAll("__TWITTER_CARD__", twitterCard)
+    .replace("__INITIAL_DATA__", safeJson);
+
+  const payload = Buffer.from(html, "utf8");
+  res.writeHead(200, {
+    "Content-Type": "text/html; charset=utf-8",
+    "Content-Length": payload.length,
+    "Cache-Control": "no-cache, no-store, must-revalidate",
+  });
+  res.end(req.method === "HEAD" ? undefined : payload);
+}
+
 const mcpRelay = createMcpRelay({
   publicOrigin: process.env.MCP_PUBLIC_ORIGIN || undefined,
 });
@@ -564,17 +806,85 @@ function handle(req, res) {
     res.end();
     return;
   }
+  if (urlPath === "/mobile" || urlPath === "/mobile/") {
+    sendMobilePage(req, res).catch((err) => {
+      if (!res.headersSent) {
+        res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end(`Error rendering mobile page: ${err?.message || err}`);
+      }
+    });
+    return;
+  }
+  if (urlPath === "/mobile/releases.json") {
+    buildMobileCatalog()
+      .then((catalog) => {
+        const payload = Buffer.from(JSON.stringify(catalog, null, 2), "utf8");
+        res.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Length": payload.length,
+          "Cache-Control": "no-cache, no-store, must-revalidate",
+        });
+        res.end(req.method === "HEAD" ? undefined : payload);
+      })
+      .catch((err) => {
+        if (!res.headersSent) {
+          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end(`Error building mobile catalog: ${err?.message || err}`);
+        }
+      });
+    return;
+  }
+  if (urlPath === "/ios" || urlPath === "/ios/" || urlPath === "/ios/latest.ipa") {
+    buildMobileCatalog()
+      .then((catalog) => {
+        const hit = catalog.releases.find((r) => r.ios && r.ios.url);
+        if (hit?.ios?.url) {
+          res.writeHead(302, {
+            Location: hit.ios.url,
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+          });
+          res.end();
+        } else {
+          res.writeHead(302, {
+            Location: "/mobile",
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+          });
+          res.end();
+        }
+      })
+      .catch(() => {
+        if (!res.headersSent) {
+          res.writeHead(302, { Location: "/mobile" });
+          res.end();
+        }
+      });
+    return;
+  }
   if (urlPath === "/android/oembed.json") {
     sendAndroidOembedJson(req, res, readAndroidManifest());
     return;
   }
-  if (urlPath === "/android" || urlPath === "/android/" || urlPath === "/android/latest.apk") {
+  if (
+    urlPath === "/android" ||
+    urlPath === "/android/" ||
+    urlPath === "/android/latest.apk" ||
+    urlPath === "/android/latest-arm32.apk" ||
+    urlPath === "/android/latest-x86_64.apk"
+  ) {
     const manifest = readAndroidManifest();
+    const wantedAbi =
+      urlPath === "/android/latest-arm32.apk"
+        ? "armeabi-v7a"
+        : urlPath === "/android/latest-x86_64.apk"
+          ? "x86_64"
+          : "arm64-v8a";
     const rawTarget =
-      manifest?.apks?.["arm64-v8a"]?.url ||
-      (manifest?.apks && typeof manifest.apks === "object" ? Object.values(manifest.apks)[0]?.url : null) ||
-      manifest?.page ||
-      manifest?.url;
+      manifest?.apks?.[wantedAbi]?.url ||
+      (wantedAbi === "arm64-v8a"
+        ? (manifest?.apks && typeof manifest.apks === "object" ? Object.values(manifest.apks)[0]?.url : null) ||
+          manifest?.page ||
+          manifest?.url
+        : null);
     const target = typeof rawTarget === "string" && rawTarget.trim() ? rawTarget.trim() : null;
     if (isLinkPreviewBot(req)) {
       sendAndroidEmbedHtml(req, res, urlPath, manifest);

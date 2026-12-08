@@ -561,6 +561,13 @@ pub fn is_local_live_instance(doc: &Document, model: &LiveModel, reference: Ref)
             return instance.class.as_str() == "Plugin";
         }
         let class = instance.class.as_str();
+        // Native Roblox Studio 3D Comments (`WorkspaceAnnotation` / `Annotation`)
+        // under `AnnotationsService` replicate via dedicated `AnnotationsService`
+        // RPCs (`AnnotationAdded` / `AnnotationEdited` / `AnnotationResolved` /
+        // `AnnotationDeleted`) rather than generic DOM journal replication.
+        if matches!(class, "Annotation" | "WorkspaceAnnotation" | "AnnotationsService") {
+            return true;
+        }
         if instance.parent() == doc.dom.root_ref() {
             if rustudio_core::doc::UNSAVED_SERVICES.contains(&class) {
                 return true;

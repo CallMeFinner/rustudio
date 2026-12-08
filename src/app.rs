@@ -1471,6 +1471,7 @@ impl Editor {
         self.props.number_seq_editor = None;
         self.props.color_seq_editor = None;
         self.props.ref_pick = None;
+        self.part_comments.reset_for_document();
         self.last_selection.clear();
         self.marquee_base.clear();
         self.ui.dock_moves.clear();

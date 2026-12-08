@@ -436,6 +436,7 @@ pub const VIEW: &[M] = &[
     I("Draw On Top", "", "draw_constraints_on_top"),
     I("Show Light Guides", "", "show_light_guides"),
     I("Show Part Comments", "", "show_part_comments"),
+    I("Toggle Comment Cursor", "C", "toggle_comment_cursor"),
     S,
     I("Expand Script Folds", "Ctrl+E", "expand_folds"),
     I("Collapse Script Folds", "Ctrl+Shift+E", "collapse_folds"),
