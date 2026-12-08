@@ -435,6 +435,8 @@ pub struct Editor {
     pub start: crate::start_page::StartPage,
     /// File > Experience Settings (src/game_settings_ui.rs).
     pub game_settings: crate::game_settings_ui::GameSettingsState,
+    /// Compact floating window for File > Avatar Settings (src/studio_panels.rs).
+    pub avatar_settings_open: bool,
     /// Full Studio Collaborate window (src/collaborate_ui.rs).
     pub collaborate: crate::collaborate_ui::CollaborateState,
     /// Native Team Create Drafts panel state (src/drafts_panel.rs).
@@ -902,6 +904,7 @@ impl RustudioApp {
             pending_user_shot: None,
             start: Default::default(),
             game_settings: Default::default(),
+            avatar_settings_open: false,
             collaborate: Default::default(),
             drafts_panel: Default::default(),
             part_comments: Default::default(),
@@ -2415,6 +2418,7 @@ impl Editor {
 
     pub fn select(&mut self, refs: Vec<Ref>) {
         self.game.doc.selection = refs;
+        self.scripts.last_focused = None;
     }
 
     /// Whenever the selection changes (viewport click, undo/redo, paste,
@@ -4681,18 +4685,16 @@ impl eframe::App for RustudioApp {
                 || self.ed.mobile_ui.desktop_fly_customize
                 || self.ed.mobile_ui.script_touch_select
                 || explorer_dragging;
-            let tools_bar_rect = self.ed.mobile_ui.widget_rects.get("tools").copied();
-            let tools_dots_rect = self.ed.mobile_ui.widget_rects.get("tools_dots").copied();
             let scrolling = self.touch_scroll.process(raw, |pos| {
                 if block_scroll
                     || stick_zone.contains(pos)
                     || alt_zone.contains(pos)
-                    || tools_bar_rect.is_some_and(|r| r.expand(6.0).contains(pos))
-                    || tools_dots_rect.is_some_and(|r| r.expand(6.0).contains(pos))
                     || self.ed.plugin_ui.open_widget_contains(pos)
                     || self.ed.plugin_ui.core_gui_at(pos)
                     || self.ed.plugin_ui.core_adornment_at(pos, 14.0)
                     || self.ed.explorer.touch_drag_owns(pos)
+                    || (self.ed.output_view.touch_select
+                        && self.ed.output_view.last_log_rect.is_some_and(|r| r.contains(pos)))
                     || assistant_select_rect.is_some_and(|r| r.contains(pos))
                     || assistant_input_rect.is_some_and(|r| r.contains(pos))
                     || (desktop_dock && dock_separator_contains(&self.dock, pos))
@@ -5464,6 +5466,7 @@ impl RustudioApp {
             }
             ed.insert_popup_ui(&ctx);
             ed.about_ui(&ctx);
+            ed.avatar_settings_window(&ctx);
             ed.debug_report_ui(&ctx);
             ed.plugins_ui(&ctx);
             ed.studio_settings_ui(&ctx);
@@ -5790,6 +5793,9 @@ impl RustudioApp {
         .filter(|(t, _)| self.panels.locate(&self.dock, t).is_some())
         .map(|(_, n)| n)
         .collect();
+        if self.ed.avatar_settings_open {
+            self.ed.ui.panels_open.insert("Avatar Settings");
+        }
         self.ed.ui.open_addon_panels = self
             .dock
             .iter_all_tabs()
@@ -5847,6 +5853,7 @@ impl RustudioApp {
         ed.insert_popup_ui(&ctx);
         ed.script_global_find_ui(&ctx);
         ed.about_ui(&ctx);
+        ed.avatar_settings_window(&ctx);
         ed.debug_report_ui(&ctx);
         ed.plugins_ui(&ctx);
         ed.studio_settings_ui(&ctx);
@@ -6847,52 +6854,86 @@ fn set_starter_gui_shown_in(doc: &mut Document, shown: bool) {
     }
 }
 
+/// Applies one decoded Android `ImeBridgeView` event into `events`.
+#[cfg(any(target_os = "android", test))]
+fn apply_android_ime_event(ev: &str, events: &mut Vec<egui::Event>) {
+    let push_key = |events: &mut Vec<egui::Event>, key: egui::Key, modifiers: egui::Modifiers| {
+        for pressed in [true, false] {
+            events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            });
+        }
+    };
+    let ctrl_cmd = egui::Modifiers {
+        ctrl: true,
+        command: true,
+        ..egui::Modifiers::NONE
+    };
+    if let Some(text) = ev.strip_prefix("T:") {
+        if !text.is_empty() {
+            events.push(egui::Event::Text(text.to_string()));
+        }
+    } else if let Some(n_str) = ev.strip_prefix("B:") {
+        let count = n_str.parse::<usize>().unwrap_or(1).min(64);
+        for _ in 0..count {
+            push_key(events, egui::Key::Backspace, egui::Modifiers::NONE);
+        }
+    } else if ev == "E" {
+        push_key(events, egui::Key::Enter, egui::Modifiers::NONE);
+    } else if ev == "A:copy" {
+        events.push(egui::Event::Copy);
+    } else if ev == "A:cut" {
+        events.push(egui::Event::Cut);
+    } else if ev == "A:paste" {
+        if let Some(clip) = crate::android_bridge::clipboard_get() {
+            let norm = clip.replace("\r\n", "\n").replace('\r', "\n");
+            if !norm.is_empty() {
+                events.push(egui::Event::Paste(norm));
+            }
+        }
+    } else if ev == "A:select_all" {
+        push_key(events, egui::Key::A, ctrl_cmd);
+    } else if ev == "A:undo" {
+        push_key(events, egui::Key::Z, ctrl_cmd);
+    } else if ev == "A:redo" {
+        push_key(
+            events,
+            egui::Key::Z,
+            egui::Modifiers { shift: true, ..ctrl_cmd },
+        );
+    } else if let Some((k, shift)) = ev
+        .strip_prefix("KS:")
+        .map(|k| (k, true))
+        .or_else(|| ev.strip_prefix("K:").map(|k| (k, false)))
+    {
+        let key = match k {
+            "tab" => Some(egui::Key::Tab),
+            "del" => Some(egui::Key::Delete),
+            "left" => Some(egui::Key::ArrowLeft),
+            "right" => Some(egui::Key::ArrowRight),
+            "up" => Some(egui::Key::ArrowUp),
+            "down" => Some(egui::Key::ArrowDown),
+            "home" => Some(egui::Key::Home),
+            "end" => Some(egui::Key::End),
+            "esc" => Some(egui::Key::Escape),
+            _ => None,
+        };
+        if let Some(k) = key {
+            let mods = if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+            push_key(events, k, mods);
+        }
+    }
+}
+
 /// Injects queued IME text/key events from Android's `ImeBridgeView` into `RawInput`.
 #[cfg(target_os = "android")]
 fn drain_android_ime_events(raw: &mut egui::RawInput) {
-    let push_key = |events: &mut Vec<egui::Event>, key: egui::Key| {
-        events.push(egui::Event::Key {
-            key,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        });
-        events.push(egui::Event::Key {
-            key,
-            physical_key: None,
-            pressed: false,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        });
-    };
     for ev in rustudio_core::android_ffi::take_ime_events() {
-        if let Some(text) = ev.strip_prefix("T:") {
-            if !text.is_empty() {
-                raw.events.push(egui::Event::Text(text.to_string()));
-            }
-        } else if let Some(n_str) = ev.strip_prefix("B:") {
-            let count = n_str.parse::<usize>().unwrap_or(1).min(64);
-            for _ in 0..count {
-                push_key(&mut raw.events, egui::Key::Backspace);
-            }
-        } else if ev == "E" {
-            push_key(&mut raw.events, egui::Key::Enter);
-        } else if let Some(k) = ev.strip_prefix("K:") {
-            let key = match k {
-                "tab" => Some(egui::Key::Tab),
-                "del" => Some(egui::Key::Delete),
-                "left" => Some(egui::Key::ArrowLeft),
-                "right" => Some(egui::Key::ArrowRight),
-                "up" => Some(egui::Key::ArrowUp),
-                "down" => Some(egui::Key::ArrowDown),
-                "esc" => Some(egui::Key::Escape),
-                _ => None,
-            };
-            if let Some(k) = key {
-                push_key(&mut raw.events, k);
-            }
-        }
+        apply_android_ime_event(&ev, &mut raw.events);
     }
 }
 
@@ -7366,6 +7407,47 @@ mod mobile_max_texture_side_tests {
             egui::OutputCommand::CopyText("second".into()),
         ];
         assert_eq!(last_copy_text_command(&cmds), Some("second"));
+    }
+
+    #[test]
+    fn android_ime_events_decode_context_menu_and_shift_selection() {
+        use super::apply_android_ime_event;
+        let mut events = Vec::new();
+        apply_android_ime_event("A:copy", &mut events);
+        apply_android_ime_event("A:cut", &mut events);
+        apply_android_ime_event("A:select_all", &mut events);
+        apply_android_ime_event("A:undo", &mut events);
+        apply_android_ime_event("A:redo", &mut events);
+        apply_android_ime_event("KS:right", &mut events);
+        apply_android_ime_event("K:home", &mut events);
+        apply_android_ime_event("KS:end", &mut events);
+
+        assert!(matches!(events[0], egui::Event::Copy));
+        assert!(matches!(events[1], egui::Event::Cut));
+        assert!(matches!(
+            events[2],
+            egui::Event::Key { key: egui::Key::A, pressed: true, modifiers, .. } if modifiers.command && modifiers.ctrl
+        ));
+        assert!(matches!(
+            events[4],
+            egui::Event::Key { key: egui::Key::Z, pressed: true, modifiers, .. } if modifiers.command && !modifiers.shift
+        ));
+        assert!(matches!(
+            events[6],
+            egui::Event::Key { key: egui::Key::Z, pressed: true, modifiers, .. } if modifiers.command && modifiers.shift
+        ));
+        assert!(matches!(
+            events[8],
+            egui::Event::Key { key: egui::Key::ArrowRight, pressed: true, modifiers, .. } if modifiers.shift
+        ));
+        assert!(matches!(
+            events[10],
+            egui::Event::Key { key: egui::Key::Home, pressed: true, modifiers, .. } if !modifiers.shift
+        ));
+        assert!(matches!(
+            events[12],
+            egui::Event::Key { key: egui::Key::End, pressed: true, modifiers, .. } if modifiers.shift
+        ));
     }
 
     #[test]

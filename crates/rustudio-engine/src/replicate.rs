@@ -766,6 +766,12 @@ pub fn initial_client_for(
         root_b.add_property(*k, v.clone());
     }
     let mut dom = WeakDom::new(root_b);
+    if !map.streaming() {
+        let est = server.dom.len();
+        dom.reserve(est);
+        map.s2c.reserve(est);
+        map.c2s.reserve(est);
+    }
     let croot = dom.root_ref();
     map.link(sroot.referent(), croot);
     let mut created = Vec::new();

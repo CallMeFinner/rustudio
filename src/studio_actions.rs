@@ -135,7 +135,7 @@ impl Editor {
             "experience_settings" | "account" | "add_account" => (true, None),
             a if a.starts_with("experience_settings:") => (true, None),
             "live_collaborators" | "invite_collaborators" => (true,None),
-            "avatar_settings" => (true, open("Avatar Settings")),
+            "avatar_settings" => (true, Some(self.avatar_settings_open || self.ui.panels_open.contains("Avatar Settings"))),
             "terrain_editor" => {
                 if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::TerrainEditor) {
                     self.promoted_button_state("TerrainEditor")
@@ -570,7 +570,7 @@ impl Editor {
                 }
                 self.open_game_settings();
             }
-            "avatar_settings" => self.ui.panel_requests.push((Tab::AvatarSettings, None)),
+            "avatar_settings" => self.avatar_settings_open = !self.avatar_settings_open,
             "terrain_editor" => {
                 if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::TerrainEditor) {
                     self.trigger_promoted_plugin_button("TerrainEditor");
@@ -1708,16 +1708,125 @@ impl Editor {
             return;
         }
         let mut open = true;
+        let mut close_clicked = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let win_w = (ctx.content_rect().width() - 24.0).clamp(280.0, 380.0);
         egui::Window::new("About rustudio")
+            .id(egui::Id::new("about_rustudio_modal"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(win_w)
+            .max_width(win_w)
+            .frame(
+                egui::Frame::window(&ctx.global_style())
+                    .fill(theme::panel())
+                    .stroke(egui::Stroke::new(1.0, theme::divider()))
+                    .inner_margin(egui::Margin::same(16)),
+            )
             .show(ctx, |ui| {
-                crate::icons::logo(ui, 32.0);
-                ui.label(RichText::new(format!("rustudio {}", env!("CARGO_PKG_VERSION"))).strong());
-                ui.label("A native editor for Roblox places. Not made by Roblox.");
-                ui.label("Icons: Tabler Icons (MIT). See CREDITS.md.");
+                ui.set_width((win_w - 32.0).max(220.0));
+                ui.vertical_centered(|ui| {
+                    ui.add_space(4.0);
+                    crate::icons::logo(ui, 64.0);
+                    ui.add_space(10.0);
+
+                    let ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+                    let title_font = egui::FontId::proportional(20.0);
+                    let pill_font = egui::FontId::proportional(11.5);
+                    let title_w = ui.fonts_mut(|f| {
+                        f.layout_no_wrap("rustudio".into(), title_font.clone(), theme::text())
+                            .size()
+                            .x
+                    });
+                    let pill_w = ui.fonts_mut(|f| {
+                        f.layout_no_wrap(ver.clone(), pill_font.clone(), theme::text())
+                            .size()
+                            .x
+                    }) + 14.0;
+                    let row_w = title_w + 8.0 + pill_w;
+                    let lead = ((ui.available_width() - row_w) * 0.5).max(0.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(lead);
+                        ui.label(
+                            RichText::new("rustudio")
+                                .size(20.0)
+                                .strong()
+                                .color(theme::text()),
+                        );
+                        ui.add_space(2.0);
+                        let pill_text = if theme::is_dark() {
+                            theme::selection_text()
+                        } else {
+                            theme::text()
+                        };
+                        egui::Frame::new()
+                            .fill(theme::select_bg())
+                            .stroke(egui::Stroke::new(1.0, theme::select().gamma_multiply(0.55)))
+                            .corner_radius(egui::CornerRadius::same(10))
+                            .inner_margin(egui::Margin::symmetric(7, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(&ver)
+                                        .size(11.5)
+                                        .strong()
+                                        .color(pill_text),
+                                );
+                            });
+                    });
+
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("A native editor for Roblox places.")
+                            .size(13.0)
+                            .color(theme::text()),
+                    );
+                    ui.label(
+                        RichText::new("Independent open-source project — not made by Roblox.")
+                            .small()
+                            .color(theme::text_dim()),
+                    );
+                });
+
+                ui.add_space(14.0);
+
+                egui::Frame::new()
+                    .fill(theme::faint_bg())
+                    .stroke(egui::Stroke::new(1.0, theme::divider()))
+                    .corner_radius(egui::CornerRadius::same(5))
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::Grid::new("about_rustudio_credits")
+                            .num_columns(2)
+                            .spacing([14.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Icons").small().strong().color(theme::text_dim()));
+                                ui.label(RichText::new("Tabler Icons (MIT License)").small().color(theme::text()));
+                                ui.end_row();
+
+                                ui.label(RichText::new("Runtime").small().strong().color(theme::text_dim()));
+                                ui.label(RichText::new("Luau, wgpu, egui, rbx-dom").small().color(theme::text()));
+                                ui.end_row();
+
+                                ui.label(RichText::new("Credits").small().strong().color(theme::text_dim()));
+                                ui.label(RichText::new("Third-party notices & licenses in CREDITS.md").small().color(theme::text()));
+                                ui.end_row();
+                            });
+                    });
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(egui::Button::new("Close").min_size(Vec2::new(78.0, 26.0)))
+                        .clicked()
+                    {
+                        close_clicked = true;
+                    }
+                });
             });
-        self.ui.about = open;
+        self.ui.about = open && !close_clicked;
     }
 }

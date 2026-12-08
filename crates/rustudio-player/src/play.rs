@@ -2206,6 +2206,8 @@ impl Game {
             client_docs.push((cdoc, map, cs));
         }
         rustudio_core::load_trace::mark("play: client DataModel replicated");
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        rustudio_core::heap::trim();
         let saved_sel = std::mem::take(&mut edit_doc.as_mut().unwrap_or(&mut self.doc).selection);
         let saved_doc = std::mem::replace(&mut self.doc, server_doc);
         let saved_doc = edit_doc.take().unwrap_or(saved_doc);

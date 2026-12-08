@@ -1128,6 +1128,15 @@ pub struct ScriptBuf {
     pending_scroll_y: Option<f32>,
     cached_galley: Option<(u64, Arc<egui::Galley>)>,
     cached_gutter: Option<(u64, Arc<egui::Galley>)>,
+    /// Active touch long-press state `(started_at, press_origin, fired)` for word selection.
+    touch_long_press: Option<(Instant, egui::Pos2, bool)>,
+    /// Word range selected by a touch long-press, preserved across finger lift so
+    /// `TextEdit`'s `clicked()` handler does not collapse it back to a caret.
+    touch_long_press_range: Option<egui::text::CCursorRange>,
+    /// Last frame's bounding rect of the floating touch clipboard pill (for focus retention).
+    touch_clipboard_rect: Option<egui::Rect>,
+    /// Last frame's bounding rect of the top-right overlay pill (for focus retention).
+    top_right_pill_rect: Option<egui::Rect>,
 }
 
 #[derive(Default)]
@@ -1140,6 +1149,68 @@ pub struct ScriptTabs {
     pub close_requested: Option<Ref>,
     pub next_tab_requested: bool,
     pub split_requested: Option<Ref>,
+    /// Script editor that most recently held focus (used by `Edit` menu Cut/Copy/Paste/Select All
+    /// since opening the menu bar steals egui focus from the `TextEdit`).
+    pub last_focused: Option<Ref>,
+    /// Most recently rendered `(script_ref, cumulative_frame_nr)`.
+    pub last_drawn: Option<(Ref, u64)>,
+}
+
+/// Reads plain-text clipboard contents across Wayland, Android, iOS, Web, and
+/// in-app clipboard fallbacks.
+pub(crate) fn read_text_clipboard() -> Option<String> {
+    crate::wayland_dnd::read_selection_text().or_else(crate::android_bridge::clipboard_get)
+}
+
+/// Returns the character-index `CCursorRange` covering the word/token at `char_idx`,
+/// matching `egui`'s word selection rules (`alphanumeric | '_'`).
+pub(crate) fn word_char_range_at(text: &str, char_idx: usize) -> egui::text::CCursorRange {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return egui::text::CCursorRange::one(egui::text::CCursor::new(0));
+    }
+    let class = |c: char| -> u8 {
+        if c.is_alphanumeric() || c == '_' {
+            0
+        } else if c == '\n' {
+            3
+        } else if c.is_whitespace() {
+            1
+        } else {
+            2
+        }
+    };
+    let mut at = char_idx.min(chars.len() - 1);
+    if class(chars[at]) == 3 && at > 0 && class(chars[at - 1]) != 3 {
+        at -= 1;
+    }
+    let k = class(chars[at]);
+    if k >= 2 {
+        return egui::text::CCursorRange::two(
+            egui::text::CCursor::new(at),
+            egui::text::CCursor::new(at + 1),
+        );
+    }
+    let mut a = at;
+    while a > 0 && class(chars[a - 1]) == k {
+        a -= 1;
+    }
+    let mut b = at + 1;
+    while b < chars.len() && class(chars[b]) == k {
+        b += 1;
+    }
+    egui::text::CCursorRange::two(egui::text::CCursor::new(a), egui::text::CCursor::new(b))
+}
+
+#[derive(Clone, Copy)]
+enum ScriptToolbarAction {
+    Undo,
+    Redo,
+    SelectAll,
+    Copy,
+    Cut,
+    Paste,
+    FormatDocument,
 }
 
 #[derive(Clone, Copy)]
@@ -1156,6 +1227,95 @@ pub enum ScriptMobileAction<'a> {
 }
 
 impl Editor {
+    /// Returns the script that should handle top-level `Edit` menu commands
+    /// (`Cut` / `Copy` / `Paste` / `Select All` / `Undo` / `Redo`) when a script
+    /// editor is visible on screen and was the last focused surface.
+    pub fn active_script_for_edit(&self, ctx: &egui::Context) -> Option<Ref> {
+        let frame_nr = ctx.cumulative_frame_nr();
+        let (drawn_r, drawn_frame) = self.scripts.last_drawn?;
+        if frame_nr.saturating_sub(drawn_frame) > 2 {
+            return None;
+        }
+        self.game.doc.dom.get_by_ref(drawn_r)?;
+        if let Some(focused_id) = ctx.memory(|m| m.focused()) {
+            return (focused_id == egui::Id::new(("script_text", drawn_r))).then_some(drawn_r);
+        }
+        (self.scripts.last_focused == Some(drawn_r)).then_some(drawn_r)
+    }
+
+    /// Lightweight check for `action_state` (no `egui::Context` needed).
+    pub fn has_active_edit_script(&self) -> bool {
+        let Some(r) = self.scripts.last_focused else {
+            return false;
+        };
+        self.scripts.last_drawn.is_some_and(|(dr, _)| dr == r)
+            && self.game.doc.dom.get_by_ref(r).is_some()
+    }
+
+    /// Executes a clipboard / selection / local-undo action on script `r`.
+    /// Returns `true` if handled on the script editor.
+    pub fn exec_script_edit_action(&mut self, ctx: &egui::Context, r: Ref, action: &str) -> bool {
+        let touch = rustudio_core::rustudio_settings::touch_device()
+            || rustudio_core::rustudio_settings::mobile_ui();
+        match action {
+            "copy" => {
+                if let Some(txt) = self.script_mobile_action(ctx, r, ScriptMobileAction::Copy) {
+                    if touch {
+                        crate::android_bridge::haptic(crate::android_bridge::HapticKind::Click);
+                    }
+                    crate::android_bridge::clipboard_set(&txt);
+                    ctx.copy_text(txt);
+                }
+                true
+            }
+            "cut" => {
+                if let Some(txt) = self.script_mobile_action(ctx, r, ScriptMobileAction::Cut) {
+                    if touch {
+                        crate::android_bridge::haptic(crate::android_bridge::HapticKind::Click);
+                    }
+                    crate::android_bridge::clipboard_set(&txt);
+                    ctx.copy_text(txt);
+                }
+                true
+            }
+            "paste" => {
+                if let Some(clip) = read_text_clipboard() {
+                    if !clip.is_empty() {
+                        if touch {
+                            crate::android_bridge::haptic(crate::android_bridge::HapticKind::Click);
+                        }
+                        self.script_mobile_action(ctx, r, ScriptMobileAction::Insert(&clip));
+                    }
+                }
+                true
+            }
+            "select_all" => {
+                if touch {
+                    crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
+                }
+                self.script_mobile_action(ctx, r, ScriptMobileAction::SelectAll);
+                true
+            }
+            "undo" => {
+                if self.script_undo_redo_state(ctx, r).0 {
+                    self.script_mobile_action(ctx, r, ScriptMobileAction::Undo);
+                    true
+                } else {
+                    false
+                }
+            }
+            "redo" => {
+                if self.script_undo_redo_state(ctx, r).1 {
+                    self.script_mobile_action(ctx, r, ScriptMobileAction::Redo);
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
     /// Returns `(can_undo, can_redo)` for the given script's local text undo stack
     /// (completely isolated from the global scene/document undo stack).
     pub fn script_undo_redo_state(&self, ctx: &egui::Context, r: Ref) -> (bool, bool) {
@@ -1220,6 +1380,10 @@ impl Editor {
             pending_scroll_y: None,
             cached_galley: None,
             cached_gutter: None,
+            touch_long_press: None,
+            touch_long_press_range: None,
+            touch_clipboard_rect: None,
+            top_right_pill_rect: None,
         });
         let chars: Vec<char> = buf.text.chars().collect();
         let len = chars.len();
@@ -1414,6 +1578,10 @@ impl Editor {
             pending_scroll_y: None,
             cached_galley: None,
             cached_gutter: None,
+            touch_long_press: None,
+            touch_long_press_range: None,
+            touch_clipboard_rect: None,
+            top_right_pill_rect: None,
         });
         let editor_id = egui::Id::new(("script_text", r));
         let mut goto = self.scripts.goto.get(&r).copied();
@@ -1968,7 +2136,7 @@ impl Editor {
             buf.goto_line.input.clear();
         }
         let f12_goto = shortcut.goto_definition;
-        let req_format_document = shortcut.format_document;
+        let mut req_format_document = shortcut.format_document;
         let req_close_tab = shortcut.close_tab;
         let req_next_tab = shortcut.next_tab;
 
@@ -2005,7 +2173,9 @@ impl Editor {
 
         // ----------------------------------------- Code Canvas + Overview Ruler + Bottom Problems Drawer + Status Footer
         let mobile = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
-        let touch_scroll_mode = mobile && !self.mobile_ui.script_touch_select;
+        let touch_editor = mobile || rustudio_core::rustudio_settings::touch_device();
+        let touch_scroll_mode = touch_editor && !self.mobile_ui.script_touch_select;
+        let desktop_touch_chrome = touch_editor && !rustudio_core::rustudio_settings::mobile_ui();
         let zoom = ui.ctx().zoom_factor().max(0.5);
         let ime_h_raw = crate::android_bridge::ime_height_dp(ui.ctx().pixels_per_point());
         let ime_h = ime_h_raw / zoom;
@@ -2062,12 +2232,28 @@ impl Editor {
 
         let mut caret_rect: Option<egui::Rect> = None;
         let mut scroll_clip: Option<egui::Rect> = None;
+        let mut sel_bounds: Option<egui::Rect> = None;
+        let mut has_selection = false;
+        let mut script_had_focus = focused;
+        let mut pending_toolbar_action: Option<ScriptToolbarAction> = None;
         let mut hover_card_data: Option<(egui::Pos2, Option<analysis::HoverInfo>, Vec<runtime::ScriptDiag>)> = None;
         let mut addon_hover_query: Option<(egui::Pos2, usize, usize, usize, String)> = None;
         let mut clicked_color_swatch: Option<(usize, egui::Rect)> = None;
         let swatch_size = color_swatches::swatch_size_for_row(row_h);
         let swatch_slot_w = color_swatches::swatch_slot_width(swatch_size);
         let frame_nr = ui.ctx().cumulative_frame_nr();
+        let (local_can_undo, local_can_redo) = egui::TextEdit::load_state(ui.ctx(), editor_id)
+            .map(|st| {
+                let len = buf.text.chars().count();
+                let cr = st
+                    .cursor
+                    .char_range()
+                    .unwrap_or_else(|| egui::text::CCursorRange::one(egui::text::CCursor::new(len)));
+                let cur = (cr, buf.text.clone());
+                let u = st.undoer();
+                (u.has_undo(&cur), u.has_redo(&cur))
+            })
+            .unwrap_or((false, false));
 
         let mut code_ui = ui.new_child(egui::UiBuilder::new().max_rect(code_rect));
         // Hide ScrollArea's duplicate native vertical bar; the unified right-edge
@@ -2078,7 +2264,7 @@ impl Editor {
             .id_salt(("script_scroll", r));
         if touch_scroll_mode {
             scroll_area = scroll_area.scroll_source(egui::scroll_area::ScrollSource::ALL);
-        } else if mobile {
+        } else if touch_editor {
             scroll_area = scroll_area.scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR);
         }
         if let Some(sy) = buf.pending_scroll_y.take() {
@@ -2289,16 +2475,159 @@ impl Editor {
                         .desired_width(f32::INFINITY)
                         .desired_rows(lines.max(24))
                         .lock_focus(true)
-                        .drag_to_select(if mobile { Some(self.mobile_ui.script_touch_select) } else { None })
+                        .drag_to_select(if touch_editor { Some(self.mobile_ui.script_touch_select) } else { None })
                         .layouter(&mut layouter)
                         .show(ui);
                     buf.cached_galley = cached_galley;
                     let resp = out.response.response;
-                    // While mobile Text Select mode is active, suppress IME output so
-                    // dragging to highlight code never pops up the soft keyboard mid-selection.
-                    if mobile && self.mobile_ui.script_touch_select {
+                    let mut effective_cursor_range = out.cursor_range;
+                    if resp.has_focus() || resp.clicked() || resp.secondary_clicked() {
+                        script_had_focus = true;
+                    }
+
+                    // Touch long-press word select in scroll mode: holding stationary for
+                    // 0.42s selects the word under the finger (and preserves that selection
+                    // on finger lift) so Android/iOS users can highlight & copy without even
+                    // switching to Text Select mode first.
+                    let mut long_press_suppress_ime = false;
+                    if touch_scroll_mode && buf.color_picker.is_none() && !buf.autocomplete.open {
+                        let (primary_down, press_origin, cur_pos) = ui.input(|i| {
+                            (
+                                i.pointer.primary_down(),
+                                i.pointer.press_origin(),
+                                i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
+                            )
+                        });
+                        let on_overlay = |p: egui::Pos2| {
+                            buf.touch_clipboard_rect.is_some_and(|r| r.contains(p))
+                                || buf.top_right_pill_rect.is_some_and(|r| r.contains(p))
+                        };
+                        let in_code = primary_down
+                            && press_origin.is_some_and(|o| {
+                                code_rect.contains(o)
+                                    && !on_overlay(o)
+                                    && ui.ctx().layer_id_at(o) == Some(ui.layer_id())
+                            });
+                        if in_code {
+                            match buf.touch_long_press {
+                                Some((started, origin, false)) => {
+                                    if cur_pos.is_some_and(|p| p.distance(origin) > 10.0) {
+                                        buf.touch_long_press = None;
+                                    } else if started.elapsed().as_secs_f32() >= 0.42 {
+                                        let ccursor = out.galley.cursor_from_pos(origin - out.galley_pos);
+                                        let word_range = word_char_range_at(&buf.text, ccursor.index.0);
+                                        if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), editor_id) {
+                                            st.cursor.set_char_range(Some(word_range));
+                                            st.store(ui.ctx(), editor_id);
+                                        }
+                                        effective_cursor_range = Some(word_range);
+                                        buf.touch_long_press = Some((started, origin, true));
+                                        buf.touch_long_press_range = Some(word_range);
+                                        ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+                                        script_had_focus = true;
+                                        long_press_suppress_ime = true;
+                                        crate::android_bridge::haptic(crate::android_bridge::HapticKind::Click);
+                                        ui.ctx().request_repaint();
+                                    } else {
+                                        ui.ctx().request_repaint_after(Duration::from_millis(40));
+                                    }
+                                }
+                                Some((_, _, true)) => {
+                                    if let Some(keep) = buf.touch_long_press_range {
+                                        if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), editor_id) {
+                                            st.cursor.set_char_range(Some(keep));
+                                            st.store(ui.ctx(), editor_id);
+                                        }
+                                        effective_cursor_range = Some(keep);
+                                    }
+                                    long_press_suppress_ime = true;
+                                }
+                                None => {
+                                    if let Some(origin) = press_origin {
+                                        buf.touch_long_press = Some((Instant::now(), origin, false));
+                                        ui.ctx().request_repaint_after(Duration::from_millis(45));
+                                    }
+                                }
+                            }
+                        } else {
+                            buf.touch_long_press = None;
+                            if let Some(keep) = buf.touch_long_press_range.take() {
+                                // Restore the long-pressed word selection after `TextEdit`'s
+                                // release `clicked()` collapses it back to a single caret.
+                                if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), editor_id) {
+                                    st.cursor.set_char_range(Some(keep));
+                                    st.store(ui.ctx(), editor_id);
+                                }
+                                effective_cursor_range = Some(keep);
+                                ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+                                script_had_focus = true;
+                                long_press_suppress_ime = true;
+                            }
+                        }
+                    } else {
+                        buf.touch_long_press = None;
+                        buf.touch_long_press_range = None;
+                    }
+
+                    // While touch Text Select mode or a touch long-press selection is active,
+                    // suppress IME output so highlighting code never pops up the soft keyboard.
+                    if (touch_editor && self.mobile_ui.script_touch_select) || long_press_suppress_ime {
                         ui.ctx().output_mut(|o| o.ime = None);
                     }
+
+                    if let Some(cr) = effective_cursor_range {
+                        let lo = cr.primary.index.0.min(cr.secondary.index.0);
+                        let hi = cr.primary.index.0.max(cr.secondary.index.0);
+                        if lo < hi {
+                            has_selection = true;
+                            let p_lo = out
+                                .galley
+                                .pos_from_cursor(egui::text::CCursor::new(lo))
+                                .translate(out.galley_pos.to_vec2());
+                            let p_hi = out
+                                .galley
+                                .pos_from_cursor(egui::text::CCursor::new(hi))
+                                .translate(out.galley_pos.to_vec2());
+                            sel_bounds = Some(p_lo.union(p_hi));
+                        }
+                    }
+
+                    // Desktop / mouse right-click context menu for Cut / Copy / Paste / Select All.
+                    resp.context_menu(|ui| {
+                        ui.set_min_width(150.0);
+                        let can_paste = read_text_clipboard().is_some();
+                        if ui.add_enabled(has_selection, egui::Button::new("Cut")).clicked() {
+                            pending_toolbar_action = Some(ScriptToolbarAction::Cut);
+                            ui.close();
+                        }
+                        if ui.add_enabled(has_selection, egui::Button::new("Copy")).clicked() {
+                            pending_toolbar_action = Some(ScriptToolbarAction::Copy);
+                            ui.close();
+                        }
+                        if ui.add_enabled(can_paste, egui::Button::new("Paste")).clicked() {
+                            pending_toolbar_action = Some(ScriptToolbarAction::Paste);
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Select All").clicked() {
+                            pending_toolbar_action = Some(ScriptToolbarAction::SelectAll);
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.add_enabled(local_can_undo, egui::Button::new("Undo")).clicked() {
+                            pending_toolbar_action = Some(ScriptToolbarAction::Undo);
+                            ui.close();
+                        }
+                        if ui.add_enabled(local_can_redo, egui::Button::new("Redo")).clicked() {
+                            pending_toolbar_action = Some(ScriptToolbarAction::Redo);
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Format Document").clicked() {
+                            pending_toolbar_action = Some(ScriptToolbarAction::FormatDocument);
+                            ui.close();
+                        }
+                    });
 
                     // Paint subtle active-line tint + vertical indent guides aligned to exact galley metrics.
                     let guide_rect = egui::Rect::from_min_max(
@@ -2687,11 +3016,12 @@ impl Editor {
             }
         }
 
-        // Floating Top-Right Overlay Pill (diagnostic counts + search + global find, NO duplicate title!)
+        // Floating Top-Right Overlay Pill (diagnostic counts + search + global find + touch select toggle)
         // Hide while typing in a tiny landscape mobile viewport so code stays completely unobstructed.
+        buf.top_right_pill_rect = None;
         if !(compact_mobile && code_rect.height() < 120.0) {
         let overlay_anchor = egui::pos2((code_rect.max.x - 18.0).max(code_rect.min.x + 80.0), code_rect.min.y + 8.0);
-        egui::Area::new(egui::Id::new(("script_top_right_overlay", r)))
+        let pill_out = egui::Area::new(egui::Id::new(("script_top_right_overlay", r)))
             .order(egui::Order::Foreground)
             .pivot(egui::Align2::RIGHT_TOP)
             .fixed_pos(overlay_anchor)
@@ -2762,20 +3092,127 @@ impl Editor {
                                 Stroke::new(1.0, theme::divider()),
                             );
 
-                            let find_tip = if mobile { "Find & Replace" } else { "Find & Replace (Ctrl+F / Ctrl+H)" };
+                            if desktop_touch_chrome {
+                                let sel_tip = if self.mobile_ui.script_touch_select {
+                                    "Text Select Mode (On — drag to highlight)"
+                                } else {
+                                    "Text Select Mode (Off — tap to drag-select text)"
+                                };
+                                if decor::crisp_icon_btn(ui, "cursor-text", self.mobile_ui.script_touch_select, sel_tip) {
+                                    crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
+                                    self.mobile_ui.script_touch_select = !self.mobile_ui.script_touch_select;
+                                    if self.mobile_ui.script_touch_select {
+                                        crate::android_bridge::hide_keyboard_now();
+                                        ui.ctx().output_mut(|o| o.ime = None);
+                                    }
+                                    ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+                                    script_had_focus = true;
+                                }
+                            }
+
+                            let find_tip = if touch_editor { "Find & Replace" } else { "Find & Replace (Ctrl+F / Ctrl+H)" };
                             if decor::crisp_icon_btn(ui, "search", buf.find.open, find_tip) {
                                 buf.find.open = !buf.find.open;
                                 if buf.find.open {
                                     buf.find.focus_query = true;
                                 }
                             }
-                            let gfind_tip = if mobile { "Find in All Scripts" } else { "Find in All Scripts (Ctrl+Shift+F)" };
+                            let gfind_tip = if touch_editor { "Find in All Scripts" } else { "Find in All Scripts (Ctrl+Shift+F)" };
                             if decor::crisp_icon_btn(ui, "file-search", false, gfind_tip) {
                                 open_global_find = true;
                             }
                         });
                     });
             });
+        buf.top_right_pill_rect = Some(pill_out.response.rect);
+        }
+
+        // Floating Touch Selection & Clipboard Bar in Desktop UI on touch devices
+        // (tablets / desktop-mode phones don't have the Mobile Drawer script toolbar).
+        buf.touch_clipboard_rect = None;
+        let show_touch_clipboard = desktop_touch_chrome
+            && (has_selection || self.mobile_ui.script_touch_select)
+            && buf.color_picker.is_none()
+            && !buf.autocomplete.open
+            && code_rect.height() >= 72.0;
+        if show_touch_clipboard {
+            let (bar_pos, bar_pivot) = if let Some(sb) = sel_bounds {
+                let cx = sb.center().x.clamp(code_rect.min.x + 110.0, (code_rect.max.x - 110.0).max(code_rect.min.x + 110.0));
+                if sb.min.y - 38.0 >= code_rect.min.y + 34.0 {
+                    (egui::pos2(cx, (sb.min.y - 8.0).min(code_rect.max.y - 10.0)), egui::Align2::CENTER_BOTTOM)
+                } else {
+                    (egui::pos2(cx, (sb.max.y + 8.0).clamp(code_rect.min.y + 38.0, code_rect.max.y - 38.0)), egui::Align2::CENTER_TOP)
+                }
+            } else {
+                (egui::pos2(code_rect.center().x, code_rect.max.y - 10.0), egui::Align2::CENTER_BOTTOM)
+            };
+            let bar_out = egui::Area::new(egui::Id::new(("script_touch_clipboard_bar", r)))
+                .order(egui::Order::Foreground)
+                .pivot(bar_pivot)
+                .fixed_pos(bar_pos)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgba_unmultiplied(
+                            theme::panel().r(),
+                            theme::panel().g(),
+                            theme::panel().b(),
+                            244,
+                        ))
+                        .stroke(Stroke::new(1.0, theme::divider()))
+                        .corner_radius(8.0)
+                        .shadow(egui::epaint::Shadow {
+                            offset: [0, 4],
+                            blur: 14,
+                            spread: 0,
+                            color: Color32::from_black_alpha(120),
+                        })
+                        .inner_margin(egui::Margin::symmetric(6, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let mut pill_btn = |ui: &mut egui::Ui, label: &str, primary: bool| -> bool {
+                                    let fill = if primary {
+                                        theme::accent()
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 18)
+                                    };
+                                    let fg = if primary { Color32::WHITE } else { theme::text() };
+                                    let resp = ui.add(
+                                        egui::Button::new(RichText::new(label).size(12.0).color(fg).strong())
+                                            .fill(fill)
+                                            .corner_radius(5.0)
+                                            .min_size(egui::vec2(0.0, 24.0)),
+                                    );
+                                    if resp.is_pointer_button_down_on() || resp.clicked() {
+                                        ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+                                        script_had_focus = true;
+                                    }
+                                    resp.clicked()
+                                };
+                                if has_selection {
+                                    if pill_btn(ui, "Copy", true) {
+                                        pending_toolbar_action = Some(ScriptToolbarAction::Copy);
+                                    }
+                                    if pill_btn(ui, "Cut", false) {
+                                        pending_toolbar_action = Some(ScriptToolbarAction::Cut);
+                                    }
+                                }
+                                if pill_btn(ui, "Paste", false) {
+                                    pending_toolbar_action = Some(ScriptToolbarAction::Paste);
+                                }
+                                if pill_btn(ui, "All", false) {
+                                    pending_toolbar_action = Some(ScriptToolbarAction::SelectAll);
+                                }
+                                if self.mobile_ui.script_touch_select {
+                                    if pill_btn(ui, "Done", false) {
+                                        crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
+                                        self.mobile_ui.script_touch_select = false;
+                                    }
+                                }
+                            });
+                        });
+                });
+            buf.touch_clipboard_rect = Some(bar_out.response.rect);
         }
 
         // Collapsible Bottom Problems Drawer (above status footer — never shifts the top of code!)
@@ -3137,7 +3574,60 @@ impl Editor {
             st.store(ui.ctx(), editor_id);
         }
 
+        let clip_rect_for_focus = buf.touch_clipboard_rect;
+        let top_pill_rect_for_focus = buf.top_right_pill_rect;
         let manual_trigger = ac_action == autocomplete::KeyAction::ManualTrigger;
+
+        // Track active script editor for `Edit` menu routing & preserve focus when
+        // interacting with the floating touch clipboard bar or top-right overlay pill.
+        self.scripts.last_drawn = Some((r, frame_nr));
+        if script_had_focus {
+            self.scripts.last_focused = Some(r);
+        }
+        if !ui.ctx().memory(|m| m.has_focus(editor_id)) {
+            let ptr_in_script_overlay = ui.ctx().input(|i| {
+                i.pointer.interact_pos().is_some_and(|p| {
+                    clip_rect_for_focus.is_some_and(|cr| cr.contains(p))
+                        || top_pill_rect_for_focus.is_some_and(|pr| pr.contains(p))
+                })
+            });
+            if ptr_in_script_overlay {
+                ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+                self.scripts.last_focused = Some(r);
+                if self.mobile_ui.script_touch_select || has_selection {
+                    ui.ctx().output_mut(|o| o.ime = None);
+                }
+            }
+        }
+
+        if let Some(act) = pending_toolbar_action {
+            match act {
+                ScriptToolbarAction::Copy => {
+                    self.exec_script_edit_action(ui.ctx(), r, "copy");
+                }
+                ScriptToolbarAction::Cut => {
+                    self.exec_script_edit_action(ui.ctx(), r, "cut");
+                }
+                ScriptToolbarAction::Paste => {
+                    self.exec_script_edit_action(ui.ctx(), r, "paste");
+                }
+                ScriptToolbarAction::SelectAll => {
+                    self.exec_script_edit_action(ui.ctx(), r, "select_all");
+                }
+                ScriptToolbarAction::Undo => {
+                    self.exec_script_edit_action(ui.ctx(), r, "undo");
+                }
+                ScriptToolbarAction::Redo => {
+                    self.exec_script_edit_action(ui.ctx(), r, "redo");
+                }
+                ScriptToolbarAction::FormatDocument => {
+                    req_format_document = true;
+                }
+            }
+            if touch_editor && (self.mobile_ui.script_touch_select || matches!(act, ScriptToolbarAction::Copy | ScriptToolbarAction::SelectAll)) {
+                ui.ctx().output_mut(|o| o.ime = None);
+            }
+        }
 
         // Paint addon-provided hover card (`rustudio.editor.on_hover`) when no built-in hover matched.
         if hover_card_data.is_none() {
@@ -4214,5 +4704,22 @@ mod tests {
             !Arc::ptr_eq(&gutter_1, &gutter_3),
             "rebuilding the font atlas must replace cached_gutter with freshly laid-out UVs"
         );
+    }
+
+    #[test]
+    fn word_char_range_selects_identifier_for_touch_long_press() {
+        let src = "local mybaseplate = game.workspace.baseplate\n";
+        let r = word_char_range_at(src, 10); // inside `mybaseplate`
+        let lo = r.primary.index.0.min(r.secondary.index.0);
+        let hi = r.primary.index.0.max(r.secondary.index.0);
+        let picked: String = src.chars().skip(lo).take(hi - lo).collect();
+        assert_eq!(picked, "mybaseplate");
+
+        // End of line selects the word just before the newline.
+        let eol = word_char_range_at(src, src.chars().count() - 1);
+        let lo2 = eol.primary.index.0.min(eol.secondary.index.0);
+        let hi2 = eol.primary.index.0.max(eol.secondary.index.0);
+        let picked2: String = src.chars().skip(lo2).take(hi2 - lo2).collect();
+        assert_eq!(picked2, "baseplate");
     }
 }

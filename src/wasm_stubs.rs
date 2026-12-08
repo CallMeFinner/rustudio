@@ -799,7 +799,9 @@ impl Editor {
         }
     }
 
-    pub fn begin_team_create_join(&mut self, o: rustudio_account::CloudOrigin) {
+    pub fn begin_team_create_join(&mut self, mut o: rustudio_account::CloudOrigin) {
+        o.team_create = Some(true);
+        o.local_copy = false;
         let j = self
             .cloud
             .join

@@ -221,6 +221,7 @@ pub struct SpilledBlobs {
     path: PathBuf,
     refs: Vec<Ref>,
     keys: Vec<Ustr>,
+    templates: Vec<rbx_dom_weak::PropTemplate>,
     pub total_bytes: usize,
     pub spilled_props: usize,
     pub kept_props: usize,
@@ -1224,9 +1225,10 @@ impl Document {
         // values, to rule the sharing in or out of a property bug.
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*OFF.get_or_init(|| std::env::var_os("RUSTUDIO_NO_SHARE_PROPS").is_some()) {
-            // (a place's worth: the full-size maps the file was read into
+            // (a place's worth: the full-size maps / decode scratch buffers
             // are free now, and go back to the system)
-            if dom.share_properties() >= 10_000 {
+            let shared = dom.share_properties();
+            if shared >= 10_000 || dom.len() >= 10_000 {
                 crate::heap::trim();
             }
         }
@@ -1654,6 +1656,7 @@ impl Document {
             builder.add_property(*k, v.clone());
         }
         let mut dom = WeakDom::new(builder);
+        dom.reserve(self.dom.len());
         let kids = root.children().to_vec();
         let copies = self.dom.clone_multiple_into_external(&kids, &mut dom);
         let new_root = dom.root_ref();
@@ -2052,6 +2055,8 @@ impl Document {
 
         let mut keys: Vec<Ustr> = Vec::new();
         let mut key_to_idx: rustc_hash::FxHashMap<Ustr, u16> = Default::default();
+        let mut templates: Vec<rbx_dom_weak::PropTemplate> = Vec::new();
+        let mut template_to_idx: rustc_hash::FxHashMap<usize, u16> = Default::default();
         let mut inst_buf: Vec<u8> = Vec::new();
         let mut keep: Vec<(Ustr, Variant)> = Vec::new();
         let mut total_bytes = 0usize;
@@ -2062,12 +2067,25 @@ impl Document {
             inst_buf.clear();
             keep.clear();
             let mut count: u16 = 0;
+            let mut tpl_idx: u16 = 0;
             {
                 let Some(inst) = self.dom.get_by_ref(r) else { continue };
-                if inst.properties.is_empty() {
+                let tpl = inst.properties.template();
+                if tpl.is_none() && inst.properties.own_len() == 0 {
                     continue;
                 }
-                for (&key, val) in inst.properties.iter() {
+                if let Some(t) = tpl {
+                    let tid = t.id();
+                    if let Some(&idx) = template_to_idx.get(&tid) {
+                        tpl_idx = idx;
+                    } else if templates.len() < (u16::MAX - 1) as usize {
+                        let idx = (templates.len() + 1) as u16;
+                        templates.push(t);
+                        template_to_idx.insert(tid, idx);
+                        tpl_idx = idx;
+                    }
+                }
+                for (key, maybe_val) in inst.properties.own_entries() {
                     let key_idx = match key_to_idx.get(&key).copied() {
                         Some(k) => Some(k),
                         None if keys.len() < u16::MAX as usize => {
@@ -2082,19 +2100,32 @@ impl Document {
                     if let Some(k) = key_idx {
                         if count < u16::MAX {
                             inst_buf.extend_from_slice(&k.to_le_bytes());
-                            if encode_variant(val, &ref_to_idx, &mut inst_buf) {
-                                count += 1;
-                                continue;
+                            match maybe_val {
+                                Some(val) => {
+                                    if encode_variant(val, &ref_to_idx, &mut inst_buf) {
+                                        count += 1;
+                                        continue;
+                                    }
+                                    inst_buf.truncate(start);
+                                }
+                                None => {
+                                    // Tombstone for a key removed from the shared template.
+                                    inst_buf.push(255);
+                                    count += 1;
+                                    continue;
+                                }
                             }
-                            inst_buf.truncate(start);
                         }
                     }
-                    keep.push((key, val.clone()));
+                    if let Some(val) = maybe_val {
+                        keep.push((key, val.clone()));
+                    }
                 }
             }
             kept_props = kept_props.saturating_add(keep.len());
-            if count > 0 {
+            if count > 0 || tpl_idx != 0 {
                 enc.write_all(&(i as u32).to_le_bytes())?;
+                enc.write_all(&tpl_idx.to_le_bytes())?;
                 enc.write_all(&count.to_le_bytes())?;
                 enc.write_all(&inst_buf)?;
                 total_bytes = total_bytes.saturating_add(inst_buf.len());
@@ -2113,7 +2144,15 @@ impl Document {
         drop(writer);
         drop(ref_to_idx);
         crate::heap::trim();
-        Ok(SpilledBlobs { path: path.to_path_buf(), refs, keys, total_bytes, spilled_props, kept_props })
+        Ok(SpilledBlobs {
+            path: path.to_path_buf(),
+            refs,
+            keys,
+            templates,
+            total_bytes,
+            spilled_props,
+            kept_props,
+        })
     }
 
     /// Restores property payloads previously spilled by [`Document::spill_heavy_blobs`].
@@ -2128,7 +2167,7 @@ impl Document {
         };
         use std::io::Read;
 
-        if spill.spilled_props == 0 {
+        if spill.spilled_props == 0 && spill.templates.is_empty() {
             return;
         }
         let Ok(file) = std::fs::File::open(&spill.path) else {
@@ -2204,13 +2243,21 @@ impl Document {
             if idx == u32::MAX {
                 break;
             }
+            let Some(tpl_idx) = r_u16(&mut dec) else { break };
             let Some(count) = r_u16(&mut dec) else { break };
             let target_ref = spill.refs.get(idx as usize).copied();
-            let mut decoded: Vec<(Ustr, Variant)> = Vec::with_capacity(count as usize);
+            let mut decoded: Vec<(Ustr, Option<Variant>)> = Vec::with_capacity(count as usize);
             let mut ok = true;
             for _ in 0..count {
                 let Some(key_idx) = r_u16(&mut dec) else { ok = false; break };
                 let Some(tag) = r_u8(&mut dec) else { ok = false; break };
+                if tag == 255 {
+                    match spill.keys.get(key_idx as usize).copied() {
+                        Some(k) => decoded.push((k, None)),
+                        None => { ok = false; break; }
+                    }
+                    continue;
+                }
                 let val = match tag {
                     0 => r_u8(&mut dec).map(|b| Variant::Bool(b != 0)),
                     1 => r_i32(&mut dec).map(Variant::Int32),
@@ -2384,7 +2431,7 @@ impl Document {
                     _ => None,
                 };
                 match (spill.keys.get(key_idx as usize).copied(), val) {
-                    (Some(k), Some(v)) => decoded.push((k, v)),
+                    (Some(k), Some(v)) => decoded.push((k, Some(v))),
                     _ => { ok = false; break; }
                 }
             }
@@ -2394,9 +2441,22 @@ impl Document {
             }
             if let Some(r) = target_ref {
                 if let Some(inst) = self.dom.get_by_ref_mut(r) {
-                    for (k, v) in decoded {
-                        inst.properties.insert(k, v);
+                    let tpl = if tpl_idx == 0 {
+                        None
+                    } else {
+                        spill.templates.get((tpl_idx - 1) as usize).cloned()
+                    };
+                    let kept: Vec<(Ustr, Variant)> = if inst.properties.is_empty() {
+                        Vec::new()
+                    } else {
+                        std::mem::take(&mut inst.properties).into_iter().collect()
+                    };
+                    let mut restored =
+                        rbx_dom_weak::PropMap::from_template_and_own_slots(tpl, decoded);
+                    for (k, v) in kept {
+                        restored.insert(k, v);
                     }
+                    inst.properties = restored;
                 }
             }
         }
@@ -2454,6 +2514,7 @@ impl Document {
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         crate::load_trace::mark(&format!("place read ({:.1} MB)", bytes.len() as f64 / 1e6));
         let mut dom = Self::decode(&bytes)?;
+        drop(bytes);
         if kind == DocKind::Place {
             Self::merge_duplicate_services(&mut dom);
         }
@@ -2481,6 +2542,18 @@ impl Document {
 
     pub fn from_place_bytes(bytes: &[u8], title: String) -> Result<Self, String> {
         let mut dom = Self::decode(bytes)?;
+        Self::merge_duplicate_services(&mut dom);
+        Self::sync_lighting_time(&mut dom);
+        let mut doc = Self::from_dom(dom, DocKind::Place, None, title);
+        doc.ensure_services();
+        Ok(doc)
+    }
+
+    /// Like [`Self::from_place_bytes`], dropping the raw file buffer immediately
+    /// after decoding so it is not held alongside `from_dom` / `set_document`.
+    pub fn from_place_bytes_owned(bytes: Vec<u8>, title: String) -> Result<Self, String> {
+        let mut dom = Self::decode(&bytes)?;
+        drop(bytes);
         Self::merge_duplicate_services(&mut dom);
         Self::sync_lighting_time(&mut dom);
         let mut doc = Self::from_dom(dom, DocKind::Place, None, title);
@@ -6623,11 +6696,22 @@ mod spill_tests {
             parts.push(p);
         }
         doc.dom.share_properties();
+        // Verify tombstones (removing a key present in the shared template) roundtrip too.
+        assert_eq!(
+            doc.dom.get_by_ref_mut(parts[10]).unwrap().properties.remove(&ustr("CastShadow")),
+            Some(Variant::Bool(true))
+        );
 
         let path = std::env::temp_dir().join(format!("rustudio-spill-test-{}.bin", std::process::id()));
         let spill = doc.spill_heavy_blobs(&path).expect("spill ok");
         assert!(spill.total_bytes > big_bin.len() + big_str.len());
-        assert!(spill.spilled_props > 3000);
+        // Only own overrides (UniqueId + CFrame on 1050 parts, plus tombstone & Terrain/Target)
+        // are spilled; the 4*1050 shared template values are kept once in `spill.templates`.
+        assert!(
+            spill.spilled_props >= 2100 && spill.spilled_props < 2500,
+            "expected only own override slots to spill, got {}",
+            spill.spilled_props
+        );
         assert_eq!(spill.kept_props, 0, "all Variant types should spill cleanly");
         // All properties cleared in RAM (zero PropMap heap allocations left).
         assert!(doc.dom.get_by_ref(target).unwrap().properties.is_empty());
@@ -6680,7 +6764,91 @@ mod spill_tests {
             doc.dom.get_by_ref(parts[500]).unwrap().properties.get(&ustr("Transparency")),
             Some(&Variant::Float32(0.5))
         );
+        assert_eq!(
+            doc.dom.get_by_ref(parts[10]).unwrap().properties.get(&ustr("CastShadow")),
+            None,
+            "tombstoned template property must stay removed after restore"
+        );
+        assert_eq!(
+            doc.dom.get_by_ref(parts[500]).unwrap().properties.get(&ustr("CastShadow")),
+            Some(&Variant::Bool(true))
+        );
         assert!(doc.dom.get_by_ref(parts[500]).unwrap().properties.is_shared());
+    }
+
+    #[test]
+    fn binary_decode_streams_shared_templates_and_clone_shares_cow() {
+        let mut src = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = src.root_ref();
+        let ws = src.insert(root, InstanceBuilder::new("Workspace"));
+        for i in 0..200 {
+            let anchored = i % 10 != 0;
+            src.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_name(format!("P{i}"))
+                    .with_property("Anchored", anchored)
+                    .with_property("CanCollide", true)
+                    .with_property("CastShadow", true)
+                    .with_property("Transparency", if i == 17 { 0.25_f32 } else { 0.0_f32 })
+                    .with_property("Reflectance", 0.0_f32)
+                    .with_property(
+                        "CFrame",
+                        CFrame::new(Vector3::new(i as f32, 1.0, 2.0), CFrame::identity().orientation),
+                    ),
+            );
+        }
+        let mut bytes = Vec::new();
+        let tops: Vec<Ref> = src.root().children().to_vec();
+        rbx_binary::to_writer(&mut bytes, &src, &tops).expect("encode binary place");
+
+        // Decode directly via rbx_binary (before Document::from_dom's share_properties).
+        let decoded = Document::decode(&bytes).expect("decode binary place");
+        let d_ws = decoded.root().children()[0];
+        let kids = decoded.get_by_ref(d_ws).unwrap().children();
+        assert_eq!(kids.len(), 200);
+        for (i, &r) in kids.iter().enumerate() {
+            let inst = decoded.get_by_ref(r).unwrap();
+            assert!(
+                inst.properties.is_shared(),
+                "Part {i} should already have a shared PropTemplate straight out of rbx_binary"
+            );
+            assert_eq!(inst.properties.get(&ustr("Anchored")), Some(&Variant::Bool(i % 10 != 0)));
+            assert_eq!(inst.properties.get(&ustr("CanCollide")), Some(&Variant::Bool(true)));
+            let want_t = if i == 17 { 0.25_f32 } else { 0.0_f32 };
+            assert_eq!(inst.properties.get(&ustr("Transparency")), Some(&Variant::Float32(want_t)));
+            match inst.properties.get(&ustr("CFrame")) {
+                Some(Variant::CFrame(cf)) => assert_eq!(cf.position.x, i as f32),
+                other => panic!("unexpected CFrame on Part {i}: {other:?}"),
+            }
+        }
+
+        // Verify COW sharing across clone_for_play.
+        let doc = Document::from_place_bytes_owned(bytes, "Test".into()).expect("load doc");
+        let mut play_doc = doc.clone_for_play("Test (Play)".into());
+        let orig_ws = doc.workspace().unwrap();
+        let play_ws = play_doc.workspace().unwrap();
+        let orig_p0 = doc.dom.get_by_ref(orig_ws).unwrap().children()[0];
+        let play_p0 = play_doc.dom.get_by_ref(play_ws).unwrap().children()[0];
+        assert!(
+            play_doc.dom.get_by_ref(play_p0).unwrap().properties.is_own_shared(),
+            "cloned Play instance should share COW OwnProps with edit doc"
+        );
+        // Mutating play_doc must detach via COW and leave edit doc untouched.
+        play_doc
+            .dom
+            .get_by_ref_mut(play_p0)
+            .unwrap()
+            .properties
+            .insert(ustr("Transparency"), Variant::Float32(0.75));
+        assert_eq!(
+            play_doc.dom.get_by_ref(play_p0).unwrap().properties.get(&ustr("Transparency")),
+            Some(&Variant::Float32(0.75))
+        );
+        assert_eq!(
+            doc.dom.get_by_ref(orig_p0).unwrap().properties.get(&ustr("Transparency")),
+            Some(&Variant::Float32(0.0))
+        );
     }
 
     #[test]

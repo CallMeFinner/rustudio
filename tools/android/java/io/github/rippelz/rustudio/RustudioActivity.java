@@ -839,6 +839,34 @@ public class RustudioActivity extends NativeActivity {
                 }
 
                 @Override
+                public boolean performContextMenuAction(int id) {
+                    syncEditableDiff();
+                    resetComposition();
+                    if (id == android.R.id.selectAll) {
+                        queue.add("A:select_all");
+                        return true;
+                    } else if (id == android.R.id.copy) {
+                        queue.add("A:copy");
+                        return true;
+                    } else if (id == android.R.id.cut) {
+                        queue.add("A:cut");
+                        return true;
+                    } else if (id == android.R.id.paste
+                            || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                                    && id == android.R.id.pasteAsPlainText)) {
+                        queue.add("A:paste");
+                        return true;
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && id == android.R.id.undo) {
+                        queue.add("A:undo");
+                        return true;
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && id == android.R.id.redo) {
+                        queue.add("A:redo");
+                        return true;
+                    }
+                    return super.performContextMenuAction(id);
+                }
+
+                @Override
                 public boolean sendKeyEvent(KeyEvent event) {
                     if (event == null) {
                         return false;
@@ -851,6 +879,7 @@ public class RustudioActivity extends NativeActivity {
                     }
                     if (event.getAction() == KeyEvent.ACTION_DOWN) {
                         int code = event.getKeyCode();
+                        String keyPrefix = event.isShiftPressed() ? "KS:" : "K:";
                         if (code == KeyEvent.KEYCODE_DEL) {
                             int selStart = android.text.Selection.getSelectionStart(editable);
                             int selEnd = android.text.Selection.getSelectionEnd(editable);
@@ -882,27 +911,52 @@ public class RustudioActivity extends NativeActivity {
                         } else if (code == KeyEvent.KEYCODE_TAB) {
                             syncEditableDiff();
                             resetComposition();
-                            queue.add("K:tab");
+                            queue.add(keyPrefix + "tab");
                             return true;
                         } else if (code == KeyEvent.KEYCODE_DPAD_LEFT) {
                             syncEditableDiff();
                             resetComposition();
-                            queue.add("K:left");
+                            queue.add(keyPrefix + "left");
                             return true;
                         } else if (code == KeyEvent.KEYCODE_DPAD_RIGHT) {
                             syncEditableDiff();
                             resetComposition();
-                            queue.add("K:right");
+                            queue.add(keyPrefix + "right");
                             return true;
                         } else if (code == KeyEvent.KEYCODE_DPAD_UP) {
                             syncEditableDiff();
                             resetComposition();
-                            queue.add("K:up");
+                            queue.add(keyPrefix + "up");
                             return true;
                         } else if (code == KeyEvent.KEYCODE_DPAD_DOWN) {
                             syncEditableDiff();
                             resetComposition();
-                            queue.add("K:down");
+                            queue.add(keyPrefix + "down");
+                            return true;
+                        } else if (code == KeyEvent.KEYCODE_MOVE_HOME) {
+                            syncEditableDiff();
+                            resetComposition();
+                            queue.add(keyPrefix + "home");
+                            return true;
+                        } else if (code == KeyEvent.KEYCODE_MOVE_END) {
+                            syncEditableDiff();
+                            resetComposition();
+                            queue.add(keyPrefix + "end");
+                            return true;
+                        } else if (code == KeyEvent.KEYCODE_COPY) {
+                            syncEditableDiff();
+                            resetComposition();
+                            queue.add("A:copy");
+                            return true;
+                        } else if (code == KeyEvent.KEYCODE_CUT) {
+                            syncEditableDiff();
+                            resetComposition();
+                            queue.add("A:cut");
+                            return true;
+                        } else if (code == KeyEvent.KEYCODE_PASTE) {
+                            syncEditableDiff();
+                            resetComposition();
+                            queue.add("A:paste");
                             return true;
                         } else if (code == KeyEvent.KEYCODE_ESCAPE) {
                             syncEditableDiff();

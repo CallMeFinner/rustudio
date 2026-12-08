@@ -27,10 +27,102 @@ use crate::props_layout::{Category, Frame, Row};
 pub(crate) const ROW_H: f32 = 21.0;
 pub(crate) const CAT_H: f32 = 25.0;
 pub(crate) const INDENT: f32 = 25.0;
-pub(crate) const DIVIDER: f32 = 0.48;
+pub(crate) const DIVIDER: f32 = 0.50;
+/// Minimum name column width when space allows so common property names like
+/// `MaterialVariant` fit cleanly without clipping.
+const MIN_NAME_COL: f32 = 136.0;
+/// Minimum value column width preserved so narrow panels never starve values.
+const MIN_VALUE_COL: f32 = 104.0;
+/// Upper bound on the name column's share of total width.
+const MAX_NAME_FRAC: f32 = 0.58;
+/// Breathing room between a property label and the vertical column divider.
+const LABEL_RIGHT_PAD: f32 = 6.0;
+
 #[inline]
 fn is_dark_theme() -> bool {
     rustudio_engine::theme::appearance() == rustudio_engine::theme::Appearance::Dark
+}
+
+fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let lum = |c: Color32| {
+        let lin = |ch: u8| {
+            let s = ch as f32 / 255.0;
+            if s <= 0.039_28 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+    };
+    let (la, lb) = (lum(a), lum(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// Ensures foreground text painted on `bg` (e.g. `row_sel()`) maintains strong
+/// WCAG contrast across both dark and light themes.
+fn contrast_fg_on(bg: Color32, base: Color32, text_col: Color32, sel_text: Color32) -> Color32 {
+    if contrast_ratio(base, bg) >= 4.5 {
+        return base;
+    }
+    if contrast_ratio(sel_text, bg) >= contrast_ratio(text_col, bg) {
+        sel_text
+    } else {
+        text_col
+    }
+}
+
+#[inline]
+fn row_sel_fg(base: Color32) -> Color32 {
+    contrast_fg_on(
+        row_sel(),
+        base,
+        text(),
+        rustudio_engine::theme::selection_text(),
+    )
+}
+
+/// Computes the x-coordinate of the vertical divider between the property name
+/// and value columns inside row rect `r`.
+pub(crate) fn divider_x(r: Rect) -> f32 {
+    let w = r.width().max(0.0);
+    let ideal = (w * DIVIDER).round();
+    let max_name = (w - MIN_VALUE_COL).clamp(ideal, (w * MAX_NAME_FRAC).round());
+    let name_w = ideal.max(MIN_NAME_COL.min(max_name));
+    r.min.x + name_w.clamp(0.0, w)
+}
+
+/// 1-px row/column separator line: crisp `divider()` in light theme, Studio's
+/// `band()` colour in dark theme.
+#[inline]
+fn grid_line() -> Color32 {
+    if is_dark_theme() {
+        band()
+    } else {
+        rustudio_engine::theme::divider()
+    }
+}
+
+/// Layouts a single-line property label with clean ellipsis (`…`) truncation
+/// inside `max_width` so text never hard-clips mid-character.
+fn layout_elided_label(
+    ui: &egui::Ui,
+    name: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::single_section(
+        name.to_string(),
+        egui::TextFormat {
+            font_id: font,
+            color,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_width.max(0.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    ui.fonts_mut(|f| f.layout_job(job))
 }
 
 /// Property row primary text colour, derived dynamically from the active UI theme.
@@ -1177,9 +1269,10 @@ impl Editor {
         let row_h = if rustudio_core::rustudio_settings::mobile_ui() { 28.0 } else { ROW_H };
         let (r, resp) = p.row(key, row_h + 1.0);
         let painter = p.ui.painter();
-        painter.line_segment([Pos2::new(r.min.x, r.max.y - 0.5), Pos2::new(r.max.x, r.max.y - 0.5)], Stroke::new(1.0, band()));
-        let div = r.min.x + (r.width() * DIVIDER).round();
-        painter.line_segment([Pos2::new(div, r.min.y), Pos2::new(div, r.max.y)], Stroke::new(1.0, band()));
+        let line_col = grid_line();
+        painter.line_segment([Pos2::new(r.min.x, r.max.y - 0.5), Pos2::new(r.max.x, r.max.y - 0.5)], Stroke::new(1.0, line_col));
+        let div = divider_x(r);
+        painter.line_segment([Pos2::new(div, r.min.y), Pos2::new(div, r.max.y)], Stroke::new(1.0, line_col));
         let value = Rect::from_min_max(Pos2::new(div + 5.0, r.min.y), Pos2::new(r.max.x - 4.0, r.max.y - 1.0));
         (r, value, resp)
     }
@@ -1189,9 +1282,15 @@ impl Editor {
     }
 
     fn name_text_styled(p: &mut Painter, r: Rect, depth: f32, name: &str, color: Color32, arrow: Option<bool>, bold: bool) {
-        // Clipped at the divider, as Studio's name column is.
-        let div = r.min.x + (r.width() * DIVIDER).round();
-        let clip = if depth < 0.0 { r } else { Rect::from_min_max(r.min, Pos2::new(div - 2.0, r.max.y)) };
+        let div = divider_x(r);
+        let (clip, text_right) = if depth < 0.0 {
+            (r, (r.max.x - LABEL_RIGHT_PAD).max(r.min.x))
+        } else {
+            (
+                Rect::from_min_max(r.min, Pos2::new((div - 1.0).max(r.min.x), r.max.y)),
+                (div - LABEL_RIGHT_PAD).max(r.min.x),
+            )
+        };
         let painter = p.ui.painter_at(clip);
         let x = r.min.x + INDENT + depth * 18.0;
         if let Some(open) = arrow {
@@ -1203,7 +1302,33 @@ impl Editor {
         } else {
             FontId::proportional(FONT)
         };
-        painter.text(Pos2::new(x, r.center().y), egui::Align2::LEFT_CENTER, name, font, color);
+        let max_text_w = (text_right - x).max(0.0);
+        if max_text_w > 1.0 {
+            let galley = layout_elided_label(p.ui, name, font, color, max_text_w);
+            let elided = galley.elided;
+            let text_pos = Pos2::new(x, r.center().y - galley.size().y * 0.5);
+            painter.galley(text_pos, galley, color);
+            if elided
+                && depth >= 0.0
+                && !egui::DragAndDrop::has_any_payload(p.ui.ctx())
+                && !p.ui.ctx().egui_is_using_pointer()
+            {
+                let name_rect = Rect::from_min_max(r.min, Pos2::new(div, r.max.y));
+                if p.ui.rect_contains_pointer(name_rect) {
+                    let tip_id = p.ui.id().with(("prop_name_tip", name, r.min.y.to_bits()));
+                    egui::Tooltip::always_open(
+                        p.ui.ctx().clone(),
+                        p.ui.layer_id(),
+                        tip_id,
+                        egui::PopupAnchor::Pointer,
+                    )
+                    .gap(12.0)
+                    .show(|ui| {
+                        ui.label(name);
+                    });
+                }
+            }
+        }
     }
 
     fn value_label(p: &mut Painter, v: Rect, text: &str, color: Color32) {
@@ -1493,9 +1618,10 @@ impl Editor {
         let open = self.props.open_rows.contains(name);
         let (r, v, resp) = Self::cells(p, name);
         self.props.row_rects.insert(name.to_string(), r);
-        if self.props.active_row.as_deref() == Some(name) {
+        let is_active = self.props.active_row.as_deref() == Some(name);
+        if is_active {
             // Studio's selected row: the name cell in the selection blue.
-            let div = r.min.x + (r.width() * DIVIDER).round();
+            let div = divider_x(r);
             p.ui.painter().rect_filled(Rect::from_min_max(r.min, Pos2::new(div, r.max.y - 1.0)), 0.0, row_sel());
         }
         let custom_set = name == "CustomPhysicalProperties" && matches!(value, Some(Variant::Bool(true)));
@@ -1509,7 +1635,8 @@ impl Editor {
                 .then_some(open)
                 .or((matches!(value, Some(Variant::Faces(_))) || name == "ResizeableFaces").then_some(false))
         };
-        Self::name_text_styled(p, r, 0.0, name, color, arrow, bold);
+        let name_color = if is_active { row_sel_fg(color) } else { color };
+        Self::name_text_styled(p, r, 0.0, name, name_color, arrow, bold);
         self.props.drawn.push(name.to_string());
         let on_name = resp.interact_pointer_pos().is_some_and(|q| q.x < v.min.x);
         if resp.clicked() && on_name {
@@ -1541,6 +1668,9 @@ impl Editor {
                     rustudio_engine::ti::paint(painter, br.shrink(1.0), "check", rustudio_engine::theme::panel());
                 } else {
                     painter.rect_filled(br, 2.0, box_off());
+                    if !is_dark_theme() {
+                        painter.rect_stroke(br, 2.0, Stroke::new(1.0, rustudio_engine::theme::divider()), egui::StrokeKind::Inside);
+                    }
                 }
                 if clicked_value && !ro {
                     let next = if mixed { true } else { !*b };
@@ -1856,7 +1986,8 @@ impl Editor {
                                             let bg = if is_sel { row_sel() } else { rustudio_engine::theme::panel_alt() };
                                             ui.painter().rect_filled(r, 0.0, bg);
                                         }
-                                        ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, k, FontId::proportional(FONT), text());
+                                        let fg = if is_sel { row_sel_fg(text()) } else { text() };
+                                        ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, k, FontId::proportional(FONT), fg);
                                         if is_sel && scroll_to_sel {
                                             resp.scroll_to_me(Some(egui::Align::Center));
                                         }
@@ -2148,7 +2279,8 @@ impl Editor {
                                             let bg = if is_sel { row_sel() } else { rustudio_engine::theme::panel_alt() };
                                             ui.painter().rect_filled(r, 0.0, bg);
                                         }
-                                        ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, fam, FontId::proportional(FONT), text());
+                                        let fg = if is_sel { row_sel_fg(text()) } else { text() };
+                                        ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, fam, FontId::proportional(FONT), fg);
                                         if is_sel && clicked_value {
                                             resp.scroll_to_me(Some(egui::Align::Center));
                                         }
@@ -2212,7 +2344,8 @@ impl Editor {
                                         let bg = if is_sel { row_sel() } else { rustudio_engine::theme::panel_alt() };
                                         ui.painter().rect_filled(r, 0.0, bg);
                                     }
-                                    ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, *lbl, FontId::proportional(FONT), text());
+                                    let fg = if is_sel { row_sel_fg(text()) } else { text() };
+                                    ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, *lbl, FontId::proportional(FONT), fg);
                                     if resp.clicked() {
                                         picked_w = Some(*w);
                                     }
@@ -2259,7 +2392,8 @@ impl Editor {
                                         let bg = if is_sel { row_sel() } else { rustudio_engine::theme::panel_alt() };
                                         ui.painter().rect_filled(r, 0.0, bg);
                                     }
-                                    ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, *lbl, FontId::proportional(FONT), text());
+                                    let fg = if is_sel { row_sel_fg(text()) } else { text() };
+                                    ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, *lbl, FontId::proportional(FONT), fg);
                                     if resp.clicked() {
                                         picked_s = Some(*st);
                                     }
@@ -2453,7 +2587,8 @@ impl Editor {
                                     let bg = if is_sel { row_sel() } else { rustudio_engine::theme::panel_alt() };
                                     ui.painter().rect_filled(r, 0.0, bg);
                                 }
-                                ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, "(None)", FontId::proportional(FONT), read_only());
+                                let fg = if is_sel { row_sel_fg(read_only()) } else { read_only() };
+                                ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, "(None)", FontId::proportional(FONT), fg);
                                 if resp.clicked() {
                                     picked = Some((String::new(), None));
                                 }
@@ -2464,7 +2599,8 @@ impl Editor {
                                         let bg = if is_sel { row_sel() } else { rustudio_engine::theme::panel_alt() };
                                         ui.painter().rect_filled(r, 0.0, bg);
                                     }
-                                    ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, vname, FontId::proportional(FONT), text());
+                                    let fg = if is_sel { row_sel_fg(text()) } else { text() };
+                                    ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, vname, FontId::proportional(FONT), fg);
                                     if resp.clicked() {
                                         picked = Some((vname.clone(), None));
                                     }
@@ -2716,7 +2852,8 @@ impl Editor {
         self.ui_rects.insert("props.slider", slider);
         self.ui_rects.insert("props.spin", spin);
         let painter = p.ui.painter().clone();
-        painter.rect_filled(cell, 0.0, ps::SPIN_BG);
+        let spin_bg = if is_dark_theme() { ps::SPIN_BG } else { rustudio_engine::theme::panel_alt() };
+        painter.rect_filled(cell, 0.0, spin_bg);
         let arrows = Rect::from_min_max(Pos2::new(spin.max.x - 12.0, spin.min.y), spin.max);
         let up = Rect::from_min_max(arrows.min, Pos2::new(arrows.max.x, arrows.center().y));
         let down = Rect::from_min_max(Pos2::new(arrows.min.x, arrows.center().y), arrows.max);
@@ -3204,7 +3341,8 @@ impl Editor {
         }
         if tags.is_empty() {
             let (r, _, _) = Self::cells(p, "tags:none");
-            Self::name_text(p, r, -0.5, "No Tags have been added yet", read_only().gamma_multiply(1.6), None);
+            let empty_col = if is_dark_theme() { read_only().gamma_multiply(1.6) } else { read_only() };
+            Self::name_text(p, r, -0.5, "No Tags have been added yet", empty_col, None);
         }
         for t in tags {
             let (r, v, resp) = Self::cells(p, &format!("tag:{t}"));
@@ -3234,7 +3372,8 @@ impl Editor {
         };
         if attrs.is_empty() {
             let (r, _, _) = Self::cells(p, "attrs:none");
-            Self::name_text(p, r, -0.5, "No Attribute has been added yet", read_only().gamma_multiply(1.6), None);
+            let empty_col = if is_dark_theme() { read_only().gamma_multiply(1.6) } else { read_only() };
+            Self::name_text(p, r, -0.5, "No Attribute has been added yet", empty_col, None);
         }
         for (k, v) in attrs {
             let (r, vr, _) = Self::cells(p, &format!("attr:{k}"));
@@ -4854,5 +4993,73 @@ mod tests {
         assert_eq!(c0, c2, "Color row shifted while editing");
         assert_eq!(m0, m2, "Material row shifted down while Color was being edited");
         assert_eq!(v0, v2, "MaterialVariant row shifted down while Color was being edited");
+    }
+
+    #[test]
+    fn divider_and_elision_prevent_mid_character_property_label_clipping() {
+        // Typical desktop/mobile properties width (~250px): MaterialVariant gets room
+        // without starving the value column.
+        let r250 = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(250.0, 22.0));
+        let div250 = super::divider_x(r250);
+        assert!(div250 >= 134.0, "name column should give MaterialVariant breathing room, got {div250}");
+        assert!(r250.max.x - div250 >= 104.0, "value column must not be starved, got {}", r250.max.x - div250);
+
+        // Wide panel (320px): clean 50/50 split.
+        let r320 = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(320.0, 22.0));
+        assert_eq!(super::divider_x(r320), 160.0);
+
+        // Narrow panel (180px): gracefully keeps 50/50 without panicking or starving values.
+        let r180 = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(180.0, 22.0));
+        assert_eq!(super::divider_x(r180), 90.0);
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let max_w_250 = div250 - super::INDENT - super::LABEL_RIGHT_PAD;
+            let mv = super::layout_elided_label(
+                ui,
+                "MaterialVariant",
+                egui::FontId::proportional(super::FONT),
+                egui::Color32::WHITE,
+                max_w_250,
+            );
+            assert!(!mv.elided, "MaterialVariant should fit cleanly at 250px (max_w={max_w_250}, size={:?})", mv.size());
+
+            // Long ScreenGui label at narrow width cleanly elides with '…' instead of hard-clipping.
+            let max_w_narrow = 82.0;
+            let sac = super::layout_elided_label(
+                ui,
+                "SafeAreaCompatibility",
+                egui::FontId::proportional(super::FONT),
+                egui::Color32::WHITE,
+                max_w_narrow,
+            );
+            assert!(sac.elided, "SafeAreaCompatibility must elide at narrow width");
+            assert!(
+                sac.size().x <= max_w_narrow + 1.0,
+                "elided galley must fit within max_width with padding before divider: {} > {}",
+                sac.size().x,
+                max_w_narrow
+            );
+            assert!(
+                sac.rows.first().is_some_and(|row| row.text().ends_with('…')),
+                "elided label must end with ellipsis, got {:?}",
+                sac.rows.first().map(|r| r.text())
+            );
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn row_sel_contrast_keeps_labels_legible_in_light_and_dark_themes() {
+        let light_sel = egui::Color32::from_rgb(0xcc, 0xe2, 0xff);
+        let light_text = egui::Color32::from_rgb(0x1b, 0x1d, 0x22);
+        let fg_light = super::contrast_fg_on(light_sel, egui::Color32::WHITE, light_text, egui::Color32::WHITE);
+        assert_eq!(fg_light, light_text);
+        assert!(super::contrast_ratio(fg_light, light_sel) >= 7.0);
+
+        let dark_sel = egui::Color32::from_rgb(19, 35, 93);
+        let dark_ro = egui::Color32::from_rgb(73, 77, 90);
+        let fg_dark_ro = super::contrast_fg_on(dark_sel, dark_ro, egui::Color32::from_rgb(188, 190, 200), egui::Color32::WHITE);
+        assert!(super::contrast_ratio(fg_dark_ro, dark_sel) >= 7.0);
     }
 }

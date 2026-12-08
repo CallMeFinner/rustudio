@@ -8587,4 +8587,107 @@ pub(crate) mod gizmo_tests {
             "closing MobileDrawer::Terrain must clear terrain_ed.tool so touch look resumes"
         );
     }
+
+    #[test]
+    fn mobile_server_view_gets_full_editor_hud_and_fly_pad() {
+        struct SettingsGuard(Option<bool>);
+        impl Drop for SettingsGuard {
+            fn drop(&mut self) {
+                TEST_MOBILE_UI.with(|c| c.set(self.0));
+            }
+        }
+        let _guard = SettingsGuard(TEST_MOBILE_UI.with(|c| c.replace(Some(true))));
+
+        let (mut app, _r, _) = scale_test_editor(Vec3::new(4.0, 4.0, 4.0), Vec3::new(0.0, 4.0, 0.0));
+        let ed = &mut app.ed;
+        ed.mobile_ui.show_fly_pad = true;
+        ed.start.visible = false;
+
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(844.0, 390.0));
+        let ctx = egui::Context::default();
+        rustudio_engine::ti::install(&ctx);
+        let mut time = 0.0_f64;
+        let mut run_frame = |ed: &mut Editor| {
+            time += 0.016;
+            let raw = egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(time),
+                predicted_dt: 0.016,
+                focused: true,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                ed.mobile_editor_ui(ui, &ctx);
+            });
+            out.textures_delta.clear();
+        };
+
+        // Start Playtest -> joins Client and begins in Client view.
+        ed.game.start_play_joined();
+        assert!(ed.game.is_playing());
+        assert!(ed.mobile_client_playing());
+        assert!(!ed.mobile_server_editor());
+
+        ed.mobile_ui.widget_rects.clear();
+        run_frame(ed);
+        assert!(
+            !ed.mobile_ui.widget_rects.contains_key("tools"),
+            "Client view must not render the edit tools bar"
+        );
+        assert_eq!(
+            ed.mobile_ui.joystick_zone_rect,
+            Rect::NOTHING,
+            "Client view must not render the edit fly pad"
+        );
+
+        // Switch to Server view -> full mobile editor HUD + fly pad + eye toggle appear.
+        ed.show_play_side(rustudio_engine::runtime::Side::Server);
+        assert!(!ed.mobile_client_playing());
+        assert!(ed.mobile_server_editor());
+
+        ed.mobile_ui.widget_rects.clear();
+        run_frame(ed);
+        for wid in ["top_left", "tools", "play_pill", "top_right", "drawers", "view_cube"] {
+            assert!(
+                ed.mobile_ui.widget_rects.get(wid).is_some_and(|r| r.is_positive()),
+                "Server view must render full editor HUD widget `{wid}`, got {:?}",
+                ed.mobile_ui.widget_rects.get(wid)
+            );
+        }
+        assert!(
+            ed.mobile_ui.joystick_zone_rect.is_positive(),
+            "Server view must render the edit fly joystick"
+        );
+        assert!(
+            ed.mobile_ui.altitude_zone_rect.is_positive(),
+            "Server view must render the edit altitude rocker"
+        );
+        let eye_layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("mobile_hud_eye_toggle"));
+        assert!(
+            ctx.memory(|m| m.areas().visible_layer_ids().contains(&eye_layer)),
+            "Server view must render the bottom-right HUD eye toggle"
+        );
+        // Edit-only actions remain disabled while playing; live server tools stay enabled.
+        assert!(!ed.is_mobile_action_enabled(rustudio_core::mobile_layout::MobileAction::CustomizeUi));
+        assert!(!ed.is_mobile_action_enabled(rustudio_core::mobile_layout::MobileAction::DrawerAnim));
+        assert!(ed.is_mobile_action_enabled(rustudio_core::mobile_layout::MobileAction::ToolMove));
+        assert!(ed.is_mobile_action_enabled(rustudio_core::mobile_layout::MobileAction::DrawerExplorer));
+        assert!(ed.is_mobile_action_enabled(rustudio_core::mobile_layout::MobileAction::DrawerTerrain));
+
+        // Hiding HUD via eye button in Server view keeps the Stop/Switch pill reachable.
+        ed.mobile_ui.hud_hidden = true;
+        for _ in 0..25 {
+            run_frame(ed);
+        }
+        let fallback_pill = egui::LayerId::new(egui::Order::Middle, egui::Id::new("mobile_play_top_pill"));
+        assert!(
+            ctx.memory(|m| m.areas().visible_layer_ids().contains(&fallback_pill)),
+            "Server view must keep the Stop/Server-Client pill visible when HUD is hidden"
+        );
+
+        ed.stop_play();
+        assert!(!ed.game.is_playing());
+        assert!(!ed.mobile_server_editor());
+        assert!(!ed.mobile_client_playing());
+    }
 }

@@ -4290,11 +4290,7 @@ impl Gui {
         let p = self.pointer_map.map_or(p, |m| m * p);
         let mut out = Vec::new();
         for h in self.hits.iter().rev() {
-            if h.painted
-                && point_in_quad(&h.quad, p)
-                && h.clip.is_none_or(|c| point_in_quad(&c, p))
-                && !out.contains(&h.r)
-            {
+            if h.painted && point_in_hit(h, p) && !out.contains(&h.r) {
                 out.push(h.r);
             }
         }
