@@ -532,6 +532,8 @@ pub struct Gui {
     /// SurfaceGui / BillboardGui triangles (AlwaysOnTop false) for the
     /// renderer's depth-tested pass, by egui texture (round 23).
     pub world_batches: Vec<rustudio_render::world_gui::GuiBatch>,
+    /// Recycled `GuiBatch` vertex/index allocations reused across frames.
+    pub(crate) world_batch_pool: Vec<rustudio_render::world_gui::GuiBatch>,
     /// ViewportFrames (drawn by the renderer, vf_render.rs): each one's
     /// render size from its last walk, the texture the renderer drew it
     /// into (`set_vf_textures`), the one that walk composited, and the
@@ -685,6 +687,7 @@ pub struct Gui {
     pub defer_screen_shapes: bool,
     pub(crate) deferred_screen: Vec<egui::Shape>,
     pub(crate) deferred_clip: Option<Rect>,
+    pub(crate) deferred_atlas_h: usize,
     /// Single-finger touch-scroll state for `ScrollingFrame`s inside Edit-mode
     /// `CoreGui` and `DockWidgetPluginGui` (`input_pointer`).
     pub(crate) pointer_touch_scroll: Option<(u64, TouchScroll)>,
@@ -719,6 +722,7 @@ pub struct Gui {
     billboard_archive_owner: rustc_hash::FxHashMap<Ref, Ref>,
     /// Recent exact canvas layouts for each billboard.
     billboard_canvases: rustc_hash::FxHashMap<Ref, input::BillboardArchive>,
+    /// Monotonic counter for LRU eviction of `billboard_canvases`.
     /// What a cached ScreenGui's walk read → that ScreenGui: instances whose
     /// properties it read (`cache_owner`) and whose children it listed
     /// (`cache_kids`); per ScreenGui, both lists, to drop them again. A
@@ -2595,11 +2599,63 @@ fn face_file(
 /// RobloxEmoji (Robux/Verified/Premium PUA), TwemojiMozilla (colour emoji,
 /// before Arimo/CJK so emoji render in colour), Arimo (Hebrew/Cyrillic/Greek),
 /// Studio's Noto UI script faces (Arabic, Bengali, Devanagari, Georgian,
-/// Khmer, Myanmar, Sinhala, Thai), Studio's PlatformContent NotoSansCJKjp
-/// (Chinese/Japanese/Korean), then system symbol fonts as a last resort.
+/// Khmer, Myanmar, Sinhala, Thai), Studio's PlatformContent NotoSansCJK
+/// (Chinese/Japanese/Korean) or OS CJK fallback, then system symbol fonts.
 pub(crate) fn fallback_fonts() -> &'static [&'static [u8]] {
-    static FONTS: std::sync::OnceLock<Vec<&'static [u8]>> = std::sync::OnceLock::new();
-    FONTS.get_or_init(|| {
+    static CACHE: std::sync::Mutex<Option<(u64, bool, &'static [&'static [u8]])>> = std::sync::Mutex::new(None);
+    let vfs_gen = rustudio_core::studio_vfs::generation();
+    let studio_ready = rustudio_core::default_scripts::studio_dir().is_some();
+    if let Ok(guard) = CACHE.lock() {
+        if let Some((g, sr, fonts)) = *guard {
+            if g == vfs_gen && sr == studio_ready {
+                return fonts;
+            }
+        }
+    }
+
+    let mut out: Vec<&'static [u8]> = Vec::new();
+    let mut has_cjk = false;
+
+    // 1. Virtual filesystem (Web / bundled Studio content): read content/fonts and
+    //    PlatformContent/pc/fonts directly from studio_vfs.
+    if rustudio_core::studio_vfs::is_loaded() {
+        let base_names = [
+            "content/fonts/BuilderSans-Regular.otf",
+            "content/fonts/SourceSansPro-Regular.ttf",
+            "content/fonts/RobloxEmoji.ttf",
+            "content/fonts/TwemojiMozilla.ttf",
+            "content/fonts/Arimo-Regular.ttf",
+        ];
+        for rel in base_names {
+            if let Some(bytes) = rustudio_core::studio_vfs::read_studio(rel) {
+                out.push(Box::leak(bytes.as_slice().to_vec().into_boxed_slice()));
+            }
+        }
+        let mut scripts: Vec<String> = rustudio_core::studio_vfs::list_dir("content/fonts")
+            .into_iter()
+            .filter_map(|(name, is_dir)| {
+                (!is_dir && (name.starts_with("NotoSans") || name.starts_with("NotoNaskh")))
+                    .then_some(name)
+            })
+            .collect();
+        scripts.sort();
+        for name in scripts {
+            if let Some(bytes) = rustudio_core::studio_vfs::read_studio(&format!("content/fonts/{name}")) {
+                out.push(Box::leak(bytes.as_slice().to_vec().into_boxed_slice()));
+            }
+        }
+        let mut cjk_vfs: Vec<String> = rustudio_core::studio_vfs::list_dir("PlatformContent/pc/fonts")
+            .into_iter()
+            .filter_map(|(name, is_dir)| (!is_dir && name.starts_with("NotoSansCJK")).then_some(name))
+            .collect();
+        cjk_vfs.sort();
+        for name in cjk_vfs {
+            if let Some(bytes) = rustudio_core::studio_vfs::read_studio(&format!("PlatformContent/pc/fonts/{name}")) {
+                out.push(Box::leak(bytes.as_slice().to_vec().into_boxed_slice()));
+                has_cjk = true;
+            }
+        }
+    } else {
         let content = rustudio_core::assets::content_dir().join("fonts");
         let mut files: Vec<std::path::PathBuf> = [
             "BuilderSans-Regular.otf",
@@ -2625,14 +2681,51 @@ pub(crate) fn fallback_fonts() -> &'static [&'static [u8]] {
             .unwrap_or_default();
         scripts.sort();
         files.extend(scripts);
-        if let Some(studio) = rustudio_core::default_scripts::studio_dir()
-            .or_else(|| rustudio_core::assets::content_dir().parent().map(|p| p.to_path_buf()))
-        {
-            let cjk = studio.join("PlatformContent/pc/fonts/NotoSansCJKjp-Regular.otf");
-            if cjk.is_file() {
-                files.push(cjk);
+
+        let studio_root = rustudio_core::default_scripts::studio_dir().or_else(|| {
+            let c = rustudio_core::assets::content_dir();
+            std::fs::canonicalize(&c)
+                .unwrap_or(c)
+                .parent()
+                .map(|p| p.to_path_buf())
+        });
+        if let Some(studio) = studio_root {
+            let pc_fonts = studio.join("PlatformContent/pc/fonts");
+            let mut cjk_files: Vec<std::path::PathBuf> = std::fs::read_dir(&pc_fonts)
+                .map(|d| {
+                    d.flatten()
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            p.is_file()
+                                && p.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(|n| n.starts_with("NotoSansCJK"))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            cjk_files.sort();
+            if cjk_files.is_empty() {
+                let cjk = pc_fonts.join("NotoSansCJKjp-Regular.otf");
+                if cjk.is_file() {
+                    cjk_files.push(cjk);
+                }
+            }
+            if !cjk_files.is_empty() {
+                has_cjk = true;
+                files.extend(cjk_files);
             }
         }
+
+        // If Studio's PlatformContent CJK font isn't present, fall back to a
+        // verified system CJK font so Chinese/Japanese/Korean text never renders as tofu.
+        if !has_cjk {
+            if let Some(cjk_sys) = rustudio_core::platform::cjk_fallback_font_file() {
+                files.push(cjk_sys);
+                has_cjk = true;
+            }
+        }
+
         #[cfg(any(target_os = "ios", target_os = "android"))]
         let mut sys_budget: u64 = 8 * 1024 * 1024;
         for p in rustudio_core::platform::fallback_font_files().iter().map(std::path::PathBuf::from) {
@@ -2656,12 +2749,21 @@ pub(crate) fn fallback_fonts() -> &'static [&'static [u8]] {
             }
             files.push(p);
         }
-        files
-            .iter()
-            .filter_map(|p| std::fs::read(p).ok())
-            .map(|b| &*Box::leak(b.into_boxed_slice()))
-            .collect()
-    })
+        let _ = has_cjk;
+        for p in &files {
+            if let Ok(b) = std::fs::read(p) {
+                if !b.is_empty() {
+                    out.push(Box::leak(b.into_boxed_slice()));
+                }
+            }
+        }
+    }
+
+    let leaked: &'static [&'static [u8]] = Box::leak(out.into_boxed_slice());
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((vfs_gen, studio_ready, leaked));
+    }
+    leaked
 }
 
 /// Shared `FontData` for a fallback font with Roblox Studio's per-face

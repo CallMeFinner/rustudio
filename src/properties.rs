@@ -302,12 +302,21 @@ fn has_prop(class: &str, name: &str) -> bool {
             return true;
         }
     }
-    // Fall back to the Studio API dump for properties omitted from rbx_reflection_database
-    // (such as MaterialService.<Material>Name overrides).
-    class == "MaterialService"
-        && rustudio_core::api::get()
-            .and_then(|api| api.classes.get(class))
-            .is_some_and(|k| k.members.contains_key(name))
+    // Fall back to the Studio API dump for newer properties omitted from
+    // rbx_reflection_database (e.g. Folder.IconTint, MaterialService.<Material>Name).
+    if let Some(api) = rustudio_core::api::get() {
+        let mut cur = Some(class);
+        while let Some(c) = cur {
+            let Some(k) = api.classes.get(c) else { break };
+            if let Some(m) = k.members.get(name) {
+                if m.kind == rustudio_core::api::Kind::Property {
+                    return true;
+                }
+            }
+            cur = k.superclass.as_deref();
+        }
+    }
+    false
 }
 
 /// Timeout (seconds) before an enum dropdown's type-ahead search buffer resets,
@@ -4084,45 +4093,89 @@ fn is_non_default(class: &str, name: &str, value: &Variant, ro: bool) -> bool {
 }
 
 /// A property with no stored value and no default in the reflection
-/// database (IgnoreGuiInset, AbsoluteSize…): the empty value of its type.
+/// database (IgnoreGuiInset, AbsoluteSize, Folder.IconTint…): the empty value of its type.
 fn typed_empty(class: &str, prop: &str) -> Option<Variant> {
     use rbx_dom_weak::types::VariantType as T;
     let db = doc::db();
-    let desc = db.classes.get(class)?;
-    let dt = db.superclasses_iter(desc).find_map(|c| Some(&c.properties.get(prop)?.data_type))?;
-    match dt {
-        rbx_reflection::DataType::Enum(_) => Some(Variant::Enum(Enum::from_u32(0))),
-        rbx_reflection::DataType::Value(ty) => Some(match ty {
-            T::Bool => Variant::Bool(false),
-            T::Float32 => Variant::Float32(0.0),
-            T::Float64 => Variant::Float64(0.0),
-            T::Int32 => Variant::Int32(0),
-            T::Int64 => Variant::Int64(0),
-            T::String => Variant::String(String::new()),
-            T::Vector2 => Variant::Vector2(Vector2::new(0.0, 0.0)),
-            T::Vector3 => Variant::Vector3(rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0)),
-            T::UDim => Variant::UDim(UDim::new(0.0, 0)),
-            T::UDim2 => Variant::UDim2(UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0))),
-            T::Rect => Variant::Rect(RbxRect::new(Vector2::new(0.0, 0.0), Vector2::new(0.0, 0.0))),
-            T::NumberRange => Variant::NumberRange(NumberRange::new(0.0, 0.0)),
-            T::NumberSequence => Variant::NumberSequence(NumberSequence {
-                keypoints: vec![NumberSequenceKeypoint::new(0.0, 0.0, 0.0), NumberSequenceKeypoint::new(1.0, 0.0, 0.0)],
-            }),
-            T::ColorSequence => Variant::ColorSequence(ColorSequence {
-                keypoints: vec![
-                    ColorSequenceKeypoint::new(0.0, Color3::new(1.0, 1.0, 1.0)),
-                    ColorSequenceKeypoint::new(1.0, Color3::new(1.0, 1.0, 1.0)),
-                ],
-            }),
-            T::Color3 => Variant::Color3(Color3::new(1.0, 1.0, 1.0)),
-            T::Font => Variant::Font(RbxFont::regular("rbxasset://fonts/families/SourceSansPro.json")),
-            T::Ref => Variant::Ref(Ref::none()),
-            T::Content => Variant::Content(rbx_dom_weak::types::Content::from(String::new())),
-            T::ContentId => Variant::ContentId(String::new().into()),
-            _ => return None,
-        }),
-        _ => None,
+    if let Some(desc) = db.classes.get(class) {
+        if let Some(dt) = db.superclasses_iter(desc).find_map(|c| Some(&c.properties.get(prop)?.data_type)) {
+            return match dt {
+                rbx_reflection::DataType::Enum(_) => Some(Variant::Enum(Enum::from_u32(0))),
+                rbx_reflection::DataType::Value(ty) => Some(match ty {
+                    T::Bool => Variant::Bool(false),
+                    T::Float32 => Variant::Float32(0.0),
+                    T::Float64 => Variant::Float64(0.0),
+                    T::Int32 => Variant::Int32(0),
+                    T::Int64 => Variant::Int64(0),
+                    T::String => Variant::String(String::new()),
+                    T::Vector2 => Variant::Vector2(Vector2::new(0.0, 0.0)),
+                    T::Vector3 => Variant::Vector3(rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0)),
+                    T::UDim => Variant::UDim(UDim::new(0.0, 0)),
+                    T::UDim2 => Variant::UDim2(UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0))),
+                    T::Rect => Variant::Rect(RbxRect::new(Vector2::new(0.0, 0.0), Vector2::new(0.0, 0.0))),
+                    T::NumberRange => Variant::NumberRange(NumberRange::new(0.0, 0.0)),
+                    T::NumberSequence => Variant::NumberSequence(NumberSequence {
+                        keypoints: vec![NumberSequenceKeypoint::new(0.0, 0.0, 0.0), NumberSequenceKeypoint::new(1.0, 0.0, 0.0)],
+                    }),
+                    T::ColorSequence => Variant::ColorSequence(ColorSequence {
+                        keypoints: vec![
+                            ColorSequenceKeypoint::new(0.0, Color3::new(1.0, 1.0, 1.0)),
+                            ColorSequenceKeypoint::new(1.0, Color3::new(1.0, 1.0, 1.0)),
+                        ],
+                    }),
+                    T::Color3 => Variant::Color3(Color3::new(1.0, 1.0, 1.0)),
+                    T::Font => Variant::Font(RbxFont::regular("rbxasset://fonts/families/SourceSansPro.json")),
+                    T::Ref => Variant::Ref(Ref::none()),
+                    T::Content => Variant::Content(rbx_dom_weak::types::Content::from(String::new())),
+                    T::ContentId => Variant::ContentId(String::new().into()),
+                    _ => return None,
+                }),
+                _ => None,
+            };
+        }
     }
+    // Fall back to the Studio API dump when rbx_reflection_database predates the property
+    // (e.g. Folder.IconTint: Color3).
+    let api = rustudio_core::api::get()?;
+    let mut cur = Some(class);
+    while let Some(c) = cur {
+        let k = api.classes.get(c)?;
+        if let Some(m) = k.members.get(prop) {
+            let (cat, ty_name) = m.value_type.as_ref().map(|(a, b)| (a.as_str(), b.as_str()))?;
+            return match (cat, ty_name) {
+                ("Enum", _) => Some(Variant::Enum(Enum::from_u32(0))),
+                ("Class", _) => Some(Variant::Ref(Ref::none())),
+                ("Primitive", "bool") => Some(Variant::Bool(false)),
+                ("Primitive", "float") => Some(Variant::Float32(0.0)),
+                ("Primitive", "double") => Some(Variant::Float64(0.0)),
+                ("Primitive", "int") => Some(Variant::Int32(0)),
+                ("Primitive", "int64") => Some(Variant::Int64(0)),
+                ("Primitive", "string") => Some(Variant::String(String::new())),
+                ("DataType", "Color3") => Some(Variant::Color3(Color3::new(1.0, 1.0, 1.0))),
+                ("DataType", "Vector2") => Some(Variant::Vector2(Vector2::new(0.0, 0.0))),
+                ("DataType", "Vector3") => Some(Variant::Vector3(rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0))),
+                ("DataType", "UDim") => Some(Variant::UDim(UDim::new(0.0, 0))),
+                ("DataType", "UDim2") => Some(Variant::UDim2(UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0)))),
+                ("DataType", "Rect") => Some(Variant::Rect(RbxRect::new(Vector2::new(0.0, 0.0), Vector2::new(0.0, 0.0)))),
+                ("DataType", "NumberRange") => Some(Variant::NumberRange(NumberRange::new(0.0, 0.0))),
+                ("DataType", "NumberSequence") => Some(Variant::NumberSequence(NumberSequence {
+                    keypoints: vec![NumberSequenceKeypoint::new(0.0, 0.0, 0.0), NumberSequenceKeypoint::new(1.0, 0.0, 0.0)],
+                })),
+                ("DataType", "ColorSequence") => Some(Variant::ColorSequence(ColorSequence {
+                    keypoints: vec![
+                        ColorSequenceKeypoint::new(0.0, Color3::new(1.0, 1.0, 1.0)),
+                        ColorSequenceKeypoint::new(1.0, Color3::new(1.0, 1.0, 1.0)),
+                    ],
+                })),
+                ("DataType", "Font") => Some(Variant::Font(RbxFont::regular("rbxasset://fonts/families/SourceSansPro.json"))),
+                ("DataType", "Content") => Some(Variant::Content(rbx_dom_weak::types::Content::from(String::new()))),
+                ("DataType", "ContentId") => Some(Variant::ContentId(String::new().into())),
+                _ => None,
+            };
+        }
+        cur = k.superclass.as_deref();
+    }
+    None
 }
 
 /// Studio's single-number UDim heuristic: `|v| <= 1.0` or containing `'.'` is treated as Scale;
@@ -5061,5 +5114,19 @@ mod tests {
         let dark_ro = egui::Color32::from_rgb(73, 77, 90);
         let fg_dark_ro = super::contrast_fg_on(dark_sel, dark_ro, egui::Color32::from_rgb(188, 190, 200), egui::Color32::WHITE);
         assert!(super::contrast_ratio(fg_dark_ro, dark_sel) >= 7.0);
+    }
+
+    #[test]
+    fn folder_icon_tint_resolves_as_editable_color3() {
+        assert!(
+            super::has_prop("Folder", "IconTint"),
+            "Folder.IconTint must be recognized via API dump fallback"
+        );
+        match super::typed_empty("Folder", "IconTint") {
+            Some(rbx_types::Variant::Color3(c)) => {
+                assert!((c.r - 1.0).abs() < 1e-5 && (c.g - 1.0).abs() < 1e-5 && (c.b - 1.0).abs() < 1e-5);
+            }
+            other => panic!("expected Color3 default for Folder.IconTint, got {other:?}"),
+        }
     }
 }

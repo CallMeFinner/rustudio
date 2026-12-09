@@ -603,6 +603,31 @@ mod tests {
     }
 
     #[test]
+    fn proportional_and_monospace_fall_back_to_cjk_font() {
+        let has_studio_cjk = rustudio_core::default_scripts::studio_dir()
+            .map(|s| s.join("PlatformContent/pc/fonts/NotoSansCJKjp-Regular.otf").is_file())
+            .unwrap_or(false);
+        let has_sys_cjk = rustudio_core::platform::cjk_fallback_font_file().is_some();
+        if !has_studio_cjk && !has_sys_cjk {
+            return;
+        }
+        let ctx = egui::Context::default();
+        ctx.set_fonts(build_font_definitions(&FontPackOverrides::default()));
+        // Chinese group name sample (escaped to keep source ASCII).
+        let sample = "\u{4E2D}\u{6587}\u{6D4B}\u{8BD5}\u{7FA4}\u{7EC4}";
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                let id = FontId::new(20.0, family.clone());
+                assert!(
+                    ui.ctx().fonts_mut(|f| f.has_glyphs(&id, sample)),
+                    "{family:?} cannot render CJK sample"
+                );
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
     fn icon_overlay_custom_codepoints_fall_back_to_tabler() {
         let rev0 = icon_pack_rev();
         let custom_cp = char::from_u32(0xea99).unwrap();

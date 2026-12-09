@@ -892,6 +892,7 @@ impl Gui {
         out: &mut [Shape],
         world_parts: &mut [WorldPart],
         surface_jobs: &mut [SurfaceJob],
+        items: &mut [walk::Item],
     ) {
         let (cur_atlas, cur_fill, cur_gen) = ctx.fonts(|f| {
             (
@@ -939,10 +940,32 @@ impl Gui {
                     }
                 }
             }
+            // Memoized items collected into `items` before the atlas grew share an
+            // `Arc<OnceLock>` with `self.memo`, so `Arc::get_mut` in `rescale_font_uvs`
+            // drops the memo entry without rescaling them. Clone & rescale any already
+            // tessellated font-atlas mesh on `items` so it matches `cur_atlas[1]`.
+            for it in items.iter_mut() {
+                if let Some(Some((b, m))) = it.tess.get() {
+                    if m.texture_id == egui::TextureId::default() {
+                        let mut rescaled = (**m).clone();
+                        for v in &mut rescaled.vertices {
+                            v.uv.y *= s;
+                        }
+                        let cell = std::sync::OnceLock::new();
+                        let _ = cell.set(Some((*b, Arc::new(rescaled))));
+                        it.tess = Arc::new(cell);
+                    }
+                }
+            }
             self.rescale_font_uvs(s);
             self.cache_with.atlas = cur_atlas;
             self.cache_with.fill = cur_fill;
         } else if cur_gen != *atlas_gen {
+            for it in items.iter_mut() {
+                if it.tess.get().is_some() {
+                    it.tess = Arc::new(std::sync::OnceLock::new());
+                }
+            }
             self.memo.clear();
             self.cache.clear();
             self.clear_billboard_canvases();
@@ -2107,6 +2130,7 @@ impl Gui {
                         &mut out,
                         &mut world_parts,
                         &mut surface_jobs,
+                        &mut items,
                     );
                     let _tess = rustudio_core::bench::scope("gui_tessellate");
                     let mut citems = Vec::with_capacity(items.len());
@@ -2387,6 +2411,7 @@ impl Gui {
                 &mut out,
                 &mut world_parts[..humanoids_start],
                 &mut surface_jobs,
+                &mut [],
             );
             if !overlay_shapes.is_empty() {
                 let at = screen_out_start.unwrap_or(out.len());
@@ -2513,9 +2538,11 @@ impl Gui {
             if let Some(at) = screen_out_start {
                 self.deferred_screen = out.split_off(at);
                 self.deferred_clip = Some(screen);
+                self.deferred_atlas_h = atlas[1];
             } else {
                 self.deferred_screen.clear();
                 self.deferred_clip = None;
+                self.deferred_atlas_h = 0;
             }
         }
         clipped.extend(out);
@@ -2525,9 +2552,25 @@ impl Gui {
     /// enabled (used by the edit viewport so `CoreGui` `ScreenGui`s render
     /// above Studio's 3D gizmos and ViewCube).
     pub fn flush_deferred_screen(&mut self, painter: &egui::Painter) {
-        let shapes = std::mem::take(&mut self.deferred_screen);
+        let mut shapes = std::mem::take(&mut self.deferred_screen);
+        let saved_h = std::mem::take(&mut self.deferred_atlas_h);
         if let Some(clip) = self.deferred_clip.take() {
             if !shapes.is_empty() {
+                if saved_h > 0 {
+                    let cur_h = painter.ctx().fonts(|f| f.font_image_size()[1]);
+                    if cur_h > saved_h && (cur_h / saved_h).is_power_of_two() && cur_h % saved_h == 0 {
+                        let s = saved_h as f32 / cur_h as f32;
+                        for shape in &mut shapes {
+                            if let Shape::Mesh(m) = shape {
+                                if m.texture_id == egui::TextureId::default() {
+                                    for v in &mut Arc::make_mut(m).vertices {
+                                        v.uv.y *= s;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 painter.with_clip_rect(clip).extend(shapes);
             }
         }
