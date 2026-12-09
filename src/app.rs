@@ -4770,6 +4770,7 @@ impl eframe::App for RustudioApp {
             let ribbon_layer = self.ed.hud.ribbon_layer;
             let stick_zone = self.ed.mobile_ui.joystick_zone_rect;
             let alt_zone = self.ed.mobile_ui.altitude_zone_rect;
+            let vc_pill = self.ed.mobile_ui.virtual_cursor.pill_rect;
             let assistant_select_rect = ctx.data(|d| {
                 d.get_temp::<egui::Rect>(egui::Id::new(crate::assistant::ui::ASSISTANT_SELECT_RECT_KEY))
             });
@@ -4786,6 +4787,7 @@ impl eframe::App for RustudioApp {
                 if block_scroll
                     || stick_zone.contains(pos)
                     || alt_zone.contains(pos)
+                    || vc_pill.contains(pos)
                     || self.ed.plugin_ui.open_widget_contains(pos)
                     || self.ed.plugin_ui.core_gui_at(pos)
                     || self.ed.plugin_ui.core_adornment_at(pos, 14.0)
@@ -4877,6 +4879,10 @@ impl eframe::App for RustudioApp {
         if let Some(u) = self.ed.harness.ui_shots.as_mut() {
             u.inject(raw);
         }
+        self.ed
+            .mobile_ui
+            .virtual_cursor
+            .inject_into_raw_input(raw);
         let game_owns_tab = self.ed.game.play_game_input()
             || (self.ed.game.is_multi_window() && self.ed.game.focused_play_client().is_some());
         if game_owns_tab && ctx.memory(|m| m.focused().is_none()) {

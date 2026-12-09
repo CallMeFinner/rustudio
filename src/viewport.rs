@@ -2350,15 +2350,20 @@ impl Editor {
             && !driving
             && !self.mobile_ui.customize_mode
             && self.mobile_ui.virtual_cursor.enabled;
+        self.mobile_ui.virtual_cursor.viewport_rect = rect;
+        self.mobile_ui.virtual_cursor.viewport_layer_id = Some(ui.layer_id());
         let vc_pos = self.mobile_ui.virtual_cursor_pos;
-        let vc_in_vp = vc_enabled && rect.contains(vc_pos);
+        let vc_pill_rect = self.mobile_ui.virtual_cursor.pill_rect;
+        let vc_in_vp = vc_enabled
+            && rect.contains(vc_pos)
+            && !vc_pill_rect.contains(vc_pos)
+            && is_viewport_layer(self, vc_pos);
         let vc_lmb_pressed = vc_in_vp && self.mobile_ui.virtual_cursor.lmb_pressed;
         let vc_lmb_down = vc_in_vp && self.mobile_ui.virtual_cursor.lmb_down;
         let vc_lmb_released = vc_enabled && self.mobile_ui.virtual_cursor.lmb_released;
         let vc_lmb_clicked = vc_in_vp && self.mobile_ui.virtual_cursor.lmb_clicked;
         let vc_rmb_clicked = vc_in_vp && self.mobile_ui.virtual_cursor.rmb_clicked;
         let vc_moved = vc_in_vp && self.mobile_ui.virtual_cursor.moved;
-        let vc_pill_rect = self.mobile_ui.virtual_cursor.pill_rect;
         let ptr_on_vc_pill = active_ptr.is_some_and(|p| vc_pill_rect.contains(p));
         let vc_driving = vc_in_vp
             && (vc_lmb_pressed
@@ -2989,15 +2994,15 @@ impl Editor {
                         self.mobile_ui.virtual_cursor.viewport_drag_active = true;
                     }
                 } else if touch_look_mode && !vc_start_drag {
-                    // On touchscreens / Mobile UI, dragging an already-selected unlocked
-                    // part free-drags it across surfaces while locking camera orbit;
-                    // dragging anywhere else rotates the camera instead of box-selecting
-                    // or accidentally dragging unselected parts (like the Baseplate).
+                    // On touchscreens / Mobile UI, only allow instant 1-finger free-drag
+                    // of a selected part in `Tool::Select`. In Move/Scale/Rotate/Transform,
+                    // gizmo handles manipulate the part while dragging anywhere off a handle
+                    // (even over the selected part body) cleanly orbits the camera.
                     let can_touch_drag_part = !self.mobile_ui.joystick_active
                         && self.mobile_ui.altitude_touch.is_none()
                         && self.mobile_ui.viewport_touches.len() <= 1
                         && self.screen_gui_at(p).is_none()
-                        && matches!(self.tool, Tool::Select | Tool::Move | Tool::Scale | Tool::Rotate | Tool::Transform)
+                        && self.tool == Tool::Select
                         && self.is_selected_draggable_at(rect, p);
                     if can_touch_drag_part && self.start_part_drag(rect, p, false) {
                         self.mobile_ui.context_popover = None;
@@ -3291,10 +3296,7 @@ impl Editor {
                                 && !box_select_active
                                 && !self.mobile_ui.joystick_active
                                 && self.mobile_ui.altitude_touch.is_none()
-                                && matches!(
-                                    self.tool,
-                                    Tool::Select | Tool::Move | Tool::Scale | Tool::Rotate | Tool::Transform
-                                )
+                                && self.tool == Tool::Select
                                 && self.screen_gui_at(pos).is_none()
                                 && self.is_selected_draggable_at(rect, pos);
                             if self.mobile_ui.viewport_touches.len() == 1 {
