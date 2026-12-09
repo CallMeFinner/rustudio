@@ -4857,6 +4857,16 @@ impl eframe::App for RustudioApp {
             let assistant_input_rect = ctx.data(|d| {
                 d.get_temp::<egui::Rect>(egui::Id::new(crate::assistant::ui::ASSISTANT_INPUT_RECT_KEY))
             });
+            let anim_timeline_no_scroll = ctx.data(|d| {
+                d.get_temp::<egui::Rect>(egui::Id::new(
+                    crate::anim_editor::ui_main::ANIM_TIMELINE_NO_SCROLL_RECT_KEY,
+                ))
+            });
+            let mcp_no_scroll_rects = ctx.data(|d| {
+                d.get_temp::<Vec<egui::Rect>>(egui::Id::new(
+                    crate::mcp::ui::MCP_NO_SCROLL_RECTS_KEY,
+                ))
+            });
             let explorer_dragging = crate::explorer::explorer_drag_active(ctx);
             let desktop_dock = !rustudio_core::rustudio_settings::mobile_ui();
             let block_scroll = self.ed.mobile_ui.customize_mode
@@ -4876,6 +4886,10 @@ impl eframe::App for RustudioApp {
                         && self.ed.output_view.last_log_rect.is_some_and(|r| r.contains(pos)))
                     || assistant_select_rect.is_some_and(|r| r.contains(pos))
                     || assistant_input_rect.is_some_and(|r| r.contains(pos))
+                    || anim_timeline_no_scroll.is_some_and(|r| r.contains(pos))
+                    || mcp_no_scroll_rects
+                        .as_ref()
+                        .is_some_and(|rs| rs.iter().any(|r| r.contains(pos)))
                     || (desktop_dock && dock_separator_contains(&self.dock, pos))
                 {
                     return false;

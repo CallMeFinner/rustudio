@@ -854,7 +854,7 @@ impl Editor {
         p: Pos2,
         exclude: Option<Handle>,
     ) -> Option<Handle> {
-        let touch = cfg!(target_os = "android")
+        let touch = cfg!(any(target_os = "android", target_os = "ios"))
             || rustudio_core::rustudio_settings::mobile_ui()
             || rustudio_core::rustudio_settings::touch_device();
         let hit_px = if touch {
@@ -2423,7 +2423,7 @@ impl Editor {
         // nor on touchscreens where fingers don't hover and dragging the camera
         // would otherwise flash hover highlights over every part under the thumb.)
         let in_play = driving;
-        let touch_ui = cfg!(target_os = "android")
+        let touch_ui = cfg!(any(target_os = "android", target_os = "ios"))
             || rustudio_core::rustudio_settings::mobile_ui()
             || rustudio_core::rustudio_settings::touch_device();
         let roblox_dragger_idle = !self.native_tool_loaded(crate::plugin_host::builtin_suite::DRAGGERS_ID)
@@ -2673,7 +2673,7 @@ impl Editor {
         let has_raw_touch = ctx.input(|i| {
             i.any_touches() || i.events.iter().any(|ev| matches!(ev, egui::Event::Touch { .. }))
         });
-        let touch_look_mode = cfg!(target_os = "android")
+        let touch_look_mode = cfg!(any(target_os = "android", target_os = "ios"))
             || mobile_on
             || touch_dev
             || (desktop_fly_pad && has_raw_touch);
@@ -3800,7 +3800,7 @@ impl Editor {
             }
         }
         if let Some(pick) = self.props.ref_pick.as_ref() {
-            let msg = if cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui() {
+            let msg = if cfg!(any(target_os = "android", target_os = "ios")) || rustudio_core::rustudio_settings::mobile_ui() {
                 format!("Pick {} for {} — tap in Explorer or Viewport", pick.expected_class, pick.prop)
             } else {
                 format!(
