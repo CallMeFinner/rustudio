@@ -250,6 +250,10 @@ pub struct Document {
     redo: Vec<Command>,
     /// Bumped on every change; the renderer and panels cache against it.
     pub revision: u64,
+    /// Bumped only on real place-content edits (excluding CoreGui/PluginGui
+    /// unsaved services, Studio's local Camera, and render-only `mark_all()`),
+    /// so Team Create auto-reconnect isn't paused by background UI/plugin ticks.
+    pub place_revision: u64,
     saved_revision: u64,
     pub selection: Vec<Ref>,
     /// Unique per document (a play copy gets a new one).
@@ -1316,6 +1320,7 @@ impl Document {
             undo: Vec::new(),
             redo: Vec::new(),
             revision: 1,
+            place_revision: 1,
             saved_revision: 1,
             selection: Vec::new(),
             id: NEXT_DOC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -1347,13 +1352,17 @@ impl Document {
     /// Notes a property change (and bumps the revision).
     pub fn mark_prop(&mut self, r: Ref, name: Ustr) {
         self.revision += 1;
+        let in_unsaved = in_unsaved_service(self, r);
+        if !in_unsaved && self.dom.get_by_ref(r).is_none_or(|i| i.class.as_str() != "Camera") {
+            self.place_revision = self.place_revision.wrapping_add(1);
+        }
         let s = name.as_str();
         if s == "Name" {
             self.tree_revision += 1;
-            if !in_unsaved_service(self, r) {
+            if !in_unsaved {
                 self.place_tree_revision += 1;
             }
-        } else if s == "Attributes" && !in_unsaved_service(self, r) {
+        } else if s == "Attributes" && !in_unsaved {
             self.place_attributes_revision += 1;
         }
         let mark = Mark::Prop(r, name);
@@ -1369,6 +1378,7 @@ impl Document {
         self.tree_revision += 1;
         self.structure_revision += 1;
         if !in_unsaved_service(self, r) {
+            self.place_revision = self.place_revision.wrapping_add(1);
             self.place_tree_revision += 1;
             self.place_attributes_revision += 1;
         }
@@ -3544,6 +3554,7 @@ impl Document {
             self.apply(c, false);
         }
         self.revision += 1;
+        self.place_revision = self.place_revision.wrapping_add(1);
         self.selection = cmd.sel_before.clone();
         self.prune_selection();
         let label = cmd.display.clone().unwrap_or_else(|| cmd.label.clone());
@@ -3558,6 +3569,7 @@ impl Document {
             self.apply(c, true);
         }
         self.revision += 1;
+        self.place_revision = self.place_revision.wrapping_add(1);
         self.selection = cmd.sel_after.clone();
         self.prune_selection();
         let label = cmd.display.clone().unwrap_or_else(|| cmd.label.clone());
@@ -7461,5 +7473,30 @@ mod spill_tests {
         assert_eq!(doc.dom.get_by_ref(model).unwrap().properties.get(&ustr("HistoryId")), Some(&Variant::UniqueId(hid)));
         assert_eq!(doc.dom.get_by_ref(part).unwrap().properties.get(&ustr("UniqueId")), Some(&Variant::UniqueId(child_uid)));
         assert_eq!(doc.dom.get_by_ref(part).unwrap().properties.get(&ustr("HistoryId")), Some(&Variant::UniqueId(child_hid)));
+    }
+
+    #[test]
+    fn place_revision_ignores_core_gui_camera_and_mark_all() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let core_gui = doc.dom.insert(doc.dom.root_ref(), InstanceBuilder::new("CoreGui").with_name("CoreGui"));
+        let widget = doc.dom.insert(core_gui, InstanceBuilder::new("Frame").with_name("ViewCube"));
+        let cam = doc.dom.insert(ws, InstanceBuilder::new("Camera").with_name("Camera"));
+        let part = doc.dom.insert(ws, InstanceBuilder::new("Part").with_name("Block"));
+
+        let base = doc.place_revision;
+        // Unsaved-service plugin ticks, Camera updates, and render-only mark_all()
+        // bump `revision` for rendering/caches but must NOT bump `place_revision`.
+        doc.mark_prop(widget, ustr("Position"));
+        doc.mark_tree(widget);
+        doc.mark_prop(cam, ustr("CFrame"));
+        doc.mark_all();
+        assert_eq!(doc.place_revision, base);
+
+        // Real place edits MUST bump `place_revision`.
+        doc.mark_prop(part, ustr("Anchored"));
+        assert_eq!(doc.place_revision, base + 1);
+        doc.mark_tree(part);
+        assert_eq!(doc.place_revision, base + 2);
     }
 }

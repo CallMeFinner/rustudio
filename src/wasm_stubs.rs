@@ -1316,7 +1316,7 @@ impl Editor {
                 self.cloud.live_reconnect = None;
                 return;
             }
-            if self.game.doc.revision != rec.disconnect_revision {
+            if self.game.doc.place_revision != rec.disconnect_revision {
                 self.cloud.live_reconnect = None;
                 self.warn("Team Create auto-reconnect cancelled to preserve your local edits.");
                 return;
@@ -2383,7 +2383,7 @@ impl Editor {
                             place: live.place,
                             origin: live.origin.clone(),
                             doc_id: self.game.doc.id,
-                            disconnect_revision: self.game.doc.revision,
+                            disconnect_revision: self.game.doc.place_revision,
                             attempt: 0,
                             next_at: rustudio_core::time::Instant::now()
                                 + auto_reconnect_backoff(0),
@@ -2542,7 +2542,7 @@ impl Editor {
             .play_saved_doc()
             .filter(|d| d.id == rec.doc_id)
             .unwrap_or(&self.game.doc);
-        if edit_doc.revision != rec.disconnect_revision {
+        if edit_doc.place_revision != rec.disconnect_revision {
             self.cloud.live_reconnect = None;
             self.warn("Team Create auto-reconnect paused to keep your local edits.");
             return;

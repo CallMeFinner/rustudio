@@ -387,9 +387,10 @@ pub struct CloudUi {
 
 const MAX_AUTO_RECONNECT_ATTEMPTS: u8 = 3;
 /// On iOS/Android, backgrounding longer than this puts the QUIC connection
-/// near/past its 30 s idle timeout; proactively reconnect on resume so edits
-/// aren't written into a dead socket for 10–30 s before timeout fires.
-const RESUME_RECONNECT_THRESHOLD: std::time::Duration = std::time::Duration::from_secs(20);
+/// past both the iOS ~25–30 s background keepalive window and the 30 s QUIC
+/// idle timeout; proactively reconnect on resume only past this threshold so
+/// short tab-outs keep their healthy live socket untouched.
+const RESUME_RECONNECT_THRESHOLD: std::time::Duration = std::time::Duration::from_secs(55);
 
 pub(super) struct LiveReconnect {
     pub(super) universe: u64,
@@ -1243,7 +1244,7 @@ impl Editor {
             .play_saved_doc()
             .filter(|d| d.id == doc_id)
             .unwrap_or(&self.game.doc)
-            .revision;
+            .place_revision;
         let reason = format!("app resumed after {}s in background", elapsed.as_secs());
         log::info!(
             "Team Create: {reason}; proactively reconnecting live session (place={})",
@@ -2793,7 +2794,7 @@ impl Editor {
                     self.cloud.live_reconnect = None;
                     return;
                 }
-                if edit_doc.revision != rec.disconnect_revision {
+                if edit_doc.place_revision != rec.disconnect_revision {
                     self.cloud.live_reconnect = None;
                     self.cloud.live_banner_dismissed = false;
                     self.warn("Team Create auto-reconnect paused to keep your local edits.");
@@ -3512,7 +3513,7 @@ impl Editor {
                                 .play_saved_doc()
                                 .filter(|d| d.id == rec.doc_id)
                                 .unwrap_or(&self.game.doc);
-                            if edit_doc.revision != rec.disconnect_revision {
+                            if edit_doc.place_revision != rec.disconnect_revision {
                                 self.cloud.live_banner_dismissed = false;
                                 self.warn("Team Create auto-reconnect paused to keep your local edits.");
                                 keep = false;
@@ -3700,7 +3701,7 @@ impl Editor {
                             .play_saved_doc()
                             .filter(|d| d.id == doc_id)
                             .unwrap_or(&self.game.doc)
-                            .revision;
+                            .place_revision;
                         self.cloud.live_reconnect = Some(LiveReconnect {
                             universe: live.universe,
                             place: live.place,
@@ -3842,7 +3843,7 @@ impl Editor {
             .play_saved_doc()
             .filter(|d| d.id == rec.doc_id)
             .unwrap_or(&self.game.doc);
-        if edit_doc.revision != rec.disconnect_revision {
+        if edit_doc.place_revision != rec.disconnect_revision {
             self.cloud.live_reconnect = None;
             self.cloud.live_banner_dismissed = false;
             self.warn("Team Create auto-reconnect paused to keep your local edits.");

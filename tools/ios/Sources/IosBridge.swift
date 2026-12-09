@@ -549,6 +549,7 @@ private final class RustudioIosBridge: NSObject {
     private var activeScopedURLs: [URL] = []
     private var activePickerDelegate: DocumentPickerCoordinator?
     private var pickSequence: UInt64 = 0
+    private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
 
     func install() {
         if Thread.isMainThread {
@@ -723,6 +724,74 @@ private final class RustudioIosBridge: NSObject {
             queue: .main
         ) { [weak self] _ in
             self?.releaseAllHardwareKeys()
+        }
+
+        // Request an iOS background execution window (~25-30s) when tabbing out
+        // so live Team Create QUIC keepalives and PingBack replies stay alive
+        // across short app switches instead of freezing the socket immediately.
+        nc.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.beginBackgroundKeepAliveTask()
+        }
+
+        nc.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.endBackgroundKeepAliveTask()
+        }
+
+        nc.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.endBackgroundKeepAliveTask()
+        }
+    }
+
+    private func beginBackgroundKeepAliveTask() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.beginBackgroundKeepAliveTask() }
+            return
+        }
+        endBackgroundKeepAliveTask()
+        let app = UIApplication.shared
+        var taskId: UIBackgroundTaskIdentifier = .invalid
+        taskId = app.beginBackgroundTask(withName: "RustudioNetworkKeepAlive") { [weak self] in
+            if let self {
+                self.lock.lock()
+                let current = self.backgroundTaskId
+                if current == taskId {
+                    self.backgroundTaskId = .invalid
+                }
+                self.lock.unlock()
+            }
+            if taskId != .invalid {
+                app.endBackgroundTask(taskId)
+            }
+        }
+        lock.lock()
+        backgroundTaskId = taskId
+        lock.unlock()
+    }
+
+    private func endBackgroundKeepAliveTask() {
+        lock.lock()
+        let taskId = backgroundTaskId
+        backgroundTaskId = .invalid
+        lock.unlock()
+        guard taskId != .invalid else { return }
+        if Thread.isMainThread {
+            UIApplication.shared.endBackgroundTask(taskId)
+        } else {
+            DispatchQueue.main.async {
+                UIApplication.shared.endBackgroundTask(taskId)
+            }
         }
     }
 
