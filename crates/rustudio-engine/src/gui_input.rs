@@ -74,10 +74,135 @@ pub(super) struct RootCache {
     /// bounds for the view test) and hit boxes, mapped again each frame.
     citems: Vec<(Rect, Arc<Mesh>)>,
     lhits: Vec<walk::LocalHit>,
+    /// Conservative visual envelope for BillboardGuis (including children that
+    /// overflow an unclipped canvas), used to frustum-cull off-screen billboards.
+    visual_bounds: Option<BillboardVisualBounds>,
+}
+
+/// Conservative screen-space visual bounds for a `BillboardGui` relative to its
+/// projected canvas center. Captures both fixed-pixel overshoot (e.g. `UIStroke`
+/// or pixel-offset children) and canvas-fraction extent (scale-positioned
+/// children) so unclipped off-screen billboards can be safely frustum-culled
+/// without falsely culling children that extend past `canvas_rect`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BillboardVisualBounds {
+    pad_l: f32,
+    pad_r: f32,
+    pad_t: f32,
+    pad_b: f32,
+    rel_l: f32,
+    rel_r: f32,
+    rel_t: f32,
+    rel_b: f32,
+}
+
+impl BillboardVisualBounds {
+    fn from_items(citems: &[(Rect, Arc<Mesh>)], canvas: [f32; 2]) -> Self {
+        let mut u = Rect::NOTHING;
+        for (b, _) in citems {
+            u = u.union(*b);
+        }
+        if !u.is_positive() {
+            return Self {
+                pad_l: 0.0, pad_r: 0.0, pad_t: 0.0, pad_b: 0.0,
+                rel_l: 0.5, rel_r: 0.5, rel_t: 0.5, rel_b: 0.5,
+            };
+        }
+        let w = canvas[0].max(1.0);
+        let h = canvas[1].max(1.0);
+        let cx = canvas[0] * 0.5;
+        let cy = canvas[1] * 0.5;
+        let dl = (cx - u.min.x).max(0.0);
+        let dr = (u.max.x - cx).max(0.0);
+        let dt = (cy - u.min.y).max(0.0);
+        let db = (u.max.y - cy).max(0.0);
+        Self {
+            pad_l: (dl - cx).max(0.0),
+            pad_r: (dr - cx).max(0.0),
+            pad_t: (dt - cy).max(0.0),
+            pad_b: (db - cy).max(0.0),
+            rel_l: (dl / w).max(0.5),
+            rel_r: (dr / w).max(0.5),
+            rel_t: (dt / h).max(0.5),
+            rel_b: (db / h).max(0.5),
+        }
+    }
+
+    fn projected_rect(self, center: Pos2, canvas: [f32; 2], expand: f32) -> Rect {
+        let hw = canvas[0] * 0.5;
+        let hh = canvas[1] * 0.5;
+        let l = (hw + self.pad_l).max(canvas[0] * self.rel_l) + expand;
+        let r = (hw + self.pad_r).max(canvas[0] * self.rel_r) + expand;
+        let t = (hh + self.pad_t).max(canvas[1] * self.rel_t) + expand;
+        let b = (hh + self.pad_b).max(canvas[1] * self.rel_b) + expand;
+        Rect::from_min_max(Pos2::new(center.x - l, center.y - t), Pos2::new(center.x + r, center.y + b))
+    }
+}
+
+/// Returns true when a cached `BillboardGui` key `cached` differs from `target`
+/// only by a modest canvas-size scale (no clip, DPI, or flag change) so cached
+/// triangles can be scaled on projection instead of re-walking and re-fitting
+/// text on every 1 px camera yaw shift.
+fn billboard_key_scale_match(cached: [u32; 13], target: [u32; 13]) -> bool {
+    if cached[0] != target[0]
+        || cached[1] != target[1]
+        || cached[4] != target[4]
+        || cached[5] != target[5]
+        || cached[6] != target[6]
+        || cached[7] != target[7]
+        || cached[10] != target[10]
+        || cached[11] != target[11]
+        || cached[12] != target[12]
+        || cached[12] != 2.0_f32.to_bits()
+    {
+        return false;
+    }
+    let unclipped = cached[8] == target[8] && cached[9] == target[9];
+    let clipped_to_canvas = cached[8] == cached[2]
+        && cached[9] == cached[3]
+        && target[8] == target[2]
+        && target[9] == target[3];
+    if !unclipped && !clipped_to_canvas {
+        return false;
+    }
+    let cw = f32::from_bits(cached[2]);
+    let ch = f32::from_bits(cached[3]);
+    let tw = f32::from_bits(target[2]);
+    let th = f32::from_bits(target[3]);
+    if !(cw >= 1.0 && ch >= 1.0 && tw >= 1.0 && th >= 1.0) {
+        return false;
+    }
+    if (tw - cw).abs() <= 1.0 && (th - ch).abs() <= 1.0 {
+        return true;
+    }
+    let sx = tw / cw;
+    let sy = th / ch;
+    const MIN_SCALE: f32 = 0.78;
+    const MAX_SCALE: f32 = 1.20;
+    const MAX_ASPECT_DRIFT: f32 = 1.15;
+    sx >= MIN_SCALE
+        && sx <= MAX_SCALE
+        && sy >= MIN_SCALE
+        && sy <= MAX_SCALE
+        && (sx / sy).max(sy / sx) <= MAX_ASPECT_DRIFT
+}
+
+/// Scores how close a scale-compatible cached billboard canvas is to `target`
+/// (lower is better; slightly prefers downscaling a slightly larger supersampled
+/// canvas over upscaling a smaller one).
+fn billboard_scale_score(cached: [u32; 13], target: [u32; 13]) -> f32 {
+    let cw = f32::from_bits(cached[2]).max(1.0);
+    let ch = f32::from_bits(cached[3]).max(1.0);
+    let tw = f32::from_bits(target[2]).max(1.0);
+    let th = f32::from_bits(target[3]).max(1.0);
+    let err = (tw / cw).ln().abs() + (th / ch).ln().abs();
+    let upscale_bias = if cw < tw || ch < th { 0.02 } else { 0.0 };
+    err + upscale_bias
 }
 
 /// A previously projected edit billboard. If the camera returns to this
-/// exact canvas size, update its projection without revisiting the GUI tree.
+/// canvas size (or a close scale-compatible size), update its projection
+/// without revisiting the GUI tree.
 struct BillboardCanvas {
     output: RootCache,
     boxes: Vec<(Ref, GuiBox)>,
@@ -89,6 +214,7 @@ struct BillboardCanvas {
 pub(super) struct BillboardArchive {
     canvases: Vec<BillboardCanvas>,
     reads: rustc_hash::FxHashSet<Ref>,
+    use_tick: u64,
 }
 
 /// The state outside the document that cached GUIs were drawn with.
@@ -987,6 +1113,18 @@ impl Gui {
     pub(crate) fn clear_billboard_canvases(&mut self) {
         self.billboard_canvases.clear();
         self.billboard_archive_owner.clear();
+        self.billboard_archive_tick = 0;
+    }
+
+    fn billboard_visual_bounds(&self, g: Ref) -> Option<BillboardVisualBounds> {
+        if let Some(c) = self.cache.get(&g) {
+            return c.vfs.is_empty().then_some(c.visual_bounds).flatten();
+        }
+        self.billboard_canvases
+            .get(&g)
+            .and_then(|archive| archive.canvases.last())
+            .filter(|c| c.output.vfs.is_empty())
+            .and_then(|c| c.output.visual_bounds)
     }
 
     fn invalidate_billboard_archive(&mut self, touched: Ref) {
@@ -1005,42 +1143,74 @@ impl Gui {
     }
 
     fn reuse_billboard_canvas(&mut self, g: Ref, key: [u32; 13]) {
-        const BILLBOARD_ROOTS: usize = 128;
+        const BILLBOARD_ROOTS: usize = 512;
         const CANVASES_PER_ROOT: usize = 8;
         const VERTICES_PER_CANVAS: usize = 4096;
-        if self.cache.get(&g).is_some_and(|c| c.key == key) {
+        if self.cache.get(&g).is_some_and(|c| c.key == key || billboard_key_scale_match(c.key, key)) {
+            if let Some(archive) = self.billboard_canvases.get_mut(&g) {
+                self.billboard_archive_tick = self.billboard_archive_tick.wrapping_add(1);
+                archive.use_tick = self.billboard_archive_tick;
+            }
             return;
         }
         let previous = self.billboard_canvases.get_mut(&g).and_then(|archive| {
-            let index = archive.canvases.iter().position(|canvas| canvas.output.key == key)?;
+            let exact = archive.canvases.iter().position(|canvas| canvas.output.key == key);
+            let index = exact.or_else(|| {
+                archive
+                    .canvases
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, canvas)| billboard_key_scale_match(canvas.output.key, key))
+                    .min_by(|(_, a), (_, b)| {
+                        billboard_scale_score(a.output.key, key)
+                            .total_cmp(&billboard_scale_score(b.output.key, key))
+                    })
+                    .map(|(idx, _)| idx)
+            })?;
             Some(archive.canvases.remove(index))
         });
-        if self.billboard_canvases.len() < BILLBOARD_ROOTS || self.billboard_canvases.contains_key(&g) {
-            let archive = self.cache.get(&g).is_some_and(|c| {
-                c.vfs.is_empty() && c.citems.iter().map(|(_, mesh)| mesh.vertices.len()).sum::<usize>() <= VERTICES_PER_CANVAS
-            });
-            if archive {
-                if let (Some(output), Some(boxes), Some((reads, children))) = (
-                    self.cache.remove(&g), self.root_boxes.get(&g), self.cache_owned.get(&g),
-                ) {
-                    let archive = self.billboard_canvases.entry(g).or_default();
-                    for r in reads.iter().map(|(r, _)| *r).chain(children.iter().copied()) {
-                        if archive.reads.insert(r) {
-                            self.billboard_archive_owner.insert(r, g);
-                        }
-                    }
-                    if archive.canvases.len() == CANVASES_PER_ROOT {
-                        archive.canvases.remove(0);
-                    }
-                    archive.canvases.push(BillboardCanvas {
-                        output, boxes: boxes.clone(), reads: reads.clone(), children: children.clone(),
-                    });
+        let can_archive = self.cache.get(&g).is_some_and(|c| {
+            c.vfs.is_empty() && c.citems.iter().map(|(_, mesh)| mesh.vertices.len()).sum::<usize>() <= VERTICES_PER_CANVAS
+        });
+        if can_archive {
+            if self.billboard_canvases.len() >= BILLBOARD_ROOTS && !self.billboard_canvases.contains_key(&g) {
+                if let Some(lru) = self
+                    .billboard_canvases
+                    .iter()
+                    .min_by_key(|(_, archive)| archive.use_tick)
+                    .map(|(&gui, _)| gui)
+                {
+                    self.drop_billboard_archive(lru);
                 }
+            }
+            if let (Some(output), Some(boxes), Some((reads, children))) = (
+                self.cache.remove(&g), self.root_boxes.get(&g), self.cache_owned.get(&g),
+            ) {
+                self.billboard_archive_tick = self.billboard_archive_tick.wrapping_add(1);
+                let tick = self.billboard_archive_tick;
+                let archive = self.billboard_canvases.entry(g).or_default();
+                archive.use_tick = tick;
+                for r in reads.iter().map(|(r, _)| *r).chain(children.iter().copied()) {
+                    if archive.reads.insert(r) {
+                        self.billboard_archive_owner.insert(r, g);
+                    }
+                }
+                if archive.canvases.len() == CANVASES_PER_ROOT {
+                    archive.canvases.remove(0);
+                }
+                archive.canvases.push(BillboardCanvas {
+                    output, boxes: boxes.clone(), reads: reads.clone(), children: children.clone(),
+                });
             }
         }
         if let Some(previous) = previous {
-            if self.billboard_canvases.get(&g).is_some_and(|archive| archive.canvases.is_empty()) {
-                self.drop_billboard_archive(g);
+            if let Some(archive) = self.billboard_canvases.get_mut(&g) {
+                if archive.canvases.is_empty() {
+                    self.drop_billboard_archive(g);
+                } else {
+                    self.billboard_archive_tick = self.billboard_archive_tick.wrapping_add(1);
+                    archive.use_tick = self.billboard_archive_tick;
+                }
             }
             for r in self.layout_from.remove(&g).unwrap_or_default() {
                 if r != g { self.layout.remove(&r); }
@@ -1280,7 +1450,9 @@ impl Gui {
     pub fn draw(&mut self, ctx: &egui::Context, painter: &egui::Painter, mut inp: DrawIn<'_>) {
         self.vf_live.clear();
         self.hits.clear();
-        self.world_batches.clear();
+        for b in self.world_batches.drain(..) {
+            rustudio_render::world_gui::recycle_batch(&mut self.world_batch_pool, b);
+        }
         super::note_text_pass(ctx);
         let retry_epoch = inp.store.retry_epoch();
         if retry_epoch != self.last_retry_epoch {
@@ -1715,6 +1887,7 @@ impl Gui {
         // threads when there are many vertices), appended in this order.
         let mut world_parts: Vec<WorldPart> = Vec::new();
         let mut surface_jobs: Vec<SurfaceJob> = Vec::new();
+        let mut projected: Vec<Pos2> = Vec::new();
         let surface_view = SurfaceView {
             view_proj,
             view_proj_rz,
@@ -1797,13 +1970,26 @@ impl Gui {
                     continue;
                 }
             }
-            if !inp.playing && clip != Rect::EVERYTHING {
-                if let Target::Billboard(center, _) = root.target {
-                    let projected = Rect::from_center_size(center, canvas_rect.size());
-                    if !projected.expand(1.0 / ppp_out).intersects(rect) {
-                        rustudio_core::bench::add("gui_unseen", 0.0, 1);
-                        continue;
-                    }
+            // An off-screen BillboardGui isn't walked or projected (in Edit and
+            // Play mode, matching SurfaceGui above). Unclipped billboards use
+            // their cached visual envelope once walked, or a generous fallback
+            // before their first walk so billboards crossing ±90° never blow up
+            // canvas/text-fit work miles off-screen.
+            if let Target::Billboard(center, _) = root.target {
+                let projected = if clip != Rect::EVERYTHING {
+                    Rect::from_center_size(center, canvas_rect.size()).expand(1.0 / ppp_out)
+                } else if let Some(vb) = self.billboard_visual_bounds(g) {
+                    vb.projected_rect(center, root.canvas, 1.0 / ppp_out)
+                } else {
+                    let fallback = egui::vec2(
+                        canvas_rect.width() * 4.0 + 512.0,
+                        canvas_rect.height() * 4.0 + 512.0,
+                    );
+                    Rect::from_center_size(center, fallback).expand(1.0 / ppp_out)
+                };
+                if !projected.intersects(rect) {
+                    rustudio_core::bench::add("gui_unseen", 0.0, 1);
+                    continue;
                 }
             }
             // A ScreenGui nothing touched since it was walked is drawn from
@@ -1831,7 +2017,12 @@ impl Gui {
             }
             let mut kept: Option<RootCache> = None;
             let mut reuse: Option<RootCache> = None;
-            if let Some(c) = self.cache.get(&g).filter(|c| c.key == key) {
+            let is_billboard = matches!(root.target, Target::Billboard(..));
+            if let Some(c) = self
+                .cache
+                .get(&g)
+                .filter(|c| c.key == key || (!verify && is_billboard && billboard_key_scale_match(c.key, key)))
+            {
                 // (its ViewportFrames' images are the renderer's, updated in
                 // place: kept unless one got a new texture)
                 let vfs_ok = c.vfs.iter().all(|v| {
@@ -1934,10 +2125,21 @@ impl Gui {
                 Target::Billboard(center, _) => center - egui::vec2(canvas[0] * 0.5, canvas[1] * 0.5),
                 _ => Pos2::ZERO,
             };
+            let bb_scale = match (&target, reuse.as_ref()) {
+                (Target::Billboard(..), Some(c)) if c.key != key => {
+                    let cw = f32::from_bits(c.key[2]).max(1.0);
+                    let ch = f32::from_bits(c.key[3]).max(1.0);
+                    egui::vec2(canvas[0] / cw, canvas[1] / ch)
+                }
+                _ => egui::vec2(1.0, 1.0),
+            };
             let map = |p: Pos2| -> Option<Pos2> {
                 match target {
                     Target::Screen(o) => Some(o + p.to_vec2()),
-                    Target::Billboard(..) => Some(billboard_origin + p.to_vec2()),
+                    Target::Billboard(..) => Some(Pos2::new(
+                        billboard_origin.x + p.x * bb_scale.x,
+                        billboard_origin.y + p.y * bb_scale.y,
+                    )),
                     Target::Surface { .. } => project(surface_point(p)?),
                 }
             };
@@ -2211,7 +2413,6 @@ impl Gui {
                 Target::Billboard(..) if world => Some(depth_of(Pos2::ZERO)),
                 _ => None,
             };
-            let mut projected: Vec<Pos2> = Vec::new();
             let mut world_part: Vec<rustudio_render::world_gui::GuiBatch> = Vec::new();
             let curved_surface = matches!(target, Target::Surface { curvature_deg, .. } if curvature_deg.abs() > 0.1);
             // (flat world SurfaceGuis: their kept meshes are placed on the GPU,
@@ -2272,11 +2473,21 @@ impl Gui {
                         ..Default::default()
                     };
                     if let Some(depth) = billboard_depth {
-                        // All triangles share the billboard's translation and depth.
+                        // All triangles share the billboard's translation, optional scale, and depth.
                         let verts = mesh.vertices.iter().map(|v| {
-                            vertex(v, billboard_origin + v.pos.to_vec2(), depth)
+                            let p = Pos2::new(
+                                billboard_origin.x + v.pos.x * bb_scale.x,
+                                billboard_origin.y + v.pos.y * bb_scale.y,
+                            );
+                            vertex(v, p, depth)
                         });
-                        rustudio_render::world_gui::push(&mut world_part, mesh.texture_id, verts, &mesh.indices);
+                        rustudio_render::world_gui::push_pooled(
+                            &mut world_part,
+                            &mut self.world_batch_pool,
+                            mesh.texture_id,
+                            verts,
+                            &mesh.indices,
+                        );
                     } else {
                         let verts: Option<Vec<_>> = mesh.vertices.iter().enumerate().map(|(i, v)| {
                             let p = match projected {
@@ -2286,7 +2497,13 @@ impl Gui {
                             Some(vertex(v, p, depth_of(v.pos)))
                         }).collect();
                         if let Some(verts) = verts {
-                            rustudio_render::world_gui::push(&mut world_part, mesh.texture_id, verts, &mesh.indices);
+                            rustudio_render::world_gui::push_pooled(
+                                &mut world_part,
+                                &mut self.world_batch_pool,
+                                mesh.texture_id,
+                                verts,
+                                &mesh.indices,
+                            );
                         }
                     }
                 } else {
@@ -2355,7 +2572,12 @@ impl Gui {
                 });
                 let inv_aff = screen_or_bb_origin.and_then(|origin| {
                     let shift = Aff::translate(-origin.to_vec2());
-                    h.aff.inverse().map(|inv| shift.then(&inv))
+                    let to_canvas = if bb_scale.x != 1.0 || bb_scale.y != 1.0 {
+                        shift.then(&Aff::scale(1.0 / bb_scale.x, 1.0 / bb_scale.y))
+                    } else {
+                        shift
+                    };
+                    h.aff.inverse().map(|inv| to_canvas.then(&inv))
                 });
                 self.hits.push(Hit {
                     r: h.r,
@@ -2398,6 +2620,8 @@ impl Gui {
                 } else {
                     (Vec::new(), Vec::new())
                 };
+                let visual_bounds = matches!(target, Target::Billboard(..))
+                    .then(|| BillboardVisualBounds::from_items(&citems, canvas));
                 let (citems, lhits) = if screen_root { (Vec::new(), Vec::new()) } else { (citems, lhits) };
                 self.cache.insert(
                     g,
@@ -2409,6 +2633,7 @@ impl Gui {
                         vfs: std::mem::take(&mut self.walk_vfs),
                         citems,
                         lhits,
+                        visual_bounds,
                     },
                 );
             } else {
@@ -2466,8 +2691,7 @@ impl Gui {
                 match part {
                     WorldPart::Batches(batches) => {
                         for b in batches {
-                            let Some(texture) = b.texture else { continue };
-                            rustudio_render::world_gui::push(&mut self.world_batches, texture, b.vertices, &b.indices);
+                            rustudio_render::world_gui::push_batch(&mut self.world_batches, &mut self.world_batch_pool, b);
                         }
                     }
                     WorldPart::Job(i) => {
@@ -6108,6 +6332,7 @@ mod billboard_canvas_tests {
             vfs: Vec::new(),
             citems: Vec::new(),
             lhits: Vec::new(),
+            visual_bounds: None,
         };
         gui.cache.insert(root, output());
         gui.root_boxes.insert(root, Vec::new());
@@ -6138,6 +6363,7 @@ mod billboard_canvas_tests {
         let make_output = |key| RootCache {
             key, shapes: Vec::new(), hits: Vec::new(), ui2d: (0, 0),
             vfs: Vec::new(), citems: Vec::new(), lhits: Vec::new(),
+            visual_bounds: None,
         };
         let mut gui = Gui::default();
         let small_key = [24; 13];
@@ -6158,6 +6384,166 @@ mod billboard_canvas_tests {
         assert_eq!(gui.cache[&root].key, small_key);
         assert_eq!(gui.layout[&child], small);
         assert_eq!(gui.cache_owner[&child].0, root);
+    }
+
+    fn bb_key(w: f32, h: f32, clipped: bool) -> [u32; 13] {
+        let clip = if clipped {
+            Rect::from_min_size(Pos2::ZERO, egui::vec2(w, h))
+        } else {
+            Rect::EVERYTHING
+        };
+        [0.0, 0.0, w, h, 0.0, 0.0, clip.min.x, clip.min.y, clip.max.x, clip.max.y, 1.0, 1.0, 2.0]
+            .map(f32::to_bits)
+    }
+
+    #[test]
+    fn scale_match_reuses_modest_yaw_resizes_and_rejects_large_or_structural_changes() {
+        let base = bb_key(100.0, 20.0, false);
+        assert!(billboard_key_scale_match(base, bb_key(105.0, 21.0, false)));
+        assert!(billboard_key_scale_match(base, bb_key(80.0, 16.0, false)));
+        assert!(billboard_key_scale_match(bb_key(100.0, 20.0, true), bb_key(115.0, 23.0, true)));
+        // Rejects clip mismatch, scale outside [0.78, 1.20], and aspect-ratio drift.
+        assert!(!billboard_key_scale_match(base, bb_key(100.0, 20.0, true)));
+        assert!(!billboard_key_scale_match(base, bb_key(130.0, 26.0, false)));
+        assert!(!billboard_key_scale_match(base, bb_key(70.0, 14.0, false)));
+        assert!(!billboard_key_scale_match(base, bb_key(118.0, 18.0, false)));
+    }
+
+    #[test]
+    fn billboard_archive_evicts_lru_above_capacity() {
+        let mut gui = Gui::default();
+        let make_output = |key| RootCache {
+            key, shapes: Vec::new(), hits: Vec::new(), ui2d: (0, 0),
+            vfs: Vec::new(), citems: Vec::new(), lhits: Vec::new(),
+            visual_bounds: None,
+        };
+        let first = Ref::new();
+        let second = Ref::new();
+        let mut roots = vec![first, second];
+        for _ in 2..513 {
+            roots.push(Ref::new());
+        }
+        let k1 = bb_key(100.0, 20.0, false);
+        let k2 = bb_key(200.0, 40.0, false);
+        for &r in &roots[..512] {
+            gui.cache.insert(r, make_output(k1));
+            gui.root_boxes.insert(r, Vec::new());
+            gui.cache_owned.insert(r, (vec![(r, r)], vec![r]));
+            gui.reuse_billboard_canvas(r, k2);
+        }
+        assert_eq!(gui.billboard_canvases.len(), 512);
+        // Touch `first` so `second` becomes the LRU entry.
+        gui.cache.insert(first, make_output(k2));
+        gui.reuse_billboard_canvas(first, bb_key(205.0, 41.0, false));
+
+        // Archiving root #513 must evict `second`, keeping `first`.
+        let extra = roots[512];
+        gui.cache.insert(extra, make_output(k1));
+        gui.root_boxes.insert(extra, Vec::new());
+        gui.cache_owned.insert(extra, (vec![(extra, extra)], vec![extra]));
+        gui.reuse_billboard_canvas(extra, k2);
+
+        assert_eq!(gui.billboard_canvases.len(), 512);
+        assert!(gui.billboard_canvases.contains_key(&first));
+        assert!(!gui.billboard_canvases.contains_key(&second));
+        assert!(gui.billboard_canvases.contains_key(&extra));
+    }
+
+    #[test]
+    fn visual_bounds_culls_offscreen_unclipped_billboards_without_clipping_overflow() {
+        // Canvas 100x20, child overflows 40px past the right edge (x = 0..140).
+        let items = vec![(
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(140.0, 20.0)),
+            Arc::new(Mesh::default()),
+        )];
+        let vb = BillboardVisualBounds::from_items(&items, [100.0, 20.0]);
+        let viewport = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        // Centered at x = -70: canvas ends at -20 (off-screen), but the +40px
+        // overflow reaches x = +20 (on-screen) so it MUST NOT be culled.
+        assert!(vb.projected_rect(Pos2::new(-70.0, 300.0), [100.0, 20.0], 1.0).intersects(viewport));
+        // Centered at x = -200: even with overflow it ends well left of 0.
+        assert!(!vb.projected_rect(Pos2::new(-200.0, 300.0), [100.0, 20.0], 1.0).intersects(viewport));
+    }
+
+    #[test]
+    fn unclipped_billboard_reuses_scaled_cache_on_yaw_and_culls_offscreen() {
+        use rbx_dom_weak::types::{CFrame, Matrix3, UDim, UDim2, Vector3};
+        use rbx_dom_weak::InstanceBuilder;
+
+        let mut d = Document::new_place();
+        let ws = d.workspace().expect("Workspace");
+        let part = d.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_property("Size", Vector3::new(2.0, 2.0, 2.0))
+                .with_property("CFrame", CFrame::new(Vector3::new(0.0, 0.0, -30.0), Matrix3::identity())),
+        );
+        let bb = d.insert(
+            part,
+            InstanceBuilder::new("BillboardGui")
+                .with_property("Size", UDim2::new(UDim::new(4.0, 0), UDim::new(1.0, 0)))
+                .with_property("ClipsDescendants", false)
+                .with_property("AlwaysOnTop", true),
+        );
+        let _frame = d.insert(
+            bb,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0))),
+        );
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let draw_at = |gui: &mut Gui, d: &mut Document, store: &mut AssetStore, yaw_deg: f32, playing: bool| {
+            let mut cam = Camera::default();
+            cam.pos = Vec3::ZERO;
+            cam.yaw = yaw_deg.to_radians();
+            cam.pitch = 0.0;
+            gui.sync_roots(d);
+            let mut shapes_drawn = 0usize;
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let painter = ui.painter().clone();
+                gui.draw(
+                    ui.ctx(),
+                    &painter,
+                    DrawIn {
+                        render_state: None,
+                        doc: d,
+                        cam: &cam,
+                        rect,
+                        store,
+                        doc_dir: None,
+                        playing,
+                        fixed_step: false,
+                        roots: Roots::View,
+                    },
+                );
+                shapes_drawn = ui.ctx().graphics(|g| g.get(painter.layer_id()).map_or(0, |l| l.all_entries().count()));
+            });
+            out.textures_delta.clear();
+            shapes_drawn
+        };
+
+        // Never-walked unclipped billboard far off-screen at 80° in Play mode:
+        // culled by the generous fallback without walking or populating cache!
+        assert_eq!(draw_at(&mut gui, &mut d, &mut store, 80.0, true), 0);
+        assert!(!gui.cache.contains_key(&bb), "far off-screen billboard should not walk before entering view");
+
+        // Frame 1: straight ahead (yaw=0°) -> walks once, caches key + visual_bounds.
+        assert!(draw_at(&mut gui, &mut d, &mut store, 0.0, true) > 0);
+        let first_key = gui.cache[&bb].key;
+        assert!(gui.cache[&bb].visual_bounds.is_some());
+
+        // Frame 2: turn 18° -> view-space depth shrinks (~5% larger canvas),
+        // should scale-reuse the existing cache entry without re-walking!
+        assert!(draw_at(&mut gui, &mut d, &mut store, 18.0, true) > 0);
+        assert_eq!(gui.cache[&bb].key, first_key, "modest yaw turn should scale-reuse cached billboard");
+
+        // Frame 3: turn 75° in both Play and Edit modes -> billboard is still in
+        // front hemisphere (clip.w > 0) but off-screen -> culled, cache kept!
+        assert_eq!(draw_at(&mut gui, &mut d, &mut store, 75.0, true), 0, "off-screen unclipped billboard should be culled in Play mode");
+        assert_eq!(draw_at(&mut gui, &mut d, &mut store, 75.0, false), 0, "off-screen unclipped billboard should be culled in Edit mode");
+        assert_eq!(gui.cache[&bb].key, first_key, "off-screen unclipped billboard should be culled without re-walking");
     }
 }
 

@@ -690,6 +690,7 @@ fn u32_at(b: &[u8], i: usize) -> Result<u32, String> {
 impl Zip {
     /// Parses a zip's central directory directly from a seekable `File` without
     /// buffering the entire archive in memory.
+    #[cfg(not(target_arch = "wasm32"))]
     fn from_file(file: &mut std::fs::File) -> Result<Zip, String> {
         let file_len = file
             .seek(SeekFrom::End(0))
@@ -713,6 +714,7 @@ impl Zip {
     }
 
     /// Reads and verifies one entry directly from a seekable `File`.
+    #[cfg(not(target_arch = "wasm32"))]
     fn read_entry_from_file(file: &mut std::fs::File, e: &Entry) -> Result<Vec<u8>, String> {
         file.seek(SeekFrom::Start(e.offset))
             .map_err(|err| format!("seek local header: {err}"))?;

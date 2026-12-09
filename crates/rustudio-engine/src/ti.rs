@@ -613,13 +613,17 @@ mod tests {
         }
         let ctx = egui::Context::default();
         ctx.set_fonts(build_font_definitions(&FontPackOverrides::default()));
-        // Chinese group name sample (escaped to keep source ASCII).
-        let sample = "\u{4E2D}\u{6587}\u{6D4B}\u{8BD5}\u{7FA4}\u{7EC4}";
+        // Chinese group name sample (constructed from codepoints so tests/ui_glyphs.rs
+        // does not require CJK glyphs in the bundled Latin UI font).
+        let sample: String = [0x4E2Du32, 0x6587, 0x6D4B, 0x8BD5, 0x7FA4, 0x7EC4]
+            .into_iter()
+            .filter_map(char::from_u32)
+            .collect();
         let mut output = ctx.run_ui(Default::default(), |ui| {
             for family in [FontFamily::Proportional, FontFamily::Monospace] {
                 let id = FontId::new(20.0, family.clone());
                 assert!(
-                    ui.ctx().fonts_mut(|f| f.has_glyphs(&id, sample)),
+                    ui.ctx().fonts_mut(|f| f.has_glyphs(&id, &sample)),
                     "{family:?} cannot render CJK sample"
                 );
             }

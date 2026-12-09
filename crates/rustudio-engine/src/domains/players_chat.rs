@@ -1778,6 +1778,15 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, ()| Ok(world(lua).is_ok_and(|w| !w.core_scripts.scripts.is_empty())))?,
     )?;
     r.set(
+        "mark_dirty",
+        lua.create_function(|lua, ()| {
+            if let Some(mut st) = lua.app_data_mut::<PlayersChatStep>() {
+                st.dirty = true;
+            }
+            Ok(())
+        })?,
+    )?;
+    r.set(
         "toggle_pause_menu",
         lua.create_function(|_, ()| {
             crate::gui::share().toggle_pause_menu_req = true;
@@ -1847,16 +1856,190 @@ end
     Ok(())
 }
 
+struct PlayersChatStep {
+    step_fn: Option<mlua::RegistryKey>,
+    /// True while client fallback UI, pending whisper, or initial setup/sync
+    /// requires per-frame stepping even with no DOM marks.
+    wants_tick: bool,
+    /// Explicitly dirtied from Luau (e.g., pending whisper queued).
+    dirty: bool,
+    doc_id: u64,
+    last_core_scripts: bool,
+    /// Snapshot of `Players` / `Teams` direct children so raw `dom.destroy` or
+    /// `dom.insert` calls that bypass `mark_tree` are still detected immediately.
+    players_ref: Option<Ref>,
+    teams_ref: Option<Ref>,
+    last_players_children: Vec<Ref>,
+    last_teams_children: Vec<Ref>,
+    scratch_marks: Vec<doc::Mark>,
+}
+
+impl Default for PlayersChatStep {
+    fn default() -> Self {
+        Self {
+            step_fn: None,
+            wants_tick: true,
+            dirty: true,
+            doc_id: 0,
+            last_core_scripts: false,
+            players_ref: None,
+            teams_ref: None,
+            last_players_children: Vec::new(),
+            last_teams_children: Vec::new(),
+            scratch_marks: Vec::new(),
+        }
+    }
+}
+
+fn find_service_ref(d: &Document, cached: &mut Option<Ref>, class: &str) -> Option<Ref> {
+    if let Some(r) = *cached {
+        if d.dom.get_by_ref(r).is_some_and(|i| i.class == class && i.parent() == d.dom.root_ref()) {
+            return Some(r);
+        }
+        *cached = None;
+    }
+    let found = d
+        .dom
+        .root()
+        .children()
+        .iter()
+        .copied()
+        .find(|&c| d.dom.get_by_ref(c).is_some_and(|i| i.class == class));
+    *cached = found;
+    found
+}
+
+/// True if `r` is deleted/unparented, the DataModel root, or inside one of the
+/// services `players_chat.luau`'s step inspects (`Players`, `Teams`,
+/// `TextChatService`, `CoreGui`).
+fn is_chat_relevant_ref(d: &Document, r: Ref) -> bool {
+    let root = d.dom.root_ref();
+    if r == root {
+        return true;
+    }
+    let Some(mut cur) = d.dom.get_by_ref(r) else {
+        return true;
+    };
+    for _ in 0..128 {
+        let parent = cur.parent();
+        if parent == root {
+            return matches!(
+                cur.class.as_str(),
+                "Players" | "Teams" | "TextChatService" | "CoreGui"
+            );
+        }
+        let Some(p) = d.dom.get_by_ref(parent) else {
+            return true;
+        };
+        cur = p;
+    }
+    true
+}
+
 pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     // No chat session in the edit DataModel (the plugin host's VM): the
     // channels, commands and TextSources are made by Play.
     if world(lua).map_or(true, |w| w.mode == RunMode::Edit) {
         return Ok(());
     }
-    let f: Option<Function> = lua.globals().get("__rs_pc_step").ok();
+    if lua.app_data_ref::<PlayersChatStep>().is_none() {
+        lua.set_app_data(PlayersChatStep::default());
+    }
+    let should_run = {
+        let mut st = lua.app_data_mut::<PlayersChatStep>().expect("players_chat step state");
+        let mut w = world(lua)?;
+        let core_scripts = !w.core_scripts.scripts.is_empty();
+        let d = w.dm();
+        let mut dirty = st.dirty || st.doc_id != d.id || st.last_core_scripts != core_scripts;
+        if st.doc_id != d.id {
+            st.players_ref = None;
+            st.teams_ref = None;
+            st.last_players_children.clear();
+            st.last_teams_children.clear();
+        }
+        st.doc_id = d.id;
+        st.last_core_scripts = core_scripts;
+        let players_children: &[Ref] = find_service_ref(d, &mut st.players_ref, "Players")
+            .and_then(|r| d.dom.get_by_ref(r))
+            .map_or(&[], |i| i.children());
+        if players_children != st.last_players_children.as_slice() {
+            st.last_players_children.clear();
+            st.last_players_children.extend_from_slice(players_children);
+            dirty = true;
+        }
+        let teams_children: &[Ref] = find_service_ref(d, &mut st.teams_ref, "Teams")
+            .and_then(|r| d.dom.get_by_ref(r))
+            .map_or(&[], |i| i.children());
+        if teams_children != st.last_teams_children.as_slice() {
+            st.last_teams_children.clear();
+            st.last_teams_children.extend_from_slice(teams_children);
+            dirty = true;
+        }
+        st.scratch_marks.clear();
+        let ok = d.visit_marks_for(doc::Reader::PlayersChat, |&m| st.scratch_marks.push(m));
+        if !ok {
+            dirty = true;
+        } else if !dirty && !st.wants_tick {
+            for &m in &st.scratch_marks {
+                match m {
+                    doc::Mark::Prop(r, name) => {
+                        if name.as_str() != "Name" || is_chat_relevant_ref(d, r) {
+                            dirty = true;
+                            break;
+                        }
+                    }
+                    doc::Mark::Tree(r) => {
+                        if is_chat_relevant_ref(d, r) {
+                            dirty = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        st.scratch_marks.clear();
+        if st.scratch_marks.capacity() > 1024 {
+            st.scratch_marks.shrink_to(1024);
+        }
+        st.dirty = false;
+        dirty || st.wants_tick
+    };
+    if !should_run {
+        return Ok(());
+    }
+    let f: Option<Function> = {
+        let cached = lua
+            .app_data_ref::<PlayersChatStep>()
+            .and_then(|st| st.step_fn.as_ref().and_then(|k| lua.registry_value::<Function>(k).ok()));
+        match cached {
+            Some(f) => Some(f),
+            None => match lua.globals().get::<Function>("__rs_pc_step") {
+                Ok(f) => {
+                    if let Ok(key) = lua.create_registry_value(f.clone()) {
+                        if let Some(mut st) = lua.app_data_mut::<PlayersChatStep>() {
+                            st.step_fn = Some(key);
+                        }
+                    }
+                    Some(f)
+                }
+                Err(_) => None,
+            },
+        }
+    };
     if let Some(f) = f {
-        if let Err(e) = f.call::<()>(dt) {
-            world(lua)?.output.push((rustudio_core::log::Level::Error, crate::runtime::error_message(&e)));
+        match f.call::<Value>(dt) {
+            Ok(v) => {
+                let wants_tick = matches!(v, Value::Boolean(true));
+                if let Some(mut st) = lua.app_data_mut::<PlayersChatStep>() {
+                    st.wants_tick = wants_tick;
+                }
+            }
+            Err(e) => {
+                if let Some(mut st) = lua.app_data_mut::<PlayersChatStep>() {
+                    st.wants_tick = true;
+                }
+                world(lua)?.output.push((rustudio_core::log::Level::Error, crate::runtime::error_message(&e)));
+            }
         }
     }
     Ok(())

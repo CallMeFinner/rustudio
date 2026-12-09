@@ -723,6 +723,7 @@ pub struct Gui {
     /// Recent exact canvas layouts for each billboard.
     billboard_canvases: rustc_hash::FxHashMap<Ref, input::BillboardArchive>,
     /// Monotonic counter for LRU eviction of `billboard_canvases`.
+    billboard_archive_tick: u64,
     /// What a cached ScreenGui's walk read → that ScreenGui: instances whose
     /// properties it read (`cache_owner`) and whose children it listed
     /// (`cache_kids`); per ScreenGui, both lists, to drop them again. A

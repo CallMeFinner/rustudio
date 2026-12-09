@@ -800,6 +800,15 @@ pub fn initial_client_for(
     // `Workspace::Workspace` makes the Camera that
     // `Workspace::replenishCamera` parents and sets current]
     doc.ensure_current_camera();
+    // Roblox's client DataModel starts with a local NetworkClient service
+    // (NotReplicated; creating it from game scripts requires Plugin capability).
+    let root = doc.dom.root_ref();
+    if doc.find_child(root, "NetworkClient").is_none() {
+        let nc = doc
+            .dom
+            .insert(root, InstanceBuilder::new("NetworkClient").with_name("NetworkClient"));
+        doc.mark_tree(nc);
+    }
     doc.revision += 1;
     (doc, map)
 }

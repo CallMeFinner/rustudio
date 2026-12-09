@@ -755,6 +755,9 @@ impl Aff {
     pub(super) fn translate(delta: egui::Vec2) -> Aff {
         Aff { m: [1.0, 0.0, 0.0, 1.0], t: [delta.x, delta.y] }
     }
+    pub(super) fn scale(sx: f32, sy: f32) -> Aff {
+        Aff { m: [sx, 0.0, 0.0, sy], t: [0.0, 0.0] }
+    }
     fn rotate_about(c: Pos2, deg: f32) -> Aff {
         let (s, co) = deg.to_radians().sin_cos();
         Aff {

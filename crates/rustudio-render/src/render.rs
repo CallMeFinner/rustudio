@@ -7702,6 +7702,16 @@ impl Renderer {
         if list.is_empty() {
             return;
         }
+        let borrowed: Vec<crate::highlight::HighlightDrawRef<'_>> = list.iter().take(crate::highlight::MAX).map(|h| h.as_ref()).collect();
+        self.draw_highlights_borrowed(rs, &borrowed);
+    }
+
+    /// Borrowed variant of [`draw_highlights`] that avoids cloning large
+    /// selection/hover `Vec<Ref>` slices every frame.
+    pub fn draw_highlights_borrowed(&mut self, rs: &egui_wgpu::RenderState, list: &[crate::highlight::HighlightDrawRef<'_>]) {
+        if list.is_empty() {
+            return;
+        }
         self.pool.flush();
         let Some(t) = self.target.as_ref() else { return };
         let slot = sample_slot(t.samples);
@@ -7718,10 +7728,17 @@ impl Renderer {
             })
         });
         let planes = frustum(self.last_cull_vp);
-        let mut work = Vec::new();
-        for h in list.iter().take(crate::highlight::MAX) {
-            let mut entries: Vec<(usize, crate::highlight::Inst)> = Vec::new();
-            for r in &h.items {
+        pass.scratch_insts.clear();
+        pass.scratch_runs.clear();
+        let mut work: Vec<crate::highlight::PreparedHighlight<'_>> = Vec::with_capacity(list.len().min(crate::highlight::MAX));
+        for &h in list.iter().take(crate::highlight::MAX) {
+            pass.scratch_entries.clear();
+            pass.scratch_entries.reserve(h.items.len());
+            let mut single_slot = true;
+            let mut first_slot = usize::MAX;
+            let mut all_have_bounds = true;
+            let (mut wlo, mut whi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+            for r in h.items {
                 let Some(item) = self.items.get(r) else { continue };
                 for d in &item.draws {
                     // (decals are skipped: the part's own shape is enough;
@@ -7737,38 +7754,90 @@ impl Renderer {
                     if !m.storage && !sphere_visible(&planes, d.xf.pos, radius_of(d)) {
                         continue;
                     }
-                    let raw = to_raw(d, 0.0);
-                    let bias = item.bias;
-                    entries.push((ms, crate::highlight::Inst { r0: raw.r0, r1: raw.r1, r2: raw.r2, size: [raw.size[0], raw.size[1], raw.size[2], bias] }));
+                    if all_have_bounds {
+                        if let Some((blo, bhi)) = m.screen_bounds() {
+                            let mid = (blo + bhi) * 0.5 * d.size;
+                            let half = ((bhi - blo) * 0.5 * d.size).abs();
+                            let rot = d.xf.rot;
+                            let center = d.xf.pos + rot.x_axis * mid.x + rot.y_axis * mid.y + rot.z_axis * mid.z;
+                            let ext = rot.x_axis.abs() * half.x + rot.y_axis.abs() * half.y + rot.z_axis.abs() * half.z;
+                            wlo = wlo.min(center - ext);
+                            whi = whi.max(center + ext);
+                        } else {
+                            all_have_bounds = false;
+                        }
+                    }
+                    if first_slot == usize::MAX {
+                        first_slot = ms;
+                    } else if ms != first_slot {
+                        single_slot = false;
+                    }
+                    let rot = d.xf.rot;
+                    let pos = d.xf.pos;
+                    pass.scratch_entries.push((
+                        ms,
+                        crate::highlight::Inst {
+                            r0: [rot.x_axis.x, rot.x_axis.y, rot.x_axis.z, pos.x],
+                            r1: [rot.y_axis.x, rot.y_axis.y, rot.y_axis.z, pos.y],
+                            r2: [rot.z_axis.x, rot.z_axis.y, rot.z_axis.z, pos.z],
+                            size: [d.size.x, d.size.y, d.size.z, item.bias],
+                        },
+                    ));
                 }
             }
-            if entries.is_empty() {
+            if pass.scratch_entries.is_empty() {
                 continue;
             }
-            // Group equal meshes into contiguous instanced draws so big Models
-            // render in a handful of GPU draw calls instead of one per part.
-            entries.sort_unstable_by_key(|e| e.0);
-            let mut runs: Vec<(&Mesh, std::ops::Range<u32>)> = Vec::new();
-            let mut insts: Vec<crate::highlight::Inst> = Vec::with_capacity(entries.len());
-            let mut cur_slot = usize::MAX;
-            let mut cur_start = 0u32;
-            for (idx, (ms, inst)) in entries.into_iter().enumerate() {
-                let i = idx as u32;
-                if ms != cur_slot {
-                    if cur_slot != usize::MAX {
-                        runs.push((&self.meshes[cur_slot], cur_start..i));
-                    }
-                    cur_slot = ms;
-                    cur_start = i;
+            let run_start_idx = pass.scratch_runs.len();
+            let inst_base = pass.scratch_insts.len() as u32;
+            pass.scratch_insts.reserve(pass.scratch_entries.len());
+            if single_slot {
+                // Fast path: all selected parts share one mesh (e.g. plain Blocks) — skip sorting.
+                for &(_, inst) in &pass.scratch_entries {
+                    pass.scratch_insts.push(inst);
                 }
-                insts.push(inst);
+                let inst_end = pass.scratch_insts.len() as u32;
+                pass.scratch_runs.push((first_slot, inst_base..inst_end));
+            } else {
+                // Group equal meshes into contiguous instanced draws so big Models
+                // render in a handful of GPU draw calls instead of one per part.
+                pass.scratch_entries.sort_unstable_by_key(|e| e.0);
+                let mut cur_slot = usize::MAX;
+                let mut cur_start = inst_base;
+                for &(ms, inst) in &pass.scratch_entries {
+                    let i = pass.scratch_insts.len() as u32;
+                    if ms != cur_slot {
+                        if cur_slot != usize::MAX {
+                            pass.scratch_runs.push((cur_slot, cur_start..i));
+                        }
+                        cur_slot = ms;
+                        cur_start = i;
+                    }
+                    pass.scratch_insts.push(inst);
+                }
+                if cur_slot != usize::MAX {
+                    let inst_end = pass.scratch_insts.len() as u32;
+                    pass.scratch_runs.push((cur_slot, cur_start..inst_end));
+                }
             }
-            if cur_slot != usize::MAX {
-                runs.push((&self.meshes[cur_slot], cur_start..insts.len() as u32));
-            }
-            work.push((h, runs, insts));
+            let run_end_idx = pass.scratch_runs.len();
+            work.push(crate::highlight::PreparedHighlight {
+                draw: h,
+                runs: run_start_idx..run_end_idx,
+                world_bounds: all_have_bounds.then_some((wlo, whi)),
+            });
         }
-        pass.draw(&rs.device, &rs.queue, t.size, t.samples, &t.depth, &t.display_view, self.last_view_proj, &work);
+        pass.draw(
+            &rs.device,
+            &rs.queue,
+            t.size,
+            t.samples,
+            &t.depth,
+            &t.display_view,
+            self.last_view_proj,
+            &self.meshes,
+            &work,
+        );
         if self.pixel_probe.is_recording() && !work.is_empty() {
             let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("pixel probe tap highlights"),
