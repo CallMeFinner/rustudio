@@ -355,6 +355,7 @@ impl Editor {
                 .map(|p| p.name.clone())
                 .unwrap_or_default();
             let hint = (universe_id > 0).then_some(crate::start_page::CloudOpenHint {
+                place_id: place,
                 universe_id,
                 team_create,
                 name,
