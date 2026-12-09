@@ -427,6 +427,7 @@ fn canonical_live_props<'a>(class: &str, name: &'a str) -> Vec<&'a str> {
         ("BodyColors", "TorsoColor") => return vec!["TorsoColor3"],
         ("Humanoid", "Health") => return vec!["Health_XML"],
         ("Sound", "Pitch") => return vec!["PlaybackSpeed"],
+        ("Decal" | "Texture", "ColorMap" | "ColorMapContent") => return vec!["TextureContent"],
         ("TrussPart", "style") => return vec!["Style"],
         ("Model", "WorldPivot") => return vec!["WorldPivotData"],
         ("UICorner", "CornerRadius") => {

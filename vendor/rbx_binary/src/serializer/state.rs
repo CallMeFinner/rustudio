@@ -1710,7 +1710,7 @@ fn fallback_default_value(rbx_type: VariantType) -> Option<&'static Variant> {
         Variant::NumberSequence(NumberSequence {
             keypoints: vec![
                 NumberSequenceKeypoint::new(0.0, 0.0, 0.0),
-                NumberSequenceKeypoint::new(0.0, 0.0, 0.0),
+                NumberSequenceKeypoint::new(1.0, 0.0, 0.0),
             ],
         })
     });
@@ -1718,7 +1718,7 @@ fn fallback_default_value(rbx_type: VariantType) -> Option<&'static Variant> {
         Variant::ColorSequence(ColorSequence {
             keypoints: vec![
                 ColorSequenceKeypoint::new(0.0, Color3::new(0.0, 0.0, 0.0)),
-                ColorSequenceKeypoint::new(0.0, Color3::new(0.0, 0.0, 0.0)),
+                ColorSequenceKeypoint::new(1.0, Color3::new(0.0, 0.0, 0.0)),
             ],
         })
     });

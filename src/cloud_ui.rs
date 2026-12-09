@@ -816,10 +816,37 @@ impl CloudUi {
                 api.session = api.session.with_timeout(std::time::Duration::from_secs(20));
                 // Studio compresses uploaded place chunks with zstd
                 // (DFFlagStudioZstdPlaceUploadCompressionRollout).
+                let local_decal_count = dom
+                    .descendants()
+                    .filter(|inst| {
+                        rustudio_core::doc::is_a(inst.class.as_str(), "Decal")
+                            && inst.properties.iter().any(|(k, v)| {
+                                matches!(k.as_str(), "Texture" | "TextureContent")
+                                    && match v {
+                                        rbx_dom_weak::types::Variant::ContentId(c) => {
+                                            c.as_str().starts_with("rbxtemp://")
+                                        }
+                                        rbx_dom_weak::types::Variant::Content(c) => c
+                                            .as_uri()
+                                            .is_some_and(|u| u.starts_with("rbxtemp://")),
+                                        rbx_dom_weak::types::Variant::String(s) => {
+                                            s.starts_with("rbxtemp://")
+                                        }
+                                        _ => false,
+                                    }
+                            })
+                    })
+                    .count();
+                if local_decal_count > 0 {
+                    let _ = tx.send(Msg::Log(
+                        Level::Warn,
+                        format!(
+                            "{local_decal_count} Decal/Texture instance(s) reference local rbxtemp:// images that will not appear on Roblox until uploaded as Roblox image assets."
+                        ),
+                    ));
+                }
                 let mut bytes = Vec::new();
-                rustudio_core::doc::binary_serializer()
-                    .compression_type(rbx_binary::CompressionType::Zstd)
-                    .serialize(&mut bytes, &dom, &roots)
+                rustudio_core::doc::binary_to_writer_zstd(&mut bytes, &dom, &roots)
                     .map_err(|err| format!("Could not encode the place: {err}"))?;
                 let (mut origin, outcome) = if let Some(origin) = job.origin.take() {
                     let outcome = api.save_place(&origin, &bytes, false, job.vt, overwrite)

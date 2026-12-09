@@ -629,7 +629,7 @@ pub fn serialize_db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
     DB.get_or_init(|| {
         let mut cloned = db().clone();
         for class in cloned.classes.values_mut() {
-            let mut make_serializable: Vec<String> = Vec::new();
+            let mut drop_to_does_not_serialize: Vec<String> = Vec::new();
             let mut drop_migration: Vec<String> = Vec::new();
             for (&pname, p) in &class.properties {
                 if let PropertyKind::Canonical {
@@ -641,7 +641,7 @@ pub fn serialize_db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
                             Some(td) => match &td.kind {
                                 PropertyKind::Canonical {
                                     serialization: PropertySerialization::DoesNotSerialize,
-                                } => make_serializable.push(target.to_string()),
+                                } => drop_to_does_not_serialize.push(pname.to_string()),
                                 PropertyKind::Alias { alias_for } => {
                                     if matches!(
                                         class.properties.get(alias_for).map(|a| &a.kind),
@@ -649,7 +649,7 @@ pub fn serialize_db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
                                             serialization: PropertySerialization::DoesNotSerialize,
                                         })
                                     ) {
-                                        make_serializable.push((*alias_for).to_string());
+                                        drop_to_does_not_serialize.push(pname.to_string());
                                     } else if !class.properties.contains_key(alias_for) {
                                         drop_migration.push(pname.to_string());
                                     }
@@ -661,10 +661,10 @@ pub fn serialize_db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
                     }
                 }
             }
-            for target in make_serializable {
-                if let Some(td) = class.properties.get_mut(target.as_str()) {
-                    td.kind = PropertyKind::Canonical {
-                        serialization: PropertySerialization::Serializes,
+            for pname in drop_to_does_not_serialize {
+                if let Some(p) = class.properties.get_mut(pname.as_str()) {
+                    p.kind = PropertyKind::Canonical {
+                        serialization: PropertySerialization::DoesNotSerialize,
                     };
                 }
             }
@@ -760,6 +760,25 @@ pub fn binary_to_writer<W: std::io::Write>(
     dom: &WeakDom,
     refs: &[Ref],
 ) -> Result<(), rbx_binary::EncodeError> {
+    binary_to_writer_with_compression(writer, dom, refs, rbx_binary::CompressionType::Lz4)
+}
+
+/// Same as [`binary_to_writer`], using Zstd chunk compression (as Studio uses
+/// when uploading places to Roblox Cloud).
+pub fn binary_to_writer_zstd<W: std::io::Write>(
+    writer: W,
+    dom: &WeakDom,
+    refs: &[Ref],
+) -> Result<(), rbx_binary::EncodeError> {
+    binary_to_writer_with_compression(writer, dom, refs, rbx_binary::CompressionType::Zstd)
+}
+
+fn binary_to_writer_with_compression<W: std::io::Write>(
+    writer: W,
+    dom: &WeakDom,
+    refs: &[Ref],
+    compression: rbx_binary::CompressionType,
+) -> Result<(), rbx_binary::EncodeError> {
     if has_color3uint8_mismatch(dom, refs) {
         let mut clean = WeakDom::new(InstanceBuilder::new("DataModel"));
         let roots = dom.clone_multiple_into_external(refs, &mut clean);
@@ -797,9 +816,13 @@ pub fn binary_to_writer<W: std::io::Write>(
                 }
             }
         }
-        return binary_serializer().serialize(writer, &clean, &roots);
+        return binary_serializer()
+            .compression_type(compression)
+            .serialize(writer, &clean, &roots);
     }
-    binary_serializer().serialize(writer, dom, refs)
+    binary_serializer()
+        .compression_type(compression)
+        .serialize(writer, dom, refs)
 }
 
 /// Services Studio keeps for the session only (never saved with the place):
@@ -5168,6 +5191,29 @@ pub fn prop_twins(
             return vec![("WorldPivotData", Variant::OptionalCFrame(Some(*cf)))];
         }
     }
+    // Decal / Texture: ColorMap & ColorMapContent are CanSave=false/CanLoad=false
+    // in Roblox's API dump; always mirror them onto Texture & TextureContent so
+    // any edit via ColorMap* persists when saved or published to Roblox.
+    if is_a(class, "Decal") && matches!(name, "ColorMap" | "ColorMapContent") {
+        let uri = match value {
+            Variant::ContentId(c) => Some(c.as_str().to_string()),
+            Variant::Content(c) if c.as_object().is_none() => Some(c.as_uri().unwrap_or("").to_string()),
+            Variant::String(s) => Some(s.clone()),
+            _ => None,
+        };
+        if let Some(uri) = uri {
+            let mut out = vec![
+                ("Texture", Variant::ContentId(uri.clone().into())),
+                ("TextureContent", Variant::Content(rbx_dom_weak::types::Content::from(uri.clone()))),
+            ];
+            if name == "ColorMap" {
+                out.push(("ColorMapContent", Variant::Content(rbx_dom_weak::types::Content::from(uri))));
+            } else {
+                out.push(("ColorMap", Variant::ContentId(uri.into())));
+            }
+            return out;
+        }
+    }
     // Legacy ContentId -> Content twin (e.g. SkyboxBk -> SkyboxBackContent, Texture -> TextureContent).
     if let Some(twin) = content_twin(name) {
         if class_has_prop_type(class, name, rbx_dom_weak::types::VariantType::ContentId)
@@ -7023,5 +7069,88 @@ mod spill_tests {
             other => panic!("expected Color3, got {other:?}"),
         }
         assert!(doc.exists(bc));
+    }
+
+    #[test]
+    fn decal_colormap_syncs_to_texture_and_serializes_loadable_texture_content() {
+        let mut doc = Document::new_place();
+        let ws = doc.find_child(doc.dom.root_ref(), "Workspace").unwrap();
+        let part = doc.insert(ws, InstanceBuilder::new("Part").with_name("Wall"));
+        let decal = doc.insert(part, InstanceBuilder::new("Decal").with_name("Poster"));
+        doc.set_props(
+            "edit",
+            vec![(decal, ustr("ColorMap"), Variant::ContentId("rbxassetid://1234567".into()))],
+            None,
+        );
+        assert_eq!(doc.prop(decal, "Texture"), Some(Variant::ContentId("rbxassetid://1234567".into())));
+        assert_eq!(
+            doc.prop(decal, "TextureContent"),
+            Some(Variant::Content(rbx_dom_weak::types::Content::from_uri("rbxassetid://1234567")))
+        );
+
+        let mut bytes = Vec::new();
+        let (dom, roots) = doc.save_snapshot();
+        binary_to_writer_zstd(&mut bytes, &dom, &roots).expect("zstd cloud binary encode");
+        let rt = Document::from_place_bytes(&bytes, "cloud.rbxl".into()).expect("decode");
+        let rt_decal = rt.dom.descendants().find(|i| i.class == "Decal" && i.name == "Poster").unwrap().referent();
+        assert_eq!(rt.prop(rt_decal, "Texture"), Some(Variant::ContentId("rbxassetid://1234567".into())));
+        assert_eq!(
+            rt.prop(rt_decal, "TextureContent"),
+            Some(Variant::Content(rbx_dom_weak::types::Content::from_uri("rbxassetid://1234567")))
+        );
+        // Must not serialize non-loadable ColorMapContent into the file.
+        assert!(rt.dom.get_by_ref(rt_decal).unwrap().properties.get(&ustr("ColorMapContent")).is_none());
+    }
+
+    #[test]
+    fn publish_binary_roundtrip_preserves_textscaled_uigradient_and_sound() {
+        use rbx_dom_weak::types::{NumberSequence, NumberSequenceKeypoint, Vector2};
+        let mut doc = Document::new_place();
+        let sg = doc.find_child(doc.dom.root_ref(), "StarterGui").unwrap();
+        let gui = doc.insert(sg, InstanceBuilder::new("ScreenGui").with_name("Hud"));
+        let lbl = doc.insert(gui, InstanceBuilder::new("TextLabel").with_name("Title"));
+        let g1 = doc.insert(lbl, InstanceBuilder::new("UIGradient").with_name("CustomGrad"));
+        let g2 = doc.insert(lbl, InstanceBuilder::new("UIGradient").with_name("DefaultGrad"));
+        let ws = doc.find_child(doc.dom.root_ref(), "Workspace").unwrap();
+        let s1 = doc.insert(ws, InstanceBuilder::new("Sound").with_name("FastSnd"));
+        let s2 = doc.insert(ws, InstanceBuilder::new("Sound").with_name("DefaultSnd"));
+
+        let custom_ns = NumberSequence {
+            keypoints: vec![
+                NumberSequenceKeypoint::new(0.0, 0.2, 0.0),
+                NumberSequenceKeypoint::new(1.0, 0.8, 0.0),
+            ],
+        };
+        doc.set_props(
+            "edit",
+            vec![
+                (lbl, ustr("TextScaled"), Variant::Bool(true)),
+                (g1, ustr("Offset"), Variant::Vector2(Vector2::new(0.25, -0.5))),
+                (g1, ustr("Transparency"), Variant::NumberSequence(custom_ns.clone())),
+                (g1, ustr("Enabled"), Variant::Bool(false)),
+                (s1, ustr("PlaybackSpeed"), Variant::Float32(1.5)),
+            ],
+            None,
+        );
+        doc.dom.get_by_ref_mut(g2).unwrap().properties.remove(&ustr("Transparency"));
+        doc.dom.get_by_ref_mut(s2).unwrap().properties.remove(&ustr("PlaybackSpeed"));
+
+        let mut bytes = Vec::new();
+        let (dom, roots) = doc.save_snapshot();
+        binary_to_writer_zstd(&mut bytes, &dom, &roots).expect("zstd encode");
+        let rt = Document::from_place_bytes(&bytes, "pub.rbxl".into()).expect("decode");
+        let find = |name: &str| rt.dom.descendants().find(|i| i.name == name).unwrap().referent();
+        assert_eq!(rt.prop(find("Title"), "TextScaled"), Some(Variant::Bool(true)));
+        assert_eq!(rt.prop(find("CustomGrad"), "Offset"), Some(Variant::Vector2(Vector2::new(0.25, -0.5))));
+        assert_eq!(rt.prop(find("CustomGrad"), "Transparency"), Some(Variant::NumberSequence(custom_ns)));
+        assert_eq!(rt.prop(find("CustomGrad"), "Enabled"), Some(Variant::Bool(false)));
+        if let Some(Variant::NumberSequence(ns)) = rt.prop(find("DefaultGrad"), "Transparency") {
+            assert_eq!(ns.keypoints.first().unwrap().time, 0.0);
+            assert_eq!(ns.keypoints.last().unwrap().time, 1.0);
+        } else {
+            panic!("DefaultGrad Transparency missing");
+        }
+        assert_eq!(rt.prop(find("FastSnd"), "PlaybackSpeed"), Some(Variant::Float32(1.5)));
+        assert_eq!(rt.prop(find("DefaultSnd"), "PlaybackSpeed"), Some(Variant::Float32(1.0)));
     }
 }
