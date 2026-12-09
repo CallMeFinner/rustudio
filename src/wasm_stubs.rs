@@ -2455,7 +2455,7 @@ impl Editor {
                 }
             }
             if let Some(player) = live.own_player {
-                if live.last_selection.as_ref() != Some(&self.game.doc.selection) {
+                if self.marquee.is_none() && live.last_selection.as_ref() != Some(&self.game.doc.selection) {
                     let refs = self
                         .game
                         .doc

@@ -244,6 +244,12 @@ pub struct PropertiesState {
     /// True while any Properties enum dropdown popup is open (suppresses
     /// viewport WASD and editor shortcuts so typing selects enum entries).
     pub enum_popup_open: bool,
+    /// Cached undirected rigid-joint adjacency map `(doc_id, journal_end, links)`
+    /// used by Edit-mode Mass/Assembly readouts so multi-selecting parts never
+    /// rescans the entire DataModel per part per property row.
+    rigid_links: std::cell::RefCell<
+        Option<(u64, u64, std::rc::Rc<rustc_hash::FxHashMap<Ref, Vec<Ref>>>)>,
+    >,
 }
 
 #[derive(Clone, Debug)]
@@ -571,8 +577,12 @@ fn part_is_anchored(doc: &doc::Document, r: Ref) -> bool {
 /// 2. Non-`Massless` beats `Massless` (even with higher `RootPriority` / volume)
 /// 3. Higher `RootPriority`
 /// 4. Larger bounding volume (tie-break by longest axis)
-fn edit_assembly_info(doc: &doc::Document, r: Ref) -> (Ref, bool, Vec<Ref>) {
-    let members = crate::part_drag::rigid_assembly(doc, &[r]);
+fn edit_assembly_info_with_links(
+    doc: &doc::Document,
+    r: Ref,
+    links: &rustc_hash::FxHashMap<Ref, Vec<Ref>>,
+) -> (Ref, bool, Vec<Ref>) {
+    let members = crate::part_drag::rigid_assembly_with_links(links, &[r]);
     if part_is_anchored(doc, r) {
         return (r, true, members);
     }
@@ -1129,9 +1139,13 @@ impl Editor {
         // Multi-selection: keep only properties common to every selected class.
         if sel.len() > 1 {
             // Each distinct class once: a 1 000-part selection is a handful of classes.
-            let mut classes: Vec<String> = sel.iter().filter_map(|r| self.game.doc.class_of(*r).map(|c| c.to_string())).collect();
-            classes.sort_unstable();
-            classes.dedup();
+            let mut classes_set: rustc_hash::FxHashSet<rbx_dom_weak::Ustr> = rustc_hash::FxHashSet::default();
+            for &r in &sel {
+                if let Some(inst) = self.game.doc.dom.get_by_ref(r) {
+                    classes_set.insert(inst.class);
+                }
+            }
+            let classes: Vec<&str> = classes_set.iter().map(|c| c.as_str()).collect();
             // Origin / Pivot rows stay while every selected class has them
             // (a Part with a WedgePart or MeshPart keeps them).
             let frame_kind = if doc::is_a(&class, "BasePart") {
@@ -1357,6 +1371,235 @@ impl Editor {
         text_cell_on(&mut self.props, self.game.frame_no, p, key, v, shown, ro, clicked)
     }
 
+    /// Cached undirected rigid-joint adjacency map for the current document state.
+    fn cached_rigid_links(&self) -> std::rc::Rc<rustc_hash::FxHashMap<Ref, Vec<Ref>>> {
+        let doc = &self.game.doc;
+        let journal = doc.journal_end();
+        let mut slot = self.props.rigid_links.borrow_mut();
+        if let Some((doc_id, saved_journal, links)) = slot.as_mut() {
+            if *doc_id == doc.id && (*saved_journal == journal || self.only_camera_motion_since(*saved_journal)) {
+                *saved_journal = journal;
+                return links.clone();
+            }
+        }
+        let links = std::rc::Rc::new(crate::part_drag::build_rigid_links(doc));
+        *slot = Some((doc.id, journal, links.clone()));
+        links
+    }
+
+    /// True when `name` has no special computed override in `prop_value` or
+    /// `Document::prop_key`, so a stored entry in `inst.properties` can be
+    /// compared by reference directly without cloning or recomputing.
+    fn is_plain_stored_prop(name: &str) -> bool {
+        !name.ends_with("Content")
+            && !matches!(
+                name,
+                "ClassName"
+                    | "Name"
+                    | "Parent"
+                    | "ResizeableFaces"
+                    | "ResizeIncrement"
+                    | "BrickColor"
+                    | "Color"
+                    | "Mass"
+                    | "AssemblyMass"
+                    | "AssemblyRootPart"
+                    | "AssemblyCenterOfMass"
+                    | "Active"
+                    | "CurrentAngle"
+                    | "CurrentPosition"
+                    | "CurrentDistance"
+                    | "CurrentLength"
+                    | "CurrentPhysicalProperties"
+                    | "CustomPhysicalProperties"
+                    | "Enabled"
+                    | "Disabled"
+                    | "IgnoreGuiInset"
+                    | "ScreenInsets"
+                    | "MaterialColors"
+                    | "LightingStyle"
+                    | "PrioritizeLightingQuality"
+                    | "ClockTime"
+                    | "TimeOfDay"
+                    | "Health"
+                    | "Health_XML"
+                    | "PlaybackSpeed"
+                    | "Pitch"
+                    | "Style"
+                    | "style"
+                    | "Use2022Materials"
+                    | "Use2022MaterialsXml"
+                    | "AbsolutePosition"
+                    | "AbsoluteSize"
+                    | "AbsoluteRotation"
+                    | "TextBounds"
+                    | "TextFits"
+                    | "AbsoluteCanvasSize"
+                    | "AbsoluteWindowSize"
+                    | "ContentText"
+                    | "Image"
+                    | "UniqueId"
+                    | "Axis"
+                    | "SecondaryAxis"
+                    | "WorldAxis"
+                    | "WorldSecondaryAxis"
+                    | "WorldCFrame"
+            )
+    }
+
+    /// Short-circuiting multi-selection mixed check without allocating a
+    /// `Vec<Option<Variant>>` or per-instance class `String`s.
+    fn is_prop_mixed(&self, sel: &[Ref], first_val: Option<&Variant>, name: &str) -> bool {
+        if sel.len() <= 1 {
+            return false;
+        }
+        let doc = &self.game.doc;
+        match name {
+            "Name" => {
+                let first_name = match first_val {
+                    Some(Variant::String(s)) => Some(s.as_str()),
+                    _ => None,
+                };
+                return sel[1..].iter().any(|&r| {
+                    doc.dom.get_by_ref(r).map(|i| i.name.as_str()) != first_name
+                });
+            }
+            "ClassName" => {
+                let first_cls = match first_val {
+                    Some(Variant::String(s)) => Some(s.as_str()),
+                    _ => None,
+                };
+                return sel[1..].iter().any(|&r| {
+                    doc.dom.get_by_ref(r).map(|i| i.class.as_str()) != first_cls
+                });
+            }
+            "Parent" => {
+                let root = doc.dom.root_ref();
+                if let Some(Variant::Ref(first_p)) = first_val {
+                    return sel[1..].iter().any(|&r| {
+                        doc.dom.get_by_ref(r).map(|i| i.parent()) != Some(*first_p)
+                            || doc.dom.get_by_ref(r).is_some_and(|i| i.parent() == root)
+                    });
+                }
+            }
+            _ => {}
+        }
+        if Self::is_plain_stored_prop(name) {
+            let key = doc::key(name);
+            let mut last_default: Option<(rbx_dom_weak::Ustr, bool)> = None;
+            for &r in &sel[1..] {
+                let Some(inst) = doc.dom.get_by_ref(r) else {
+                    let other = self.prop_value(r, "", name);
+                    if !opt_variant_eq(first_val, other.as_ref()) {
+                        return true;
+                    }
+                    continue;
+                };
+                let cls = inst.class;
+                if matches!(
+                    cls.as_str(),
+                    "BodyColors" | "UICorner" | "MaterialService" | "Sound" | "AudioPlayer"
+                ) || (cls == "Model" && name == "WorldPivot")
+                {
+                    let other = self.prop_value(r, cls.as_str(), name);
+                    if !opt_variant_eq(first_val, other.as_ref()) {
+                        return true;
+                    }
+                    continue;
+                }
+                if let Some(v) = inst.properties.get(&key) {
+                    if !first_val.is_some_and(|fv| variant_eq(fv, v)) {
+                        return true;
+                    }
+                } else {
+                    let default_matches = match last_default {
+                        Some((c, m)) if c == cls => m,
+                        _ => {
+                            let other = self.prop_value(r, cls.as_str(), name);
+                            let m = opt_variant_eq(first_val, other.as_ref());
+                            last_default = Some((cls, m));
+                            m
+                        }
+                    };
+                    if !default_matches {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        sel[1..].iter().any(|&r| {
+            let cls = doc.dom.get_by_ref(r).map_or("", |i| i.class.as_str());
+            let other = self.prop_value(r, cls, name);
+            !opt_variant_eq(first_val, other.as_ref())
+        })
+    }
+
+    /// Short-circuiting predicate over `sel[1..]`'s property values (used only
+    /// for expanded composite rows such as Vector3 / UDim2 / Rect / Font).
+    fn any_sel_other(&self, sel: &[Ref], name: &str, mut pred: impl FnMut(Option<&Variant>) -> bool) -> bool {
+        if sel.len() <= 1 {
+            return false;
+        }
+        let doc = &self.game.doc;
+        let plain = Self::is_plain_stored_prop(name);
+        let key = plain.then(|| doc::key(name));
+        for &r in &sel[1..] {
+            let Some(inst) = doc.dom.get_by_ref(r) else {
+                let other = self.prop_value(r, "", name);
+                if pred(other.as_ref()) {
+                    return true;
+                }
+                continue;
+            };
+            let cls = inst.class.as_str();
+            if let Some(k) = key {
+                if !matches!(cls, "BodyColors" | "UICorner" | "MaterialService" | "Sound" | "AudioPlayer")
+                    && !(cls == "Model" && name == "WorldPivot")
+                {
+                    if let Some(v) = inst.properties.get(&k) {
+                        if pred(Some(v)) {
+                            return true;
+                        }
+                        continue;
+                    }
+                }
+            }
+            let other = self.prop_value(r, cls, name);
+            if pred(other.as_ref()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Computes `(scale_mixed, offset_mixed)` for a `UDim` or one axis of a `UDim2`
+    /// across `sel[1..]` with early exit once both components are known mixed.
+    fn udim_mixed(&self, sel: &[Ref], name: &str, u: UDim, axis: Option<bool>) -> (bool, bool) {
+        if sel.len() <= 1 {
+            return (false, false);
+        }
+        let mut scale_mixed = false;
+        let mut offset_mixed = false;
+        let _ = self.any_sel_other(sel, name, |o| {
+            let other = match (axis, o) {
+                (Some(is_y), Some(Variant::UDim2(u2))) => Some(if is_y { u2.y } else { u2.x }),
+                (None, Some(Variant::UDim(u1))) => Some(*u1),
+                _ => None,
+            };
+            if let Some(o) = other {
+                if (o.scale - u.scale).abs() > 1e-5 {
+                    scale_mixed = true;
+                }
+                if o.offset != u.offset {
+                    offset_mixed = true;
+                }
+            }
+            scale_mixed && offset_mixed
+        });
+        (scale_mixed, offset_mixed)
+    }
+
     fn prop_value(&self, r: Ref, class: &str, name: &str) -> Option<Variant> {
         let parent_is_root = self.game.doc.dom.get_by_ref(r).is_some_and(|i| i.parent() == self.game.doc.dom.root_ref());
         match name {
@@ -1381,7 +1624,27 @@ impl Editor {
             // `RigidConstraint`, kinematic `AnimationConstraint`).
             "Mass" | "AssemblyMass" | "AssemblyRootPart" | "AssemblyCenterOfMass" if doc::is_a(class, "BasePart") => {
                 let doc = &self.game.doc;
-                let (root, any_anchored, members) = edit_assembly_info(doc, r);
+                let links = self.cached_rigid_links();
+                if !links.contains_key(&r) {
+                    return Some(match name {
+                        "Mass" => Variant::Float32(rustudio_physics::physics::part_mass(doc, r).mass),
+                        "AssemblyRootPart" => Variant::Ref(r),
+                        "AssemblyMass" => {
+                            if part_is_anchored(doc, r) {
+                                Variant::String("inf".into())
+                            } else {
+                                Variant::Float32(rustudio_physics::physics::part_mass(doc, r).mass)
+                            }
+                        }
+                        _ => {
+                            let pm = rustudio_physics::physics::part_mass(doc, r);
+                            let xf = rustudio_render::scene::xform_of(doc, r)
+                                .unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
+                            Variant::Vector3(rustudio_core::math::rv3(xf.apply(pm.com)))
+                        }
+                    });
+                }
+                let (root, any_anchored, members) = edit_assembly_info_with_links(doc, r, &links);
                 let eff_mass = |p: Ref| -> f32 {
                     let massless = matches!(doc.prop(p, "Massless"), Some(Variant::Bool(true)));
                     if massless && p != root && !part_is_anchored(doc, p) {
@@ -1588,23 +1851,31 @@ impl Editor {
     }
 
     fn prop_row(&mut self, p: &mut Painter, sel: &[Ref], first: Ref, class: &str, name: &str, ro_api: bool, edits: &mut Vec<Edit>) {
+        let audio_content_row = name == "AudioContent" && matches!(class, "Sound" | "AudioPlayer");
+        let audio_folded = self.props.open_rows.contains("fold:AudioContent");
+        let open = self.props.open_rows.contains(name);
+        let (r, v, resp) = Self::cells(p, name);
+        self.props.row_rects.insert(name.to_string(), r);
+        self.props.drawn.push(name.to_string());
+        let is_active = self.props.active_row.as_deref() == Some(name);
+        // Cull scrolled-out closed rows before reading/comparing property values
+        // across large multi-selections; layout height, `row_rects`, and `drawn`
+        // stay identical.
+        let clip = p.ui.clip_rect();
+        if (r.max.y < clip.min.y - 2.0 || r.min.y > clip.max.y + 2.0)
+            && !open
+            && !is_active
+            && !audio_content_row
+            && !resp.clicked()
+            && self.props.editing.as_ref().is_none_or(|(k, _)| k != name)
+            && self.props.slider_drag.as_ref().is_none_or(|s| s.prop != name)
+            && !egui::Popup::is_any_open(p.ui.ctx())
+        {
+            return;
+        }
         let parent_is_root = self.game.doc.dom.get_by_ref(first).is_some_and(|i| i.parent() == self.game.doc.dom.root_ref());
         let value = self.prop_value(first, class, name);
-        let all_vals: Vec<Option<Variant>> = if sel.len() > 1 {
-            sel.iter()
-                .map(|&r| {
-                    let c = self.game.doc.class_of(r).map(|s| s.to_string()).unwrap_or_default();
-                    self.prop_value(r, &c, name)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let mixed = sel.len() > 1
-            && all_vals
-                .iter()
-                .skip(1)
-                .any(|v| !opt_variant_eq(value.as_ref(), v.as_ref()));
+        let mixed = self.is_prop_mixed(sel, value.as_ref(), name);
         let ro = ro_api
             || matches!(name, "ClassName" | "UniqueId" | "IsInSandbox")
             || (name == "Parent" && parent_is_root);
@@ -1622,12 +1893,6 @@ impl Editor {
                 | Some(Variant::NumberRange(_))
                 | Some(Variant::Font(_))
         );
-        let audio_content_row = name == "AudioContent" && matches!(class, "Sound" | "AudioPlayer");
-        let audio_folded = self.props.open_rows.contains("fold:AudioContent");
-        let open = self.props.open_rows.contains(name);
-        let (r, v, resp) = Self::cells(p, name);
-        self.props.row_rects.insert(name.to_string(), r);
-        let is_active = self.props.active_row.as_deref() == Some(name);
         if is_active {
             // Studio's selected row: the name cell in the selection blue.
             let div = divider_x(r);
@@ -1646,7 +1911,6 @@ impl Editor {
         };
         let name_color = if is_active { row_sel_fg(color) } else { color };
         Self::name_text_styled(p, r, 0.0, name, name_color, arrow, bold);
-        self.props.drawn.push(name.to_string());
         let on_name = resp.interact_pointer_pos().is_some_and(|q| q.x < v.min.x);
         if resp.clicked() && on_name {
             if audio_content_row {
@@ -2024,7 +2288,7 @@ impl Editor {
                         let key = format!("{name}.{axis}");
                         let (r, vv, resp) = Self::cells(p, &key);
                         Self::name_text(p, r, 1.0, axis, color, None);
-                        let comp_mixed = sel.len() > 1 && all_vals.iter().skip(1).any(|o| match o {
+                        let comp_mixed = self.any_sel_other(sel, name, |o| match o {
                             Some(Variant::Vector3(other)) => ([other.x, other.y, other.z][i] - g[i]).abs() > 1e-5,
                             _ => true,
                         });
@@ -2052,7 +2316,7 @@ impl Editor {
                         let key = format!("{name}.{axis}");
                         let (r, vv, resp) = Self::cells(p, &key);
                         Self::name_text(p, r, 1.0, axis, color, None);
-                        let comp_mixed = sel.len() > 1 && all_vals.iter().skip(1).any(|o| match o {
+                        let comp_mixed = self.any_sel_other(sel, name, |o| match o {
                             Some(Variant::Vector2(other)) => ([other.x, other.y][i] - comps[i]).abs() > 1e-5,
                             _ => true,
                         });
@@ -2079,11 +2343,8 @@ impl Editor {
                 if open {
                     for (is_y, axis, part) in [(false, "X", u.x), (true, "Y", u.y)] {
                         let key = format!("{name}.{axis}");
-                        let axis_vals: Vec<UDim> = all_vals.iter().filter_map(|o| match o {
-                            Some(Variant::UDim2(u2)) => Some(if is_y { u2.y } else { u2.x }),
-                            _ => None,
-                        }).collect();
-                        if let Some(sub) = self.udim_rows(p, &key, axis, 1.0, part, &axis_vals, ro, color) {
+                        let mixed_pair = self.udim_mixed(sel, name, part, Some(is_y));
+                        if let Some(sub) = self.udim_rows(p, &key, axis, 1.0, part, mixed_pair, ro, color) {
                             let se = match (is_y, sub) {
                                 (false, UDimSubEdit::Whole(n)) => SubEdit::UDim2X(n),
                                 (true, UDimSubEdit::Whole(n)) => SubEdit::UDim2Y(n),
@@ -2106,11 +2367,8 @@ impl Editor {
                     }
                 }
                 if open {
-                    let u_vals: Vec<UDim> = all_vals.iter().filter_map(|o| match o {
-                        Some(Variant::UDim(u1)) => Some(*u1),
-                        _ => None,
-                    }).collect();
-                    if let Some(sub) = self.udim_parts(p, name, 1.0, u, &u_vals, ro, color) {
+                    let mixed_pair = self.udim_mixed(sel, name, u, None);
+                    if let Some(sub) = self.udim_parts(p, name, 1.0, u, mixed_pair, ro, color) {
                         match sub {
                             UDimSubEdit::Scale(s) => edits.push(Edit::SubProp(name.to_string(), SubEdit::UDimScale(s))),
                             UDimSubEdit::Offset(o) => edits.push(Edit::SubProp(name.to_string(), SubEdit::UDimOffset(o))),
@@ -2163,7 +2421,7 @@ impl Editor {
                         let key = format!("{name}.{label}");
                         let (r, vv, resp) = Self::cells(p, &key);
                         Self::name_text(p, r, 1.0, label, color, None);
-                        let comp_mixed = sel.len() > 1 && all_vals.iter().skip(1).any(|o| match o {
+                        let comp_mixed = self.any_sel_other(sel, name, |o| match o {
                             Some(Variant::Rect(other)) => ([other.min.x, other.min.y, other.max.x, other.max.y][i] - comps[i]).abs() > 1e-5,
                             _ => true,
                         });
@@ -2191,7 +2449,7 @@ impl Editor {
                         let key = format!("{name}.{label}");
                         let (r, vv, resp) = Self::cells(p, &key);
                         Self::name_text(p, r, 1.0, label, color, None);
-                        let comp_mixed = sel.len() > 1 && all_vals.iter().skip(1).any(|o| match o {
+                        let comp_mixed = self.any_sel_other(sel, name, |o| match o {
                             Some(Variant::NumberRange(other)) => ((if is_max { other.max } else { other.min }) - cur_v).abs() > 1e-5,
                             _ => true,
                         });
@@ -2253,7 +2511,7 @@ impl Editor {
             // Studio FontPropertyItem: family picker, opening to Weight and Style.
             Variant::Font(f) => {
                 let f = f.clone();
-                let fam_mixed = sel.len() > 1 && all_vals.iter().skip(1).any(|o| match o {
+                let fam_mixed = self.any_sel_other(sel, name, |o| match o {
                     Some(Variant::Font(other)) => other.family != f.family,
                     _ => true,
                 });
@@ -2311,7 +2569,7 @@ impl Editor {
                     let w_key = format!("{name}.Weight");
                     let (wr, wv, wresp) = Self::cells(p, &w_key);
                     Self::name_text(p, wr, 1.0, "Weight", color, None);
-                    let w_mixed = sel.len() > 1 && all_vals.iter().skip(1).any(|o| match o {
+                    let w_mixed = self.any_sel_other(sel, name, |o| match o {
                         Some(Variant::Font(other)) => other.weight != f.weight,
                         _ => true,
                     });
@@ -2369,7 +2627,7 @@ impl Editor {
                     let s_key = format!("{name}.Style");
                     let (sr, sv, sresp) = Self::cells(p, &s_key);
                     Self::name_text(p, sr, 1.0, "Style", color, None);
-                    let s_mixed = sel.len() > 1 && all_vals.iter().skip(1).any(|o| match o {
+                    let s_mixed = self.any_sel_other(sel, name, |o| match o {
                         Some(Variant::Font(other)) => other.style != f.style,
                         _ => true,
                     });
@@ -2693,7 +2951,7 @@ impl Editor {
 
     /// A UDim sub-row (`X` / `Y` of a UDim2) that opens to Scale and Offset.
     #[allow(clippy::too_many_arguments)]
-    fn udim_rows(&mut self, p: &mut Painter, key: &str, label: &str, depth: f32, u: UDim, all: &[UDim], ro: bool, color: Color32) -> Option<UDimSubEdit> {
+    fn udim_rows(&mut self, p: &mut Painter, key: &str, label: &str, depth: f32, u: UDim, mixed_pair: (bool, bool), ro: bool, color: Color32) -> Option<UDimSubEdit> {
         let open = self.props.open_rows.contains(key);
         let (r, vv, resp) = Self::cells(p, key);
         Self::name_text(p, r, depth, label, color, Some(open));
@@ -2701,7 +2959,7 @@ impl Editor {
         if resp.clicked() && on_name && !self.props.open_rows.remove(key) {
             self.props.open_rows.insert(key.to_string());
         }
-        let u_mixed = all.len() > 1 && all.iter().skip(1).any(|o| (o.scale - u.scale).abs() > 1e-5 || o.offset != u.offset);
+        let u_mixed = mixed_pair.0 || mixed_pair.1;
         let shown = if u_mixed { String::new() } else { value_text(&self.game.doc, &Variant::UDim(u)) };
         let mut out = None;
         if let Some(t) = self.text_cell(p, key, vv, &shown, ro, resp.clicked() && !on_name && !ro) {
@@ -2710,22 +2968,20 @@ impl Editor {
             }
         }
         if open {
-            out = self.udim_parts(p, key, depth + 1.0, u, all, ro, color).or(out);
+            out = self.udim_parts(p, key, depth + 1.0, u, mixed_pair, ro, color).or(out);
         }
         out
     }
 
     /// The `Scale` and `Offset` rows under a UDim.
     #[allow(clippy::too_many_arguments)]
-    fn udim_parts(&mut self, p: &mut Painter, key: &str, depth: f32, u: UDim, all: &[UDim], ro: bool, color: Color32) -> Option<UDimSubEdit> {
+    fn udim_parts(&mut self, p: &mut Painter, key: &str, depth: f32, u: UDim, mixed_pair: (bool, bool), ro: bool, color: Color32) -> Option<UDimSubEdit> {
         let mut out = None;
         for (i, label) in ["Scale", "Offset"].iter().enumerate() {
             let k = format!("{key}.{label}");
             let (r, vv, resp) = Self::cells(p, &k);
             Self::name_text(p, r, depth, label, color, None);
-            let comp_mixed = all.len() > 1 && all.iter().skip(1).any(|o| {
-                if i == 0 { (o.scale - u.scale).abs() > 1e-5 } else { o.offset != u.offset }
-            });
+            let comp_mixed = if i == 0 { mixed_pair.0 } else { mixed_pair.1 };
             let shown = if comp_mixed {
                 String::new()
             } else if i == 0 {
@@ -3315,7 +3571,7 @@ impl Editor {
             Frame::ModelOrigin | Frame::WorldPivot => cf_of(self.game.doc.prop(r, "WorldPivotData")).or_else(|| {
                 let pp = match self.game.doc.prop(r, "PrimaryPart") {
                     Some(Variant::Ref(p)) if p.is_some() => p,
-                    _ => self.selected_parts().first().copied()?,
+                    _ => self.selected_parts_shared().first().copied()?,
                 };
                 cf_of(self.game.doc.prop(pp, "CFrame"))
             }),
@@ -5128,5 +5384,74 @@ mod tests {
             }
             other => panic!("expected Color3 default for Folder.IconTint, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn fast_is_prop_mixed_and_cached_assembly_match_bruteforce() {
+        use glam::Vec3;
+        use rbx_dom_weak::InstanceBuilder;
+        use rbx_types::Variant;
+        use rustudio_core::math::rv3;
+
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc = rustudio_core::doc::Document::new_place();
+        let ws = ed.game.doc.workspace().unwrap();
+        let mut parts = Vec::new();
+        for i in 0..64 {
+            let p = ed.game.doc.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_name(if i < 32 { "Same" } else { "Other" })
+                    .with_property("Size", Variant::Vector3(rv3(Vec3::new(2.0, 2.0, 2.0))))
+                    .with_property("Anchored", Variant::Bool(true))
+                    .with_property("Transparency", Variant::Float32(if i == 63 { 0.5 } else { 0.0 })),
+            );
+            parts.push(p);
+        }
+        // Weld two parts together to exercise the linked assembly path alongside unlinked parts.
+        ed.game.doc.insert(
+            parts[0],
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0", Variant::Ref(parts[0]))
+                .with_property("Part1", Variant::Ref(parts[1]))
+                .with_property("Enabled", Variant::Bool(true)),
+        );
+
+        let same_slice = &parts[..32];
+        let all_slice = &parts[..];
+        for name in [
+            "Name",
+            "ClassName",
+            "Parent",
+            "Anchored",
+            "Transparency",
+            "Size",
+            "CanCollide",
+            "Mass",
+            "AssemblyMass",
+            "AssemblyRootPart",
+        ] {
+            for sel in [same_slice, all_slice] {
+                let first = sel[0];
+                let first_cls = ed.game.doc.class_of(first).unwrap().to_string();
+                let first_val = ed.prop_value(first, &first_cls, name);
+                let fast = ed.is_prop_mixed(sel, first_val.as_ref(), name);
+                let slow = sel[1..].iter().any(|&r| {
+                    let c = ed.game.doc.class_of(r).unwrap().to_string();
+                    let other = ed.prop_value(r, &c, name);
+                    !super::opt_variant_eq(first_val.as_ref(), other.as_ref())
+                });
+                assert_eq!(fast, slow, "is_prop_mixed mismatch for `{name}` (len={})", sel.len());
+            }
+        }
+        assert!(!ed.is_prop_mixed(same_slice, ed.prop_value(parts[0], "Part", "Name").as_ref(), "Name"));
+        assert!(ed.is_prop_mixed(all_slice, ed.prop_value(parts[0], "Part", "Name").as_ref(), "Name"));
+        assert!(!ed.is_prop_mixed(same_slice, ed.prop_value(parts[0], "Part", "Transparency").as_ref(), "Transparency"));
+        assert!(ed.is_prop_mixed(all_slice, ed.prop_value(parts[0], "Part", "Transparency").as_ref(), "Transparency"));
     }
 }

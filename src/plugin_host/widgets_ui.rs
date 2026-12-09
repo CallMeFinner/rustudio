@@ -737,6 +737,7 @@ fn plugin_mouse_key_char(name: &str) -> Option<String> {
     };
     Some(ch.to_string())
 }
+
 fn key_name(k: egui::Key) -> Option<&'static str> {
     use egui::Key::*;
     Some(match k {
@@ -1774,11 +1775,13 @@ impl Editor {
         ];
         // (keys typed into a widget aren't UserInputService's either — except
         // when the user is hovering/working in the 3D viewport with an active
-        // exclusive user plugin and no widget TextBox has keyboard focus)
+        // exclusive user plugin and no widget TextBox has keyboard focus, or
+        // when the Mobile/Tablet Virtual Keyboard injected keys this frame)
         let vp_exclusive = !text_box
             && self.plugins.has_exclusive_user_plugin()
             && self.plugin_ui.view.xy.is_some();
-        let in_widget = !vp_exclusive && self.plugin_ui.slots.iter().any(|s| s.focused);
+        let vk_active = !text_box && self.mobile_ui.virtual_keyboard.frame_has_virtual_keys;
+        let in_widget = !vp_exclusive && !vk_active && self.plugin_ui.slots.iter().any(|s| s.focused);
         if ctx.egui_wants_keyboard_input() && !text_box {
             // Release any modifier that went up while an egui text field had
             // focus so plugins don't see Alt/Ctrl/Shift stuck down afterward.

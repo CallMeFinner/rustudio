@@ -192,6 +192,7 @@ impl Editor {
             "about" | "exit" | "studio_settings" | "debug_report" | "check_updates" | "setup_screen" => (true, None),
             "debug_logging" => (true, Some(crate::debug_report::is_debug_logging_enabled())),
             "logs_folder" => (!cfg!(target_arch = "wasm32"), None),
+            "auto_saves" => (!cfg!(target_arch = "wasm32"), Some(self.autosave.browser_open)),
             "customize_shortcuts" => (true, Some(self.plugin_bar.shortcuts.open)),
             "manage_addons" => (true, Some(self.ui.manage_addons.open)),
             "command_palette" => (true, Some(self.ui.command_palette.open)),
@@ -218,8 +219,15 @@ impl Editor {
                 },
                 None,
             ),
-            "cut" | "copy" | "duplicate" | "delete" => (sel, None),
-            "paste" | "paste_original" => (self.has_paste_data(), None),
+            "cut" | "copy" => (sel || self.has_active_edit_script(), None),
+            "duplicate" | "delete" => (sel, None),
+            "paste" => (
+                self.has_paste_data()
+                    || (self.has_active_edit_script()
+                        && crate::script_editor::read_text_clipboard().is_some()),
+                None,
+            ),
+            "paste_original" => (self.has_paste_data(), None),
             "paste_into" | "paste_into_original" => (self.has_paste_data() && sel, None),
             "group" | "group_folder" => (sel, None),
             "ungroup" => (
@@ -329,6 +337,7 @@ impl Editor {
             }
             "show_grid" => (true, Some(self.show_grid)),
             "mobile_ui" => (true, Some(rustudio_core::rustudio_settings::mobile_ui())),
+            "virtual_keyboard" => (true, Some(self.mobile_ui.virtual_keyboard.enabled)),
             "fly_pad" => (true, Some(rustudio_core::rustudio_settings::desktop_fly_pad())),
             "customize_fly_pad" => (!rustudio_core::rustudio_settings::mobile_ui(), Some(self.mobile_ui.desktop_fly_customize)),
             "show_status_bar" => (true, Some(self.ui.show_status_bar)),
@@ -630,6 +639,7 @@ impl Editor {
                     self.error(format!("Could not open the logs folder: {error}"));
                 }
             }
+            "auto_saves" => self.autosave.open_browser(),
             "studio_settings" => self.ui.studio_settings.open = true,
             "customize_shortcuts" => self.plugin_bar.shortcuts.open = true,
             "manage_addons" => self.ui.manage_addons.open = !self.ui.manage_addons.open,
@@ -668,6 +678,13 @@ impl Editor {
             "exit" => self.request(PendingAction::Quit),
             "undo" | "redo" | "cut" | "copy" | "paste" | "paste_into" | "duplicate" | "delete" | "group"
             | "ungroup" | "union" | "intersect" | "negate" | "separate" => {
+                if matches!(a, "undo" | "redo" | "cut" | "copy" | "paste") {
+                    if let Some(sr) = self.active_script_for_edit(ctx) {
+                        if self.exec_script_edit_action(ctx, sr, a) {
+                            return;
+                        }
+                    }
+                }
                 self.run_action(a);
                 if matches!(a, "cut" | "copy") {
                     self.note_os_clipboard(ctx);
@@ -706,6 +723,10 @@ impl Editor {
                 }
             }
             "select_all" => {
+                if let Some(sr) = self.active_script_for_edit(ctx) {
+                    self.exec_script_edit_action(ctx, sr, "select_all");
+                    return;
+                }
                 // Studio: everything directly in Workspace but the camera and terrain.
                 if let Some(ws) = self.game.doc.workspace() {
                     let kids: Vec<Ref> = self.game
@@ -882,6 +903,10 @@ impl Editor {
             "mobile_ui" => {
                 let on = !rustudio_core::rustudio_settings::mobile_ui();
                 rustudio_core::rustudio_settings::set_mobile_ui(on);
+            }
+            "virtual_keyboard" => {
+                let on = !self.mobile_ui.virtual_keyboard.enabled;
+                self.mobile_ui.virtual_keyboard.set_enabled(on);
             }
             "fly_pad" => {
                 let on = !rustudio_core::rustudio_settings::desktop_fly_pad();

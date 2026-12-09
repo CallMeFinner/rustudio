@@ -3786,7 +3786,7 @@ impl Editor {
                 }
             }
             if let Some(player)=live.own_player {
-                if live.last_selection.as_ref()!=Some(&self.game.doc.selection) {
+                if self.marquee.is_none() && live.last_selection.as_ref()!=Some(&self.game.doc.selection) {
                     let refs=self.game.doc.selection.iter().filter_map(|r|live.model.server_id(*r)).take(512).map(|id|rustudio_net::replicator::PropValue::Ref(Some(id))).collect();
                     if live.session.send_event(player,"Player".into(),"CloudEditSelectionChanged".into(),vec![rustudio_net::replicator::PropValue::Array(refs)]).is_ok() {live.last_selection=Some(self.game.doc.selection.clone());}
                 }

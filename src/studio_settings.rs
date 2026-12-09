@@ -74,6 +74,8 @@ const HAS_EFFECT: &[(&str, &str)] = &[
     ("Studio", "PluginsDir"),
     ("Studio", "ReloadLocalPluginsOnChange"),
     ("Studio", "Theme"),
+    ("Studio", "Auto-Recovery Enabled"),
+    ("Studio", "Auto-Recovery Interval (Minutes)"),
     ("Studio", "Clear Output On Start"),
     ("Studio", "Output Font"),
     ("Studio", "Maximum Output Lines"),
@@ -435,6 +437,19 @@ pub fn font_px(class: &str, prop: &str) -> f32 {
 
 pub fn studio(prop: &str, or: f64) -> f64 {
     num("Studio", prop, or)
+}
+
+/// Studio Settings > Auto-Recovery > Auto-Recovery Enabled.
+pub fn auto_recovery_enabled() -> bool {
+    flag("Studio", "Auto-Recovery Enabled", true)
+}
+
+/// Studio Settings > Auto-Recovery > Auto-Recovery Interval (Minutes),
+/// clamped to 1..=1440 minutes (default 5).
+pub fn auto_recovery_interval_minutes() -> u32 {
+    studio("Auto-Recovery Interval (Minutes)", 5.0)
+        .round()
+        .clamp(1.0, 1440.0) as u32
 }
 
 /// Studio Settings > Camera > Camera Speed: fly studs/s (mech::FLY_SPEED at 1.5).

@@ -1021,7 +1021,7 @@ impl Editor {
         });
         let parent = inst.parent();
         let has_children = !inst.children().is_empty();
-        let selected = self.game.doc.selection.contains(&r);
+        let selected = self.selection_contains(r);
         let expanded = self.explorer.expanded.contains(&r) || self.explorer.forced_open.contains(&r);
 
         let mobile = rustudio_core::rustudio_settings::mobile_ui();

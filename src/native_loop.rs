@@ -210,10 +210,12 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
                 if let Ok(mut app) = app.try_borrow_mut() {
                     app.ed.app_suspended = true;
                     app.ed.app_suspended_at = Some(rustudio_core::time::Instant::now());
+                    app.ed.autosave_on_suspend();
                 }
             }
         }
         rustudio_core::rustudio_settings::flush();
+        crate::plugin_host::widgets_ui::on_exit();
         #[cfg(target_os = "android")]
         {
             if let Some(app) = self.app_handle.borrow().as_ref().and_then(Weak::upgrade) {

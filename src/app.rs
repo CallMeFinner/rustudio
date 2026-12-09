@@ -1,7 +1,7 @@
 //! The editor: state shared by every panel, menus, toolbar, shortcuts and
 //! the docked layout.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use rustudio_core::time::{Duration, Instant};
 
@@ -329,6 +329,8 @@ pub struct Editor {
     pub cloud: crate::cloud_ui::CloudUi,
     /// Per-place editor camera persistence (src/camera_store.rs).
     pub(crate) camera_state: crate::camera_store::CameraStateTracker,
+    /// Local Auto-Recovery snapshots and startup crash recovery (src/autosave.rs).
+    pub autosave: crate::autosave::AutoSaveState,
     pub(crate) account_destination: Option<crate::account_ui::Picker>,
     /// Explorer > Save / Export > Save to Roblox… dialog (Model / Animation).
     pub save_to_roblox: Option<crate::save_to_roblox::SaveToRobloxDialog>,
@@ -498,6 +500,8 @@ pub enum PendingAction {
     Quit,
     /// File > Restart rustudio: a fresh process on the same place.
     Restart,
+    /// Recover a crash-saved local Auto-Recovery file.
+    RecoverAutoSave(Box<crate::autosave::RecoveryEntry>),
 }
 
 pub struct RustudioApp {
@@ -850,6 +854,7 @@ impl RustudioApp {
             chars: Default::default(),
             cloud: crate::cloud_ui::CloudUi::new(),
             camera_state: Default::default(),
+            autosave: crate::autosave::AutoSaveState::new(&harness),
             account_destination: None,
             save_to_roblox: None,
             open_script: Vec::new(),
@@ -1462,6 +1467,7 @@ impl Editor {
 
     pub fn set_document(&mut self, doc: Document) {
         self.flush_camera_state();
+        self.autosave.on_document_closed();
         self.confirm_saving = None;
         self.reset_cloud_save_dialogs();
         self.game_settings.reset_for_new_place();
@@ -2152,6 +2158,7 @@ impl Editor {
                     // doc.path pointing at the deleted staging folder.
                     self.game.doc.path = prev_path.filter(|old| !old.to_string_lossy().contains("Exports/saf_"));
                 }
+                self.autosave.on_manual_save(self.game.doc.id);
                 self.save_camera_state_now();
                 self.system(format!("Saved to '{}'", p.display()));
                 let name = p
@@ -2540,15 +2547,31 @@ impl Editor {
     /// Explorer…), expand the ancestors of every selected object and scroll
     /// the newest one into view.
     fn sync_explorer_to_selection(&mut self) {
-        if self.game.doc.selection == self.last_selection {
+        // Defer Explorer ancestor expansion / auto-scroll until the viewport
+        // box-selection drag ends so dragging across hundreds of parts doesn't
+        // thrash Explorer's tree flatten & scroll state every mouse-move frame.
+        if self.marquee.is_some() || self.game.doc.selection == self.last_selection {
             return;
         }
         if std::env::var_os("RUSTUDIO_PICK_TRACE").is_some() {
             eprintln!("[pick selection] {:?}", self.game.doc.selection.iter().map(|r| self.game.doc.dom.get_by_ref(*r).map(|i| (&i.name, &i.class))).collect::<Vec<_>>());
         }
-        let last_added = self.game.doc.selection.iter().rev().find(|r| !self.last_selection.contains(r));
+        let last_added = if self.last_selection.len() > 32 {
+            let prev: rustc_hash::FxHashSet<Ref> = self.last_selection.iter().copied().collect();
+            self.game.doc.selection.iter().rev().find(|r| !prev.contains(r))
+        } else {
+            self.game.doc.selection.iter().rev().find(|r| !self.last_selection.contains(r))
+        };
+        let mut expanded_seen: rustc_hash::FxHashSet<Ref> = rustc_hash::FxHashSet::default();
         for &r in &self.game.doc.selection {
-            self.explorer.expand_ancestors(&self.game.doc, r);
+            let mut cur = self.game.doc.dom.get_by_ref(r).map(|i| i.parent());
+            while let Some(p) = cur {
+                if p.is_none() || !expanded_seen.insert(p) {
+                    break;
+                }
+                self.explorer.expanded.insert(p);
+                cur = self.game.doc.dom.get_by_ref(p).map(|i| i.parent());
+            }
         }
         if let Some(&r) = last_added.or(self.game.doc.selection.last()) {
             self.explorer.scroll_to = Some(r);
@@ -3004,6 +3027,29 @@ impl Editor {
         self.selection_info_mut().parts.clone()
     }
 
+    /// Cached hash set of `doc.selection` for O(1) membership tests across
+    /// Explorer rows, hover outlines, and bone/attachment gizmos.
+    pub(crate) fn selection_set_shared(&self) -> std::rc::Rc<rustc_hash::FxHashSet<Ref>> {
+        let mut info = self.selection_info_mut();
+        if let Some(set) = &info.selection_set {
+            return set.clone();
+        }
+        let set: rustc_hash::FxHashSet<Ref> = info.selection.iter().copied().collect();
+        let rc = std::rc::Rc::new(set);
+        info.selection_set = Some(rc.clone());
+        rc
+    }
+
+    /// O(1) membership test against `doc.selection` (linear scan for tiny selections).
+    #[inline]
+    pub(crate) fn selection_contains(&self, r: Ref) -> bool {
+        let sel = &self.game.doc.selection;
+        if sel.len() <= 12 {
+            return sel.contains(&r);
+        }
+        self.selection_set_shared().contains(&r)
+    }
+
     /// Whether every selected part has `prop` true (Lock / Anchor's checks).
     pub(crate) fn selected_parts_all(&self, prop: &'static str) -> bool {
         let mut info = self.selection_info_mut();
@@ -3042,19 +3088,34 @@ impl Editor {
     }
 
     fn walk_selected_parts(&self) -> Vec<Ref> {
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for &r in &self.game.doc.selection {
-            if self.game.doc.dom.get_by_ref(r).is_none() {
-                continue;
+        let sel = &self.game.doc.selection;
+        if sel.is_empty() {
+            return Vec::new();
+        }
+        if sel.len() == 1 {
+            let r = sel[0];
+            let Some(inst) = self.game.doc.dom.get_by_ref(r) else {
+                return Vec::new();
+            };
+            if inst.children().is_empty() {
+                return if self.game.scene.get(r).is_some() { vec![r] } else { Vec::new() };
             }
+        }
+        let mut out = Vec::with_capacity(sel.len());
+        let mut seen = rustc_hash::FxHashSet::with_capacity_and_hasher(sel.len(), Default::default());
+        for &r in sel {
+            let Some(inst) = self.game.doc.dom.get_by_ref(r) else {
+                continue;
+            };
             if self.game.scene.get(r).is_some() && seen.insert(r) {
                 out.push(r);
             }
-            for d in self.game.doc.dom.descendants_of(r) {
-                let dr = d.referent();
-                if dr != r && self.game.scene.get(dr).is_some() && seen.insert(dr) {
-                    out.push(dr);
+            if !inst.children().is_empty() {
+                for d in self.game.doc.dom.descendants_of(r) {
+                    let dr = d.referent();
+                    if dr != r && self.game.scene.get(dr).is_some() && seen.insert(dr) {
+                        out.push(dr);
+                    }
                 }
             }
         }
@@ -3064,6 +3125,13 @@ impl Editor {
     /// Bounding box (min, max) of the selected parts and Attachments (an
     /// Attachment is a point, its world position).
     pub fn selection_bounds(&self) -> Option<(Vec3, Vec3)> {
+        let playing = self.game.is_playing();
+        if !playing {
+            let info = self.selection_info_mut();
+            if let Some(cached) = info.bounds {
+                return cached;
+            }
+        }
         let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
         let mut found = false;
         let parts = self.selected_parts_shared();
@@ -3080,7 +3148,11 @@ impl Editor {
                 found = true;
             }
         }
-        found.then_some((lo, hi))
+        let res = found.then_some((lo, hi));
+        if !playing {
+            self.selection_info_mut().bounds = Some(res);
+        }
+        res
     }
 
     pub fn focus_selection(&mut self) {
@@ -3531,6 +3603,7 @@ impl Editor {
                 // Cleanly close any live Team Create session (sends QUIC
                 // CONNECTION_CLOSE and flushes pending DraftStore files) before exit.
                 self.flush_camera_state();
+                self.autosave.on_clean_exit();
                 self.disconnect_live_session();
                 crate::studio_settings::flush();
                 rustudio_core::rustudio_settings::flush();
@@ -3549,6 +3622,7 @@ impl Editor {
                 std::process::exit(0)
             }
             PendingAction::Restart => self.restart(),
+            PendingAction::RecoverAutoSave(entry) => self.recover_autosave(*entry),
         }
     }
 
@@ -3557,6 +3631,7 @@ impl Editor {
     /// and exits this one.
     fn restart(&mut self) {
         self.flush_camera_state();
+        self.autosave.on_clean_exit();
         #[cfg(target_arch = "wasm32")]
         {
             self.disconnect_live_session();
@@ -3624,6 +3699,17 @@ impl Editor {
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(RichText::new(format!("{:.0} fps", self.fps)).color(theme::text_dim()));
+                if let Some(badge) = self.autosave.status_badge() {
+                    ui.separator();
+                    let (icon, col) = if self.autosave.is_saving() {
+                        ("device-floppy", theme::accent())
+                    } else {
+                        ("check", theme::success())
+                    };
+                    ui.label(RichText::new(badge).color(col));
+                    let (ir, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                    rustudio_engine::ti::paint(ui.painter(), ir, icon, col);
+                }
             });
         });
     }
@@ -4595,6 +4681,7 @@ fn apply_mobile_paste_events(events: &mut Vec<egui::Event>, paste_key_pressed: b
 impl eframe::App for RustudioApp {
     fn on_exit(&mut self) {
         self.ed.flush_camera_state();
+        self.ed.autosave.on_clean_exit();
         crate::studio_settings::flush();
         rustudio_core::rustudio_settings::flush();
         rustudio_render::pipeline_cache::save(true);
@@ -4852,6 +4939,7 @@ impl eframe::App for RustudioApp {
             let stick_zone = self.ed.mobile_ui.joystick_zone_rect;
             let alt_zone = self.ed.mobile_ui.altitude_zone_rect;
             let vc_pill = self.ed.mobile_ui.virtual_cursor.pill_rect;
+            let vk_panel = self.ed.mobile_ui.virtual_keyboard.panel_rect;
             let assistant_select_rect = ctx.data(|d| {
                 d.get_temp::<egui::Rect>(egui::Id::new(crate::assistant::ui::ASSISTANT_SELECT_RECT_KEY))
             });
@@ -4879,6 +4967,7 @@ impl eframe::App for RustudioApp {
                     || stick_zone.contains(pos)
                     || alt_zone.contains(pos)
                     || vc_pill.contains(pos)
+                    || vk_panel.contains(pos)
                     || self.ed.plugin_ui.open_widget_contains(pos)
                     || self.ed.plugin_ui.core_gui_at(pos)
                     || self.ed.plugin_ui.core_adornment_at(pos, 14.0)
@@ -4974,6 +5063,14 @@ impl eframe::App for RustudioApp {
         if let Some(u) = self.ed.harness.ui_shots.as_mut() {
             u.inject(raw);
         }
+        let vk_text_focus = ctx.egui_wants_keyboard_input()
+            || self.ed.plugin_ui.has_text_focus()
+            || self.ed.gui_gizmo.is_editing_text()
+            || (self.ed.game.play_game_input() && self.ed.game.gui.focus.is_some());
+        self.ed
+            .mobile_ui
+            .virtual_keyboard
+            .inject_into_raw_input(raw, vk_text_focus);
         self.ed
             .mobile_ui
             .virtual_cursor
@@ -5500,6 +5597,7 @@ impl RustudioApp {
         self.watchdog.stage("plugins", "project and scene synchronization");
         ed.project_tick();
         ed.file_sync_tick();
+        ed.autosave_tick(&ctx);
         ed.template_preview_tick();
         ed.plugins_tick();
         ed.addons_host_tick(&ctx);
@@ -5525,6 +5623,7 @@ impl RustudioApp {
         let must_leave = self.ed.document_tabs_reset
             || self.ed.confirm_discard.is_some()
             || self.ed.confirm_saving.is_some()
+            || self.ed.autosave.recovery_prompt_open
             || self.ed.project_choice.is_some()
             || ctx.input(|i| i.viewport().close_requested());
         if must_leave {
@@ -5626,6 +5725,8 @@ impl RustudioApp {
                 ctx.request_repaint();
             }
             ed.confirm_ui(&ctx);
+            ed.autosave_windows(&ctx);
+            ed.studio_settings_ui(&ctx);
             ed.debug_report_ui(&ctx);
             ed.manage_addons_ui(&ctx);
             ed.addon_permissions_ui(&ctx);
@@ -5680,6 +5781,7 @@ impl RustudioApp {
             ed.user_screenshot_tick(&ctx);
             rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(&ctx, ed.game.viewport_rect);
             ed.confirm_ui(&ctx);
+            ed.autosave_windows(&ctx);
             ed.account_window(&ctx);
             if ed.builtin_tools.use_native(rustudio_core::rustudio_settings::BuiltinTool::RigBuilder) {
                 ed.character_builder_window(&ctx);
@@ -6050,6 +6152,7 @@ impl RustudioApp {
         }
         let ed = &mut self.ed;
         ed.draw_edit_fly_pad(&ctx);
+        ed.desktop_virtual_keyboard_ui(&ctx);
         ed.number_sequence_editor_ui(&ctx);
         ed.color_sequence_editor_ui(&ctx);
         ed.insert_popup_ui(&ctx);
@@ -6067,6 +6170,7 @@ impl RustudioApp {
         ed.user_screenshot_tick(&ctx);
         rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(&ctx, ed.game.viewport_rect);
         ed.confirm_ui(&ctx);
+        ed.autosave_windows(&ctx);
         ed.account_window(&ctx);
         if ed.native_tool_loaded(crate::plugin_host::builtin_suite::RIG_BUILDER_ID) {
             ed.character_builder_window(&ctx);
@@ -6674,11 +6778,14 @@ pub struct SelectionInfo {
     scene: Option<(u64, u64, usize)>,
     journal: u64,
     selection: Vec<Ref>,
+    selection_set: Option<std::rc::Rc<rustc_hash::FxHashSet<Ref>>>,
     parts: std::rc::Rc<Vec<Ref>>,
     /// (property, every selected part has it true)
     all_true: Vec<(&'static str, bool)>,
     /// Some(shared material, if any) once asked.
     material: Option<Option<u32>>,
+    /// Cached world AABB of the selection while not playing.
+    bounds: Option<Option<(Vec3, Vec3)>>,
 }
 
 /// Studio's Insert Object / UI-tab default properties for GUI classes and UI
