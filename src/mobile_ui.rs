@@ -4407,12 +4407,14 @@ impl Editor {
                 };
                 if changed {
                     anim.step_rig(&mut self.game.doc);
+                    self.info(if is_undo { "Undo: Animation" } else { "Redo: Animation" });
                     self.show_mobile_toast(
                         if is_undo { "arrow-back-up" } else { "arrow-forward-up" },
                         if is_undo { "Undo: Keyframe" } else { "Redo: Keyframe" },
                         ActionToastTone::Neutral,
                     );
                 } else {
+                    self.warn(if is_undo { "Nothing to undo" } else { "Nothing to redo" });
                     self.show_mobile_toast(
                         if is_undo { "arrow-back-up" } else { "arrow-forward-up" },
                         if is_undo { "Nothing to undo" } else { "Nothing to redo" },

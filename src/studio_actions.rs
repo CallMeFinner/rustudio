@@ -198,8 +198,26 @@ impl Editor {
             a if a.starts_with("addon_panel:") || a.starts_with("addon_cmd:") => (true, None),
             a if a.starts_with("ui_theme:") => (true, None),
             a if a.starts_with("studio_settings:") || a.starts_with("studio_settings_fill:") || a.starts_with("ribbon_tab:") => (true, None),
-            "undo" => (self.game.doc.can_undo().is_some(), None),
-            "redo" => (self.game.doc.can_redo().is_some(), None),
+            "undo" => (
+                if self.has_active_edit_script() {
+                    true
+                } else if self.anim_editor_active() {
+                    self.anim_editor_history_state().0
+                } else {
+                    self.game.doc.can_undo().is_some()
+                },
+                None,
+            ),
+            "redo" => (
+                if self.has_active_edit_script() {
+                    true
+                } else if self.anim_editor_active() {
+                    self.anim_editor_history_state().1
+                } else {
+                    self.game.doc.can_redo().is_some()
+                },
+                None,
+            ),
             "cut" | "copy" | "duplicate" | "delete" => (sel, None),
             "paste" | "paste_original" => (self.has_paste_data(), None),
             "paste_into" | "paste_into_original" => (self.has_paste_data() && sel, None),

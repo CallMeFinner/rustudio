@@ -564,7 +564,7 @@ fn advance_playback(state: &mut EditorState, dt: f32) -> bool {
 fn handle_shortcuts(ctx: &egui::Context, state: &mut EditorState) -> bool {
     let mut needs_step = false;
 
-    ctx.input(|i| {
+    ctx.input_mut(|i| {
         let ctrl = i.modifiers.ctrl || i.modifiers.command;
         let shift = i.modifiers.shift;
 
@@ -587,17 +587,26 @@ fn handle_shortcuts(ctx: &egui::Context, state: &mut EditorState) -> bool {
             }
         }
 
-        // Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y: Undo / Redo
-        if ctrl && i.key_pressed(Key::Z) {
-            if shift {
-                crate::anim_editor::history::redo(state);
-            } else {
-                crate::anim_editor::history::undo(state);
+        // Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y: Undo / Redo (consume so viewport_dragger
+        // never fires a second undo/redo on the same frame).
+        let redo_shift_z = shift
+            && (i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::Z)
+                || i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::Z));
+        let undo_z = !redo_shift_z
+            && (i.consume_key(egui::Modifiers::COMMAND, Key::Z)
+                || i.consume_key(egui::Modifiers::CTRL, Key::Z));
+        let redo_y = !redo_shift_z
+            && !undo_z
+            && (i.consume_key(egui::Modifiers::COMMAND, Key::Y)
+                || i.consume_key(egui::Modifiers::CTRL, Key::Y));
+        if redo_shift_z || redo_y {
+            if crate::anim_editor::history::redo(state) {
+                needs_step = true;
             }
-            needs_step = true;
-        } else if ctrl && i.key_pressed(Key::Y) {
-            crate::anim_editor::history::redo(state);
-            needs_step = true;
+        } else if undo_z {
+            if crate::anim_editor::history::undo(state) {
+                needs_step = true;
+            }
         }
 
         // Ctrl+C / Ctrl+V / Ctrl+X

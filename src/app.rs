@@ -2441,6 +2441,46 @@ impl Editor {
         self.last_selection = self.game.doc.selection.clone();
     }
 
+    pub(crate) fn anim_editor_active(&self) -> bool {
+        if self.game.play.is_some() {
+            return false;
+        }
+        let Some(hosted) = self
+            .plugins
+            .native()
+            .find(crate::anim_editor::host::PLUGIN_ID)
+        else {
+            return false;
+        };
+        if !hosted.widget_open {
+            return false;
+        }
+        hosted
+            .plugin
+            .as_any()
+            .downcast_ref::<crate::anim_editor::host::AnimationEditorPlugin>()
+            .is_some_and(|a| a.state.active && a.state.animation_data.is_some())
+    }
+
+    pub(crate) fn anim_editor_history_state(&self) -> (bool, bool) {
+        if !self.anim_editor_active() {
+            return (false, false);
+        }
+        let Some(hosted) = self
+            .plugins
+            .native()
+            .find(crate::anim_editor::host::PLUGIN_ID)
+        else {
+            return (false, false);
+        };
+        hosted
+            .plugin
+            .as_any()
+            .downcast_ref::<crate::anim_editor::host::AnimationEditorPlugin>()
+            .map(|a| (a.state.history.can_undo(), a.state.history.can_redo()))
+            .unwrap_or((false, false))
+    }
+
     pub fn undo(&mut self) {
         match self.game.doc.undo() {
             Some(l) => {
@@ -3197,8 +3237,20 @@ impl Editor {
             return;
         }
         match a {
-            "undo" => self.undo(),
-            "redo" => self.redo(),
+            "undo" => {
+                if self.anim_editor_active() {
+                    self.anim_history_step(true);
+                } else {
+                    self.undo();
+                }
+            }
+            "redo" => {
+                if self.anim_editor_active() {
+                    self.anim_history_step(false);
+                } else {
+                    self.redo();
+                }
+            }
             a if (a.starts_with("device") || a == "device_simulator") && self.device_sim_action(a) => {}
             "copy" => {
                 self.copy();
