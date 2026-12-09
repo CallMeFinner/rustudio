@@ -383,6 +383,8 @@ pub struct CloudUi {
     tc_risk_accepted: bool,
     /// Checkbox state inside the Team Create warning modal.
     tc_dont_show_again: bool,
+    /// Studio-style floating publish toast notifications.
+    pub(crate) toasts: crate::publish_toast::PublishToasts,
 }
 
 const MAX_AUTO_RECONNECT_ATTEMPTS: u8 = 3;
@@ -553,6 +555,7 @@ impl CloudUi {
             tc_risk_accepted: std::env::var_os("RUSTUDIO_TC_SKIP_WARNING").is_some()
                 || tc_warning_persisted(),
             tc_dont_show_again: false,
+            toasts: crate::publish_toast::PublishToasts::default(),
         }
     }
 
@@ -3244,11 +3247,14 @@ impl Editor {
                                         .to_string();
                                     self.system(format_cloud_save_message(save.vt, &place_name, "", false, None));
                                     if save.vt == VersionType::Published {
+                                        let universe_id = live.origin
+                                            .as_ref()
+                                            .map(|o| o.universe_id)
+                                            .or_else(|| self.game.doc.cloud.as_ref().map(|o| o.universe_id))
+                                            .unwrap_or(live.universe);
+                                        self.cloud.toasts.show_published(&place_name, universe_id);
                                         if let (Some(universe_id), Some(av)) = (
-                                            live.origin
-                                                .as_ref()
-                                                .map(|o| o.universe_id)
-                                                .or_else(|| self.game.doc.cloud.as_ref().map(|o| o.universe_id)),
+                                            (universe_id > 0).then_some(universe_id),
                                             self.game.doc.explicit_avatar_type(),
                                         ) {
                                             let client = self.game.account.shared_client();
@@ -4286,8 +4292,13 @@ impl Editor {
                 .unwrap_or_else(|| format!("Place {}", live.place));
             self.system(format_cloud_save_failed(save.vt, &place_name));
             self.error(error.clone());
+            if save.vt == VersionType::Published {
+                self.cloud.toasts.clear_publishing();
+            }
             if save.from_dialog && self.cloud_upload_mode().is_some() {
                 self.cloud.upload_result = Some(Err(error));
+            } else if save.vt == VersionType::Published {
+                self.cloud.toasts.show_publish_failed(&place_name);
             }
         }
     }
@@ -4367,9 +4378,18 @@ impl Editor {
             if live.drafts.has_unsubmitted() {
                 return Err("Commit or discard your script drafts before saving the live place".into());
             }
+            let live_place_name = live.origin.as_ref().map(|o| o.name.clone())
+                .or_else(|| self.game.doc.cloud.as_ref().map(|o| o.name.clone()))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    self.game.doc.title.strip_suffix(" (Live)").unwrap_or(&self.game.doc.title).to_string()
+                });
             live.save_pending = Some(LiveSave { revision: self.game.doc.revision, vt, from_dialog, sent: None });
             if from_dialog {
                 self.cloud.upload_result = None;
+            }
+            if vt == VersionType::Published && !from_dialog {
+                self.cloud.toasts.show_publishing(&live_place_name);
             }
             // MESSAGE_SYSTEM purple status line.
             self.system(if vt == VersionType::Published {
@@ -4405,6 +4425,11 @@ impl Editor {
                     .unwrap_or(&self.game.doc.title)
                     .to_string()
             });
+        let toast_place_name = origin.as_ref()
+            .map(|o| o.name.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(source_place_name.as_str())
+            .to_string();
         let job = SaveJob {
             document: self.game.doc.id,
             revision: self.game.doc.revision,
@@ -4419,6 +4444,9 @@ impl Editor {
         };
         if from_dialog {
             self.cloud.upload_result = None;
+        }
+        if vt == VersionType::Published && !from_dialog {
+            self.cloud.toasts.show_publishing(&toast_place_name);
         }
         // MESSAGE_SYSTEM purple status line.
         self.system("Saving to Roblox...");
@@ -4452,6 +4480,9 @@ impl Editor {
                     job.is_save_as,
                     still_editing,
                 ));
+                if job.vt == VersionType::Published {
+                    self.cloud.toasts.show_published(&place_name, job.universe);
+                }
                 if current {
                     if job.relink && self.live_team_create_ids().is_none() {
                         if let Some(origin) = job.origin {
@@ -4473,6 +4504,9 @@ impl Editor {
                 }
             }
             Ok(SaveOutcome::Conflict { opened, server }) => {
+                if job.vt == VersionType::Published {
+                    self.cloud.toasts.clear_publishing();
+                }
                 let error = format!("Roblox has a newer version of place {} (opened {opened}, server {server})", job.place);
                 self.warn(error.clone());
                 if current {
@@ -4484,6 +4518,9 @@ impl Editor {
                 }
             }
             Err(error) => {
+                if job.vt == VersionType::Published {
+                    self.cloud.toasts.clear_publishing();
+                }
                 // MESSAGE_SYSTEM purple failure line, followed by the detailed error reason.
                 self.system(format_cloud_save_failed(job.vt, &place_name));
                 if job.vt == VersionType::Published {
@@ -4512,6 +4549,7 @@ impl Editor {
         self.cloud.conflict = None;
         self.cloud.save_error = None;
         self.cloud.confirm_copy_save = None;
+        self.cloud.toasts.clear_publishing();
     }
 
     pub fn cloud_windows(&mut self, ctx: &egui::Context) {
@@ -4525,6 +4563,7 @@ impl Editor {
         self.save_error_modal(ctx);
         self.join_modal(ctx);
         self.live_connection_banner_ui(ctx);
+        self.cloud.toasts.ui(ctx);
     }
 
     pub(crate) fn begin_team_create_join(&mut self, mut o: CloudOrigin) {

@@ -351,6 +351,7 @@ pub mod cloud_ui {
         pub(crate) icons: HashMap<u64, egui::TextureHandle>,
         pub(crate) icons_asked: HashSet<u64>,
         pub(crate) repaint_ctx: Option<egui::Context>,
+        pub(crate) toasts: crate::publish_toast::PublishToasts,
     }
 
     impl Default for CloudUi {
@@ -410,6 +411,7 @@ pub mod cloud_ui {
                 icons: HashMap::new(),
                 icons_asked: HashSet::new(),
                 repaint_ctx: None,
+                toasts: crate::publish_toast::PublishToasts::default(),
             }
         }
         pub fn busy(&self) -> bool {
@@ -891,6 +893,7 @@ impl Editor {
         self.cloud.conflict = None;
         self.cloud.save_error = None;
         self.cloud.confirm_copy_save = None;
+        self.cloud.toasts.clear_publishing();
     }
 
     pub fn open_roblox_destination(&mut self, vt: rustudio_account::VersionType) {
@@ -992,6 +995,20 @@ impl Editor {
                     "Commit or discard your script drafts before saving the live place".into(),
                 );
             }
+            let live_place_name = live
+                .origin
+                .as_ref()
+                .map(|o| o.name.clone())
+                .or_else(|| self.game.doc.cloud.as_ref().map(|o| o.name.clone()))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    self.game
+                        .doc
+                        .title
+                        .strip_suffix(" (Live)")
+                        .unwrap_or(&self.game.doc.title)
+                        .to_string()
+                });
             live.save_pending = Some(cloud_ui::LiveSave {
                 revision: self.game.doc.revision,
                 vt,
@@ -1000,6 +1017,9 @@ impl Editor {
             });
             if from_dialog {
                 self.cloud.upload_result = None;
+            }
+            if vt == rustudio_account::VersionType::Published && !from_dialog {
+                self.cloud.toasts.show_publishing(&live_place_name);
             }
             self.system(if vt == rustudio_account::VersionType::Published {
                 "Sent message to server to publish."
@@ -1059,6 +1079,12 @@ impl Editor {
                     .unwrap_or(&self.game.doc.title)
                     .to_string()
             });
+        let toast_place_name = origin
+            .as_ref()
+            .map(|o| o.name.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(source_place_name.as_str())
+            .to_string();
         let job = cloud_ui::SaveJob {
             document: self.game.doc.id,
             revision: self.game.doc.revision,
@@ -1073,6 +1099,9 @@ impl Editor {
         };
         if from_dialog {
             self.cloud.upload_result = None;
+        }
+        if vt == rustudio_account::VersionType::Published && !from_dialog {
+            self.cloud.toasts.show_publishing(&toast_place_name);
         }
         self.system("Saving to Roblox...");
         self.game.sync_camera_to_doc();
@@ -1121,6 +1150,9 @@ impl Editor {
                     job.is_save_as,
                     still_editing,
                 ));
+                if job.vt == VersionType::Published {
+                    self.cloud.toasts.show_published(&place_name, job.universe);
+                }
                 if current {
                     if job.relink && self.live_team_create_ids().is_none() {
                         if let Some(origin) = job.origin {
@@ -1142,6 +1174,9 @@ impl Editor {
                 }
             }
             Ok(SaveOutcome::Conflict { opened, server }) => {
+                if job.vt == VersionType::Published {
+                    self.cloud.toasts.clear_publishing();
+                }
                 let error = format!(
                     "Roblox has a newer version of place {} (opened {opened}, server {server})",
                     job.place
@@ -1160,6 +1195,9 @@ impl Editor {
                 }
             }
             Err(error) => {
+                if job.vt == VersionType::Published {
+                    self.cloud.toasts.clear_publishing();
+                }
                 self.system(format_cloud_save_failed(job.vt, &place_name));
                 if job.vt == VersionType::Published {
                     self.error(format!("Error while publishing: {error}"));
@@ -1190,6 +1228,9 @@ impl Editor {
                 .to_string();
             self.system(format_cloud_save_failed(save.vt, &place_name));
             self.error(reason.clone());
+            if save.vt == rustudio_account::VersionType::Published {
+                self.cloud.toasts.clear_publishing();
+            }
             if save.from_dialog && self.cloud_upload_mode().is_some() {
                 self.cloud.upload_result = Some(Err(reason));
             } else {
@@ -1948,17 +1989,21 @@ impl Editor {
                                         None,
                                     ));
                                     if save.vt == rustudio_account::VersionType::Published {
+                                        let universe_id = live
+                                            .origin
+                                            .as_ref()
+                                            .map(|o| o.universe_id)
+                                            .or_else(|| {
+                                                self.game
+                                                    .doc
+                                                    .cloud
+                                                    .as_ref()
+                                                    .map(|o| o.universe_id)
+                                            })
+                                            .unwrap_or(live.universe);
+                                        self.cloud.toasts.show_published(&place_name, universe_id);
                                         if let (Some(universe_id), Some(av)) = (
-                                            live.origin
-                                                .as_ref()
-                                                .map(|o| o.universe_id)
-                                                .or_else(|| {
-                                                    self.game
-                                                        .doc
-                                                        .cloud
-                                                        .as_ref()
-                                                        .map(|o| o.universe_id)
-                                                }),
+                                            (universe_id > 0).then_some(universe_id),
                                             self.game.doc.explicit_avatar_type(),
                                         ) {
                                             let factory = self
@@ -3795,6 +3840,7 @@ impl Editor {
         self.join_modal(ctx);
         self.game_settings_window(ctx);
         self.live_connection_banner_ui(ctx);
+        self.cloud.toasts.ui(ctx);
     }
 
     fn live_connection_banner_ui(&mut self, ctx: &egui::Context) {
