@@ -2902,6 +2902,15 @@ impl Document {
         self.saved_revision = revision;
     }
 
+    /// Marks the document as having unsaved changes (used when opening a
+    /// crash-recovered auto-save so Ctrl+S saves back to the original file
+    /// and closing warns before discarding).
+    pub fn mark_dirty(&mut self) {
+        if !self.dirty() {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     // ---------------------------------------------------------------- queries
 
     pub fn find_child(&self, parent: Ref, class: &str) -> Option<Ref> {
@@ -3762,6 +3771,30 @@ impl Document {
         }
     }
 
+    /// Strips server-assigned identity properties (`UniqueId`, `HistoryId`)
+    /// from pasted, duplicated, or inserted subtrees so Team Create never
+    /// sends the original instance's IDs in a `NewObjectItem` (0x104 reset).
+    pub fn strip_cloned_ids(&mut self, roots: &[Ref]) {
+        let unique_id = Ustr::from("UniqueId");
+        let history_id = Ustr::from("HistoryId");
+        let mut targets = Vec::new();
+        for &root in roots {
+            for r in self.subtree(root) {
+                if self.dom.get_by_ref(r).is_some_and(|i| {
+                    i.properties.contains_key(&unique_id) || i.properties.contains_key(&history_id)
+                }) {
+                    targets.push(r);
+                }
+            }
+        }
+        for r in targets {
+            if let Some(i) = self.dom.get_by_ref_mut(r) {
+                i.properties.remove(&unique_id);
+                i.properties.remove(&history_id);
+            }
+        }
+    }
+
     /// Inserts a pre-decoded model DOM under `parent`; returns the new top-level refs.
     pub fn try_paste_dom(&mut self, mut tmp: WeakDom, parent: Ref, label: &str) -> Vec<Ref> {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3797,6 +3830,7 @@ impl Document {
             changes.push(Change::Create { r: *r, parent });
         }
         self.renew_script_guids(&roots);
+        self.strip_cloned_ids(&roots);
         self.push(label, changes, None);
         roots
     }
@@ -3844,6 +3878,7 @@ impl Document {
             out.extend(roots);
         }
         self.renew_script_guids(&out);
+        self.strip_cloned_ids(&out);
         self.push(label, changes, None);
         out
     }
@@ -3874,6 +3909,7 @@ impl Document {
             }
         }
         self.renew_script_guids(&out);
+        self.strip_cloned_ids(&out);
         self.push("Duplicate", changes, None);
         out
     }
@@ -7152,5 +7188,62 @@ mod spill_tests {
         }
         assert_eq!(rt.prop(find("FastSnd"), "PlaybackSpeed"), Some(Variant::Float32(1.5)));
         assert_eq!(rt.prop(find("DefaultSnd"), "PlaybackSpeed"), Some(Variant::Float32(1.0)));
+    }
+
+    #[test]
+    fn paste_and_duplicate_strip_unique_id_and_history_id() {
+        use rbx_dom_weak::types::UniqueId;
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let uid = UniqueId::new(1, 200, 3000);
+        let hid = UniqueId::new(2, 400, 5000);
+        let child_uid = UniqueId::new(3, 600, 7000);
+        let child_hid = UniqueId::new(4, 800, 9000);
+
+        let model = doc.insert(
+            ws,
+            InstanceBuilder::new("Model")
+                .with_name("OrigModel")
+                .with_property("UniqueId", Variant::UniqueId(uid))
+                .with_property("HistoryId", Variant::UniqueId(hid)),
+        );
+        let part = doc.insert(
+            model,
+            InstanceBuilder::new("Part")
+                .with_name("ChildPart")
+                .with_property("UniqueId", Variant::UniqueId(child_uid))
+                .with_property("HistoryId", Variant::UniqueId(child_hid)),
+        );
+
+        let copied = doc.copy(&[model]).expect("copy bytes");
+        let pasted = doc.paste(&copied, ws, "Paste");
+        assert_eq!(pasted.len(), 1);
+        for r in doc.subtree(pasted[0]) {
+            let inst = doc.dom.get_by_ref(r).unwrap();
+            assert!(!inst.properties.contains_key(&ustr("UniqueId")), "pasted {} still has UniqueId", inst.name);
+            assert!(!inst.properties.contains_key(&ustr("HistoryId")), "pasted {} still has HistoryId", inst.name);
+        }
+
+        let grouped = doc.paste_groups(vec![(copied, ws)], "PasteGroups");
+        assert_eq!(grouped.len(), 1);
+        for r in doc.subtree(grouped[0]) {
+            let inst = doc.dom.get_by_ref(r).unwrap();
+            assert!(!inst.properties.contains_key(&ustr("UniqueId")), "paste_groups {} still has UniqueId", inst.name);
+            assert!(!inst.properties.contains_key(&ustr("HistoryId")), "paste_groups {} still has HistoryId", inst.name);
+        }
+
+        let duped = doc.duplicate(&[model]);
+        assert_eq!(duped.len(), 1);
+        for r in doc.subtree(duped[0]) {
+            let inst = doc.dom.get_by_ref(r).unwrap();
+            assert!(!inst.properties.contains_key(&ustr("UniqueId")), "duplicated {} still has UniqueId", inst.name);
+            assert!(!inst.properties.contains_key(&ustr("HistoryId")), "duplicated {} still has HistoryId", inst.name);
+        }
+
+        // Originals keep their UniqueId/HistoryId untouched.
+        assert_eq!(doc.dom.get_by_ref(model).unwrap().properties.get(&ustr("UniqueId")), Some(&Variant::UniqueId(uid)));
+        assert_eq!(doc.dom.get_by_ref(model).unwrap().properties.get(&ustr("HistoryId")), Some(&Variant::UniqueId(hid)));
+        assert_eq!(doc.dom.get_by_ref(part).unwrap().properties.get(&ustr("UniqueId")), Some(&Variant::UniqueId(child_uid)));
+        assert_eq!(doc.dom.get_by_ref(part).unwrap().properties.get(&ustr("HistoryId")), Some(&Variant::UniqueId(child_hid)));
     }
 }
