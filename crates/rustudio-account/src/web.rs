@@ -1521,6 +1521,16 @@ pub mod cloud {
                 .collect())
         }
 
+        pub async fn universe_root_place_id_async(&self, universe_id: u64) -> Result<Option<u64>> {
+            let u = self
+                .get_json(
+                    &format!("{}/v1/universes/{universe_id}", self.ep.develop),
+                    "develop.roblox.com/v1/universes/{id}",
+                )
+                .await?;
+            Ok(u.get("rootPlaceId").and_then(|v| v.as_u64()).filter(|&id| id > 0))
+        }
+
         pub async fn create_experience_async(
             &self,
             name: &str,

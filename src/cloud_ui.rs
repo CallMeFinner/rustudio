@@ -1290,6 +1290,16 @@ impl Editor {
         self.cloud.live.as_ref().filter(|l|l.document_id==Some(self.game.doc.id)).map(|l|(l.universe,l.place))
     }
 
+    pub fn live_team_create_root_place_id(&self) -> Option<u64> {
+        self.cloud
+            .live
+            .as_ref()
+            .filter(|l| l.document_id == Some(self.game.doc.id))
+            .and_then(|l| l.origin.as_ref())
+            .map(|o| o.root_place_id)
+            .filter(|&id| id > 0)
+    }
+
     /// A Team Create session is open (joining or joined).
     pub fn live_session_open(&self)->bool { self.cloud.live.is_some() }
 

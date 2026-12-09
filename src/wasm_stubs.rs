@@ -3973,6 +3973,16 @@ impl Editor {
             .map(|l| (l.universe, l.place))
     }
 
+    pub fn live_team_create_root_place_id(&self) -> Option<u64> {
+        self.cloud
+            .live
+            .as_ref()
+            .filter(|l| self.matches_live_doc(l.document_id))
+            .and_then(|l| l.origin.as_ref())
+            .map(|o| o.root_place_id)
+            .filter(|&id| id > 0)
+    }
+
     pub fn live_status_ui(&mut self, ui: &mut egui::Ui) {
         let Some(live) = self
             .cloud
