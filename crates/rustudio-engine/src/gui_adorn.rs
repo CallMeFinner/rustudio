@@ -142,13 +142,11 @@ fn adornee(d: &Document, a: Ref) -> Option<(Xform, Vec3)> {
         return Some((xform_of(d, ad)?, vec3_of(d.prop(ad, "Size")).unwrap_or(Vec3::ONE)));
     }
     if doc::is_a(&class, "Attachment") {
-        let parent = d.dom.get_by_ref(ad)?.parent();
-        let p_xf = xform_of(d, parent).unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
-        let local = match d.prop(ad, "CFrame") {
-            Some(Variant::CFrame(c)) => Xform::from_cframe(&c),
-            _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
-        };
-        return Some((then(&p_xf, &local), Vec3::ZERO));
+        let xf = rustudio_core::attachment::world(d, ad, true).unwrap_or(Xform {
+            pos: Vec3::ZERO,
+            rot: Mat3::IDENTITY,
+        });
+        return Some((xf, Vec3::ZERO));
     }
     if class == "Model" {
         // Its parts' box, axis-aligned to the world.

@@ -3102,7 +3102,9 @@ fn attachment_frames(lua: &Lua, r: Ref) -> mlua::Result<(Xform, Xform)> {
             rot: glam::Mat3::IDENTITY,
         },
     };
-    let part = rustudio_core::attachment::parent(d, r, true).unwrap_or(Xform {
+    // Bind-pose parent transform: Bone.WorldCFrame is bind-pose, whereas
+    // Bone.TransformedWorldCFrame includes ancestor & self Bone.Transform.
+    let part = rustudio_core::attachment::parent(d, r, false).unwrap_or(Xform {
         pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY,
     });
     Ok((local, part))
@@ -15195,4 +15197,43 @@ mod weld_offset_tests {
         assert_eq!(line(&w.output, "IO"), "Instance true true true false 1", "{:?}", w.output);
     }
 
+    #[test]
+    fn bone_world_cframe_stays_bind_pose_while_transformed_world_cframe_includes_transform() {
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        let ws = d.dom.insert(root, InstanceBuilder::new("Workspace").with_name("Workspace"));
+        let sss = d.dom.insert(root, InstanceBuilder::new("ServerScriptService").with_name("ServerScriptService"));
+        let script = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("Test").with_property(
+                "Source",
+                r#"
+                local part = Instance.new("Part")
+                part.CFrame = CFrame.new(10, 0, 0)
+                part.Parent = workspace
+                local b1 = Instance.new("Bone")
+                b1.CFrame = CFrame.new(0, 2, 0)
+                b1.Transform = CFrame.new(0, 5, 0)
+                b1.Parent = part
+                local b2 = Instance.new("Bone")
+                b2.CFrame = CFrame.new(0, 3, 0)
+                b2.Transform = CFrame.new(0, 1, 0)
+                b2.Parent = b1
+                print("BIND", math.round(b2.WorldCFrame.Position.X), math.round(b2.WorldCFrame.Position.Y))
+                print("POSED", math.round(b2.TransformedWorldCFrame.Position.X), math.round(b2.TransformedWorldCFrame.Position.Y))
+                "#
+                .to_string(),
+            ),
+        );
+        let _ = ws;
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.run_script(script);
+        rt.dispatch();
+        let w = rt.leave();
+        assert!(w.output.iter().all(|(l, _)| *l != Level::Error), "{:?}", w.output);
+        assert_eq!(line(&w.output, "BIND"), "10 5", "{:?}", w.output);
+        assert_eq!(line(&w.output, "POSED"), "10 11", "{:?}", w.output);
+    }
 }

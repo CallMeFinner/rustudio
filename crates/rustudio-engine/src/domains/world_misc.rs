@@ -222,6 +222,11 @@ pub fn wire_geometry(d: &rustudio_core::doc::Document) -> (Vec<([f32; 3], [f32; 
         let Some(adornee) = refp(d, r, "Adornee") else { continue };
         let base = if is_part(d, adornee) {
             xf(d, adornee, "CFrame")
+        } else if d
+            .class_of(adornee)
+            .is_some_and(|c| rustudio_core::doc::is_a(&c, "Attachment"))
+        {
+            rustudio_core::attachment::world(d, adornee, true)
         } else {
             match d.dom.get_by_ref(adornee).and_then(|i| i.properties.get(&rbx_dom_weak::ustr("WorldPivotData")).cloned()) {
                 Some(Variant::OptionalCFrame(Some(cf))) => Some(Xform::from_cframe(&cf)),
