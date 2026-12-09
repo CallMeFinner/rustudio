@@ -567,8 +567,8 @@ impl Editor {
                     "publish" | "publish_as" => VersionType::Published,
                     _ => VersionType::Saved,
                 };
-                let linked = self.game.doc.cloud.is_some() || self.live_team_create_ids().is_some();
-                if matches!(a, "save_roblox_as" | "publish_as") || !linked {
+                let can_direct = self.can_direct_publish_cloud();
+                if matches!(a, "save_roblox_as" | "publish_as") || !can_direct {
                     self.open_roblox_destination(vt);
                 } else if self.game.doc.cloud.as_ref().is_some_and(|o| o.local_copy) {
                     self.cloud.confirm_copy_save = Some(vt);
@@ -1330,35 +1330,33 @@ impl Editor {
     pub fn studio_menu_bar(&mut self, ui: &mut egui::Ui) -> Vec<(egui::Rect, egui::Id, bool)> {
         let ctx = ui.ctx().clone();
         let mut chosen: Option<String> = None;
-        let center_menus = rustudio_core::rustudio_settings::touch_device();
+        let touch_mode = rustudio_core::rustudio_settings::touch_device();
         let mut touch_hits: Vec<(egui::Rect, egui::Id, bool)> = Vec::new();
         egui::MenuBar::new().ui(ui, |ui| {
-            let lead = if center_menus {
-                let font = egui::TextStyle::Button.resolve(ui.style());
-                let btn_pad = ui.spacing().button_padding.x * 2.0;
-                let gap = ui.spacing().item_spacing.x;
-                let menus_w: f32 = MENUS
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (title, _))| {
-                        let tw = ui
-                            .painter()
-                            .layout_no_wrap((*title).into(), font.clone(), theme::text())
-                            .size()
-                            .x;
-                        tw + btn_pad + if i > 0 { gap } else { 0.0 }
-                    })
-                    .sum();
-                let l = ((ui.available_width() - menus_w) * 0.5).max(0.0);
-                if l > gap {
-                    ui.add_space(l - gap);
-                } else if l > 0.5 {
-                    ui.add_space(l);
+            if touch_mode {
+                // Keep "File" clear of rounded phone corners and display cutouts
+                // with a compact, corner-safe Rustudio emblem badge on the left.
+                let safe_left = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point())[0];
+                let corner_pad = safe_left.max(10.0);
+                ui.add_space(corner_pad);
+                let (badge_r, badge_resp) = ui.allocate_exact_size(egui::vec2(20.0, 18.0), egui::Sense::click());
+                if badge_resp.hovered() {
+                    ui.painter().rect_filled(badge_r, 5.0, theme::hover_bg());
                 }
-                l
-            } else {
-                0.0
-            };
+                let logo_r = egui::Rect::from_center_size(badge_r.center(), egui::vec2(14.0, 14.0));
+                crate::icons::paint_logo(ui.painter(), logo_r);
+                if badge_resp.clicked() {
+                    crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
+                    if crate::christmas::is_active() {
+                        crate::christmas::trigger(&ctx);
+                    } else {
+                        chosen = Some("about".to_string());
+                    }
+                }
+                let (sep_r, _) = ui.allocate_exact_size(egui::vec2(1.0, 12.0), egui::Sense::hover());
+                ui.painter().rect_filled(sep_r, 0.5, theme::text_dim().gamma_multiply(0.35));
+                ui.add_space(2.0);
+            }
             for (title, items) in MENUS {
                 let expected_popup_id = ui.next_auto_id().with("popup");
                 let was_open = egui::Popup::is_id_open(&ctx, expected_popup_id);
@@ -1379,44 +1377,53 @@ impl Editor {
                         });
                 });
                 self.ui_rects.insert(menu_rect_key(title), r.response.rect);
-                if center_menus {
+                if touch_mode {
                     let popup_id = egui::Popup::default_response_id(&r.response);
                     touch_hits.push((r.response.rect, popup_id, was_open));
                 }
             }
-            if !center_menus || lead > 130.0 {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let dirty = if self.game.doc.dirty() { " •" } else { "" };
-                    // A place from Roblox: its experience and creator, and
-                    // whether Team Create is on (File > Experience Settings).
-                    #[cfg(not(target_arch = "wasm32"))]
-                    let cloud = match &self.game.doc.cloud {
-                        Some(o) => {
-                            let tc = match self.cloud.status.as_ref().filter(|(u, _)| *u == o.universe_id) {
-                                Some((_, s)) if s.enabled == Some(true) => " · Team Create on",
-                                _ => "",
-                            };
-                            format!(" @ {} ({}) v{}{tc}", o.experience, o.creator_label(), o.version)
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let dirty = if self.game.doc.dirty() { " •" } else { "" };
+                #[cfg(not(target_arch = "wasm32"))]
+                let cloud = match &self.game.doc.cloud {
+                    Some(o) => {
+                        let mut parts = Vec::new();
+                        // Only include "@ <experience>" when this is a sub-place whose
+                        // title differs from the experience name (avoid repeating the title).
+                        if !o.experience.is_empty() && !self.game.doc.title.starts_with(&o.experience) {
+                            parts.push(format!("@ {}", o.experience));
                         }
-                        None => String::new(),
-                    };
-                    #[cfg(target_arch = "wasm32")]
-                    let cloud = String::new();
-                    let r = ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("{}{dirty}{cloud} - rustudio", self.game.doc.title))
-                                .color(theme::text_dim()),
-                        )
-                        .truncate(),
-                    );
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if let Some((_, s)) = self.cloud.status.as_ref().filter(|_| self.game.doc.cloud.is_some()) {
-                        r.on_hover_text(s.describe());
+                        let creator = o.creator_label();
+                        if !creator.is_empty() {
+                            parts.push(creator);
+                        }
+                        if o.version > 0 {
+                            parts.push(format!("v{}", o.version));
+                        }
+                        if parts.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {}", parts.join(" · "))
+                        }
                     }
-                    #[cfg(target_arch = "wasm32")]
-                    let _ = r;
-                });
-            }
+                    None => String::new(),
+                };
+                #[cfg(target_arch = "wasm32")]
+                let cloud = String::new();
+                let r = ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("{}{dirty}{cloud}", self.game.doc.title))
+                            .color(theme::text_dim()),
+                    )
+                    .truncate(),
+                );
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some((_, s)) = self.cloud.status.as_ref().filter(|_| self.game.doc.cloud.is_some()) {
+                    r.on_hover_text(s.describe());
+                }
+                #[cfg(target_arch = "wasm32")]
+                let _ = r;
+            });
         });
         if let Some(a) = chosen {
             self.ui_action(&ctx, &a);
@@ -1846,5 +1853,84 @@ impl Editor {
                 });
             });
         self.ui.about = open && !close_clicked;
+    }
+
+    /// True when `save_roblox` / `publish` can overwrite the currently linked
+    /// cloud place directly. Returns `false` for unlinked places, built-in or
+    /// Start Page template places, or places owned by a different Roblox user
+    /// when not in a live Team Create session (routing instead to "Publish As").
+    fn can_direct_publish_cloud(&self) -> bool {
+        can_direct_publish_cloud_origin(
+            self.game.doc.cloud.as_ref(),
+            self.live_team_create_ids().is_some(),
+            self.game.account.user_id(),
+        )
+    }
+}
+
+fn can_direct_publish_cloud_origin(
+    cloud: Option<&rustudio_account::CloudOrigin>,
+    live_team_create: bool,
+    current_user_id: Option<u64>,
+) -> bool {
+    if live_team_create {
+        return true;
+    }
+    let Some(cloud) = cloud else {
+        return false;
+    };
+    if crate::start_page::templates::is_template_place(cloud.place_id) {
+        return false;
+    }
+    if cloud.creator_type == rustudio_account::CreatorKind::User
+        && cloud.creator_id != 0
+        && current_user_id.is_some_and(|uid| uid != cloud.creator_id)
+    {
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+mod publish_guard_tests {
+    use super::can_direct_publish_cloud_origin;
+    use rustudio_account::{CloudOrigin, CreatorKind};
+
+    fn origin(place_id: u64, creator_type: CreatorKind, creator_id: u64) -> CloudOrigin {
+        CloudOrigin {
+            universe_id: 1,
+            place_id,
+            version: 1,
+            name: "Place".into(),
+            experience: "Exp".into(),
+            root_place_id: place_id,
+            creator_id,
+            creator_type,
+            creator_name: "Creator".into(),
+            team_create: None,
+            local_copy: false,
+        }
+    }
+
+    #[test]
+    fn guards_templates_and_other_users_places() {
+        // Unlinked -> false
+        assert!(!can_direct_publish_cloud_origin(None, false, Some(42)));
+        // Live Team Create -> always true
+        assert!(can_direct_publish_cloud_origin(None, true, Some(42)));
+        // Built-in template place ID -> false even if creator matches
+        let tpl = origin(crate::start_page::templates::DEFAULT_PLACE_ID, CreatorKind::User, 42);
+        assert!(!can_direct_publish_cloud_origin(Some(&tpl), false, Some(42)));
+        // Another user's place -> false
+        let foreign = origin(987_654, CreatorKind::User, 999);
+        assert!(!can_direct_publish_cloud_origin(Some(&foreign), false, Some(42)));
+        // Live Team Create on another user's place -> true
+        assert!(can_direct_publish_cloud_origin(Some(&foreign), true, Some(42)));
+        // Own user place -> true
+        let own = origin(987_654, CreatorKind::User, 42);
+        assert!(can_direct_publish_cloud_origin(Some(&own), false, Some(42)));
+        // Group place -> true
+        let group = origin(987_654, CreatorKind::Group, 777);
+        assert!(can_direct_publish_cloud_origin(Some(&group), false, Some(42)));
     }
 }

@@ -87,6 +87,85 @@ pub fn infer_kind(doc: &Document, sel: &[Ref]) -> SaveAssetKind {
     }
 }
 
+fn selection_has_package_link(doc: &Document, roots: &[Ref]) -> bool {
+    let mut stack: Vec<Ref> = roots.to_vec();
+    while let Some(r) = stack.pop() {
+        let Some(inst) = doc.dom.get_by_ref(r) else {
+            continue;
+        };
+        if inst.class == "PackageLink" {
+            return true;
+        }
+        stack.extend_from_slice(inst.children());
+    }
+    false
+}
+
+/// Encodes `sel` to binary `.rbxm` for Roblox upload. For `SaveAssetKind::Model`,
+/// strips any `PackageLink` instances from a temporary cloned export subtree
+/// (leaving the live document untouched) so Roblox does not reject Creator Store
+/// model uploads with "The user is not authorized to distribute packages".
+///
+/// Returns `(rbxm_bytes, stripped_package_link_count)`.
+pub fn encode_selection_for_upload(
+    doc: &Document,
+    sel: &[Ref],
+    kind: SaveAssetKind,
+) -> Result<(Vec<u8>, usize), String> {
+    let top = doc.top_level(sel);
+    if top.is_empty() {
+        return Err("Selection is empty.".into());
+    }
+    if kind != SaveAssetKind::Model || !selection_has_package_link(doc, &top) {
+        return doc.encode(&top, false).map(|bytes| (bytes, 0));
+    }
+
+    let mut export_dom = rbx_dom_weak::WeakDom::new(rbx_dom_weak::InstanceBuilder::new("DataModel"));
+    let mut export_roots = doc.dom.clone_multiple_into_external(&top, &mut export_dom);
+    if rustudio_core::terrain_store::has_stand_in(&doc.dom) {
+        rustudio_core::terrain_store::materialize(&mut export_dom);
+    }
+
+    let pkg_refs: Vec<Ref> = export_roots
+        .iter()
+        .flat_map(|&root| export_dom.descendants_of(root))
+        .filter(|inst| inst.class == "PackageLink")
+        .map(|inst| inst.referent())
+        .collect();
+    let mut stripped = 0usize;
+    for r in pkg_refs {
+        if export_dom.get_by_ref(r).is_some() {
+            export_roots.retain(|&root| root != r);
+            export_dom.destroy(r);
+            stripped += 1;
+        }
+    }
+    if export_roots.is_empty() {
+        return Err(
+            "Selection only contains PackageLink instances, which cannot be uploaded as a Model."
+                .into(),
+        );
+    }
+
+    let mut out = Vec::new();
+    doc::binary_to_writer(&mut out, &export_dom, &export_roots).map_err(|e| e.to_string())?;
+    Ok((out, stripped))
+}
+
+fn format_upload_error(raw: String) -> String {
+    if raw
+        .to_ascii_lowercase()
+        .contains("not authorized to distribute packages")
+    {
+        format!(
+            "Roblox rejected this upload because it contains restricted package data ({raw}). \
+             Remove any PackageLink instances or upload to a group/account authorized to distribute packages."
+        )
+    } else {
+        raw
+    }
+}
+
 /// A creator entry in the Save to Roblox dialog (`Me` or a Roblox Group).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreatorOption {
@@ -153,6 +232,7 @@ pub struct SaveToRobloxDialog {
     pub title: String,
     pub description: String,
     rbxm_bytes: Vec<u8>,
+    stripped_package_links: usize,
     creator_index: usize,
     creators: Vec<CreatorOption>,
     loading_creators: bool,
@@ -219,6 +299,7 @@ impl SaveToRobloxDialog {
             title,
             description: String::new(),
             rbxm_bytes,
+            stripped_package_links: 0,
             creator_index: 0,
             creators,
             loading_creators: signed_in,
@@ -238,6 +319,11 @@ impl SaveToRobloxDialog {
 
     pub fn is_uploading(&self) -> bool {
         matches!(self.status, Status::Uploading)
+    }
+
+    pub fn with_stripped_package_links(mut self, count: usize) -> Self {
+        self.stripped_package_links = count;
+        self
     }
 
     /// Polls background worker replies and renders the Asset Configuration window.
@@ -472,6 +558,30 @@ impl SaveToRobloxDialog {
                                                 RichText::new(
                                                     "You are not signed in. Sign in via the Account menu to save assets to Roblox.",
                                                 )
+                                                .color(text_col)
+                                                .small(),
+                                            );
+                                        });
+                                    ui.add_space(10.0);
+                                }
+
+                                if self.stripped_package_links > 0 {
+                                    let noun = if self.stripped_package_links == 1 {
+                                        "PackageLink"
+                                    } else {
+                                        "PackageLinks"
+                                    };
+                                    egui::Frame::NONE
+                                        .fill(accent.gamma_multiply(if dark { 0.14 } else { 0.10 }))
+                                        .stroke(Stroke::new(1.0, accent.gamma_multiply(0.4)))
+                                        .corner_radius(6.0)
+                                        .inner_margin(egui::Margin::symmetric(10, 8))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Removed {} {noun} from the exported copy for Roblox Creator Store compatibility (your scene was not modified).",
+                                                    self.stripped_package_links,
+                                                ))
                                                 .color(text_col)
                                                 .small(),
                                             );
@@ -1006,7 +1116,7 @@ pub async fn upload_async(api: &CloudApi, job: &UploadJob) -> Result<UploadedAss
             resolve_image_id: false,
         })
         .await
-        .map_err(|e| e.0)?;
+        .map_err(|e| format_upload_error(e.0))?;
     rustudio_core::studio_vfs::insert_rbx_asset(
         out.asset_id,
         std::sync::Arc::new(job.rbxm_bytes.clone()),
@@ -1135,7 +1245,7 @@ pub fn upload_with(api: &CloudApi, job: &UploadJob) -> Result<UploadedAsset, Str
             bytes: &job.rbxm_bytes,
             resolve_image_id: false,
         })
-        .map_err(|e| e.0)?;
+        .map_err(|e| format_upload_error(e.0))?;
 
     let cache_path = rustudio_core::assets::cache_path(AssetRef {
         id: out.asset_id,
@@ -1186,6 +1296,77 @@ mod tests {
         assert_eq!(infer_kind(&doc, &[ca]), SaveAssetKind::Animation);
         // Multi-selection falls back to Model even if it includes an AnimationClip.
         assert_eq!(infer_kind(&doc, &[ks, ca]), SaveAssetKind::Model);
+    }
+
+    #[test]
+    fn encode_selection_for_upload_strips_package_links_without_mutating_doc() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let kit = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Kit"));
+        let part = doc.dom.insert(kit, InstanceBuilder::new("Part").with_name("Base"));
+        let pkg1 = doc
+            .dom
+            .insert(kit, InstanceBuilder::new("PackageLink").with_name("PackageLink"));
+        let sub = doc.dom.insert(kit, InstanceBuilder::new("Model").with_name("Sub"));
+        let pkg2 = doc
+            .dom
+            .insert(sub, InstanceBuilder::new("PackageLink").with_name("NestedLink"));
+
+        let (bytes, stripped) =
+            encode_selection_for_upload(&doc, &[kit], SaveAssetKind::Model).expect("encode kit");
+        assert_eq!(stripped, 2);
+
+        // Live document must remain completely untouched.
+        assert!(doc.dom.get_by_ref(pkg1).is_some());
+        assert!(doc.dom.get_by_ref(pkg2).is_some());
+        assert!(doc.dom.get_by_ref(part).is_some());
+
+        // Decoded export must have no PackageLink instances, while preserving parts/submodels.
+        let decoded = Document::decode(&bytes).expect("decode exported .rbxm");
+        assert!(
+            !decoded.descendants().any(|i| i.class == "PackageLink"),
+            "PackageLink should be stripped from exported Model"
+        );
+        assert!(decoded.descendants().any(|i| i.name == "Kit" && i.class == "Model"));
+        assert!(decoded.descendants().any(|i| i.name == "Base" && i.class == "Part"));
+        assert!(decoded.descendants().any(|i| i.name == "Sub" && i.class == "Model"));
+    }
+
+    #[test]
+    fn encode_selection_for_upload_rejects_only_package_link() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let pkg = doc
+            .dom
+            .insert(ws, InstanceBuilder::new("PackageLink").with_name("PackageLink"));
+        let err = encode_selection_for_upload(&doc, &[pkg], SaveAssetKind::Model)
+            .expect_err("uploading bare PackageLink should fail");
+        assert!(err.contains("PackageLink"));
+        // Live doc untouched
+        assert!(doc.dom.get_by_ref(pkg).is_some());
+    }
+
+    #[test]
+    fn encode_selection_for_upload_keeps_plain_model_zero_stripped() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let model = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("House"));
+        doc.dom.insert(model, InstanceBuilder::new("Part").with_name("Wall"));
+        let (bytes, stripped) =
+            encode_selection_for_upload(&doc, &[model], SaveAssetKind::Model).expect("encode");
+        assert_eq!(stripped, 0);
+        assert!(!bytes.is_empty());
+    }
+
+    #[test]
+    fn format_upload_error_explains_package_distribution_rejection() {
+        let msg = format_upload_error(
+            "HTTP 400: The user is not authorized to distribute packages.".into(),
+        );
+        assert!(msg.contains("PackageLink"));
+        assert!(msg.contains("not authorized to distribute packages"));
+        let other = format_upload_error("HTTP 500: Internal error".into());
+        assert_eq!(other, "HTTP 500: Internal error");
     }
 
     #[test]

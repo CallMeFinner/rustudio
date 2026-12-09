@@ -4,7 +4,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use egui::{Button, Color32, RichText};
 use rustudio_account::{
     cloud::{CloudPlace, GroupInfo},
-    Client, CloudApi, Error, Experience, ExperienceSource, VersionType,
+    Client, CloudApi, CreatorKind, Error, Experience, ExperienceSource, VersionType,
 };
 
 use super::{client_snapshot, divider, theme, Editor, SessionState};
@@ -427,6 +427,44 @@ impl Picker {
         self.search.clear();
         self.error = None;
     }
+
+    fn group_can_edit(&self, group_id: u64) -> bool {
+        self.groups
+            .as_ref()
+            .and_then(|res| res.as_ref().ok())
+            .and_then(|groups| groups.iter().find(|g| g.id == group_id))
+            .is_some_and(|g| g.can_edit == Some(true))
+    }
+
+    fn can_create_experience(&self) -> bool {
+        match self.source {
+            ExperienceSource::Mine => true,
+            ExperienceSource::Shared => false,
+            ExperienceSource::Group(id) => self.group_can_edit(id),
+        }
+    }
+
+    fn can_add_place(&self, experience: &Experience) -> bool {
+        match self.source {
+            ExperienceSource::Mine => true,
+            ExperienceSource::Shared => {
+                experience.creator_type == CreatorKind::User
+                    && self.owner.is_some_and(|uid| uid == experience.creator_id)
+            }
+            ExperienceSource::Group(id) => self.group_can_edit(id),
+        }
+    }
+
+    fn add_place_disabled_hint(&self) -> &'static str {
+        match self.source {
+            ExperienceSource::Group(_) => {
+                "Only the owner or a group manager with edit permission can add new places. You can still overwrite an existing place."
+            }
+            _ => {
+                "Only the experience owner can add new places. You can still overwrite an existing place."
+            }
+        }
+    }
 }
 
 enum PlaceChoice {
@@ -633,15 +671,19 @@ impl Editor {
                     picker.search.clear();
                     picker.load_page(ctx, client);
                 }
-                Action::NewExperience | Action::NewPlace(_) => {
-                    picker.page = match action {
-                        Action::NewPlace(experience) => Page::NewPlace(experience),
-                        _ => Page::NewExperience,
-                    };
+                Action::NewExperience if picker.can_create_experience() => {
+                    picker.page = Page::NewExperience;
                     picker.name.clone_from(&self.game.doc.title);
                     picker.description.clear();
                     picker.error = None;
                 }
+                Action::NewPlace(experience) if picker.can_add_place(&experience) => {
+                    picker.page = Page::NewPlace(experience);
+                    picker.name.clone_from(&self.game.doc.title);
+                    picker.description.clear();
+                    picker.error = None;
+                }
+                Action::NewExperience | Action::NewPlace(_) => {}
                 Action::Create(request) => picker.start(ctx, client, request),
                 Action::Submit(target) => {
                     picker.submitted = Some((target.universe, target.place));
@@ -828,6 +870,12 @@ impl Picker {
                         .on_hover_text(&experience.name);
                 });
                 ui.add_space(7.0);
+                let can_add_place = self.can_add_place(experience);
+                let add_place_hint = (!can_add_place).then(|| self.add_place_disabled_hint());
+                if let Some(hint) = add_place_hint {
+                    ui.label(RichText::new(hint).small().color(theme::text_dim()));
+                    ui.add_space(6.0);
+                }
                 let places = self.places.as_deref().unwrap_or_default();
                 let is_root = |place: &CloudPlace| Some(place.id) == experience.root_place_id;
                 let root = places.iter().find(|place| is_root(place));
@@ -848,6 +896,7 @@ impl Picker {
                                 subtitle: if root { "Current Start Place" } else { "" },
                                 image: self.thumbnails.get(&place.id).or(experience_icon.as_ref()),
                                 selected: Some(selected),
+                                hover_hint: None,
                             },
                         )
                     } else {
@@ -855,15 +904,19 @@ impl Picker {
                             ui,
                             TileId::NewPlace,
                             width,
-                            available,
+                            available && can_add_place,
                             Tile {
                                 name: "Add as a new place",
-                                selected: Some(matches!(self.place_choice, Some(PlaceChoice::New))),
+                                subtitle: if can_add_place { "" } else { "Owner only" },
+                                selected: Some(
+                                    can_add_place && matches!(self.place_choice, Some(PlaceChoice::New)),
+                                ),
+                                hover_hint: add_place_hint,
                                 ..Tile::default()
                             },
                         )
                     };
-                    if tile.clicked() {
+                    if tile.clicked() && (place.is_some() || can_add_place) {
                         self.error = None;
                         self.place_choice = Some(match place {
                             Some(place) => PlaceChoice::Existing(Target {
@@ -956,15 +1009,17 @@ impl Picker {
         uploading: bool,
     ) -> Option<Action> {
         let action = match &self.page {
-            Page::Experiences if self.source != ExperienceSource::Shared => {
+            Page::Experiences if self.can_create_experience() => {
                 Some(("New Experience", Action::NewExperience))
             }
             Page::Places(experience) => match &self.place_choice {
-                Some(PlaceChoice::New) => Some(("Next", Action::NewPlace(experience.clone()))),
+                Some(PlaceChoice::New) if self.can_add_place(experience) => {
+                    Some(("Next", Action::NewPlace(experience.clone())))
+                }
                 Some(PlaceChoice::Existing(target)) => {
                     Some(("Overwrite", Action::Submit(target.clone())))
                 }
-                None => None,
+                _ => None,
             },
             Page::NewExperience if !self.name.trim().is_empty() => Some((
                 self.create_label(),
@@ -1071,6 +1126,7 @@ struct Tile<'a> {
     subtitle: &'a str,
     image: Option<&'a egui::TextureHandle>,
     selected: Option<bool>,
+    hover_hint: Option<&'a str>,
 }
 
 #[derive(Debug, Hash)]
@@ -1159,6 +1215,7 @@ fn destination_tile(
             radius,
             is_new_place,
             hovered || selected,
+            enabled,
             tile.name,
         );
 
@@ -1176,13 +1233,17 @@ fn destination_tile(
         let text_w = (width - 20.0).max(20.0);
         let title_col = if selected {
             theme::text_on(theme::select_bg())
-        } else {
+        } else if enabled {
             theme::text()
+        } else {
+            theme::text_dim()
         };
         let sub_col = if selected {
             theme::text_on(theme::select_bg()).gamma_multiply(0.78)
-        } else {
+        } else if enabled {
             theme::text_dim()
+        } else {
+            theme::text_dim().gamma_multiply(0.78)
         };
         let title_y = if has_sub {
             image_bounds.bottom() + 17.0
@@ -1226,6 +1287,9 @@ fn destination_tile(
         if !tile.subtitle.is_empty() {
             ui.label(tile.subtitle);
         }
+        if let Some(hint) = tile.hover_hint {
+            ui.label(RichText::new(hint).small().color(theme::text_dim()));
+        }
     })
 }
 
@@ -1236,6 +1300,7 @@ fn paint_thumbnail(
     radius: u8,
     is_new_place: bool,
     active: bool,
+    enabled: bool,
     name: &str,
 ) {
     let top_cr = egui::CornerRadius {
@@ -1257,15 +1322,18 @@ fn paint_thumbnail(
             theme::faint_bg()
         };
         painter.rect_filled(bounds, top_cr, bg);
-        let circle_bg = if active {
-            theme::accent()
+        let (circle_bg, icon_fg) = if !enabled {
+            (
+                theme::divider().gamma_multiply(0.35),
+                theme::text_dim().gamma_multiply(0.65),
+            )
+        } else if active {
+            (theme::accent(), theme::text_on(theme::accent()))
         } else {
-            theme::accent().gamma_multiply(if theme::is_dark() { 0.22 } else { 0.14 })
-        };
-        let icon_fg = if active {
-            theme::text_on(theme::accent())
-        } else {
-            theme::accent()
+            (
+                theme::accent().gamma_multiply(if theme::is_dark() { 0.22 } else { 0.14 }),
+                theme::accent(),
+            )
         };
         painter.circle_filled(bounds.center(), 22.0, circle_bg);
         rustudio_engine::ti::paint(
@@ -1341,4 +1409,77 @@ fn paint_tile_label(
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
     let origin = left_center - egui::vec2(0.0, galley.size().y * 0.5);
     painter.galley(origin, galley, color);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_experience(creator_type: CreatorKind, creator_id: u64) -> Experience {
+        Experience {
+            id: 100,
+            name: "Demo".into(),
+            root_place_id: Some(200),
+            creator_type,
+            creator_id,
+            creator_name: "Creator".into(),
+            updated: String::new(),
+            team_create: Some(true),
+        }
+    }
+
+    #[test]
+    fn add_place_and_create_experience_require_owner_or_editable_group() {
+        let mut picker = Picker::new(VersionType::Published, 1);
+        picker.owner = Some(42);
+        picker.groups = Some(Ok(vec![
+            GroupInfo {
+                id: 10,
+                name: "Editable Group".into(),
+                role: "Admin".into(),
+                can_edit: Some(true),
+            },
+            GroupInfo {
+                id: 11,
+                name: "Read-only Group".into(),
+                role: "Member".into(),
+                can_edit: Some(false),
+            },
+            GroupInfo {
+                id: 12,
+                name: "Unknown Group".into(),
+                role: "Dev".into(),
+                can_edit: None,
+            },
+        ]));
+
+        let own_exp = sample_experience(CreatorKind::User, 42);
+        let shared_exp = sample_experience(CreatorKind::User, 999);
+        let group_exp = sample_experience(CreatorKind::Group, 11);
+
+        // Mine: can always create experience & add place.
+        picker.source = ExperienceSource::Mine;
+        assert!(picker.can_create_experience());
+        assert!(picker.can_add_place(&own_exp));
+
+        // Shared: cannot create experience, cannot add place to someone else's experience.
+        picker.source = ExperienceSource::Shared;
+        assert!(!picker.can_create_experience());
+        assert!(!picker.can_add_place(&shared_exp));
+        assert!(!picker.can_add_place(&group_exp));
+
+        // Group with can_edit == Some(true): allowed.
+        picker.source = ExperienceSource::Group(10);
+        assert!(picker.can_create_experience());
+        assert!(picker.can_add_place(&sample_experience(CreatorKind::Group, 10)));
+
+        // Group with can_edit == Some(false) or None: blocked from adding new places / experiences.
+        picker.source = ExperienceSource::Group(11);
+        assert!(!picker.can_create_experience());
+        assert!(!picker.can_add_place(&group_exp));
+
+        picker.source = ExperienceSource::Group(12);
+        assert!(!picker.can_create_experience());
+        assert!(!picker.can_add_place(&sample_experience(CreatorKind::Group, 12)));
+    }
 }

@@ -1480,6 +1480,36 @@ impl Editor {
         self.ui.dock_moves.clear();
         self.ui.panel_requests.retain(|(tab, _)| !matches!(tab, Tab::Script(_)));
         self.game.doc = doc;
+        // Keep Roblox-Place-Id in sync with the active document so opening a
+        // template or new place does not retain a stale cloud place ID.
+        #[cfg(not(target_arch = "wasm32"))]
+        if std::env::var_os("RUSTUDIO_PLACE_CONTEXT").is_none() {
+            let place_id = self
+                .game
+                .doc
+                .cloud
+                .as_ref()
+                .map(|c| c.place_id)
+                .or_else(|| {
+                    self.game
+                        .doc
+                        .path
+                        .as_deref()
+                        .and_then(|p| p.parent())
+                        .map(|d| d.join("origin.json"))
+                        .and_then(|o| std::fs::read_to_string(o).ok())
+                        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                        .and_then(|v| v.get("place_id")?.as_u64())
+                })
+                .unwrap_or(0);
+            rustudio_account::session::set_place_context(place_id);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            rustudio_account::session::set_place_context(
+                self.game.doc.cloud.as_ref().map_or(0, |c| c.place_id),
+            );
+        }
         self.game.edit_audio.reset();
         self.game.reset_place_caches();
         rustudio_core::assets::prescan_document_assets(&self.game.doc);
@@ -2404,13 +2434,17 @@ impl Editor {
             .map(|i| i.name.clone())
             .filter(|n| !n.trim().is_empty())
             .unwrap_or_else(|| kind.label().to_string());
-        match self.game.doc.encode(&sel, false) {
-            Ok(bytes) => {
-                self.save_to_roblox = Some(crate::save_to_roblox::SaveToRobloxDialog::open(
-                    kind,
-                    default_title,
-                    bytes,
-                ));
+        match crate::save_to_roblox::encode_selection_for_upload(&self.game.doc, &sel, kind) {
+            Ok((bytes, stripped)) => {
+                if stripped > 0 {
+                    log::info!(
+                        "save_to_roblox: stripped {stripped} PackageLink instance(s) from exported copy"
+                    );
+                }
+                self.save_to_roblox = Some(
+                    crate::save_to_roblox::SaveToRobloxDialog::open(kind, default_title, bytes)
+                        .with_stripped_package_links(stripped),
+                );
             }
             Err(e) => self.error(format!("Save to Roblox: could not encode selection: {e}")),
         }
@@ -2673,6 +2707,13 @@ impl Editor {
                 crate::mobile_ui::ActionToastTone::Neutral,
             );
         }
+    }
+
+    /// Returns `true` when the top-level selection is a single `Model` or
+    /// `Folder`, so context-aware Group/Ungroup controls offer Ungroup instead
+    /// of nesting the Model/Folder inside another Model.
+    pub(crate) fn selection_should_ungroup(&self) -> bool {
+        selection_should_ungroup_doc(&self.game.doc)
     }
 
     pub fn group(&mut self) {
@@ -7688,5 +7729,62 @@ mod mobile_max_texture_side_tests {
             fps = c.record(t, 180.0, true);
         }
         assert!((fps - 5.0).abs() < 1.5, "expected ~5 fps during slow frames, got {fps}");
+    }
+}
+
+pub(crate) fn selection_should_ungroup_doc(doc: &Document) -> bool {
+    let top = doc.top_level(&doc.selection);
+    top.len() == 1
+        && doc.can_edit_structure(top[0])
+        && matches!(doc.class_of(top[0]).as_deref(), Some("Model" | "Folder"))
+}
+
+#[cfg(test)]
+mod selection_ungroup_tests {
+    use super::selection_should_ungroup_doc;
+    use rbx_dom_weak::InstanceBuilder;
+    use rustudio_core::doc::Document;
+
+    #[test]
+    fn selection_should_ungroup_for_single_model_or_folder_only() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let m1 = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("M1"));
+        let p1 = doc.dom.insert(m1, InstanceBuilder::new("Part").with_name("P1"));
+        let m2 = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("M2"));
+        let folder = doc.dom.insert(ws, InstanceBuilder::new("Folder").with_name("F1"));
+        let loose = doc.dom.insert(ws, InstanceBuilder::new("Part").with_name("Loose"));
+
+        // Empty selection -> false
+        doc.selection.clear();
+        assert!(!selection_should_ungroup_doc(&doc));
+
+        // Single Part -> false
+        doc.selection = vec![loose];
+        assert!(!selection_should_ungroup_doc(&doc));
+
+        // Single Model -> true
+        doc.selection = vec![m1];
+        assert!(selection_should_ungroup_doc(&doc));
+
+        // Single Folder -> true
+        doc.selection = vec![folder];
+        assert!(selection_should_ungroup_doc(&doc));
+
+        // Model + its own descendant still has top_level len == 1 -> true
+        doc.selection = vec![m1, p1];
+        assert!(selection_should_ungroup_doc(&doc));
+
+        // Two Models selected -> false (preserves grouping multiple Models into a parent Model)
+        doc.selection = vec![m1, m2];
+        assert!(!selection_should_ungroup_doc(&doc));
+
+        // Model + loose sibling Part -> false
+        doc.selection = vec![m1, loose];
+        assert!(!selection_should_ungroup_doc(&doc));
+
+        // Workspace service -> false
+        doc.selection = vec![ws];
+        assert!(!selection_should_ungroup_doc(&doc));
     }
 }
