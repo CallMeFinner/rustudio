@@ -211,9 +211,12 @@ pub fn format_time_of_day(hours: f32) -> String {
     format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
 }
 pub const MAX_LIGHTS: usize = 256; // nearest lights drawn per frame
-pub const LIGHT_CELL_STUDS: f32 = 24.0; // light_cells.rs: the edge of a cell that lists the lights reaching it (estimate: rustudio's own culling; a Range-120 light spans 11 cells a side)
-pub const LIGHT_CELL_DIMS: [usize; 3] = [24, 12, 24]; // cells in the box around the camera (576 × 288 × 576 studs); past it a surface walks every light
-pub const LIGHT_CELL_MAX_ENTRIES: usize = 65536; // light listings the cell buffer holds; with more the grid is off for the frame
+pub const LIGHT_CELL_STUDS: f32 = 24.0; // light_cells.rs: near cascade cell edge (estimate: rustudio's own culling; a Range-120 light spans 11 cells a side)
+pub const LIGHT_CELL_DIMS: [usize; 3] = [24, 12, 24]; // near cascade cells around the camera (576 × 288 × 576 studs)
+pub const LIGHT_CELL_MID_STUDS: f32 = 160.0; // light_cells.rs: mid cascade cell edge for lights reaching past the near box
+pub const LIGHT_CELL_MID_DIMS: [usize; 3] = [24, 12, 24]; // mid cascade cells around the camera (3840 × 1920 × 3840 studs)
+pub const LIGHT_CELL_FAR_DIMS: [usize; 3] = [16, 8, 16]; // far cascade cells fitted to the tight AABB of any light reaching past the mid box
+pub const LIGHT_CELL_MAX_ENTRIES: usize = 65536; // light listings the cell buffer holds across all cascades; with more the grid is off for the frame
 pub const SCENE_PREPASS_DEPTH_BIAS: i32 = -4; // render.rs depth prepass: its depth this many float depth units farther than the surface, so the opaque draws' Greater test passes for the nearest surface (estimate; vs_part's position is @invariant)
 pub const SHADOW_MAP_TEXELS: u32 = 2048; // the depth map the sun's cascades are drawn into one at a time: the largest tile (SUN_CASCADE_TILES)
 pub const SHADOW_LOD_SCALE: f32 = 2.0; // casters can be this much smaller on screen than drawn parts before they're skipped

@@ -2887,8 +2887,11 @@ struct ViewportPipelines {
     opaque_low: Option<[[std::sync::OnceLock<wgpu::RenderPipeline>; 2]; 2]>,
     /// fs_part_enc specialised (shader.wgsl SPEC_*) for runs of untextured,
     /// non-glass/water/ForceField parts in a frame without a debug view:
-    /// [cull back, two-sided].
+    /// [cull back, two-sided]. Built eagerly when RUSTUDIO_SPEC_PIPELINE is set.
     opaque_plain: Option<[wgpu::RenderPipeline; 2]>,
+    /// Whether plain opaque runs may use background-compiled `plain_spec`
+    /// pipelines specialised to the frame's globals.
+    plain_spec_enabled: bool,
     /// Depth-only opaque parts (fs_depth_prepass), [cull back, two-sided].
     depth_prepass: [std::sync::OnceLock<wgpu::RenderPipeline>; 2],
     /// opaque_plain further specialised to a frame's globals (shader.wgsl
@@ -3133,10 +3136,11 @@ impl ViewportPipelines {
         let keep = std::env::var("RUSTUDIO_SPEC_KEEP").unwrap_or_default();
         let flag = |c: char| if keep.contains(c) { 1.0 } else { 0.0 };
         let plain = [("SPEC_TEXTURED", flag('t')), ("SPEC_SPECIAL_KINDS", flag('k')), ("SPEC_DEBUG_VIEWS", 1.0)];
-        // Off unless RUSTUDIO_SPEC_PIPELINE is set: on Intel (Mesa ANV) the
-        // specialised program rounds one test-place pixel's green differently
-        // (27,75,20 vs 27,74,20), so it is not yet the same image.
-        let opaque_plain = spec_pipelines_on().then(|| {
+        // Eager opaque_plain when RUSTUDIO_SPEC_PIPELINE is explicitly set;
+        // otherwise desktop non-ANV/non-GL viewports compile `plain_spec`
+        // lazily on a worker thread via `plain_for` (zero startup stall).
+        let plain_spec_enabled = probe_bgl.is_none() && spec_pipelines_for(device);
+        let opaque_plain = (probe_bgl.is_none() && spec_pipelines_forced()).then(|| {
             let src = (std::sync::Arc::new(spec_source(&spec_base, plain[0].1 > 0.5, plain[1].1 > 0.5, None)), part_layout.clone(), ms);
             [Some(wgpu::Face::Back), None].map(|cull| opaque_part_pipeline(device, &src, cull))
         });
@@ -3214,6 +3218,7 @@ impl ViewportPipelines {
             opaque_two_sided: std::sync::OnceLock::new(),
             opaque_low: (samples == 1).then(|| std::array::from_fn(|_| std::array::from_fn(|_| std::sync::OnceLock::new()))),
             opaque_plain,
+            plain_spec_enabled,
             depth_prepass: std::array::from_fn(|_| std::sync::OnceLock::new()),
             plain_spec: Default::default(),
             plain_src: (spec_base, part_layout, ms),
@@ -3841,11 +3846,34 @@ impl ViewportPipelines {
     }
 }
 
-/// RUSTUDIO_SPEC_PIPELINE: draw plain opaque runs with specialised fs_part
-/// pipelines (shader.wgsl SPEC_*).
-fn spec_pipelines_on() -> bool {
+/// RUSTUDIO_SPEC_PIPELINE: force eager specialised fs_part pipelines even on
+/// adapters where they are skipped by default.
+fn spec_pipelines_forced() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RUSTUDIO_SPEC_PIPELINE").is_some())
+}
+
+/// Whether plain opaque runs should use specialised fs_part pipelines
+/// (shader.wgsl SPEC_*). On by default on desktop non-GL backends except
+/// Intel Mesa ANV (where FMA fusion rounds one test-place pixel by 1/255).
+/// RUSTUDIO_NO_SPEC_PIPELINE disables; RUSTUDIO_SPEC_PIPELINE forces on.
+fn spec_pipelines_for(device: &wgpu::Device) -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var_os("RUSTUDIO_NO_SPEC_PIPELINE").is_some()) {
+        return false;
+    }
+    if spec_pipelines_forced() {
+        return true;
+    }
+    if cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+        || crate::gpu_caps::single_context_backend(device)
+    {
+        return false;
+    }
+    let info = device.adapter_info();
+    let is_intel_anv = info.backend == wgpu::Backend::Vulkan
+        && (info.vendor == 0x8086 || info.driver.contains("Intel"));
+    !is_intel_anv
 }
 
 /// The frame-wide conditions fs_part branches on (shader.wgsl SPEC_MASK).
@@ -9499,7 +9527,7 @@ impl Renderer {
             // (file meshes, unless a MeshPart is DoubleSided: as Studio).
             let low_opaque = frame.quality.filter(|profile| profile.detail() < 2.0 && viewport.has_opaque_low());
             static NO_PLAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let no_debug_view = viewport.opaque_plain.is_some() && frame.globals.sky_rot[2] <= 0.5 && !*NO_PLAIN.get_or_init(|| std::env::var_os("RUSTUDIO_NO_PLAIN_PIPELINE").is_some());
+            let no_debug_view = (viewport.plain_spec_enabled || viewport.opaque_plain.is_some()) && frame.globals.sky_rot[2] <= 0.5 && !*NO_PLAIN.get_or_init(|| std::env::var_os("RUSTUDIO_NO_PLAIN_PIPELINE").is_some());
             let plain_spec = if no_debug_view { viewport.plain_for(device, spec_mask(&globals)) } else { None };
             let opaque_pipe = |key: (usize, usize), instances: &[InstanceRaw]| {
                 let culls_back = self.culls_back(key.0);

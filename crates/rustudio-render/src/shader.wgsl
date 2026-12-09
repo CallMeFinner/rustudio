@@ -136,14 +136,15 @@ struct Light {
 //#endif
 
 //#if FULL_BINDINGS
-// The lights per world cell around the camera (light_cells.rs): a header
-// (box corner, cell size, cells per axis), each cell's start, the end, then
-// the light indices.
+// The lights per world cell (light_cells.rs): 28-word header for three nested
+// cascades (near, mid, and tight-AABB far), cell start tables, concatenated
+// light indices, then cull records.
 @group(0) @binding(23) var<storage, read> light_cells: array<u32>;
 //#endif
 
-/// The lights a surface walks: its cell's listing (`listed`), or every
-/// light (the reduced bindings, no grid, or outside the box).
+/// The lights a surface walks: its cascade cell's listing (`listed`), empty
+/// when outside every light's reach, or every light when reduced bindings or
+/// overflow disable the grid.
 struct LightSpan { start: u32, end: u32, listed: bool, cull: u32 };
 fn light_span(world: vec3<f32>) -> LightSpan {
     var s: LightSpan;
@@ -156,19 +157,53 @@ fn light_span(world: vec3<f32>) -> LightSpan {
     s.end = min(u32(g.params.x), 64u);
 //#endif
 //#if FULL_BINDINGS
-    let size = bitcast<f32>(light_cells[3]);
-    if (size > 0.0) {
-        let origin = vec3<f32>(bitcast<f32>(light_cells[0]), bitcast<f32>(light_cells[1]), bitcast<f32>(light_cells[2]));
-        let dims = vec3<i32>(i32(light_cells[4]), i32(light_cells[5]), i32(light_cells[6]));
-        let c = vec3<i32>(floor((world - origin) / size));
-        if (all(c >= vec3<i32>(0)) && all(c < dims)) {
-            let at = 8u + u32(c.x + dims.x * (c.y + dims.y * c.z));
+    let size0 = bitcast<f32>(light_cells[3]);
+    if (size0 > 0.0) {
+        let first = light_cells[23];
+        let cull_base = light_cells[7];
+        let origin0 = vec3<f32>(bitcast<f32>(light_cells[0]), bitcast<f32>(light_cells[1]), bitcast<f32>(light_cells[2]));
+        let dims0 = vec3<i32>(i32(light_cells[4]), i32(light_cells[5]), i32(light_cells[6]));
+        let c0 = vec3<i32>(floor((world - origin0) / size0));
+        if (all(c0 >= vec3<i32>(0)) && all(c0 < dims0)) {
+            let at = 28u + u32(c0.x + dims0.x * (c0.y + dims0.y * c0.z));
             s.start = light_cells[at];
             s.end = light_cells[at + 1u];
             s.listed = true;
-            let first = 9u + u32(dims.x * dims.y * dims.z);
-            s.cull = light_cells[7] + 8u * (s.start - first);
+            s.cull = cull_base + 8u * (s.start - first);
+            return s;
         }
+        let size1 = bitcast<f32>(light_cells[11]);
+        if (size1 > 0.0) {
+            let origin1 = vec3<f32>(bitcast<f32>(light_cells[8]), bitcast<f32>(light_cells[9]), bitcast<f32>(light_cells[10]));
+            let dims1 = vec3<i32>(i32(light_cells[12]), i32(light_cells[13]), i32(light_cells[14]));
+            let c1 = vec3<i32>(floor((world - origin1) / size1));
+            if (all(c1 >= vec3<i32>(0)) && all(c1 < dims1)) {
+                let at = light_cells[15] + u32(c1.x + dims1.x * (c1.y + dims1.y * c1.z));
+                s.start = light_cells[at];
+                s.end = light_cells[at + 1u];
+                s.listed = true;
+                s.cull = cull_base + 8u * (s.start - first);
+                return s;
+            }
+        }
+        let starts2 = light_cells[19];
+        if (starts2 > 0u) {
+            let origin2 = vec3<f32>(bitcast<f32>(light_cells[16]), bitcast<f32>(light_cells[17]), bitcast<f32>(light_cells[18]));
+            let inv2 = vec3<f32>(bitcast<f32>(light_cells[20]), bitcast<f32>(light_cells[21]), bitcast<f32>(light_cells[22]));
+            let dims2 = vec3<i32>(i32(light_cells[24]), i32(light_cells[25]), i32(light_cells[26]));
+            let c2 = vec3<i32>(floor((world - origin2) * inv2));
+            if (all(c2 >= vec3<i32>(0)) && all(c2 < dims2)) {
+                let at = starts2 + u32(c2.x + dims2.x * (c2.y + dims2.y * c2.z));
+                s.start = light_cells[at];
+                s.end = light_cells[at + 1u];
+                s.listed = true;
+                s.cull = cull_base + 8u * (s.start - first);
+                return s;
+            }
+        }
+        // Grid is active and `world` is outside every light's reach.
+        s.end = 0u;
+        s.listed = true;
     }
 //#endif
     return s;
