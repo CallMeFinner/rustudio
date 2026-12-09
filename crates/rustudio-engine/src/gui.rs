@@ -2890,7 +2890,9 @@ impl Gui {
                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                     Color32::WHITE,
                 );
-            } else if texture.is_empty() {
+            } else {
+                // Fall back to the tool name whenever TextureId is empty, still loading,
+                // or failed to decode so hotbar slots never render completely blank.
                 let font = self.core_font(ctx, store, "SourceSans", 14.0);
                 let inner = r.shrink(1.0);
                 let galley = ctx.fonts_mut(|f| f.layout(name.clone(), font, Color32::WHITE, inner.width()));
@@ -3194,7 +3196,10 @@ impl Gui {
             return None;
         }
         let _load = rustudio_core::bench::scope("gui_image_load");
-        let mut bytes = match store.content(id, doc_dir) {
+        // Route through `store.texture_content` so TextureResolver handles
+        // XML/binary Decal & Image redirects (Texture / TextureContent / ColorMap)
+        // and properly wakes up aliased GUI entries once the target finishes downloading.
+        let bytes = match store.texture_content(id, doc_dir) {
             Fetch::Ready(b) => b,
             Fetch::Pending => {
                 self.wait_image(id);
@@ -3205,29 +3210,6 @@ impl Gui {
                 return None;
             }
         };
-        // A Decal asset (XML) points at its image.
-        if bytes.starts_with(b"<roblox") {
-            let inner = Document::decode(&bytes).ok().and_then(|dom| {
-                dom.descendants().find_map(|i| {
-                    match i.properties.get(&rbx_dom_weak::ustr("Texture")) {
-                        Some(Variant::ContentId(c)) => Some(c.as_str().to_string()),
-                        Some(Variant::Content(c)) => c.as_uri().map(|s| s.to_string()),
-                        _ => None,
-                    }
-                })
-            });
-            match inner.as_deref().map(|i| (i, store.content(i, doc_dir))) {
-                Some((_, Fetch::Ready(b))) => bytes = b,
-                Some((inner, Fetch::Pending)) => {
-                    self.wait_image(inner);
-                    return None;
-                }
-                _ => {
-                    self.images.insert(id.to_string(), Img::Failed);
-                    return None;
-                }
-            }
-        }
         self.sync_oom_pressure();
         let (max_dim, max_mips) = self.gui_image_limits();
         // Fixed-step runs decode here, so captures don't depend on the

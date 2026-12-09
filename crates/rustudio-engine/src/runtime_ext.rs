@@ -4300,18 +4300,26 @@ fn load_asset(lua: &Lua, id: u64) -> mlua::Result<Ref> {
     // Roblox; here it waits for the download), once per id per run.
     static FAILED: std::sync::Mutex<Option<HashMap<u64, String>>> = std::sync::Mutex::new(None);
     let mut fetched = || -> Result<Vec<u8>, String> {
-        if !rustudio_core::assets::wait_for_session(std::time::Duration::from_secs(20)) {
-            return Err("signed out".into());
+        let signed_in = rustudio_core::assets::wait_for_session(std::time::Duration::from_secs(2));
+        {
+            let mut f = FAILED.lock().map_err(|_| "lock poisoned".to_string())?;
+            let map = f.get_or_insert_with(Default::default);
+            if let Some(e) = map.get(&id) {
+                return Err(e.clone());
+            }
         }
-        let mut f = FAILED.lock().map_err(|_| "lock poisoned".to_string())?;
-        let map = f.get_or_insert_with(Default::default);
-        if let Some(e) = map.get(&id) {
-            return Err(e.clone());
-        }
-        match rustudio_core::assets::remote_cached(id) {
+        let res = if signed_in {
+            rustudio_core::assets::remote_cached(id)
+        } else {
+            rustudio_core::assets::public_cached(id)
+                .or_else(|_| rustudio_core::assets::remote_cached(id))
+        };
+        match res {
             Ok(b) => Ok((*b).clone()),
             Err(e) => {
-                map.insert(id, e.clone());
+                if let Ok(mut f) = FAILED.lock() {
+                    f.get_or_insert_with(Default::default).insert(id, e.clone());
+                }
                 Err(e)
             }
         }
@@ -4468,9 +4476,13 @@ fn description_from_user_id(lua: &Lua, uid: f64) -> mlua::Result<Ref> {
             {
                 let uid = uid as u64;
                 crate::runtime::outside_budget(lua, || {
-                    let s = crate::runtime::domains::avatar::web::session()?;
-                    let json = rustudio_account::characters::user_avatar(&s, uid).ok()?;
-                    Some(WornDescription::from_info(&crate::avatar::info_from_json(uid, &json)))
+                    if let Some(s) = crate::runtime::domains::avatar::web::session() {
+                        if let Ok(json) = rustudio_account::characters::user_avatar(&s, uid) {
+                            return Some(WornDescription::from_info(&crate::avatar::info_from_json(uid, &json)));
+                        }
+                    }
+                    let info = rustudio_account::avatar::fetch_avatar(uid).ok()?;
+                    Some(WornDescription::from_info(&info))
                 })
             }
         }
@@ -8813,8 +8825,71 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             let uid = num(&arg(args, 1)).unwrap_or(-1.0);
             one(inst_value(lua, description_from_user_id(lua, uid)?)?)
         }
-        // A blank description (black body), as the offline Studio answers.
-        "GetHumanoidDescriptionFromOutfitId" => one(inst_value(lua, create_any(lua, "HumanoidDescription")?)?),
+        "GetHumanoidDescriptionFromOutfitId" => {
+            let oid = num(&arg(args, 1)).unwrap_or(-1.0);
+            let r = create_any(lua, "HumanoidDescription")?;
+            #[cfg(not(target_arch = "wasm32"))]
+            if oid >= 1.0 {
+                let outfit_id = oid as u64;
+                let worn = crate::runtime::outside_budget(lua, || {
+                    let s = crate::runtime::domains::avatar::web::session()?;
+                    let json = rustudio_account::characters::outfit_details(&s, outfit_id).ok()?;
+                    Some(WornDescription::from_info(&crate::avatar::info_from_json(0, &json)))
+                });
+                if let Some(worn) = worn {
+                    let mut w = world(lua)?;
+                    w.desc_rig.insert(r, worn.r15);
+                    let d = w.dm();
+                    let col = |v: [u8; 3]| Variant::Color3(rbx_types::Color3::new(v[0] as f32 / 255.0, v[1] as f32 / 255.0, v[2] as f32 / 255.0));
+                    if let Some(i) = d.dom.get_by_ref_mut(r) {
+                        for (k, v) in ["HeadColor", "TorsoColor", "LeftArmColor", "RightArmColor", "LeftLegColor", "RightLegColor"].into_iter().zip(worn.colors) {
+                            i.properties.insert(ustr(k), col(v));
+                        }
+                        for (k, v) in worn.scales {
+                            i.properties.insert(ustr(k), Variant::Float32(v));
+                        }
+                        let mut lists: Vec<(&'static str, Vec<String>)> = Vec::new();
+                        let mut acc_blob: Vec<serde_json::Value> = Vec::new();
+                        for (kind, id, meta) in &worn.items {
+                            if let Some(p) = description_prop(kind) {
+                                i.properties.insert(ustr(p), Variant::Int64(*id as i64));
+                            } else {
+                                if let Some(p) = accessory_prop(kind) {
+                                    match lists.iter_mut().find(|(q, _)| *q == p) {
+                                        Some((_, ids)) => ids.push(id.to_string()),
+                                        None => lists.push((p, vec![id.to_string()])),
+                                    }
+                                }
+                                if let Some((ty, layered)) = accessory_type_info(kind) {
+                                    let entry = crate::runtime::domains::avatar::desc::Acc {
+                                        asset_id: *id as i64,
+                                        ty: ty.to_string(),
+                                        layered,
+                                        order: meta.order,
+                                        puffiness: meta.puffiness,
+                                        pos: meta.position,
+                                        rot: meta.rotation,
+                                        scale: meta.scale,
+                                    };
+                                    acc_blob.push(entry.to_json());
+                                }
+                            }
+                        }
+                        for (p, ids) in lists {
+                            i.properties.insert(ustr(p), Variant::String(ids.join(",")));
+                        }
+                        if !acc_blob.is_empty() {
+                            i.properties.insert(
+                                ustr("AccessoryBlob"),
+                                Variant::String(serde_json::Value::Array(acc_blob).to_string()),
+                            );
+                        }
+                    }
+                    d.mark_tree(r);
+                }
+            }
+            one(inst_value(lua, r)?)
+        }
         "CreateHumanoidModelFromDescription" | "CreateHumanoidModelFromUserId" => {
             // FromUserId is the model of the user's description, rigged as
             // their avatar is (Studio: CreateHumanoidModelFromUserId of an R6

@@ -692,11 +692,15 @@ local function load_sequence(id)
         pcall(function() owned_model:Destroy() end)
     end
     -- KeyframeSequences are converted straight into Rust `Seq` by anim_tracks.rs
-    -- and never read back from Lua; only keep curves or registered/failed entries.
+    -- and never read back from Lua; only keep curves or registered entries.
+    -- Never permanently poison `sequences[id] = false` on network/download failure
+    -- so subsequent LoadAnimation calls can retry after transient errors.
     if seq and not seq.curve and not registered[id] then
         return seq
     end
-    sequences[id] = seq
+    if seq then
+        sequences[id] = seq
+    end
     -- Roblox's Output line for a clip that didn't come (not public, not
     -- the signed-in account's, or no such asset): the track then never
     -- plays and never fires Stopped, and the game waits on it — LBG's

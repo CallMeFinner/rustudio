@@ -2300,21 +2300,22 @@ fn set(lua: &Lua, (me, key, value): (Value, String, Value)) -> mlua::Result<bool
             st.priority_set = true;
         }
         "TimePosition" => {
-            let length = st.seq.as_ref().map(|s| s.length).unwrap_or(0.0);
             let v = match value {
                 Value::Number(n) => n,
                 Value::Integer(i) => i as f64,
                 Value::String(s) => s.to_str().ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0.0),
                 _ => 0.0,
             };
-            st.time = if length <= 0.0 {
-                0.0
-            } else if st.looped {
-                v.rem_euclid(length)
-            } else {
-                v.clamp(0.0, length)
+            st.time = match st.seq.as_ref() {
+                // Preserve requested seek position while the KeyframeSequence is
+                // still decoding so mirrored/replicated tracks don't reset to 0.
+                None => v.max(0.0),
+                Some(seq) if seq.length <= 0.0 => 0.0,
+                Some(seq) if st.looped => v.rem_euclid(seq.length),
+                Some(seq) => v.clamp(0.0, seq.length),
             };
             st.start_at_end = false;
+            st.play_gen = st.play_gen.wrapping_add(1);
         }
         _ => return Ok(false),
     }

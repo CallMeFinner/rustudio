@@ -22,7 +22,7 @@ use crate::api::AssetDownloadError;
 use crate::{Error, Result};
 
 pub const AUTHENTICATED_URL: &str = "https://users.roblox.com/v1/users/authenticated";
-pub const MY_AVATAR_URL: &str = "https://avatar.roblox.com/v1/avatar";
+pub const MY_AVATAR_URL: &str = "https://avatar.roblox.com/v2/avatar/avatar";
 pub const MY_UNIVERSES_URL: &str = "https://develop.roblox.com/v1/user/universes";
 /// The Roblox place the editor has open (0: none), sent with asset requests.
 pub static PLACE_CONTEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

@@ -5407,12 +5407,14 @@ impl Game {
         ];
         let has_pointer_or_events = resp.hovered()
             || ctx.input(|i| !i.raw.events.is_empty());
+        let inspect_open = self.show_core_gui && rustudio_engine::gui::share().inspect.is_some();
         let can_skip_present = !in_app
             && !hi_q
             && !render_3d
             && cached_tex.is_some()
             && flashes.is_empty()
             && kicked.is_none()
+            && !inspect_open
             && !has_pointer_or_events
             && self
                 .play
@@ -5711,10 +5713,13 @@ impl Game {
             }
         }
 
-        // 5. Kick banner over this Client's viewport (3D Explosion visuals render in effects.rs).
+        // 5. Kick banner & InspectMenu over this Client's viewport (3D Explosion visuals render in effects.rs).
         let _ = (flashes, now);
         if let Some(msg) = kicked {
             crate::play::game::draw_kicked(&painter, rect, &msg);
+        }
+        if inspect_open {
+            self.inspect_menu(ui, rect);
         }
 
         // 6. Pointer ray, ClickDetector clicks, world mouse buttons, and hotbar keys for this Client.

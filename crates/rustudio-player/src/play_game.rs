@@ -1712,10 +1712,23 @@ impl Game {
         let Some(s) = self.play.as_ref() else { return };
         let Some(e) = s.game.equipped.as_ref() else { return };
         let model = s.character.as_ref().filter(|c| !c.dead).map(|c| c.model);
-        let held = model.is_some_and(|m| {
+        let held_server = model.is_some_and(|m| {
             self.doc.dom.get_by_ref(e.tool).map(|i| i.parent()) == Some(m)
         });
-        if held {
+        // Also detect client-side unequip of a server-backed tool so its scoped
+        // PlayerMouse disconnects immediately instead of firing while unequipped.
+        let held_client = s
+            .other_doc
+            .as_ref()
+            .zip(model.and_then(|m| s.map.s2c.get(&m).copied()))
+            .zip(s.map.s2c.get(&e.tool).copied())
+            .is_none_or(|((cd, cm), ct)| cd.dom.get_by_ref(ct).map(|i| i.parent()) == Some(cm));
+        if held_server && held_client {
+            return;
+        }
+        if held_server && !held_client {
+            self.release_server_tool();
+            self.end_client_tool_mouse();
             return;
         }
         self.release_server_tool();
@@ -1939,10 +1952,17 @@ impl Game {
     pub(super) fn client_tool_pose(&self, pose: &[(Ref, Xform)]) -> Vec<(Ref, Xform)> {
         let Some(s) = self.play.as_ref() else { return Vec::new() };
         let (Some(e), Some(cd)) = (s.game.client_tool.as_ref(), s.other_doc.as_ref()) else { return Vec::new() };
-        let grip = match cd.prop(e.tool, "Grip") {
-            Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
-            _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
-        };
+        let rg = rustudio_engine::tool_grip::right_grip_of(cd, e.tool);
+        let grip = rg
+            .and_then(|w| match cd.prop(w, "C1") {
+                Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf)),
+                _ => None,
+            })
+            .or_else(|| match cd.prop(e.tool, "Grip") {
+                Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf)),
+                _ => None,
+            })
+            .unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
         let Some(hand) = self.grip_frame(pose) else { return Vec::new() };
         use rustudio_engine::ltypes::{cf_inv, cf_mul};
         let handle_xf = cf_mul(&hand, &cf_inv(&grip));
@@ -2138,7 +2158,24 @@ impl Game {
                 }
                 c0
             });
-        let grip = rg
+        // Prefer client-side RightGrip.C1 / Tool.Grip mutations when a LocalScript
+        // animates tool grips (e.g. classic Pizza eating animation) without replicating.
+        let client_grip = s
+            .other_doc
+            .as_ref()
+            .zip(s.map.s2c.get(&e.tool).copied())
+            .and_then(|(cd, ct)| {
+                let crg = rustudio_engine::tool_grip::right_grip_of(cd, ct);
+                crg.and_then(|w| match cd.prop(w, "C1") {
+                    Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf)),
+                    _ => None,
+                })
+                .or_else(|| match cd.prop(ct, "Grip") {
+                    Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf)),
+                    _ => None,
+                })
+            });
+        let server_grip = rg
             .and_then(|w| match d.prop(w, "C1") {
                 Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf)),
                 _ => None,
@@ -2146,11 +2183,16 @@ impl Game {
             .or_else(|| match d.prop(e.tool, "Grip") {
                 Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf)),
                 _ => None,
-            })
-            .unwrap_or(Xform {
+            });
+        let grip = match (client_grip, server_grip) {
+            (Some(cg), Some(sg)) if !cg.pos.abs_diff_eq(sg.pos, 1e-4) || !cg.rot.abs_diff_eq(sg.rot, 1e-4) => cg,
+            (_, Some(sg)) => sg,
+            (Some(cg), None) => cg,
+            (None, None) => Xform {
                 pos: Vec3::ZERO,
                 rot: Mat3::IDENTITY,
-            });
+            },
+        };
         use rustudio_engine::ltypes::{cf_inv, cf_mul};
         let handle_xf = cf_mul(&cf_mul(&hand_xf, &c0), &cf_inv(&grip));
         e.offsets

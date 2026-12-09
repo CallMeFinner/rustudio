@@ -602,12 +602,13 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
                 .strip_prefix("Size")
                 .and_then(|s| s.split_once('x'))
                 .unwrap_or(("420", "420"));
-            // Studio answers with the rbxthumb URL and isReady = false
-            // (it never waits for the thumbnail service).
+            // Return isReady = true so plugins (e.g. Load Character Lite/Pro)
+            // that gate on `isReady` or spin on `repeat ... until isReady`
+            // immediately render the rbxthumb:// URL.
             let url = format!("rbxthumb://type={t}&id={id}&w={w}&h={h}");
             Ok(MultiValue::from_vec(vec![
                 Value::String(lua.create_string(url)?),
-                Value::Boolean(false),
+                Value::Boolean(true),
             ]))
         }
         "GetHumanoidDescriptionFromUserIdAsync"
@@ -632,32 +633,136 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
                 Value::Integer(n) => n as i64,
                 _ => return Err(rt_err("Argument 1 missing or nil")),
             };
-            let look = world(lua)?.avatar.clone().filter(|l| l.user_id as i64 == uid);
             let t = lua.create_table()?;
             let assets = lua.create_table()?;
             let bc = lua.create_table()?;
             let scales = lua.create_table()?;
-            match look {
-                Some(l) => {
-                    for (k, c) in [("headColorId", l.colors.head), ("torsoColorId", l.colors.torso), ("leftArmColorId", l.colors.left_arm), ("rightArmColorId", l.colors.right_arm), ("leftLegColorId", l.colors.left_leg), ("rightLegColorId", l.colors.right_leg)] {
-                        bc.set(k, nearest_brick(c) as u16 as f64)?;
+            let emotes = lua.create_table()?;
+            // Fetch live v2 avatar JSON for any positive UserId (works signed-in
+            // or signed-out, in both Edit and Play modes), falling back to the
+            // cached local AvatarLook or a negative test player's live description.
+            #[cfg(not(target_arch = "wasm32"))]
+            let fetched_info: Option<rustudio_account::avatar::AvatarInfo> = if uid >= 1 {
+                let u = uid as u64;
+                crate::runtime::outside_budget(lua, || {
+                    let json = crate::runtime::domains::avatar::web::session()
+                        .and_then(|s| rustudio_account::characters::user_avatar(&s, u).ok());
+                    match json {
+                        Some(v) => Some(crate::avatar::info_from_json(u, &v)),
+                        None => rustudio_account::avatar::fetch_avatar(u).ok(),
                     }
-                    scales.set("height", l.scales.height)?;
-                    scales.set("width", l.scales.width)?;
-                    scales.set("depth", l.scales.depth)?;
-                    scales.set("head", l.scales.head)?;
-                    scales.set("bodyType", l.scales.body_type)?;
-                    scales.set("proportion", l.scales.proportion)?;
-                    t.set("playerAvatarType", if l.r15 { "R15" } else { "R6" })?;
+                })
+            } else {
+                None
+            };
+            #[cfg(target_arch = "wasm32")]
+            let fetched_info: Option<rustudio_account::avatar::AvatarInfo> = None;
+
+            if let Some(info) = fetched_info {
+                for (k, c) in [
+                    ("headColorId", info.colors[0]),
+                    ("torsoColorId", info.colors[1]),
+                    ("leftArmColorId", info.colors[2]),
+                    ("rightArmColorId", info.colors[3]),
+                    ("leftLegColorId", info.colors[4]),
+                    ("rightLegColorId", info.colors[5]),
+                ] {
+                    bc.set(k, nearest_brick(c) as u16 as f64)?;
                 }
-                None => {
-                    t.set("playerAvatarType", "R15")?;
+                scales.set("height", info.height)?;
+                scales.set("width", info.width)?;
+                scales.set("depth", info.depth)?;
+                scales.set("head", info.head)?;
+                scales.set("bodyType", info.body_type)?;
+                scales.set("proportion", info.proportion)?;
+                t.set("playerAvatarType", if info.r15 { "R15" } else { "R6" })?;
+                for a in &info.assets {
+                    let entry = lua.create_table()?;
+                    entry.set("id", a.id as f64)?;
+                    entry.set("name", a.name.as_str())?;
+                    let at = lua.create_table()?;
+                    at.set("id", a.type_id as f64)?;
+                    let type_name = crate::avatar::asset_type_name(&a.type_name, a.type_id);
+                    at.set("name", type_name.as_str())?;
+                    entry.set("assetType", at)?;
+                    let meta = lua.create_table()?;
+                    let pos = lua.create_table()?;
+                    pos.set("X", a.meta.position[0])?;
+                    pos.set("Y", a.meta.position[1])?;
+                    pos.set("Z", a.meta.position[2])?;
+                    meta.set("position", pos)?;
+                    let rot = lua.create_table()?;
+                    rot.set("X", a.meta.rotation[0])?;
+                    rot.set("Y", a.meta.rotation[1])?;
+                    rot.set("Z", a.meta.rotation[2])?;
+                    meta.set("rotation", rot)?;
+                    let sc = lua.create_table()?;
+                    sc.set("X", a.meta.scale[0])?;
+                    sc.set("Y", a.meta.scale[1])?;
+                    sc.set("Z", a.meta.scale[2])?;
+                    meta.set("scale", sc)?;
+                    if let Some(o) = a.meta.order {
+                        meta.set("order", o)?;
+                    }
+                    if let Some(p) = a.meta.puffiness {
+                        meta.set("puffiness", p)?;
+                    }
+                    entry.set("meta", meta)?;
+                    assets.raw_push(entry)?;
                 }
+            } else if let Some(l) = world(lua)?.avatar.clone().filter(|l| l.user_id as i64 == uid) {
+                for (k, c) in [
+                    ("headColorId", l.colors.head),
+                    ("torsoColorId", l.colors.torso),
+                    ("leftArmColorId", l.colors.left_arm),
+                    ("rightArmColorId", l.colors.right_arm),
+                    ("leftLegColorId", l.colors.left_leg),
+                    ("rightLegColorId", l.colors.right_leg),
+                ] {
+                    bc.set(k, nearest_brick(c) as u16 as f64)?;
+                }
+                scales.set("height", l.scales.height)?;
+                scales.set("width", l.scales.width)?;
+                scales.set("depth", l.scales.depth)?;
+                scales.set("head", l.scales.head)?;
+                scales.set("bodyType", l.scales.body_type)?;
+                scales.set("proportion", l.scales.proportion)?;
+                t.set("playerAvatarType", if l.r15 { "R15" } else { "R6" })?;
+                let push_asset = |id: u64, kind: &str| -> mlua::Result<()> {
+                    if id == 0 {
+                        return Ok(());
+                    }
+                    let entry = lua.create_table()?;
+                    entry.set("id", id as f64)?;
+                    entry.set("name", "")?;
+                    let at = lua.create_table()?;
+                    at.set("id", 0.0)?;
+                    at.set("name", kind)?;
+                    entry.set("assetType", at)?;
+                    assets.raw_push(entry)?;
+                    Ok(())
+                };
+                if let Some(id) = l.shirt_id { push_asset(id, "Shirt")?; }
+                if let Some(id) = l.pants_id { push_asset(id, "Pants")?; }
+                if let Some(id) = l.tshirt_id { push_asset(id, "TShirt")?; }
+                if let Some(id) = l.face_id { push_asset(id, "Face")?; }
+                if let Some(id) = l.head_id { push_asset(id, "Head")?; }
+                for (kind, id) in &l.body_part_ids {
+                    push_asset(*id, kind)?;
+                }
+                for (kind, id) in &l.accessory_ids {
+                    push_asset(*id, kind)?;
+                }
+                for (kind, id, _) in &l.animations {
+                    push_asset(*id, kind)?;
+                }
+            } else {
+                t.set("playerAvatarType", "R15")?;
             }
             t.set("assets", assets)?;
             t.set("bodyColors", bc)?;
             t.set("scales", scales)?;
-            t.set("emotes", lua.create_table()?)?;
+            t.set("emotes", emotes)?;
             t.set("defaultShirtApplied", false)?;
             t.set("defaultPantsApplied", false)?;
             one(Value::Table(t))
@@ -731,7 +836,7 @@ fn character_appearance_model(lua: &Lua, uid: u64) -> mlua::Result<Ref> {
                 None
             }
             .or_else(|| {
-                let url = format!("https://avatar.roblox.com/v1/users/{uid}/avatar");
+                let url = format!("https://avatar.roblox.com/v2/avatar/users/{uid}/avatar");
                 let mut resp = rustudio_account::api::agent().get(&url).call().ok()?;
                 if resp.status().as_u16() != 200 {
                     return None;

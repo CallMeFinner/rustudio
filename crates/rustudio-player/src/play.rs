@@ -7606,7 +7606,10 @@ impl Game {
             self.hum_face_camera();
         }
         // Client -> Server Animator replication for this player's character.
-        if let Some((player, s_anim, c_anim)) = self.play.as_ref().filter(|s| !s.authority.server).and_then(|s| {
+        // If a classic R6 rig or gear lazily created a client-only Animator under
+        // the character's Humanoid without a server Animator, create & map the
+        // server Animator automatically so client animations replicate to server.
+        let ensure_pair = self.play.as_ref().filter(|s| !s.authority.server).and_then(|s| {
             let hum = s.character.as_ref()?.humanoid;
             let sa = self
                 .doc
@@ -7615,10 +7618,36 @@ impl Game {
                 .children()
                 .iter()
                 .copied()
-                .find(|r| self.doc.class_of(*r).is_some_and(|c| c == "Animator"))?;
-            let ca = s.map.s2c.get(&sa).copied()?;
-            Some((s.player, sa, ca))
-        }) {
+                .find(|r| self.doc.class_of(*r).is_some_and(|c| c == "Animator"));
+            if let Some(sa) = sa {
+                let ca = s.map.s2c.get(&sa).copied()?;
+                return Some((s.player, sa, ca, None));
+            }
+            let chum = s.map.s2c.get(&hum).copied()?;
+            let cd = s.other_doc.as_ref()?;
+            let ca = cd
+                .dom
+                .get_by_ref(chum)?
+                .children()
+                .iter()
+                .copied()
+                .find(|r| cd.class_of(*r).is_some_and(|c| c == "Animator"))?;
+            Some((s.player, Ref::none(), ca, Some(hum)))
+        });
+        let anim_pair = match ensure_pair {
+            Some((player, _, ca, Some(hum))) => {
+                let sa = self.doc.dom.insert(hum, InstanceBuilder::new("Animator").with_name("Animator"));
+                self.doc.mark_tree(sa);
+                if let Some(s) = self.play.as_mut() {
+                    s.map.s2c.insert(sa, ca);
+                    s.map.c2s.insert(ca, sa);
+                }
+                Some((player, sa, ca))
+            }
+            Some((player, sa, ca, None)) => Some((player, sa, ca)),
+            None => None,
+        };
+        if let Some((player, s_anim, c_anim)) = anim_pair {
             let snaps = self
                 .with_side(Side::Client, |rt, _, _| {
                     rustudio_engine::anim_replicate::collect_client_tracks(&rt.lua, c_anim)
