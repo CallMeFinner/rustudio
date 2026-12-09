@@ -1695,56 +1695,148 @@ local function ray_cylinder(o, d, cf, r, inner, h, angle_deg)
     return best
 end
 local FACES = { Right = Vector3.xAxis, Left = -Vector3.xAxis, Top = Vector3.yAxis, Bottom = -Vector3.yAxis, Back = Vector3.zAxis, Front = -Vector3.zAxis }
-local ARC_SPOTS = { X = { Vector3.zAxis, -Vector3.zAxis }, Y = { Vector3.xAxis, -Vector3.xAxis }, Z = { Vector3.yAxis, -Vector3.yAxis } }
 local AXIS_VEC = { X = Vector3.xAxis, Y = Vector3.yAxis, Z = Vector3.zAxis }
 -- Distance along the ray to `a` and which part of it (face / axis name).
-local function adorn_hit(a, o, d)
-    if not a.Visible then return nil end
-    local cf, size = adornee_cf(a)
-    if not cf then return nil end
-    if a:IsA("Handles") then
-        local best, which
-        for name, n in FACES do
-            if a.Faces[name] then
-                local c = cf:PointToWorldSpace(n * (math.abs(n:Dot(size)) / 2 + 2))
-                local t = ray_sphere(o, d, c, HANDLE_R)
-                if t and (not best or t < best) then best, which = t, name end
+local adorn_hit
+do
+    local ARC_SPOTS = { X = { Vector3.zAxis, -Vector3.zAxis }, Y = { Vector3.xAxis, -Vector3.xAxis }, Z = { Vector3.yAxis, -Vector3.yAxis } }
+    local ARC_BASIS = {
+        X = { Vector3.yAxis, Vector3.zAxis },
+        Y = { Vector3.xAxis, Vector3.zAxis },
+        Z = { Vector3.xAxis, Vector3.yAxis },
+    }
+    local function handle_radius(dist, base)
+        return math.max(base or HANDLE_R, math.max(dist or 0, 0) * 0.035)
+    end
+    local function ray_segment(o, d, a, b, base_r)
+        local v = b - a
+        local w = o - a
+        local b_dot = d:Dot(v)
+        local c_dot = v:Dot(v)
+        local d_dot = d:Dot(w)
+        local e_dot = v:Dot(w)
+        local s, t
+        if c_dot < 1e-10 then
+            s = 0
+            t = math.max(0, -d_dot)
+        else
+            local denom = c_dot - b_dot * b_dot
+            if denom > 1e-10 then
+                s = math.clamp((e_dot - b_dot * d_dot) / denom, 0, 1)
+            else
+                s = 0
             end
+            t = math.max(0, b_dot * s - d_dot)
+            s = math.clamp((b_dot * t + e_dot) / c_dot, 0, 1)
+            t = math.max(0, b_dot * s - d_dot)
         end
-        return best, which
-    elseif a:IsA("ArcHandles") then
-        local radius = (size / 2).Magnitude + 2
-        local best, which
-        for name, spots in ARC_SPOTS do
-            if a.Axes[name] then
-                for _, n in spots do
-                    local t = ray_sphere(o, d, cf:PointToWorldSpace(n * radius), HANDLE_R)
-                    if t and (not best or t < best) then best, which = t, name end
+        local delta = (o + d * t) - (a + v * s)
+        local rad = handle_radius(t, base_r)
+        if delta:Dot(delta) <= rad * rad then
+            return t
+        end
+        return nil
+    end
+    local function ray_ring(o, d, center, axis_world, u_world, v_world, radius, base_r)
+        local best = nil
+        local denom = d:Dot(axis_world)
+        if math.abs(denom) > 1e-4 then
+            local t_plane = (center - o):Dot(axis_world) / denom
+            if t_plane >= 0 then
+                local p = o + d * t_plane
+                local radial = p - center
+                local rm = radial.Magnitude
+                if rm > 1e-6 then
+                    local q = center + radial * (radius / rm)
+                    local tq = math.max(0, (q - o):Dot(d))
+                    local delta = (o + d * tq) - q
+                    local rad = handle_radius(tq, base_r)
+                    if delta:Dot(delta) <= rad * rad then
+                        best = tq
+                    end
                 end
             end
         end
-        return best, which
+        -- Grazing / edge-on ring fallback (e.g. viewing the Y ring from the side):
+        -- test chords around the circle so near-parallel rays still hit the ring.
+        if not best or math.abs(denom) < 0.35 then
+            local segs = 24
+            local prev = center + u_world * radius
+            for i = 1, segs do
+                local ang = (i / segs) * math.pi * 2
+                local cur = center + (u_world * math.cos(ang) + v_world * math.sin(ang)) * radius
+                local t = ray_segment(o, d, prev, cur, base_r)
+                if t and (not best or t < best) then
+                    best = t
+                end
+                prev = cur
+            end
+        end
+        return best
     end
-    local base = cf * CFrame.new(size * a.SizeRelativeOffset / 2) * a.CFrame
-    if a:IsA("SphereHandleAdornment") then return ray_sphere(o, d, base.Position, a.Radius) end
-    if a:IsA("BoxHandleAdornment") or a:IsA("ImageHandleAdornment") then
-        local s = a.Size
-        if a:IsA("ImageHandleAdornment") then s = Vector3.new(s.X, s.Y, 0.05) end
-        return ray_box(o, d, base, s)
+    adorn_hit = function(a, o, d)
+        if not a.Visible then return nil end
+        local cf, size = adornee_cf(a)
+        if not cf then return nil end
+        if a:IsA("Handles") then
+            local best, which
+            local is_move = a.Style == Enum.HandlesStyle.Movement
+            for name, n in FACES do
+                if a.Faces[name] then
+                    local half = math.abs(n:Dot(size)) / 2
+                    local base_p = cf:PointToWorldSpace(n * (half + 0.15))
+                    local tip_c = cf:PointToWorldSpace(n * (half + 2))
+                    local seg_end = is_move and cf:PointToWorldSpace(n * (half + 2.85)) or tip_c
+                    local tip_r = handle_radius((tip_c - o).Magnitude, HANDLE_R)
+                    local t = ray_sphere(o, d, tip_c, tip_r)
+                    local ts = ray_segment(o, d, base_p, seg_end, HANDLE_R * 0.75)
+                    if ts and (not t or ts < t) then t = ts end
+                    if t and (not best or t < best) then best, which = t, name end
+                end
+            end
+            return best, which
+        elseif a:IsA("ArcHandles") then
+            local radius = (size / 2).Magnitude + 2
+            local center = cf.Position
+            local best, which
+            for name, spots in ARC_SPOTS do
+                if a.Axes[name] then
+                    local axis_w = cf:VectorToWorldSpace(AXIS_VEC[name]).Unit
+                    local basis = ARC_BASIS[name]
+                    local u_w = cf:VectorToWorldSpace(basis[1]).Unit
+                    local v_w = cf:VectorToWorldSpace(basis[2]).Unit
+                    local t = ray_ring(o, d, center, axis_w, u_w, v_w, radius, HANDLE_R * 0.75)
+                    for _, n in spots do
+                        local sp = cf:PointToWorldSpace(n * radius)
+                        local ts = ray_sphere(o, d, sp, handle_radius((sp - o).Magnitude, HANDLE_R))
+                        if ts and (not t or ts < t) then t = ts end
+                    end
+                    if t and (not best or t < best) then best, which = t, name end
+                end
+            end
+            return best, which
+        end
+        local base = cf * CFrame.new(size * a.SizeRelativeOffset / 2) * a.CFrame
+        if a:IsA("SphereHandleAdornment") then return ray_sphere(o, d, base.Position, a.Radius) end
+        if a:IsA("BoxHandleAdornment") or a:IsA("ImageHandleAdornment") then
+            local s = a.Size
+            if a:IsA("ImageHandleAdornment") then s = Vector3.new(s.X, s.Y, 0.05) end
+            return ray_box(o, d, base, s)
+        end
+        if a:IsA("CylinderHandleAdornment") then
+            return ray_cylinder(o, d, base, a.Radius, a.InnerRadius, a.Height, a.Angle)
+        end
+        if a:IsA("ConeHandleAdornment") then
+            return ray_box(o, d, base * CFrame.new(0, 0, -a.Height / 2), Vector3.new(a.Radius * 2, a.Radius * 2, a.Height))
+        end
+        if a:IsA("PyramidHandleAdornment") then
+            return ray_box(o, d, base * CFrame.new(0, 0, -a.Height / 2), Vector3.new(a.Size, a.Size, a.Height))
+        end
+        if a:IsA("LineHandleAdornment") then
+            return ray_box(o, d, base * CFrame.new(0, 0, -a.Length / 2), Vector3.new(0.2, 0.2, a.Length))
+        end
+        return nil
     end
-    if a:IsA("CylinderHandleAdornment") then
-        return ray_cylinder(o, d, base, a.Radius, a.InnerRadius, a.Height, a.Angle)
-    end
-    if a:IsA("ConeHandleAdornment") then
-        return ray_box(o, d, base * CFrame.new(0, 0, -a.Height / 2), Vector3.new(a.Radius * 2, a.Radius * 2, a.Height))
-    end
-    if a:IsA("PyramidHandleAdornment") then
-        return ray_box(o, d, base * CFrame.new(0, 0, -a.Height / 2), Vector3.new(a.Size, a.Size, a.Height))
-    end
-    if a:IsA("LineHandleAdornment") then
-        return ray_box(o, d, base * CFrame.new(0, 0, -a.Length / 2), Vector3.new(0.2, 0.2, a.Length))
-    end
-    return nil
 end
 local hover_a, hover_part = nil, nil
 local press = nil
@@ -3934,56 +4026,105 @@ function prompt_ui_state.start_fallback()
             round_frame.BackgroundTransparency = 0.5
         end
 
-        local keycap = Instance.new("Frame")
-        keycap.Name = "ButtonImage"
-        keycap.BackgroundTransparency = 1
-        keycap.Size = UDim2.fromOffset(26, 28)
-        keycap.AnchorPoint = Vector2.new(0.5, 0.5)
-        keycap.Position = UDim2.fromScale(0.5, 0.5)
-        keycap.Parent = resizeable
+        local is_touch = input_type == Enum.ProximityPromptInputType.Touch
+        local is_gamepad = input_type == Enum.ProximityPromptInputType.Gamepad
+        local button_text = nil
+        if is_touch then
+            -- Touch tap indicator: crisp circular ring + center dot (no external texture needed).
+            local touch_ring = Instance.new("Frame")
+            touch_ring.Name = "ButtonImage"
+            touch_ring.BackgroundTransparency = 1
+            touch_ring.Size = UDim2.fromOffset(24, 24)
+            touch_ring.AnchorPoint = Vector2.new(0.5, 0.5)
+            touch_ring.Position = UDim2.fromScale(0.5, 0.5)
+            touch_ring.Parent = resizeable
 
-        local keycap_corner = Instance.new("UICorner")
-        keycap_corner.CornerRadius = UDim.new(0, 5)
-        keycap_corner.Parent = keycap
+            local ring_corner = Instance.new("UICorner")
+            ring_corner.CornerRadius = UDim.new(0.5, 0)
+            ring_corner.Parent = touch_ring
 
-        local keycap_stroke = Instance.new("UIStroke")
-        keycap_stroke.Color = CONTENT_COLOR
-        keycap_stroke.Thickness = 2
-        keycap_stroke.Transparency = 1
-        keycap_stroke.Parent = keycap
-        if tween_svc then
-            table.insert(fade_out_tweens, tween_svc:Create(keycap_stroke, TWEEN_QUICK, { Transparency = 1 }))
-            table.insert(fade_in_tweens, tween_svc:Create(keycap_stroke, TWEEN_QUICK, { Transparency = 0 }))
+            local ring_stroke = Instance.new("UIStroke")
+            ring_stroke.Color = CONTENT_COLOR
+            ring_stroke.Thickness = 2
+            ring_stroke.Transparency = 1
+            ring_stroke.Parent = touch_ring
+
+            local touch_dot = Instance.new("Frame")
+            touch_dot.Name = "TouchDot"
+            touch_dot.Size = UDim2.fromOffset(8, 8)
+            touch_dot.AnchorPoint = Vector2.new(0.5, 0.5)
+            touch_dot.Position = UDim2.fromScale(0.5, 0.5)
+            touch_dot.BackgroundColor3 = CONTENT_COLOR
+            touch_dot.BackgroundTransparency = 1
+            touch_dot.BorderSizePixel = 0
+            touch_dot.Parent = touch_ring
+
+            local dot_corner = Instance.new("UICorner")
+            dot_corner.CornerRadius = UDim.new(0.5, 0)
+            dot_corner.Parent = touch_dot
+
+            if tween_svc then
+                table.insert(fade_out_tweens, tween_svc:Create(ring_stroke, TWEEN_QUICK, { Transparency = 1 }))
+                table.insert(fade_in_tweens, tween_svc:Create(ring_stroke, TWEEN_QUICK, { Transparency = 0 }))
+                table.insert(fade_out_tweens, tween_svc:Create(touch_dot, TWEEN_QUICK, { BackgroundTransparency = 1 }))
+                table.insert(fade_in_tweens, tween_svc:Create(touch_dot, TWEEN_QUICK, { BackgroundTransparency = 0 }))
+            else
+                ring_stroke.Transparency = 0
+                touch_dot.BackgroundTransparency = 0
+            end
         else
-            keycap_stroke.Transparency = 0
-        end
+            local keycap = Instance.new("Frame")
+            keycap.Name = "ButtonImage"
+            keycap.BackgroundTransparency = 1
+            keycap.Size = UDim2.fromOffset(26, 28)
+            keycap.AnchorPoint = Vector2.new(0.5, 0.5)
+            keycap.Position = UDim2.fromScale(0.5, 0.5)
+            keycap.Parent = resizeable
 
-        local button_text = Instance.new("TextLabel")
-        button_text.Name = "ButtonText"
-        button_text.AutoLocalize = false
-        button_text.Position = UDim2.fromOffset(0, -1)
-        button_text.Size = UDim2.fromScale(1, 1)
-        button_text.Font = PROMPT_FONT
-        button_text.BackgroundTransparency = 1
-        button_text.TextTransparency = 1
-        button_text.TextColor3 = CONTENT_COLOR
-        button_text.TextXAlignment = Enum.TextXAlignment.Center
-        button_text.Parent = resizeable
-        if tween_svc then
-            table.insert(fade_out_tweens, tween_svc:Create(button_text, TWEEN_QUICK, { TextTransparency = 1 }))
-            table.insert(fade_in_tweens, tween_svc:Create(button_text, TWEEN_QUICK, { TextTransparency = 0 }))
-        else
-            button_text.TextTransparency = 0
+            local keycap_corner = Instance.new("UICorner")
+            keycap_corner.CornerRadius = is_gamepad and UDim.new(0.5, 0) or UDim.new(0, 5)
+            keycap_corner.Parent = keycap
+
+            local keycap_stroke = Instance.new("UIStroke")
+            keycap_stroke.Color = CONTENT_COLOR
+            keycap_stroke.Thickness = 2
+            keycap_stroke.Transparency = 1
+            keycap_stroke.Parent = keycap
+            if tween_svc then
+                table.insert(fade_out_tweens, tween_svc:Create(keycap_stroke, TWEEN_QUICK, { Transparency = 1 }))
+                table.insert(fade_in_tweens, tween_svc:Create(keycap_stroke, TWEEN_QUICK, { Transparency = 0 }))
+            else
+                keycap_stroke.Transparency = 0
+            end
+
+            button_text = Instance.new("TextLabel")
+            button_text.Name = "ButtonText"
+            button_text.AutoLocalize = false
+            button_text.Position = UDim2.fromOffset(0, -1)
+            button_text.Size = UDim2.fromScale(1, 1)
+            button_text.Font = PROMPT_FONT
+            button_text.BackgroundTransparency = 1
+            button_text.TextTransparency = 1
+            button_text.TextColor3 = CONTENT_COLOR
+            button_text.TextXAlignment = Enum.TextXAlignment.Center
+            button_text.Parent = resizeable
+            if tween_svc then
+                table.insert(fade_out_tweens, tween_svc:Create(button_text, TWEEN_QUICK, { TextTransparency = 1 }))
+                table.insert(fade_in_tweens, tween_svc:Create(button_text, TWEEN_QUICK, { TextTransparency = 0 }))
+            else
+                button_text.TextTransparency = 0
+            end
         end
 
         local conns = {}
 
-        if input_type == Enum.ProximityPromptInputType.Touch or prompt.ClickablePrompt then
+        if is_touch or prompt.ClickablePrompt then
             local button = Instance.new("TextButton")
             button.BackgroundTransparency = 1
             button.TextTransparency = 1
             button.Text = ""
             button.Size = UDim2.fromScale(1, 1)
+            button.ZIndex = 10
             button.Selectable = false
             button.Parent = prompt_ui
 
@@ -4048,9 +4189,12 @@ function prompt_ui_state.start_fallback()
             end
             action_text.Text = act_str
             object_text.Text = obj_str
-            local ktxt, ksz = key_label_for(prompt.KeyboardKeyCode)
-            button_text.Text = ktxt
-            button_text.TextSize = ksz
+            if button_text then
+                local kc = is_gamepad and prompt.GamepadKeyCode or prompt.KeyboardKeyCode
+                local ktxt, ksz = key_label_for(kc)
+                button_text.Text = ktxt
+                button_text.TextSize = ksz
+            end
 
             text_padding_right = text_padding_right - action_y_offset
             if act_str ~= "" or obj_str ~= "" then
@@ -4145,6 +4289,26 @@ local function prompt_clear(prompt, character, origin, direction)
         table.insert(excluded, part)
     end
 end
+function prompt_ui_state.input_type()
+    local uis = svc("UserInputService")
+    if not uis then
+        return Enum.ProximityPromptInputType.Keyboard
+    end
+    local ok, last = pcall(function() return uis:GetLastInputType() end)
+    if ok and last then
+        local name = last.Name or ""
+        if string.sub(name, 1, 7) == "Gamepad" then
+            return Enum.ProximityPromptInputType.Gamepad
+        end
+        if last == Enum.UserInputType.Touch then
+            return Enum.ProximityPromptInputType.Touch
+        end
+    end
+    if uis.TouchEnabled and (not uis.KeyboardEnabled or not uis.MouseEnabled) then
+        return Enum.ProximityPromptInputType.Touch
+    end
+    return Enum.ProximityPromptInputType.Keyboard
+end
 local function step_prompts()
     if not dialog_ui_started then start_dialog_ui() end
     if not prompt_ui_state.started and local_player() then
@@ -4210,19 +4374,20 @@ local function step_prompts()
     end
     local pps = svc("ProximityPromptService")
     if pps and not pps.Enabled then want = {} end
+    local input_type = prompt_ui_state.input_type()
     for p in shown_prompts do
-        if not want[p] then
+        if not want[p] or shown_prompts[p] ~= input_type then
             shown_prompts[p] = nil
-            if holds[p] then hold_end(p) end
+            if not want[p] and holds[p] then hold_end(p) end
             if pps then fire(pps, "PromptHidden", p) end
             fire(p, "PromptHidden")
         end
     end
     for p in want do
         if not shown_prompts[p] then
-            shown_prompts[p] = true
-            if pps then fire(pps, "PromptShown", p, Enum.ProximityPromptInputType.Keyboard) end
-            fire(p, "PromptShown", Enum.ProximityPromptInputType.Keyboard)
+            shown_prompts[p] = input_type
+            if pps then fire(pps, "PromptShown", p, input_type) end
+            fire(p, "PromptShown", input_type)
         end
     end
 end

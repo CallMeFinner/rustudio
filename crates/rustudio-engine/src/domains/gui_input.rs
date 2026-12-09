@@ -2215,6 +2215,25 @@ fn apply_prompt_ui_shims(raw: &str) -> Result<String, &'static str> {
         }
         src = src.replacen(from, to, 1);
     }
+    // Optional Touch/mobile hardening for Studio's ProximityPrompt.lua:
+    // keep the clickable TextButton above the prompt frame and avoid a 0-width
+    // BillboardGui (or NaN SizeOffset) before AutomaticSize settles.
+    let touch_btn = "button.Parent = promptUI\n\t\tbutton.Selectable = false";
+    if src.contains(touch_btn) {
+        src = src.replacen(
+            touch_btn,
+            "button.ZIndex = 10\n\t\tbutton.Parent = promptUI\n\t\tbutton.Selectable = false",
+            1,
+        );
+    }
+    let width_assign = "promptWidth = frame.AbsoluteSize.X";
+    if src.contains(width_assign) {
+        src = src.replacen(
+            width_assign,
+            "if frame.AbsoluteSize.X > 0 then promptWidth = frame.AbsoluteSize.X end",
+            1,
+        );
+    }
     Ok(src)
 }
 

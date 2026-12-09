@@ -164,9 +164,10 @@ pub fn load(client: &SharedClient, log: &mut dyn FnMut(String)) -> Result<Avatar
             Some(v) => {
                 // `avatar-fetch` gives resolvedAvatarType + animationAssetIds + emotes,
                 // but often omits per-accessory `meta` adjustments; merge `meta` from
-                // `v2/avatar/avatar` so Accessory Adjustment (position/rotation/scale) works.
+                // fresh `v2/avatar/avatar` so Accessory Adjustment (position/rotation/scale)
+                // stays in sync with avatar edits on Roblox.com.
                 let mut merged = v;
-                if let Ok(v2) = c.avatar_json() {
+                if let Ok(v2) = c.fetch_avatar_json_fresh().or_else(|_| c.avatar_json()) {
                     if let Some(v2_assets) = v2.get("assets").and_then(|a| a.as_array()) {
                         let meta_by_id: std::collections::HashMap<u64, serde_json::Value> = v2_assets
                             .iter()
@@ -187,7 +188,12 @@ pub fn load(client: &SharedClient, log: &mut dyn FnMut(String)) -> Result<Avatar
                 }
                 (id, merged)
             }
-            None => (id, c.avatar_json().map_err(|e| e.to_string())?),
+            None => (
+                id,
+                c.fetch_avatar_json_fresh()
+                    .or_else(|_| c.avatar_json())
+                    .map_err(|e| e.to_string())?,
+            ),
         }
     };
     let info = info_from_json(user_id, &json);

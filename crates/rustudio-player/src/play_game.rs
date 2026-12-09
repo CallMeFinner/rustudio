@@ -3753,6 +3753,9 @@ impl Game {
                     }
                 }
                 if !menu {
+                    let tool_latched = self.play.as_ref().is_some_and(|s| {
+                        s.game.active_server_tool.is_some() || s.game.active_client_tool.is_some()
+                    });
                     let mut make_touch_ptr = |gpos: egui::Pos2, click: bool| -> Pointer {
                         let win_pos = self.gui_pos_to_window(gpos);
                         let ray = self.cam.ray(rect, win_pos);
@@ -3779,12 +3782,15 @@ impl Game {
                     };
                     for (ev, gpe) in &touch_events {
                         if *gpe {
-                            // Even if an End arrives over GUI, release any latched touch tool hold.
-                            if matches!(
-                                ev,
-                                crate::touch::TouchEvent::LongPress { state: crate::touch::GestureState::End, .. }
-                                    | crate::touch::TouchEvent::Ended { .. }
-                            ) {
+                            // Even if an End arrives over GUI, release a latched touch tool hold
+                            // (without injecting spurious Button1Up on ordinary GUI/hotbar taps).
+                            if (tool_latched || buttons.iter().any(|(b, down)| *b == 1 && *down))
+                                && matches!(
+                                    ev,
+                                    crate::touch::TouchEvent::LongPress { state: crate::touch::GestureState::End, .. }
+                                        | crate::touch::TouchEvent::Ended { .. }
+                                )
+                            {
                                 buttons.push((1, false));
                             }
                             continue;

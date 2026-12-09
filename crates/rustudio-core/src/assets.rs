@@ -1039,7 +1039,9 @@ pub enum Priority {
 
 /// Preloads downloading at once, out of [`MAX_ASSET_DOWNLOADS`]: the rest
 /// of the slots stay free for what is needed now.
-#[cfg(any(target_os = "ios", target_os = "android"))]
+#[cfg(target_os = "android")]
+pub const MAX_PRELOAD_DOWNLOADS: usize = 5;
+#[cfg(target_os = "ios")]
 pub const MAX_PRELOAD_DOWNLOADS: usize = 3;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub const MAX_PRELOAD_DOWNLOADS: usize = 8;

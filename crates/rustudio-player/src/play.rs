@@ -906,6 +906,11 @@ pub struct PlaySession {
     pub(crate) bg_3d_rendered_frame: u64,
     /// Accumulated wall time (s) since the background Server viewport last rendered 3D.
     pub(crate) bg_server_accum_s: f32,
+    /// Last `Account::avatar_revision` applied to this session's server/client worlds.
+    avatar_revision: u64,
+    /// True once the local player has moved their character (avoids mid-gameplay
+    /// respawn disruption if an avatar refresh completes late).
+    player_moved: bool,
 }
 
 /// `VehicleSeat.Throttle` / `Steer` for a ThrottleFloat / SteerFloat: the
@@ -1015,6 +1020,8 @@ impl PlaySession {
             default_full_quality: false,
             bg_3d_rendered_frame: u64::MAX,
             bg_server_accum_s: 0.0,
+            avatar_revision: 0,
+            player_moved: false,
         }
     }
 
@@ -2231,6 +2238,7 @@ impl Game {
         }
         let groups = rustudio_core::collision_groups::shared_from_place(&self.doc);
         let avatar = if multi_client { None } else { self.account.avatar().cloned() };
+        let avatar_revision = if multi_client { 0 } else { self.account.avatar_revision() };
         let configure_world = |w: &mut World| {
             w.groups = groups.clone();
             w.avatar = avatar.clone();
@@ -2341,6 +2349,7 @@ impl Game {
             client_names,
             client_user_ids,
             client_slots,
+            avatar_revision,
             ..PlaySession::new(mode, saved_doc, self.cam.clone(), saved_sel)
         });
         self.add_chat_stub();
@@ -6145,23 +6154,44 @@ impl Game {
         let Some(mode) = self.play.as_ref().map(|p| p.mode) else {
             return true;
         };
-        // An avatar that arrived after Play started (it wasn't waited for:
-        // CharacterAutoLoads off, or async fetch on wasm32) is stored on both
-        // worlds now and, on wasm32, respawns the temporary default body once
-        // `server_front()` swaps the server DataModel into `self.doc` below.
-        let mut newly_arrived = false;
+        // An avatar that arrived or refreshed after Play started is stored on
+        // both worlds now (tracked by `avatar_revision`, so refreshed avatars
+        // always overwrite older cached copies). Once `server_front()` swaps
+        // the server DataModel into `self.doc` below, respawn the character if
+        // updated within the first ~3s before player movement (or when the
+        // initial avatar arrives asynchronously on wasm32).
+        let mut avatar_updated = false;
+        let mut avatar_was_none = false;
+        let acct_rev = self.account.avatar_revision();
         if let (Some(look), Some(s)) = (self.account.avatar(), self.play.as_mut()) {
-            if !s.multi_client {
-                for w in [s.server.as_mut().and_then(|server| server.world.as_mut()), s.client.as_mut().and_then(|c| c.world.as_mut())].into_iter().flatten() {
-                    if w.avatar.is_none() {
-                        w.avatar = Some(look.clone());
-                        newly_arrived = true;
-                    }
+            if !s.player_moved {
+                let moved_now = !s.keys_prev.is_empty()
+                    || s.character.as_ref().is_some_and(|c| {
+                        c.last_speed > 0.5
+                            || c.jump_request
+                            || (c.velocity.x * c.velocity.x + c.velocity.z * c.velocity.z) > 0.25
+                    });
+                if moved_now {
+                    s.player_moved = true;
                 }
             }
+            if !s.multi_client && s.avatar_revision != acct_rev {
+                for w in [
+                    s.server.as_mut().and_then(|server| server.world.as_mut()),
+                    s.client.as_mut().and_then(|c| c.world.as_mut()),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if w.avatar.is_none() {
+                        avatar_was_none = true;
+                    }
+                    w.avatar = Some(look.clone());
+                }
+                s.avatar_revision = acct_rev;
+                avatar_updated = true;
+            }
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = newly_arrived;
         // Roblox steps the game by at most 1/15 s a frame: slower frames slow
         // time(), physics and animations, while waits keep wall time (World::realtime).
         let realtime = self.fixed_dt.is_none();
@@ -6215,14 +6245,20 @@ impl Game {
             }
         }
         self.server_front();
-        // Respawn into the newly arrived avatar only after `server_front()`,
-        // because `respawn()` / `spawn_character()` operate on the server
-        // DataModel (`self.doc`) and replicate to `other_doc` (client).
-        #[cfg(target_arch = "wasm32")]
-        if newly_arrived
+        // Respawn into the newly arrived or refreshed avatar only after
+        // `server_front()`, because `respawn()` / `spawn_character()` operate
+        // on the server DataModel (`self.doc`) and replicate to `other_doc`
+        // (client). On native/mobile, auto-respawn if updated within the first
+        // ~3s before the player starts moving; on wasm32, also respawn when
+        // the initial async avatar arrives.
+        let should_respawn = avatar_updated
             && self.character_auto_loads()
-            && self.play.as_ref().is_some_and(|s| s.character.is_some())
-        {
+            && self.play.as_ref().is_some_and(|s| {
+                s.character.is_some()
+                    && ((cfg!(target_arch = "wasm32") && avatar_was_none)
+                        || (!s.player_moved && s.time <= 3.0))
+            });
+        if should_respawn {
             self.respawn();
         }
         let client_count = self.play.as_ref().map_or(0, |s| s.client_count);

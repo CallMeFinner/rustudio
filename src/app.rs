@@ -2248,6 +2248,7 @@ impl Editor {
         display_name: &str,
     ) {
         let roots = dom.root().children().to_vec();
+        crate::toolbox::insert::pose_rigs(&mut dom, &roots);
         let mut parent = default_parent;
         if let Some(crate::toolbox::insert::Target::Drop { at, ray_origin, ray_dir, part, face }) = drop_target {
             let single_decal = matches!(
@@ -5101,6 +5102,10 @@ impl RustudioApp {
         self.ed.fps_counter.reset();
         self.ed.mcp.on_resumed();
         self.ed.on_app_resumed(suspended_for);
+        self.ed
+            .game
+            .account
+            .refresh_avatar_if_stale(std::time::Duration::from_secs(15));
         #[cfg(target_os = "android")]
         {
             // Android's `suspended()` evicts loose textures to avoid LMK kills;

@@ -124,8 +124,12 @@ enum Target {
 struct Root {
     /// Drawn over the world (AlwaysOnTop, ScreenGuis), not depth-tested.
     on_top: bool,
-    /// Render layer: 0 = 3D world GUIs, 1 = 3D AlwaysOnTop GUIs, 2 = ScreenGuis.
+    /// Render layer: 0 = 3D world GUIs, 1 = 3D AlwaysOnTop GUIs, 2 = PlayerGui ScreenGuis, 3 = CoreGui.
     layer: u8,
+    /// Tie-breaker within `(layer, order)`: 0 = ScreenGui / normal, 1 = AlwaysOnTop Billboard/SurfaceGui parented under a ScreenGui.
+    sub_layer: u8,
+    /// Secondary Z order (e.g. `ZOffset` for BillboardGuis promoted to their parent ScreenGui's layer).
+    sub_order: i64,
     /// LightInfluence / Brightness: the colour factor (gamma space).
     light: f32,
     order: i64,
@@ -1345,7 +1349,8 @@ impl Gui {
             d.find_child(root, "StarterGui")
                 .filter(|sg| boolp(d, *sg, "ShowDevelopmentGui", true))
         };
-        let mut layered: Vec<Ref> = Vec::new();
+        // `(gui_ref, Option<(parent_screen_layer, parent_display_order)>)`
+        let mut layered: Vec<(Ref, Option<(u8, i64)>)> = Vec::new();
         if let Some(pg) = screen_parent {
             let mut stack: Vec<Ref> = children(d, pg);
             stack.reverse();
@@ -1381,11 +1386,14 @@ impl Gui {
                         } else {
                             (Target::Screen(rect.min), [rect.width(), rect.height()], [0.0, 0.0])
                         };
+                        let parent_order = num(d, g, "DisplayOrder", 0.0) as i64;
                         roots.push(Root {
                             on_top: true,
                             layer: 2,
+                            sub_layer: 0,
+                            sub_order: 0,
                             light: 1.0,
-                            order: num(d, g, "DisplayOrder", 0.0) as i64,
+                            order: parent_order,
                             dist: 0.0,
                             gui: g,
                             target,
@@ -1404,7 +1412,7 @@ impl Gui {
                                     if boolp(d, c, "Enabled", true)
                                         && matches!(d.prop(c, "Adornee"), Some(Variant::Ref(a)) if d.exists(a))
                                     {
-                                        layered.push(c);
+                                        layered.push((c, Some((2, parent_order))));
                                     }
                                 }
                                 Some("ScreenGui" | "Folder") => nested.push(c),
@@ -1416,7 +1424,7 @@ impl Gui {
                     }
                     "SurfaceGui" | "BillboardGui" => {
                         if boolp(d, g, "Enabled", true) {
-                            layered.push(g);
+                            layered.push((g, None));
                         }
                     }
                     "Folder" => {
@@ -1466,6 +1474,8 @@ impl Gui {
                                 // CoreGui ScreenGuis always render above PlayerGui ScreenGuis
                                 // regardless of DisplayOrder (e.g. CoreGui.PlayerList above game HUD).
                                 layer: 3,
+                                sub_layer: 0,
+                                sub_order: 0,
                                 light: 1.0,
                                 order: num(d, g, "DisplayOrder", 0.0) as i64,
                                 dist: 0.0,
@@ -1480,7 +1490,7 @@ impl Gui {
                             if boolp(d, c, "Enabled", true)
                                 && matches!(d.prop(c, "Adornee"), Some(Variant::Ref(a)) if d.exists(a))
                             {
-                                layered.push(c);
+                                layered.push((c, None));
                             }
                         }
                     }
@@ -1498,6 +1508,8 @@ impl Gui {
                     roots.push(Root {
                         on_top: true,
                         layer: 2,
+                        sub_layer: 0,
+                        sub_order: 0,
                         light: 1.0,
                         order: 0,
                         dist: 0.0,
@@ -1523,6 +1535,8 @@ impl Gui {
                                 roots.push(Root {
                                     on_top: true,
                                     layer: 2,
+                                    sub_layer: 0,
+                                    sub_order: 0,
                                     light: 1.0,
                                     order: num(d, g, "DisplayOrder", 0.0) as i64,
                                     dist: 0.0,
@@ -1559,7 +1573,7 @@ impl Gui {
                 Some(spec) => spec.enabled,
                 None => boolp(d, *g, "Enabled", true),
             }
-        }));
+        }).map(|g| (g, None)));
         drop(pre);
         let place = rustudio_core::bench::scope("gui_place");
         let safe_rect = rect;
@@ -1569,7 +1583,7 @@ impl Gui {
         let view_proj = inp.cam.view_proj(rect);
         let mut billboard_light = None;
         let mut light_terms = None;
-        for (i, g) in layered.into_iter().enumerate() {
+        for (i, (g, parent_screen)) in layered.into_iter().enumerate() {
             if let Some(lp) = local_player {
                 if d.class_of(g).as_deref() == Some("BillboardGui")
                     && matches!(d.prop(g, "PlayerToHideFrom"), Some(Variant::Ref(hide)) if hide == lp)
@@ -1613,11 +1627,23 @@ impl Gui {
                         }
                     })
                 };
+                // An `AlwaysOnTop` BillboardGui/SurfaceGui parented under a
+                // ScreenGui (such as `PlayerGui.ProximityPrompts`) renders and
+                // hit-tests at its parent ScreenGui's layer & DisplayOrder with
+                // `sub_layer = 1`, placing it above sibling DisplayOrder=0 HUD
+                // ScreenGuis like `TouchGui` while still yielding to higher
+                // DisplayOrder modal ScreenGuis and CoreGui.
+                let (layer, order, sub_layer, sub_order) = match (on_top, parent_screen) {
+                    (true, Some((p_layer, p_order))) => (p_layer, p_order, 1u8, z_offset),
+                    _ => (u8::from(on_top), z_offset, 0u8, 0i64),
+                };
                 roots.push(Root {
                     on_top,
-                    layer: u8::from(on_top),
+                    layer,
+                    sub_layer,
+                    sub_order,
                     light,
-                    order: z_offset,
+                    order,
                     dist,
                     gui: g,
                     target,
@@ -1634,9 +1660,13 @@ impl Gui {
         // render notes, Studio and 0.747 client captures]. One that isn't
         // drawn loses its place.
         {
-            let screens: HashSet<Ref> = roots.iter().filter(|r| r.layer == 2).map(|r| r.gui).collect();
+            let screens: HashSet<Ref> = roots
+                .iter()
+                .filter(|r| r.layer == 2 && r.sub_layer == 0)
+                .map(|r| r.gui)
+                .collect();
             self.screen_seq.retain(|g, _| screens.contains(g));
-            for r in roots.iter().filter(|r| r.layer == 2) {
+            for r in roots.iter().filter(|r| r.layer == 2 && r.sub_layer == 0) {
                 self.screen_seq.entry(r.gui).or_insert_with(|| {
                     self.next_screen_seq += 1;
                     self.next_screen_seq
@@ -1646,21 +1676,31 @@ impl Gui {
         // Back to front: 3D GUIs (far first, AlwaysOnTop after), then ScreenGuis by DisplayOrder.
         {
             let _sort = rustudio_core::bench::scope("gui_z_sort");
-            // (stably by layer and order, then far to near: the same order as a
-            // stable sort of the roots, sorting small keys instead)
-            let mut keys: Vec<(u8, i64, f32, u64, u32)> = roots
+            // (stably by layer, order, sub_layer, sub_order, then far to near:
+            // the same order as a stable sort of the roots, sorting small keys instead)
+            let mut keys: Vec<(u8, i64, u8, i64, f32, u64, u32)> = roots
                 .iter()
                 .enumerate()
                 .map(|(i, r)| {
-                    let seq = if r.layer == 2 { self.screen_seq.get(&r.gui).copied().unwrap_or(0) } else { 0 };
-                    (r.layer, r.order, r.dist, seq, i as u32)
+                    let seq = if r.layer == 2 && r.sub_layer == 0 {
+                        self.screen_seq.get(&r.gui).copied().unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    (r.layer, r.order, r.sub_layer, r.sub_order, r.dist, seq, i as u32)
                 })
                 .collect();
             keys.sort_unstable_by(|a, b| {
-                a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(b.2.total_cmp(&a.2)).then(a.3.cmp(&b.3)).then(a.4.cmp(&b.4))
+                a.0.cmp(&b.0)
+                    .then(a.1.cmp(&b.1))
+                    .then(a.2.cmp(&b.2))
+                    .then(a.3.cmp(&b.3))
+                    .then(b.4.total_cmp(&a.4))
+                    .then(a.5.cmp(&b.5))
+                    .then(a.6.cmp(&b.6))
             });
             let mut slots: Vec<Option<Root>> = roots.drain(..).map(Some).collect();
-            roots.extend(keys.iter().map(|k| slots[k.4 as usize].take().expect("each root once")));
+            roots.extend(keys.iter().map(|k| slots[k.6 as usize].take().expect("each root once")));
         }
         drop(place);
 
@@ -2657,14 +2697,12 @@ impl Gui {
                 Vec::new()
             };
             let top_sink = under.iter().rev().find(|h| h.sink).cloned();
+            let top_interactive_idx = under.iter().rposition(|h| h.button || h.textbox);
             // `GuiObject.Active` on a non-interactive object (e.g. a hover Frame
-            // inside an ImageButton) sinks world input without blocking GuiButton
-            // or TextBox clicks underneath it.
-            let top = under
-                .iter()
-                .rev()
-                .find(|h| h.button || h.textbox)
-                .cloned()
+            // inside an ImageButton or TouchGui's DynamicThumbstickFrame) sinks
+            // world input without blocking GuiButton or TextBox clicks underneath it.
+            let top = top_interactive_idx
+                .map(|idx| under[idx].clone())
                 .or(top_sink);
             let top_scroll = under
                 .iter()
@@ -2681,16 +2719,30 @@ impl Gui {
             // Stop GUI input dispatch at the topmost sinking/scrolling element so overlays
             // (e.g., Roblox SettingsHub, modal frames, ScrollingFrames) never leak touches
             // through to TouchGui / DynamicThumbstick underneath — while keeping the
-            // resolved topmost interactive button/TextBox (`top`) eligible when an
-            // `Active = true` decorative child sits above it.
+            // resolved topmost interactive button/TextBox (`top`) eligible and preventing
+            // an `Active`-only non-interactive Frame (like `TouchGui.DynamicThumbstickFrame`)
+            // above that button from also receiving `InputBegan` and stealing the touch.
             let mut sink_start = under
                 .iter()
                 .rposition(|h| h.sink || h.scrolling)
                 .unwrap_or(0);
-            if let Some(top_idx) = under.iter().rposition(|h| h.button || h.textbox) {
+            if let Some(top_idx) = top_interactive_idx {
                 sink_start = sink_start.min(top_idx);
             }
-            let visible_under = &under[sink_start..];
+            let visible_under: Vec<&Hit> = under[sink_start..]
+                .iter()
+                .enumerate()
+                .filter(|&(rel_i, h)| {
+                    let abs_i = sink_start + rel_i;
+                    match top_interactive_idx {
+                        Some(top_idx) if abs_i > top_idx => {
+                            !(h.sink && !h.button && !h.textbox && !h.scrolling)
+                        }
+                        _ => true,
+                    }
+                })
+                .map(|(_, h)| h)
+                .collect();
             let (x, y) = gui_xy(p);
             let input = GuiArg::Touch {
                 id,
@@ -7778,5 +7830,69 @@ mod image_waiter_tests {
         d.dom.get_by_ref_mut(bb).unwrap().properties.insert(rbx_dom_weak::ustr("DistanceUpperLimit"), Variant::Float32(-1.0));
         let (_, canvas_unclamped, _) = place_3d(&d, &cam, &vp, rect, bb, &mut centers).unwrap();
         assert!(canvas_clamped[0] > canvas_unclamped[0] * 1.8, "clamped={canvas_clamped:?} unclamped={canvas_unclamped:?}");
+    }
+
+    #[test]
+    fn input_touches_does_not_let_active_frame_above_button_steal_touch() {
+        let mut gui = Gui::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let quad = [
+            Pos2::new(100.0, 100.0),
+            Pos2::new(200.0, 100.0),
+            Pos2::new(200.0, 200.0),
+            Pos2::new(100.0, 200.0),
+        ];
+        let prompt_btn = Ref::new();
+        let thumb_frame = Ref::new();
+        gui.hits.push(Hit {
+            r: prompt_btn,
+            quad,
+            clip: None,
+            corner: [0.0; 4],
+            local_rect: Rect::NOTHING,
+            inv_aff: None,
+            button: true,
+            textbox: false,
+            sink: true,
+            scrolling: false,
+            scroll_left: false,
+            scroll_thickness: 0.0,
+            page_layout: None,
+            drag: false,
+            painted: true,
+        });
+        gui.hits.push(Hit {
+            r: thumb_frame,
+            quad,
+            clip: None,
+            corner: [0.0; 4],
+            local_rect: Rect::NOTHING,
+            inv_aff: None,
+            button: false,
+            textbox: false,
+            sink: true,
+            scrolling: false,
+            scroll_left: false,
+            scroll_thickness: 0.0,
+            page_layout: None,
+            drag: false,
+            painted: true,
+        });
+        let ctx = egui::Context::default();
+        let res = gui.input_touches(&ctx, rect, &[(1, 0, Pos2::new(150.0, 150.0))]);
+        assert_eq!(res, vec![(1, true)]);
+        let began_targets: Vec<Ref> = gui
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                GuiEvent::Fire(r, "InputBegan", _) => Some(*r),
+                _ => None,
+            })
+            .collect();
+        assert!(began_targets.contains(&prompt_btn), "button must receive InputBegan");
+        assert!(
+            !began_targets.contains(&thumb_frame),
+            "Active-only Frame above button must not steal InputBegan: {began_targets:?}"
+        );
     }
 }
