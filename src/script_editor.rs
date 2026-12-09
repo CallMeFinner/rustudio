@@ -364,38 +364,344 @@ fn tokenize(src: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
     out
 }
 
+/// Lexical multiline state at a line boundary (`--[=*[` block comment or `[=*[` long string).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum MultilineState {
+    Normal,
+    LongComment(usize),
+    LongString(usize),
+}
+
+const HIGHLIGHT_CHUNK_LINES: usize = 64;
+const HIGHLIGHT_OVERSCAN_LINES: usize = 100;
+
+/// If `b[at..]` starts with `[=*[`, returns `Some((level, content_start))`.
+fn long_bracket_open(b: &[u8], at: usize) -> Option<(usize, usize)> {
+    if b.get(at) != Some(&b'[') {
+        return None;
+    }
+    let mut j = at + 1;
+    let mut level = 0;
+    while b.get(j) == Some(&b'=') {
+        level += 1;
+        j += 1;
+    }
+    if b.get(j) == Some(&b'[') {
+        Some((level, j + 1))
+    } else {
+        None
+    }
+}
+
+/// If `b[at..]` starts with `]=*]` matching `level`, returns `Some(after_close)`.
+fn long_bracket_close_at(b: &[u8], at: usize, level: usize) -> Option<usize> {
+    if b.get(at) != Some(&b']') {
+        return None;
+    }
+    let close_bracket = at + 1 + level;
+    if close_bracket >= b.len() || b[close_bracket] != b']' {
+        return None;
+    }
+    if b[at + 1..close_bracket].iter().all(|&c| c == b'=') {
+        Some(close_bracket + 1)
+    } else {
+        None
+    }
+}
+
+/// Finds the byte offset immediately after `]=*]` matching `level` within `src[from..end]`.
+fn find_long_close(src: &str, from: usize, end: usize, level: usize) -> Option<usize> {
+    let slice = &src[from..end];
+    match level {
+        0 => slice.find("]]").map(|p| from + p + 2),
+        1 => slice.find("]=]").map(|p| from + p + 3),
+        _ => {
+            let close = format!("]{}]", "=".repeat(level));
+            slice.find(&close).map(|p| from + p + close.len())
+        }
+    }
+}
+
+fn scan_backtick_for_multiline(b: &[u8], mut i: usize, interp_depths: &mut Vec<usize>) -> usize {
+    while i < b.len() && b[i] != b'\n' {
+        if b[i] == b'`' {
+            return i + 1;
+        } else if b[i] == b'\\' && i + 1 < b.len() && b[i + 1] != b'\n' {
+            i += 2;
+        } else if b[i] == b'{' {
+            interp_depths.push(0);
+            return i + 1;
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+/// Fast single-pass scan of `slice` returning the resulting [`MultilineState`] at the end.
+fn advance_multiline_state(slice: &str, mut state: MultilineState) -> MultilineState {
+    let b = slice.as_bytes();
+    let mut interp_depths: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < b.len() {
+        match state {
+            MultilineState::LongComment(level) | MultilineState::LongString(level) => {
+                if let Some(after) = long_bracket_close_at(b, i, level) {
+                    i = after;
+                    state = MultilineState::Normal;
+                } else {
+                    i += 1;
+                }
+            }
+            MultilineState::Normal => {
+                let c = b[i];
+                if c == b'-' && b.get(i + 1) == Some(&b'-') {
+                    if let Some((level, next_i)) = long_bracket_open(b, i + 2) {
+                        i = next_i;
+                        state = MultilineState::LongComment(level);
+                    } else {
+                        i += 2;
+                        while i < b.len() && b[i] != b'\n' {
+                            i += 1;
+                        }
+                    }
+                } else if c == b'[' {
+                    if let Some((level, next_i)) = long_bracket_open(b, i) {
+                        i = next_i;
+                        state = MultilineState::LongString(level);
+                    } else {
+                        i += 1;
+                    }
+                } else if c == b'"' || c == b'\'' {
+                    i += 1;
+                    while i < b.len() && b[i] != c && b[i] != b'\n' {
+                        if b[i] == b'\\' && i + 1 < b.len() && b[i + 1] != b'\n' {
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if i < b.len() && b[i] == c {
+                        i += 1;
+                    }
+                } else if c == b'`' {
+                    i = scan_backtick_for_multiline(b, i + 1, &mut interp_depths);
+                } else if c == b'{' {
+                    if let Some(d) = interp_depths.last_mut() {
+                        *d += 1;
+                    }
+                    i += 1;
+                } else if c == b'}' {
+                    i += 1;
+                    if let Some(d) = interp_depths.last_mut() {
+                        if *d > 0 {
+                            *d -= 1;
+                        } else {
+                            interp_depths.pop();
+                            i = scan_backtick_for_multiline(b, i, &mut interp_depths);
+                        }
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    state
+}
+
+/// Cached line-start offsets and [`MultilineState`] at every
+/// `HIGHLIGHT_CHUNK_LINES`-line boundary for fast viewport-windowed highlighting
+/// of large scripts.
+#[derive(Debug, Clone)]
+struct MultilineIndex {
+    text_len: usize,
+    text_hash: u64,
+    line_starts: Vec<usize>,
+    chunk_states: Vec<MultilineState>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct HighlightWindow {
+    start_line: usize,
+    end_line: usize,
+    start_byte: usize,
+    end_byte: usize,
+    init_state: MultilineState,
+}
+
+impl MultilineIndex {
+    fn build(src: &str, text_hash: u64) -> Self {
+        let b = src.as_bytes();
+        let mut line_starts = Vec::with_capacity((b.len() / 32).max(16));
+        line_starts.push(0);
+        let mut chunk_states =
+            Vec::with_capacity((b.len() / (32 * HIGHLIGHT_CHUNK_LINES)).max(4));
+        chunk_states.push(MultilineState::Normal);
+
+        let mut line_idx = 0usize;
+        let mut state = MultilineState::Normal;
+        let mut interp_depths: Vec<usize> = Vec::new();
+        let mut i = 0usize;
+
+        while i < b.len() {
+            match state {
+                MultilineState::LongComment(level) | MultilineState::LongString(level) => {
+                    if b[i] == b'\n' {
+                        i += 1;
+                        line_idx += 1;
+                        line_starts.push(i);
+                        if line_idx % HIGHLIGHT_CHUNK_LINES == 0 {
+                            chunk_states.push(state);
+                        }
+                    } else if let Some(after) = long_bracket_close_at(b, i, level) {
+                        i = after;
+                        state = MultilineState::Normal;
+                    } else {
+                        i += 1;
+                    }
+                }
+                MultilineState::Normal => {
+                    let c = b[i];
+                    if c == b'\n' {
+                        i += 1;
+                        line_idx += 1;
+                        line_starts.push(i);
+                        if line_idx % HIGHLIGHT_CHUNK_LINES == 0 {
+                            chunk_states.push(state);
+                        }
+                    } else if c == b'-' && b.get(i + 1) == Some(&b'-') {
+                        if let Some((level, next_i)) = long_bracket_open(b, i + 2) {
+                            i = next_i;
+                            state = MultilineState::LongComment(level);
+                        } else {
+                            i += 2;
+                            while i < b.len() && b[i] != b'\n' {
+                                i += 1;
+                            }
+                        }
+                    } else if c == b'[' {
+                        if let Some((level, next_i)) = long_bracket_open(b, i) {
+                            i = next_i;
+                            state = MultilineState::LongString(level);
+                        } else {
+                            i += 1;
+                        }
+                    } else if c == b'"' || c == b'\'' {
+                        i += 1;
+                        while i < b.len() && b[i] != c && b[i] != b'\n' {
+                            if b[i] == b'\\' && i + 1 < b.len() && b[i + 1] != b'\n' {
+                                i += 2;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        if i < b.len() && b[i] == c {
+                            i += 1;
+                        }
+                    } else if c == b'`' {
+                        i = scan_backtick_for_multiline(b, i + 1, &mut interp_depths);
+                    } else if c == b'{' {
+                        if let Some(d) = interp_depths.last_mut() {
+                            *d += 1;
+                        }
+                        i += 1;
+                    } else if c == b'}' {
+                        i += 1;
+                        if let Some(d) = interp_depths.last_mut() {
+                            if *d > 0 {
+                                *d -= 1;
+                            } else {
+                                interp_depths.pop();
+                                i = scan_backtick_for_multiline(b, i, &mut interp_depths);
+                            }
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+
+        Self {
+            text_len: src.len(),
+            text_hash,
+            line_starts,
+            chunk_states,
+        }
+    }
+
+    fn window_for_viewport(
+        &self,
+        src_len: usize,
+        scroll_y: f32,
+        viewport_h: f32,
+        row_h: f32,
+    ) -> HighlightWindow {
+        let total_lines = self.line_starts.len().max(1);
+        let eff_row_h = row_h.max(1.0);
+        let first_vis = (scroll_y.max(0.0) / eff_row_h).floor() as usize;
+        let vis_lines = ((viewport_h.max(eff_row_h) / eff_row_h).ceil() as usize).max(1);
+        let raw_start = first_vis.saturating_sub(HIGHLIGHT_OVERSCAN_LINES);
+        let raw_end = (first_vis + vis_lines + HIGHLIGHT_OVERSCAN_LINES).min(total_lines);
+        let start_line = ((raw_start / HIGHLIGHT_CHUNK_LINES) * HIGHLIGHT_CHUNK_LINES)
+            .min(total_lines.saturating_sub(1));
+        let end_line = raw_end
+            .div_ceil(HIGHLIGHT_CHUNK_LINES)
+            .saturating_mul(HIGHLIGHT_CHUNK_LINES)
+            .min(total_lines)
+            .max(start_line + 1)
+            .min(total_lines);
+        let start_byte = self.line_starts.get(start_line).copied().unwrap_or(src_len);
+        let end_byte = if end_line >= total_lines {
+            src_len
+        } else {
+            self.line_starts.get(end_line).copied().unwrap_or(src_len)
+        };
+        let init_state = self
+            .chunk_states
+            .get(start_line / HIGHLIGHT_CHUNK_LINES)
+            .copied()
+            .unwrap_or(MultilineState::Normal);
+        HighlightWindow {
+            start_line,
+            end_line,
+            start_byte,
+            end_byte,
+            init_state,
+        }
+    }
+}
+
 /// Fine-grained Luau syntax highlighting tokenizer emitting all 16 [`Tok`] kinds
 /// (including `BoolNil`, `TypeKeyword`, `FunctionCall`, `MethodCall`, `Property`,
 /// `SelfVar`, `StringEscape`, `Bracket`, and `TypeAnnotation`).
 fn tokenize_highlight(src: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
-    let b = src.as_bytes();
+    tokenize_highlight_window(src, 0, src.len(), MultilineState::Normal)
+}
+
+/// Tokenizes `src[win_start..win_end]` starting in `init_state`, emitting byte
+/// ranges in `src` coordinates. Individual lines longer than
+/// `MAX_HIGHLIGHT_LINE_BYTES` are emitted as a single `Tok::Plain` span while
+/// preserving multiline `--[=*[` / `[=*[` state transitions across them.
+fn tokenize_highlight_window(
+    src: &str,
+    win_start: usize,
+    win_end: usize,
+    init_state: MultilineState,
+) -> Vec<(std::ops::Range<usize>, Tok)> {
+    let win_src = &src[..win_end];
+    let b = win_src.as_bytes();
     let mut out = Vec::new();
-    let mut i = 0;
+    let mut i = win_start;
     let mut interp_depths: Vec<usize> = Vec::new();
-    // `[[ ... ]]` / `[==[ ... ]==]` long brackets; returns the end index.
+    // `[[ ... ]]` / `[==[ ... ]==]` long brackets; returns the end index clamped to `win_end`.
     let long_bracket = |at: usize| -> Option<usize> {
-        if b.get(at) != Some(&b'[') {
-            return None;
-        }
-        let mut j = at + 1;
-        let mut level = 0;
-        while b.get(j) == Some(&b'=') {
-            level += 1;
-            j += 1;
-        }
-        if b.get(j) != Some(&b'[') {
-            return None;
-        }
-        let close: String = format!("]{}]", "=".repeat(level));
-        Some(
-            src[j + 1..]
-                .find(&close)
-                .map(|p| j + 1 + p + close.len())
-                .unwrap_or(src.len()),
-        )
+        let (level, content_start) = long_bracket_open(b, at)?;
+        Some(find_long_close(win_src, content_start, win_end, level).unwrap_or(win_end))
     };
     let next_non_ws = |mut at: usize| -> Option<u8> {
-        while at < b.len() && (b[at] == b' ' || b[at] == b'\t') {
+        while at < win_end && (b[at] == b' ' || b[at] == b'\t') {
             at += 1;
         }
         b.get(at).copied()
@@ -407,15 +713,67 @@ fn tokenize_highlight(src: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
         (at > 0).then(|| at - 1)
     };
 
-    while i < b.len() {
+    // Continue any multiline comment or long string that was already open at `win_start`.
+    match init_state {
+        MultilineState::Normal => {}
+        MultilineState::LongComment(level) | MultilineState::LongString(level) => {
+            let tok = if matches!(init_state, MultilineState::LongComment(_)) {
+                Tok::Comment
+            } else {
+                Tok::Str
+            };
+            let end = find_long_close(win_src, i, win_end, level).unwrap_or(win_end);
+            if end > i {
+                out.push((i..end, tok));
+            }
+            i = end;
+        }
+    }
+
+    let mut cur_line_end = i;
+
+    while i < win_end {
+        if i >= cur_line_end {
+            cur_line_end = win_src[i..win_end]
+                .find('\n')
+                .map_or(win_end, |p| i + p + 1);
+            let line_bytes = if cur_line_end > i && b[cur_line_end - 1] == b'\n' {
+                cur_line_end - 1 - i
+            } else {
+                cur_line_end - i
+            };
+            if line_bytes > MAX_HIGHLIGHT_LINE_BYTES {
+                out.push((i..cur_line_end, Tok::Plain));
+                let next_state =
+                    advance_multiline_state(&win_src[i..cur_line_end], MultilineState::Normal);
+                i = cur_line_end;
+                if let MultilineState::LongComment(level) | MultilineState::LongString(level) =
+                    next_state
+                {
+                    let tok = if matches!(next_state, MultilineState::LongComment(_)) {
+                        Tok::Comment
+                    } else {
+                        Tok::Str
+                    };
+                    let end = find_long_close(win_src, i, win_end, level).unwrap_or(win_end);
+                    if end > i {
+                        out.push((i..end, tok));
+                    }
+                    i = end;
+                    cur_line_end = i;
+                }
+                continue;
+            }
+        }
+
         let c = b[i];
         let start = i;
         if c == b'-' && b.get(i + 1) == Some(&b'-') {
             i = long_bracket(i + 2)
-                .unwrap_or_else(|| src[i..].find('\n').map(|p| i + p).unwrap_or(src.len()));
+                .unwrap_or_else(|| win_src[i..].find('\n').map(|p| i + p).unwrap_or(win_end));
             out.push((start..i, Tok::Comment));
         } else if c == b'`' {
-            i = scan_backtick_highlight(src, i + 1, start, &mut out, &mut interp_depths);
+            i = scan_backtick_highlight(win_src, i + 1, start, &mut out, &mut interp_depths);
         } else if c == b'"' || c == b'\'' {
             let quote = c;
             let mut seg_start = i;
@@ -428,7 +786,7 @@ fn tokenize_highlight(src: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
                     let esc_start = i;
                     let esc_end = match b[i + 1] {
                         b'x' => (i + 4).min(b.len()),
-                        b'u' if b.get(i + 2) == Some(&b'{') => src[i + 3..]
+                        b'u' if b.get(i + 2) == Some(&b'{') => win_src[i + 3..]
                             .find('}')
                             .map(|p| (i + 3 + p + 1).min(b.len()))
                             .unwrap_or((i + 2).min(b.len())),
@@ -441,7 +799,7 @@ fn tokenize_highlight(src: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
                         }
                         _ => (i + 2).min(b.len()),
                     };
-                    let esc_end = snap_char_boundary(src, esc_end);
+                    let esc_end = snap_char_boundary(win_src, esc_end);
                     out.push((esc_start..esc_end, Tok::StringEscape));
                     i = esc_end;
                     seg_start = i;
@@ -469,7 +827,7 @@ fn tokenize_highlight(src: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
                 i += 1;
             }
-            let word = &src[start..i];
+            let word = &win_src[start..i];
             let prev_byte = if start > 0 { Some(b[start - 1]) } else { None };
             let after_dot = prev_byte == Some(b'.');
             let after_colon_direct = prev_byte == Some(b':');
@@ -485,7 +843,7 @@ fn tokenize_highlight(src: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
 
             let t = if after_at {
                 Tok::TypeKeyword
-            } else if word == "const" && !after_dot_or_colon && is_const_keyword(src, &out, i) {
+            } else if word == "const" && !after_dot_or_colon && is_const_keyword(win_src, &out, i) {
                 Tok::Keyword
             } else if KEYWORDS.contains(&word) && !(word == "continue" && after_dot_or_colon) {
                 Tok::Keyword
@@ -527,7 +885,7 @@ fn tokenize_highlight(src: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
                     *d -= 1;
                 } else {
                     interp_depths.pop();
-                    i = scan_backtick_highlight(src, i, i, &mut out, &mut interp_depths);
+                    i = scan_backtick_highlight(win_src, i, i, &mut out, &mut interp_depths);
                 }
             }
         } else if matches!(c, b'(' | b')' | b'[' | b']') {
@@ -536,10 +894,17 @@ fn tokenize_highlight(src: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
         } else if c.is_ascii_punctuation() {
             i += 1;
             out.push((start..i, Tok::Op));
-        } else {
-            // Whitespace and anything else (including multi-byte UTF-8).
+        } else if matches!(c, b' ' | b'\t' | b'\r' | b'\n') {
+            // Coalesce contiguous whitespace within the current line into a single token.
             i += 1;
-            while i < b.len() && !src.is_char_boundary(i) {
+            while i < cur_line_end && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
+                i += 1;
+            }
+            out.push((start..i, Tok::Plain));
+        } else {
+            // Non-ASCII UTF-8 and control characters.
+            i += 1;
+            while i < b.len() && !win_src.is_char_boundary(i) {
                 i += 1;
             }
             out.push((start..i, Tok::Plain));
@@ -813,21 +1178,43 @@ pub fn highlight_with_theme(
     )
 }
 
-/// Scripts larger than this (or with a single line longer than
-/// `MAX_HIGHLIGHT_LINE_BYTES`, typical of minified/obfuscated Luau) bypass
-/// per-token `LayoutSection` splitting and render as a single plain-text
-/// section so opening them on mobile/WebAssembly does not blow up layout
-/// memory or stall the UI thread.
+/// Scripts larger than this use viewport-windowed syntax highlighting (plain
+/// sections outside the visible chunked window, full syntax highlighting inside
+/// it). Individual lines longer than `MAX_HIGHLIGHT_LINE_BYTES` (e.g. minified
+/// or embedded data lines) are emitted as plain text without disabling syntax
+/// highlighting for the rest of the file.
 const LARGE_SCRIPT_HIGHLIGHT_BYTES: usize = 64 * 1024;
 const MAX_HIGHLIGHT_LINE_BYTES: usize = 4 * 1024;
 
-fn should_plain_highlight(src: &str) -> bool {
-    if src.len() > LARGE_SCRIPT_HIGHLIGHT_BYTES {
-        return true;
-    }
-    src.as_bytes()
-        .split(|&b| b == b'\n')
-        .any(|line| line.len() > MAX_HIGHLIGHT_LINE_BYTES)
+/// Fast O(1) pre-check before calling `decor::matching_pair`: returns `true`
+/// only when the byte before or at `cursor_byte` belongs to a bracket (`()[]{}`)
+/// or a Luau block-matching keyword (`function`/`then`/`do`/`repeat`/`end`/`until`).
+fn cursor_could_match_pair(src: &str, cursor_byte: usize) -> bool {
+    let b = src.as_bytes();
+    let check_at = |pos: usize| -> bool {
+        let Some(&ch) = b.get(pos) else {
+            return false;
+        };
+        if matches!(ch, b'(' | b')' | b'{' | b'}' | b'[' | b']') {
+            return true;
+        }
+        if ch.is_ascii_alphanumeric() || ch == b'_' {
+            let mut s = pos;
+            while s > 0 && (b[s - 1].is_ascii_alphanumeric() || b[s - 1] == b'_') {
+                s -= 1;
+            }
+            let mut e = pos + 1;
+            while e < b.len() && (b[e].is_ascii_alphanumeric() || b[e] == b'_') {
+                e += 1;
+            }
+            return matches!(
+                &src[s..e],
+                "function" | "then" | "do" | "repeat" | "end" | "until"
+            );
+        }
+        false
+    };
+    (cursor_byte > 0 && check_at(cursor_byte - 1)) || check_at(cursor_byte)
 }
 
 fn hash_str_u64(s: &str) -> u64 {
@@ -911,29 +1298,164 @@ fn highlight_with_theme_and_swatches(
     font: FontId,
     st: &ResolvedScriptTheme,
 ) -> LayoutJob {
-    let mut job = LayoutJob::default();
-    if should_plain_highlight(src) {
-        let plain = st.style_for(Tok::Plain);
-        job.append(
-            src,
-            0.0,
-            TextFormat {
-                font_id: font,
-                color: plain.color,
-                ..Default::default()
-            },
-        );
-        return job;
+    highlight_with_theme_and_swatches_windowed(
+        src,
+        diags,
+        bracket_pair,
+        search_matches,
+        active_match,
+        swatch_starts,
+        swatch_slot_w,
+        font,
+        st,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn highlight_with_theme_and_swatches_windowed(
+    src: &str,
+    diags: &[runtime::ScriptDiag],
+    bracket_pair: Option<&(std::ops::Range<usize>, std::ops::Range<usize>)>,
+    search_matches: &[std::ops::Range<usize>],
+    active_match: Option<usize>,
+    swatch_starts: &[usize],
+    swatch_slot_w: f32,
+    font: FontId,
+    st: &ResolvedScriptTheme,
+    window: Option<HighlightWindow>,
+    pre_line_starts: Option<&[usize]>,
+) -> LayoutJob {
+    struct RunCoalescer<'a> {
+        src: &'a str,
+        job: LayoutJob,
+        pending: Option<(usize, usize, f32, TextFormat)>,
     }
-    let starts = if diags.is_empty() { Vec::new() } else { line_starts(src) };
-    let spans: Vec<(std::ops::Range<usize>, runtime::DiagSeverity)> = diags
+    impl<'a> RunCoalescer<'a> {
+        fn new(src: &'a str) -> Self {
+            let mut job = LayoutJob::default();
+            job.text.reserve(src.len());
+            Self {
+                src,
+                job,
+                pending: None,
+            }
+        }
+        fn push(&mut self, start: usize, end: usize, leading_space: f32, fmt: TextFormat) {
+            if start >= end {
+                return;
+            }
+            if leading_space == 0.0 {
+                if let Some((_, ref mut p_end, _, ref p_fmt)) = self.pending {
+                    if *p_end == start && *p_fmt == fmt {
+                        *p_end = end;
+                        return;
+                    }
+                }
+            }
+            self.flush();
+            self.pending = Some((start, end, leading_space, fmt));
+        }
+        fn flush(&mut self) {
+            if let Some((s, e, ls, fmt)) = self.pending.take() {
+                self.job.append(&self.src[s..e], ls, fmt);
+            }
+        }
+        fn finish(mut self) -> LayoutJob {
+            self.flush();
+            self.job
+        }
+    }
+
+    let plain_style = st.style_for(Tok::Plain);
+    let plain_fmt = TextFormat {
+        font_id: font.clone(),
+        color: plain_style.color,
+        italics: plain_style.italic,
+        underline: if plain_style.underline {
+            Stroke::new(1.0, plain_style.color)
+        } else {
+            Stroke::NONE
+        },
+        background: Color32::TRANSPARENT,
+        ..Default::default()
+    };
+
+    let eff_window = if let Some(w) = window {
+        HighlightWindow {
+            start_byte: w.start_byte.min(src.len()),
+            end_byte: w.end_byte.min(src.len()),
+            ..w
+        }
+    } else if src.len() > LARGE_SCRIPT_HIGHLIGHT_BYTES {
+        // Default top-of-file viewport window when caller does not supply scroll info.
+        let max_lines = HIGHLIGHT_CHUNK_LINES * 4;
+        let mut end_byte = src.len();
+        let mut lines_seen = 0usize;
+        for (idx, &byte) in src.as_bytes().iter().enumerate() {
+            if byte == b'\n' {
+                lines_seen += 1;
+                if lines_seen >= max_lines {
+                    end_byte = idx + 1;
+                    break;
+                }
+            }
+        }
+        HighlightWindow {
+            start_line: 0,
+            end_line: lines_seen.max(1),
+            start_byte: 0,
+            end_byte,
+            init_state: MultilineState::Normal,
+        }
+    } else {
+        HighlightWindow {
+            start_line: 0,
+            end_line: usize::MAX,
+            start_byte: 0,
+            end_byte: src.len(),
+            init_state: MultilineState::Normal,
+        }
+    };
+
+    let win_start = eff_window.start_byte;
+    let win_end = eff_window.end_byte.max(win_start);
+    let mut coalescer = RunCoalescer::new(src);
+
+    if win_start > 0 {
+        coalescer.push(0, win_start, 0.0, plain_fmt.clone());
+    }
+
+    let spans: Vec<(std::ops::Range<usize>, runtime::DiagSeverity)> = if diags.is_empty() {
+        Vec::new()
+    } else {
+        let starts_owned;
+        let starts: &[usize] = if let Some(ls) = pre_line_starts {
+            ls
+        } else {
+            starts_owned = line_starts(src);
+            &starts_owned
+        };
+        diags
+            .iter()
+            .filter_map(|d| diag_span(src, starts, d).map(|r| (r, d.severity)))
+            .filter(|(r, _)| r.end > win_start && r.start < win_end)
+            .collect()
+    };
+    let win_bracket = bracket_pair.filter(|(b1, b2)| {
+        (b1.end > win_start && b1.start < win_end) || (b2.end > win_start && b2.start < win_end)
+    });
+    let win_matches: Vec<(usize, std::ops::Range<usize>)> = search_matches
         .iter()
-        .filter_map(|d| diag_span(src, &starts, d).map(|r| (r, d.severity)))
+        .enumerate()
+        .filter(|(_, m)| m.end > win_start && m.start < win_end)
+        .map(|(mi, m)| (mi, m.clone()))
         .collect();
     let bold_font = FontId::new(font.size, egui::FontFamily::Name("mono-bold".into()));
-    let has_overlays = !spans.is_empty() || bracket_pair.is_some() || !search_matches.is_empty();
+    let has_overlays = !spans.is_empty() || win_bracket.is_some() || !win_matches.is_empty();
 
-    for (range, tok) in tokenize_highlight(src) {
+    for (range, tok) in tokenize_highlight_window(src, win_start, win_end, eff_window.init_state) {
         let style = st.style_for(tok);
         if !has_overlays {
             if range.start == range.end {
@@ -952,12 +1474,13 @@ fn highlight_with_theme_and_swatches(
                 background: Color32::TRANSPARENT,
                 ..Default::default()
             };
-            let leading_space = if swatch_slot_w > 0.0 && swatch_starts.binary_search(&range.start).is_ok() {
-                swatch_slot_w
-            } else {
-                0.0
-            };
-            job.append(&src[range.start..range.end], leading_space, fmt);
+            let leading_space =
+                if swatch_slot_w > 0.0 && swatch_starts.binary_search(&range.start).is_ok() {
+                    swatch_slot_w
+                } else {
+                    0.0
+                };
+            coalescer.push(range.start, range.end, leading_space, fmt);
             continue;
         }
         let mut cuts = vec![range.start, range.end];
@@ -971,7 +1494,7 @@ fn highlight_with_theme_and_swatches(
                 }
             }
         }
-        if let Some((b1, b2)) = bracket_pair {
+        if let Some((b1, b2)) = win_bracket {
             for b in [b1, b2] {
                 for p in [b.start, b.end] {
                     if p > range.start && p < range.end {
@@ -980,7 +1503,7 @@ fn highlight_with_theme_and_swatches(
                 }
             }
         }
-        for m in search_matches {
+        for (_, m) in &win_matches {
             if m.end <= range.start || m.start >= range.end {
                 continue;
             }
@@ -1001,20 +1524,25 @@ fn highlight_with_theme_and_swatches(
             for (e, s) in &spans {
                 if a >= e.start && z <= e.end && e.start != e.end {
                     sev = match (sev, *s) {
-                        (Some(runtime::DiagSeverity::Error), _) | (_, runtime::DiagSeverity::Error) => {
+                        (Some(runtime::DiagSeverity::Error), _)
+                        | (_, runtime::DiagSeverity::Error) => {
                             Some(runtime::DiagSeverity::Error)
                         }
                         _ => Some(runtime::DiagSeverity::Warning),
                     };
                 }
             }
-            let in_bracket = bracket_pair.is_some_and(|(b1, b2)| {
+            let in_bracket = win_bracket.is_some_and(|(b1, b2)| {
                 (a >= b1.start && z <= b1.end) || (a >= b2.start && z <= b2.end)
             });
             let mut match_kind: u8 = 0; // 1 = other match, 2 = active match
-            for (mi, m) in search_matches.iter().enumerate() {
+            for (mi, m) in &win_matches {
                 if a >= m.start && z <= m.end && m.start != m.end {
-                    match_kind = if active_match == Some(mi) { 2 } else { match_kind.max(1) };
+                    match_kind = if active_match == Some(*mi) {
+                        2
+                    } else {
+                        match_kind.max(1)
+                    };
                 }
             }
 
@@ -1050,10 +1578,15 @@ fn highlight_with_theme_and_swatches(
             } else {
                 0.0
             };
-            job.append(&src[a..z], leading_space, fmt);
+            coalescer.push(a, z, leading_space, fmt);
         }
     }
-    job
+
+    if win_end < src.len() {
+        coalescer.push(win_end, src.len(), 0.0, plain_fmt);
+    }
+
+    coalescer.finish()
 }
 
 /// A highlighted layout job with diagnostics, matching bracket/block highlights,
@@ -1128,6 +1661,17 @@ pub struct ScriptBuf {
     pending_scroll_y: Option<f32>,
     cached_galley: Option<(u64, Arc<egui::Galley>)>,
     cached_gutter: Option<(u64, Arc<egui::Galley>)>,
+    /// Cached line-start offsets & 64-line chunk multiline lexical states for large scripts.
+    multiline_index: Option<MultilineIndex>,
+    /// Cached bracket/block match pair keyed by `(text_len, text_hash, cursor_byte)`.
+    cached_bracket_pair: Option<(
+        usize,
+        u64,
+        Option<usize>,
+        Option<(std::ops::Range<usize>, std::ops::Range<usize>)>,
+    )>,
+    /// Cached signature help keyed by `(text_len, text_hash, cursor_byte, symbols_len)`.
+    cached_sig_help: Option<(usize, u64, usize, usize, Option<analysis::SignatureHelp>)>,
     /// Active touch long-press state `(started_at, press_origin, fired)` for word selection.
     touch_long_press: Option<(Instant, egui::Pos2, bool)>,
     /// Word range selected by a touch long-press, preserved across finger lift so
@@ -1380,6 +1924,9 @@ impl Editor {
             pending_scroll_y: None,
             cached_galley: None,
             cached_gutter: None,
+            multiline_index: None,
+            cached_bracket_pair: None,
+            cached_sig_help: None,
             touch_long_press: None,
             touch_long_press_range: None,
             touch_clipboard_rect: None,
@@ -1409,22 +1956,26 @@ impl Editor {
                     undoer.redo(&current).cloned()
                 };
                 if let Some((next_range, next_text)) = next_state {
-                    buf.text = next_text.clone();
-                    buf.edited = Instant::now();
-                    buf.checked = None;
-                    buf.autocomplete.dismiss();
-                    st.cursor.set_char_range(Some(next_range));
-                    st.set_undoer(undoer);
-                    st.store(ctx, editor_id);
-                    ctx.memory_mut(|m| m.request_focus(editor_id));
-                    if let Some(c) = crate::plugin_host::script_docs::diff(&before, &next_text) {
-                        crate::plugin_host::script_docs::changed(r, vec![c]);
+                    if next_text != before {
+                        buf.text = next_text.clone();
+                        buf.edited = Instant::now();
+                        buf.checked = None;
+                        buf.autocomplete.dismiss();
+                        st.cursor.set_char_range(Some(next_range));
+                        st.set_undoer(undoer);
+                        st.store(ctx, editor_id);
+                        ctx.memory_mut(|m| m.request_focus(editor_id));
+                        if let Some(c) = crate::plugin_host::script_docs::diff(&before, &next_text) {
+                            crate::plugin_host::script_docs::changed(r, vec![c]);
+                        }
+                        self.game.doc.set_props(
+                            "Edit script",
+                            vec![(r, rbx_dom_weak::ustr("Source"), Variant::String(next_text))],
+                            Some(format!("source:{r:?}")),
+                        );
+                    } else {
+                        ctx.memory_mut(|m| m.request_focus(editor_id));
                     }
-                    self.game.doc.set_props(
-                        "Edit script",
-                        vec![(r, rbx_dom_weak::ustr("Source"), Variant::String(next_text))],
-                        Some(format!("source:{r:?}")),
-                    );
                 } else {
                     ctx.memory_mut(|m| m.request_focus(editor_id));
                 }
@@ -1578,6 +2129,9 @@ impl Editor {
             pending_scroll_y: None,
             cached_galley: None,
             cached_gutter: None,
+            multiline_index: None,
+            cached_bracket_pair: None,
+            cached_sig_help: None,
             touch_long_press: None,
             touch_long_press_range: None,
             touch_clipboard_rect: None,
@@ -2161,6 +2715,8 @@ impl Editor {
         } else {
             Some(buf.find.current % search_matches.len())
         };
+        let pre_text_len = buf.text.len();
+        let pre_text_hash = hash_str_u64(&buf.text);
         let pre_cursor_byte = egui::TextEdit::load_state(ui.ctx(), editor_id)
             .and_then(|st| st.cursor.char_range())
             .map(|cr| {
@@ -2169,7 +2725,29 @@ impl Editor {
                     .nth(cr.primary.index.0)
                     .map_or(buf.text.len(), |(idx, _)| idx)
             });
-        let bracket_pair = pre_cursor_byte.and_then(|cb| decor::matching_pair(&buf.text, cb));
+        let bracket_pair = if let Some((len, hash, cb, ref cached)) = buf.cached_bracket_pair {
+            if len == pre_text_len && hash == pre_text_hash && cb == pre_cursor_byte {
+                cached.clone()
+            } else {
+                let computed = pre_cursor_byte.and_then(|pos| {
+                    cursor_could_match_pair(&buf.text, pos)
+                        .then(|| decor::matching_pair(&buf.text, pos))
+                        .flatten()
+                });
+                buf.cached_bracket_pair =
+                    Some((pre_text_len, pre_text_hash, pre_cursor_byte, computed.clone()));
+                computed
+            }
+        } else {
+            let computed = pre_cursor_byte.and_then(|pos| {
+                cursor_could_match_pair(&buf.text, pos)
+                    .then(|| decor::matching_pair(&buf.text, pos))
+                    .flatten()
+            });
+            buf.cached_bracket_pair =
+                Some((pre_text_len, pre_text_hash, pre_cursor_byte, computed.clone()));
+            computed
+        };
 
         // ----------------------------------------- Code Canvas + Overview Ruler + Bottom Problems Drawer + Status Footer
         let mobile = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
@@ -2267,6 +2845,7 @@ impl Editor {
         } else if touch_editor {
             scroll_area = scroll_area.scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR);
         }
+        let active_scroll_y = buf.pending_scroll_y.unwrap_or(buf.last_scroll_y);
         if let Some(sy) = buf.pending_scroll_y.take() {
             scroll_area = scroll_area.vertical_scroll_offset(sy);
         }
@@ -2367,16 +2946,24 @@ impl Editor {
                         }
                     }
 
-                    let plain_large = should_plain_highlight(&buf.text);
-                    if plain_large {
+                    let is_large_script = buf.text.len() > LARGE_SCRIPT_HIGHLIGHT_BYTES;
+                    if is_large_script {
                         buf.color_swatches.clear();
                         buf.color_swatches_for = None;
-                    } else if buf.color_swatches_for.as_deref() != Some(buf.text.as_str()) {
-                        buf.color_swatches = color_swatches::find_swatches(&buf.text);
-                        buf.color_swatches_for = Some(buf.text.clone());
+                        let needs_index = buf.multiline_index.as_ref().is_none_or(|idx| {
+                            idx.text_len != pre_text_len || idx.text_hash != pre_text_hash
+                        });
+                        if needs_index {
+                            buf.multiline_index =
+                                Some(MultilineIndex::build(&buf.text, pre_text_hash));
+                        }
+                    } else {
+                        buf.multiline_index = None;
+                        if buf.color_swatches_for.as_deref() != Some(buf.text.as_str()) {
+                            buf.color_swatches = color_swatches::find_swatches(&buf.text);
+                            buf.color_swatches_for = Some(buf.text.clone());
+                        }
                     }
-                    let pre_text_len = buf.text.len();
-                    let pre_text_hash = hash_str_u64(&buf.text);
                     let pre_swatch_starts: Vec<usize> =
                         buf.color_swatches.iter().map(|s| s.range.start).collect();
                     let pre_edit_text = if buf.active_snippet.is_some() {
@@ -2417,6 +3004,8 @@ impl Editor {
                         h.finish()
                     };
                     let mut cached_galley = buf.cached_galley.take();
+                    let mut multiline_index = buf.multiline_index.take();
+                    let viewport_h_for_window = code_rect.height();
                     let mut layouter = |ui: &egui::Ui,
                                         text: &dyn egui::TextBuffer,
                                         wrap_w: f32|
@@ -2424,14 +3013,34 @@ impl Editor {
                         let s = text.as_str();
                         let s_hash = hash_str_u64(s);
                         let same_as_pre = s.len() == pre_text_len && s_hash == pre_text_hash;
+                        let s_large = s.len() > LARGE_SCRIPT_HIGHLIGHT_BYTES;
                         let dynamic_starts;
-                        let starts: &[usize] = if same_as_pre {
-                            &pre_swatch_starts
-                        } else if should_plain_highlight(s) {
+                        let starts: &[usize] = if s_large {
                             &[]
+                        } else if same_as_pre {
+                            &pre_swatch_starts
                         } else {
                             dynamic_starts = color_swatches::find_swatch_starts(s);
                             &dynamic_starts
+                        };
+                        let win_opt: Option<HighlightWindow> = if s_large {
+                            let idx = match multiline_index.as_ref() {
+                                Some(idx) if idx.text_len == s.len() && idx.text_hash == s_hash => {
+                                    idx
+                                }
+                                _ => {
+                                    multiline_index = Some(MultilineIndex::build(s, s_hash));
+                                    multiline_index.as_ref().unwrap()
+                                }
+                            };
+                            Some(idx.window_for_viewport(
+                                s.len(),
+                                active_scroll_y,
+                                viewport_h_for_window,
+                                row_h,
+                            ))
+                        } else {
+                            None
                         };
                         let key = {
                             use std::hash::{Hash, Hasher};
@@ -2442,6 +3051,9 @@ impl Editor {
                             if wrap {
                                 wrap_w.to_bits().hash(&mut h);
                             }
+                            if let Some(w) = win_opt {
+                                (w.start_line, w.end_line).hash(&mut h);
+                            }
                             starts.hash(&mut h);
                             h.finish()
                         };
@@ -2450,7 +3062,12 @@ impl Editor {
                                 return Arc::clone(g);
                             }
                         }
-                        let mut job = highlight_with_theme_and_swatches(
+                        let pre_starts_slice = if s_large {
+                            multiline_index.as_ref().map(|idx| idx.line_starts.as_slice())
+                        } else {
+                            None
+                        };
+                        let mut job = highlight_with_theme_and_swatches_windowed(
                             s,
                             &all_diags,
                             bracket_pair.as_ref(),
@@ -2460,6 +3077,8 @@ impl Editor {
                             swatch_slot_w,
                             font.clone(),
                             &script_theme,
+                            win_opt,
+                            pre_starts_slice,
                         );
                         if wrap {
                             job.wrap.max_width = wrap_w;
@@ -2479,6 +3098,7 @@ impl Editor {
                         .layouter(&mut layouter)
                         .show(ui);
                     buf.cached_galley = cached_galley;
+                    buf.multiline_index = multiline_index;
                     let resp = out.response.response;
                     let mut effective_cursor_range = out.cursor_range;
                     if resp.has_focus() || resp.clicked() || resp.secondary_clicked() {
@@ -2760,7 +3380,10 @@ impl Editor {
                     }
 
                     // Inline clickable Color3 swatches aligned directly inside each call's galley slot.
-                    if buf.color_swatches_for.as_deref() != Some(buf.text.as_str()) {
+                    if buf.text.len() > LARGE_SCRIPT_HIGHLIGHT_BYTES {
+                        buf.color_swatches.clear();
+                        buf.color_swatches_for = None;
+                    } else if buf.color_swatches_for.as_deref() != Some(buf.text.as_str()) {
                         buf.color_swatches = color_swatches::find_swatches(&buf.text);
                         buf.color_swatches_for = Some(buf.text.clone());
                     }
@@ -2903,7 +3526,7 @@ impl Editor {
                             || viewport_resized;
                         if keep_caret_visible {
                             let pad = egui::vec2(28.0, row_h * 0.75);
-                            let align = if viewport_resized || (mobile && resp.gained_focus()) {
+                            let align = if viewport_resized {
                                 Some(egui::Align::Center)
                             } else {
                                 None
@@ -3534,7 +4157,23 @@ impl Editor {
         // Skip on tiny compact mobile typing viewports so it never covers the visible code lines.
         if focused && !buf.autocomplete.open && !(compact_mobile && code_rect.height() < 120.0) {
             if let (Some(cb), Some(cr)) = (cursor_byte, caret_rect) {
-                if let Some(sig) = analysis::signature_help_at(&buf.text, cb, &buf.analysis) {
+                let text_len = buf.text.len();
+                let text_hash = hash_str_u64(&buf.text);
+                let syms_len = buf.analysis.symbols.len();
+                let sig = match buf.cached_sig_help.as_ref() {
+                    Some((l, h, c, s, cached))
+                        if *l == text_len && *h == text_hash && *c == cb && *s == syms_len =>
+                    {
+                        cached.clone()
+                    }
+                    _ => {
+                        let computed = analysis::signature_help_at(&buf.text, cb, &buf.analysis);
+                        buf.cached_sig_help =
+                            Some((text_len, text_hash, cb, syms_len, computed.clone()));
+                        computed
+                    }
+                };
+                if let Some(sig) = sig {
                     let mut sig_cr = cr;
                     if ime_h > 0.0 && sig_cr.min.y > ime_visible_bottom - 4.0 {
                         let h = sig_cr.height();
@@ -4533,12 +5172,103 @@ mod tests {
     }
 
     #[test]
-    fn large_and_minified_scripts_collapse_to_single_plain_section() {
-        let normal = "local x = 1\nprint(x)\n";
-        assert!(!should_plain_highlight(normal));
-        let st = ResolvedScriptTheme::active();
-        let job_normal = highlight_with_theme_and_swatches(
-            normal,
+    fn cursor_movement_does_not_create_phantom_undo_or_clear_redo() {
+        use egui::text::{CCursor, CCursorRange};
+
+        let mut st = egui::text_edit::TextEditState::default();
+        let mut undoer = st.undoer();
+
+        let c0 = CCursorRange::one(CCursor::new(0));
+        let c5 = CCursorRange::one(CCursor::new(5));
+        let c11 = CCursorRange::one(CCursor::new(11));
+        let c2 = CCursorRange::one(CCursor::new(2));
+
+        // Initial state at t=0.0
+        undoer.feed_state(0.0, &(c0, "hello".to_string()));
+        assert!(!undoer.has_undo(&(c0, "hello".to_string())));
+
+        // Moving the cursor and waiting past stable_time (1s) must NOT create an undo entry.
+        undoer.feed_state(0.5, &(c5, "hello".to_string()));
+        undoer.feed_state(2.5, &(c5, "hello".to_string()));
+        assert!(!undoer.has_undo(&(c5, "hello".to_string())));
+        assert!(undoer.undo(&(c5, "hello".to_string())).is_none());
+
+        // Edit text -> wait past stable_time so it becomes a committed undo point.
+        undoer.feed_state(3.0, &(c11, "hello world".to_string()));
+        undoer.feed_state(4.5, &(c11, "hello world".to_string()));
+        assert!(undoer.has_undo(&(c11, "hello world".to_string())));
+
+        // Move the cursor around WITHOUT editing and wait past stable_time.
+        undoer.feed_state(5.0, &(c2, "hello world".to_string()));
+        undoer.feed_state(7.0, &(c0, "hello world".to_string()));
+
+        // Pressing Undo once must immediately revert the text in 1 step (no phantom cursor-only undo).
+        let undone = undoer
+            .undo(&(c0, "hello world".to_string()))
+            .cloned()
+            .expect("single undo should revert text");
+        assert_eq!(undone.1, "hello");
+        assert!(!undoer.has_undo(&undone));
+        assert!(undoer.has_redo(&undone));
+
+        // Moving the cursor around after Undo must NOT clear the redo stack.
+        undoer.feed_state(7.5, &(c2, "hello".to_string()));
+        undoer.feed_state(9.5, &(c5, "hello".to_string()));
+        assert!(undoer.has_redo(&(c5, "hello".to_string())));
+
+        // Redo restores the edited text immediately.
+        let redone = undoer
+            .redo(&(c5, "hello".to_string()))
+            .cloned()
+            .expect("redo should survive cursor movement");
+        assert_eq!(redone.1, "hello world");
+
+        // Undo again, then push a brand-new edit via add_undo -> redos must be cleared.
+        let undone2 = undoer.undo(&redone).cloned().expect("second undo");
+        assert!(undoer.has_redo(&undone2));
+        undoer.add_undo(&(c5, "hello!".to_string()));
+        assert!(!undoer.has_redo(&(c5, "hello!".to_string())));
+
+        st.set_undoer(undoer);
+    }
+
+    #[test]
+    fn large_script_retains_viewport_highlighting_and_multiline_comment_state() {
+        let st = ResolvedScriptTheme::from_addon(&rustudio_addons::ScriptTheme::base_dark());
+        let kw_color = st.style_for(Tok::Keyword).color;
+        let cmt_color = st.style_for(Tok::Comment).color;
+
+        // Build a >100 KiB script with a multiline `--[[ ... ]]` comment crossing
+        // 64-line chunk boundaries (opens on line 90, closes on line 220).
+        let mut src = String::with_capacity(120 * 1024);
+        for line in 0..4000usize {
+            if line == 90 {
+                src.push_str("--[[ start of long block comment across chunks\n");
+            } else if line > 90 && line < 220 {
+                src.push_str("local inside_comment = 12345 -- still inside block comment\n");
+            } else if line == 220 {
+                src.push_str("end of block comment ]]\n");
+            } else {
+                src.push_str("local value_item = math.max(1, 2) -- normal code line\n");
+            }
+        }
+        assert!(src.len() > 100 * 1024, "expected >100 KiB script, got {}", src.len());
+
+        let idx = MultilineIndex::build(&src, hash_str_u64(&src));
+        assert_eq!(idx.chunk_states[0], MultilineState::Normal);
+        // Chunk 2 starts at line 128, which is inside the `--[[` opened on line 90.
+        assert_eq!(idx.chunk_states[2], MultilineState::LongComment(0));
+
+        // Scroll viewport so the visible window starts at chunk 2 (line 128) and spans past line 220.
+        let row_h = 18.0_f32;
+        let scroll_y = 240.0 * row_h; // raw_start = 140 -> snapped to 128
+        let viewport_h = 30.0 * row_h;
+        let win = idx.window_for_viewport(src.len(), scroll_y, viewport_h, row_h);
+        assert_eq!(win.start_line, 128);
+        assert_eq!(win.init_state, MultilineState::LongComment(0));
+
+        let job = highlight_with_theme_and_swatches_windowed(
+            &src,
             &[],
             None,
             &[],
@@ -4547,12 +5277,46 @@ mod tests {
             0.0,
             FontId::monospace(13.0),
             &st,
+            Some(win),
+            Some(&idx.line_starts),
         );
-        assert!(job_normal.sections.len() > 1);
+        assert_eq!(job.text, src);
+        assert!(job.sections.len() > 3, "expected highlighted sections in viewport");
 
-        // Single huge line (minified/obfuscated Luau) collapses to 1 LayoutSection.
+        // Line 150 (inside the comment, after chunk boundary 128) must be colored as Comment.
+        let line150_byte = idx.line_starts[150];
+        let sec_150 = job
+            .sections
+            .iter()
+            .find(|s| s.byte_range.start.0 <= line150_byte && line150_byte < s.byte_range.end.0)
+            .expect("section covering line 150");
+        assert_eq!(
+            sec_150.format.color, cmt_color,
+            "line 150 inside multiline comment across chunk boundary must use comment color"
+        );
+
+        // Line 230 (after `]]` on line 220, inside the visible window) must highlight `local` as Keyword.
+        let line230_byte = idx.line_starts[230];
+        let sec_230 = job
+            .sections
+            .iter()
+            .find(|s| s.byte_range.start.0 <= line230_byte && line230_byte < s.byte_range.end.0)
+            .expect("section covering line 230");
+        assert_eq!(
+            sec_230.format.color, kw_color,
+            "line 230 after closing `]]` must restore keyword highlighting"
+        );
+    }
+
+    #[test]
+    fn long_data_line_stays_plain_without_killing_surrounding_highlighting() {
+        let st = ResolvedScriptTheme::from_addon(&rustudio_addons::ScriptTheme::base_dark());
+        let kw_color = st.style_for(Tok::Keyword).color;
+        let plain_color = st.style_for(Tok::Plain).color;
+
+        // Single minified >4 KiB line still collapses to 1 plain LayoutSection.
         let minified = format!("local t = {{{}}}", "1,".repeat(3000));
-        assert!(should_plain_highlight(&minified));
+        assert!(minified.len() > MAX_HIGHLIGHT_LINE_BYTES);
         let job_min = highlight_with_theme_and_swatches(
             &minified,
             &[],
@@ -4567,12 +5331,12 @@ mod tests {
         assert_eq!(job_min.sections.len(), 1);
         assert_eq!(job_min.text, minified);
 
-        // Total size > 64 KiB collapses to 1 LayoutSection.
-        let huge = "local a = 1\n".repeat(6000);
-        assert!(huge.len() > LARGE_SCRIPT_HIGHLIGHT_BYTES);
-        assert!(should_plain_highlight(&huge));
-        let job_huge = highlight_with_theme_and_swatches(
-            &huge,
+        // A >5 KiB data line sandwiched between normal lines: normal lines above and below stay highlighted!
+        let giant_line = format!("local blob = \"{}\"\n", "A".repeat(5200));
+        assert!(giant_line.len() > 5 * 1024);
+        let src = format!("local above = 1\n{giant_line}local below = 2\n");
+        let job = highlight_with_theme_and_swatches(
+            &src,
             &[],
             None,
             &[],
@@ -4582,7 +5346,32 @@ mod tests {
             FontId::monospace(13.0),
             &st,
         );
-        assert_eq!(job_huge.sections.len(), 1);
+        assert_eq!(job.text, src);
+
+        let above_sec = job
+            .sections
+            .iter()
+            .find(|s| s.byte_range.start.0 == 0)
+            .expect("section for `local` above");
+        assert_eq!(&job.text[above_sec.byte_range.start.0..above_sec.byte_range.end.0], "local");
+        assert_eq!(above_sec.format.color, kw_color);
+
+        let giant_start = "local above = 1\n".len();
+        let giant_sec = job
+            .sections
+            .iter()
+            .find(|s| s.byte_range.start.0 <= giant_start && giant_start < s.byte_range.end.0)
+            .expect("section covering giant line");
+        assert_eq!(giant_sec.format.color, plain_color);
+
+        let below_start = giant_start + giant_line.len();
+        let below_sec = job
+            .sections
+            .iter()
+            .find(|s| s.byte_range.start.0 == below_start)
+            .expect("section for `local` below");
+        assert_eq!(&job.text[below_sec.byte_range.start.0..below_sec.byte_range.end.0], "local");
+        assert_eq!(below_sec.format.color, kw_color);
     }
 
     #[test]
