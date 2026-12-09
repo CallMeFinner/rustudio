@@ -1068,7 +1068,11 @@ impl Game {
                     // Studio: source mesh units
                     // scale by current Size / stored InitialSize (MeshSize).
                     // The upload normalized by extent, so restore that factor.
-                    if asset.fit_to_part && self.doc.class_of(sp.r).is_some_and(|c| c == "MeshPart") {
+                    if asset.fit_to_part
+                        && self.doc.class_of(sp.r).is_some_and(|c| {
+                            c == "MeshPart" || rustudio_core::doc::is_a(c.as_str(), "PartOperation")
+                        })
+                    {
                         if let Some(initial) = rustudio_render::skin::initial_size_of(&self.doc, sp.r) {
                             d.size *= m.extent / initial;
                         }

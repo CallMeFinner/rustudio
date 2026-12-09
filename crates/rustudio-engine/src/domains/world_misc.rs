@@ -484,9 +484,15 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                     let mut seen = std::collections::HashSet::new();
                     for p in &parts {
                         for j in g.joints_of(*p) {
-                            if d.class_of(j).is_some_and(|c| c == "HingeConstraint")
-                                && rustudio_render::scene::enum_u32(d.prop(j, "ActuatorType")) == Some(1)
-                            {
+                            let Some(cls) = d.class_of(j) else { continue };
+                            let enabled = !matches!(d.prop(j, "Enabled"), Some(Variant::Bool(false)));
+                            if !enabled {
+                                continue;
+                            }
+                            let is_hinge = (cls == "HingeConstraint"
+                                && rustudio_render::scene::enum_u32(d.prop(j, "ActuatorType")) == Some(1))
+                                || cls == "Rotate";
+                            if is_hinge {
                                 seen.insert(j);
                             }
                         }
