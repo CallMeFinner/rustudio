@@ -13,6 +13,7 @@ use crate::app::Editor;
 
 pub mod analysis;
 mod autocomplete;
+pub mod code_assist;
 pub mod color_swatches;
 pub mod decor;
 pub mod edit_ops;
@@ -1645,6 +1646,7 @@ pub struct ScriptBuf {
     addon_checked: Option<(String, u64)>,
     completions: Vec<(String, String)>,
     autocomplete: autocomplete::State,
+    pub code_assist: code_assist::BufferState,
     active_snippet: Option<snippets::SnippetSession>,
     pub find: edit_ops::FindState,
     pub goto_line: edit_ops::GotoLineState,
@@ -1686,6 +1688,7 @@ pub struct ScriptBuf {
 #[derive(Default)]
 pub struct ScriptTabs {
     pub bufs: HashMap<Ref, ScriptBuf>,
+    pub code_assist: code_assist::CodeAssistManager,
     /// Lines (1-based) to put the cursor on and scroll to once the tab
     /// draws (the profiler's "Open script at line N").
     pub goto: HashMap<Ref, usize>,
@@ -1908,6 +1911,7 @@ impl Editor {
             addon_checked: None,
             completions: Vec::new(),
             autocomplete: autocomplete::State::default(),
+            code_assist: code_assist::BufferState::default(),
             active_snippet: None,
             find: edit_ops::FindState::default(),
             goto_line: edit_ops::GotoLineState::default(),
@@ -1961,6 +1965,7 @@ impl Editor {
                         buf.edited = Instant::now();
                         buf.checked = None;
                         buf.autocomplete.dismiss();
+                        buf.code_assist.clear_all();
                         st.cursor.set_char_range(Some(next_range));
                         st.set_undoer(undoer);
                         st.store(ctx, editor_id);
@@ -2093,6 +2098,18 @@ impl Editor {
         let follow_live_source = self.live_script_has_draft(r) == Some(false);
         let base_source = self.live_script_base_source(r);
         let dom_rev = self.game.doc.journal_end() as u64;
+        let ca_cfg = code_assist::Cfg::from_settings();
+        self.scripts.code_assist.ensure_worker(
+            self.game.account.active_id(),
+            self.game.account.shared_client(),
+            ca_cfg.enabled,
+            ui.ctx(),
+        );
+        let ca_logs = self.scripts.code_assist.poll_events(&mut self.scripts.bufs);
+        for msg in ca_logs {
+            self.warn(msg);
+        }
+        let ca_signed_in = self.scripts.code_assist.is_signed_in();
         // A tab on screen is an open ScriptEditorService document.
         if !crate::plugin_host::script_docs::is_open(r) {
             crate::plugin_host::script_docs::open(r, None, true);
@@ -2113,6 +2130,7 @@ impl Editor {
             addon_checked: None,
             completions: Vec::new(),
             autocomplete: autocomplete::State::default(),
+            code_assist: code_assist::BufferState::default(),
             active_snippet: None,
             find: edit_ops::FindState::default(),
             goto_line: edit_ops::GotoLineState::default(),
@@ -2147,6 +2165,7 @@ impl Editor {
             buf.text = source.clone();
             buf.checked = None;
             buf.autocomplete.dismiss();
+            buf.code_assist.clear_all();
             buf.active_snippet = None;
             buf.color_picker = None;
         }
@@ -2598,6 +2617,8 @@ impl Editor {
                 .or_insert(d.severity);
         }
         let mut changed = addon_key_changed;
+        let pre_ca_text = buf.text.clone();
+        let mut ca_footer_trigger = false;
 
         // Normalize mobile OS smart punctuation (iOS curly quotes “” / ‘’ and
         // double-hyphen em-dash —) into plain ASCII Luau punctuation before
@@ -2650,6 +2671,27 @@ impl Editor {
         } else {
             false
         };
+
+        // 1.6 Roblox Studio Code Assist shortcuts (`Alt+\` invoke, `Tab` accept, `Esc` dismiss).
+        // Runs after standard autocomplete & snippets so autocomplete retains Tab priority when open.
+        let ca_action = if focused && !snippet_navigated {
+            code_assist::handle_keys(
+                ui.ctx(),
+                editor_id,
+                &mut buf.text,
+                &mut buf.code_assist,
+                &ca_cfg,
+                buf.autocomplete.open,
+                buf.active_snippet.is_some(),
+            )
+        } else {
+            code_assist::KeyAction::None
+        };
+        if ca_action == code_assist::KeyAction::Accepted {
+            changed = true;
+            buf.edited = Instant::now();
+            buf.autocomplete.dismiss();
+        }
 
         // 2. Daily editing shortcuts (matched dynamically against shortcuts.script_editor_bindings())
         let shortcut = if focused {
@@ -2809,6 +2851,7 @@ impl Editor {
         }
 
         let mut caret_rect: Option<egui::Rect> = None;
+        let mut galley_pos: Option<egui::Pos2> = None;
         let mut scroll_clip: Option<egui::Rect> = None;
         let mut sel_bounds: Option<egui::Rect> = None;
         let mut has_selection = false;
@@ -3516,6 +3559,7 @@ impl Editor {
                     if let Some(c) = out.cursor_range {
                         let at = out.galley.pos_from_cursor(c.primary).translate(out.galley_pos.to_vec2());
                         caret_rect = Some(at);
+                        galley_pos = Some(out.galley_pos);
                         let keep_caret_visible = resp.changed()
                             || resp.gained_focus()
                             || indented
@@ -3523,6 +3567,7 @@ impl Editor {
                             || addon_key_changed
                             || addon_key_moved_cursor
                             || ac_action == autocomplete::KeyAction::Accepted
+                            || ca_action == code_assist::KeyAction::Accepted
                             || viewport_resized;
                         if keep_caret_visible {
                             let pad = egui::vec2(28.0, row_h * 0.75);
@@ -3991,6 +4036,40 @@ impl Editor {
                         .size(11.0)
                         .color(theme::text_dim()),
                     );
+                    if ca_cfg.enabled && footer_rect.width() >= 360.0 {
+                        ui.label(RichText::new("·").size(11.0).color(theme::text_dim()));
+                        let (ca_label, ca_color) = if buf.code_assist.in_flight.is_some() {
+                            ("Code Assist…".to_string(), theme::select())
+                        } else if buf.code_assist.has_ghost_text() {
+                            ("Code Assist (Tab)".to_string(), theme::select())
+                        } else if let Some((msg, at)) = &buf.code_assist.last_status_msg {
+                            if at.elapsed() < Duration::from_secs(4) {
+                                (format!("Code Assist: {msg}"), theme::text_dim())
+                            } else {
+                                ("Code Assist".to_string(), theme::text_dim())
+                            }
+                        } else if ca_signed_in {
+                            ("Code Assist".to_string(), theme::text_dim())
+                        } else {
+                            ("Code Assist (Sign in)".to_string(), theme::text_dim().gamma_multiply(0.65))
+                        };
+                        let hover = if ca_signed_in {
+                            "Roblox Code Assist — click or press Alt+\\ to request an inline suggestion (Tab to accept)"
+                        } else {
+                            "Sign in to Roblox to enable Code Assist inline suggestions"
+                        };
+                        let ca_btn = ui
+                            .add(
+                                egui::Button::new(RichText::new(ca_label).size(11.0).color(ca_color))
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(3.0),
+                            )
+                            .on_hover_text(hover);
+                        if ca_btn.clicked() && ca_signed_in {
+                            ca_footer_trigger = true;
+                        }
+                    }
                 });
             });
         }
@@ -4215,6 +4294,7 @@ impl Editor {
 
         let clip_rect_for_focus = buf.touch_clipboard_rect;
         let top_pill_rect_for_focus = buf.top_right_pill_rect;
+        let ca_tooltip_rect_for_focus = buf.code_assist.tooltip_rect;
         let manual_trigger = ac_action == autocomplete::KeyAction::ManualTrigger;
 
         // Track active script editor for `Edit` menu routing & preserve focus when
@@ -4228,6 +4308,7 @@ impl Editor {
                 i.pointer.interact_pos().is_some_and(|p| {
                     clip_rect_for_focus.is_some_and(|cr| cr.contains(p))
                         || top_pill_rect_for_focus.is_some_and(|pr| pr.contains(p))
+                        || ca_tooltip_rect_for_focus.is_some_and(|tr| tr.contains(p))
                 })
             });
             if ptr_in_script_overlay {
@@ -4555,8 +4636,253 @@ impl Editor {
             }
         }
 
-        if buf_needs_repaint(self.scripts.bufs.get(&r)) {
-            ui.ctx().request_repaint_after(Duration::from_millis(300));
+        // Update Roblox Studio Code Assist (inline AI suggestions): typing-through cache,
+        // debounce scheduling, background HTTP + SignalR streaming dispatch, ghost rendering & tooltip.
+        let mut ca_should_fire: Option<(code_assist::TriggerReason, code_assist::LangContextType, usize)> = None;
+        let mut ca_tooltip_accepted = false;
+        let now_focused_ca = ui.ctx().memory(|m| m.has_focus(editor_id));
+        if let Some(b) = self.scripts.bufs.get_mut(&r) {
+            if !ca_cfg.enabled {
+                b.code_assist.clear_all();
+            } else {
+                let manual_ca = ca_action == code_assist::KeyAction::ManualInvoke || ca_footer_trigger;
+                let ca_accepted_now = ca_action == code_assist::KeyAction::Accepted;
+                if manual_ca {
+                    if let Some(at) = cursor_byte {
+                        let ctx_type = code_assist::classify_lang_context(&b.text, at);
+                        b.code_assist.clear_all();
+                        b.code_assist.debounce = Some(code_assist::PendingDebounce {
+                            fire_at: Instant::now(),
+                            reason: code_assist::TriggerReason::Manual,
+                            ctx_type,
+                            cursor_byte: at,
+                            text_len: b.text.len(),
+                        });
+                        ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+                    }
+                } else if ca_accepted_now {
+                    // If SignalR streaming already populated a continuation chunk, it is now
+                    // active in `b.code_assist.cache`; otherwise schedule follow-up on commit.
+                    if !b.code_assist.has_ghost_text() && ca_cfg.auto_trigger && ca_signed_in {
+                        if let Some(at) = cursor_byte {
+                            let ctx_type = code_assist::classify_lang_context(&b.text, at);
+                            b.code_assist.debounce = Some(code_assist::PendingDebounce {
+                                fire_at: Instant::now() + Duration::from_millis(299),
+                                reason: code_assist::TriggerReason::OnCommit,
+                                ctx_type,
+                                cursor_byte: at,
+                                text_len: b.text.len(),
+                            });
+                        }
+                    }
+                } else if changed {
+                    let mut cache_kept = false;
+                    if let Some(cache) = b.code_assist.cache.as_mut() {
+                        if let Some((start, removed, inserted)) =
+                            code_assist::single_span_diff(&pre_ca_text, &b.text)
+                        {
+                            let ok = if removed.is_empty() && !inserted.is_empty() {
+                                cache.update_by_inserting(start, inserted)
+                            } else if inserted.is_empty() && !removed.is_empty() {
+                                cache.update_by_removing(start, removed)
+                            } else {
+                                false
+                            };
+                            if ok && !cache.effective().is_empty() {
+                                cache_kept = true;
+                            }
+                        }
+                    }
+                    if !cache_kept {
+                        b.code_assist.clear_all();
+                        if ca_cfg.auto_trigger
+                            && ca_signed_in
+                            && !color_picker_changed
+                            && !b.text.trim().is_empty()
+                        {
+                            if let Some(at) = cursor_byte {
+                                let ctx_type = code_assist::classify_lang_context(&b.text, at);
+                                let reason = if b.autocomplete.open {
+                                    code_assist::TriggerReason::WithAutocomplete
+                                } else {
+                                    code_assist::TriggerReason::OnType
+                                };
+                                let delay_ms = reason.debounce_ms(ctx_type);
+                                b.code_assist.debounce = Some(code_assist::PendingDebounce {
+                                    fire_at: Instant::now() + Duration::from_millis(delay_ms),
+                                    reason,
+                                    ctx_type,
+                                    cursor_byte: at,
+                                    text_len: b.text.len(),
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    let cursor_moved = cursor_byte != b.code_assist.last_cursor_byte;
+                    let ptr_in_tooltip = b.code_assist.tooltip_rect.is_some_and(|tr| {
+                        ui.ctx()
+                            .input(|i| i.pointer.interact_pos().is_some_and(|p| tr.contains(p)))
+                    });
+                    if cursor_moved || (!now_focused_ca && !ptr_in_tooltip && !ca_footer_trigger) {
+                        b.code_assist.clear_all();
+                    }
+                }
+
+                b.code_assist.last_text = Some(b.text.clone());
+                b.code_assist.last_cursor_byte = cursor_byte;
+
+                // Check if pending debounce is ready to dispatch.
+                if let Some(pending) = b.code_assist.debounce.as_ref() {
+                    if Instant::now() >= pending.fire_at {
+                        let p = b.code_assist.debounce.take().unwrap();
+                        if b.text.len() == p.text_len && cursor_byte == Some(p.cursor_byte) {
+                            ca_should_fire = Some((p.reason, p.ctx_type, p.cursor_byte));
+                        }
+                    }
+                }
+
+                // Paint inline AI ghost text & floating Studio action tooltip.
+                // Yield EOL inline slot when standard autocomplete is actively painting an EOL preview.
+                let ac_eol_ghost = ac_cfg.enabled
+                    && b.autocomplete.open
+                    && b.autocomplete.selected_item().is_some()
+                    && cursor_byte.is_some_and(|cb| !code_assist::is_inline_request(&b.text, cb));
+                if !ac_eol_ghost {
+                    if let (Some(cr), Some(clip), Some(cb)) = (caret_rect, scroll_clip, cursor_byte) {
+                        let gpos = galley_pos.unwrap_or_else(|| egui::pos2(code_rect.min.x + 48.0, cr.min.y));
+                        let tip_act = code_assist::paint_ghost_and_tooltip(
+                            ui.ctx(),
+                            ui.painter(),
+                            clip,
+                            editor_id,
+                            &b.text,
+                            cb,
+                            cr,
+                            gpos,
+                            row_h,
+                            &font,
+                            bg,
+                            script_theme.comment.color,
+                            b.autocomplete.open,
+                            &mut b.code_assist,
+                        );
+                        match tip_act {
+                            code_assist::TooltipAction::Accept => {
+                                let before = b.text.clone();
+                                if code_assist::commit_ghost_text(
+                                    ui.ctx(),
+                                    editor_id,
+                                    &mut b.text,
+                                    &mut b.code_assist,
+                                ) {
+                                    b.edited = Instant::now();
+                                    b.autocomplete.dismiss();
+                                    let after = b.text.clone();
+                                    if let Some(c) = crate::plugin_host::script_docs::diff(&before, &after) {
+                                        crate::plugin_host::script_docs::changed(r, vec![c]);
+                                    }
+                                    ca_tooltip_accepted = true;
+                                }
+                            }
+                            code_assist::TooltipAction::Dismiss => {
+                                b.code_assist.clear_all();
+                                ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+                            }
+                            code_assist::TooltipAction::None => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        if ca_tooltip_accepted {
+            if let Some(after) = self.scripts.bufs.get(&r).map(|b| b.text.clone()) {
+                self.game.doc.set_props(
+                    "Edit script",
+                    vec![(r, rbx_dom_weak::ustr("Source"), Variant::String(after))],
+                    Some(format!("source:{r:?}")),
+                );
+            }
+        }
+
+        // Dispatch ready Code Assist request to the background worker (HTTP + SignalR streaming).
+        if let Some((reason, ctx_type, at)) = ca_should_fire {
+            if !self.scripts.code_assist.is_signed_in() {
+                if reason.is_manual() {
+                    if let Some(b) = self.scripts.bufs.get_mut(&r) {
+                        b.code_assist.last_status_msg = Some((
+                            "Sign in to Roblox to use Code Assist".into(),
+                            Instant::now(),
+                        ));
+                    }
+                }
+            } else {
+                let (cur_text, related_owned, live_sources) = {
+                    let cur = self
+                        .scripts
+                        .bufs
+                        .get(&r)
+                        .map(|b| b.text.clone())
+                        .unwrap_or_default();
+                    let rel: Vec<(Ref, String, usize, Instant)> = self
+                        .scripts
+                        .bufs
+                        .iter()
+                        .filter(|(&other_ref, _)| other_ref != r)
+                        .map(|(&other_ref, ob)| {
+                            let oc = ob.code_assist.last_cursor_byte.unwrap_or(ob.text.len());
+                            (other_ref, ob.text.clone(), oc, ob.edited)
+                        })
+                        .collect();
+                    let live: HashMap<Ref, String> = self
+                        .scripts
+                        .bufs
+                        .iter()
+                        .map(|(&sr, sb)| (sr, sb.text.clone()))
+                        .collect();
+                    (cur, rel, live)
+                };
+                let related_refs: Vec<code_assist::RelatedTabSnapshot<'_>> = related_owned
+                    .iter()
+                    .map(|(sr, txt, cb, ed)| code_assist::RelatedTabSnapshot {
+                        script_ref: *sr,
+                        text: txt.as_str(),
+                        cursor_byte: *cb,
+                        last_edited: *ed,
+                    })
+                    .collect();
+                let req = code_assist::build_request(
+                    &self.game.doc.dom,
+                    r,
+                    &cur_text,
+                    at,
+                    ctx_type,
+                    &related_refs,
+                    &live_sources,
+                );
+                let req_id = req.request_id.clone();
+                if self.scripts.code_assist.send_request(r, req, reason.is_manual()) {
+                    if let Some(b) = self.scripts.bufs.get_mut(&r) {
+                        b.code_assist.in_flight = Some(code_assist::InFlightRequest {
+                            request_id: req_id,
+                            anchor_byte: at,
+                            started_at: Instant::now(),
+                            manual: reason.is_manual(),
+                            got_stream_first: false,
+                            text_snapshot_len: cur_text.len(),
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(b) = self.scripts.bufs.get(&r) {
+            if b.code_assist.needs_repaint() {
+                ui.ctx().request_repaint_after(Duration::from_millis(50));
+            } else if buf_needs_repaint(Some(b)) {
+                ui.ctx().request_repaint_after(Duration::from_millis(300));
+            }
         }
     }
 
