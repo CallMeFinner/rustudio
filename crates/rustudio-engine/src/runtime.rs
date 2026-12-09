@@ -15157,4 +15157,42 @@ mod weld_offset_tests {
         assert_eq!(line(&w.output, "REQ"), "12345 playerList 1", "{:?}", w.output);
         assert_eq!(line(&w.output, "FALLBACK"), "true false", "{:?}", w.output);
     }
+
+    #[test]
+    fn input_object_inherits_from_instance_and_supports_raw_index() {
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        let sss = d.dom.insert(root, InstanceBuilder::new("ServerScriptService").with_name("ServerScriptService"));
+        let script = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("Test").with_property(
+                "Source",
+                r#"
+                local __raw_get
+                xpcall(function() return game[""] end, function() __raw_get = debug.info(2, "f") end)
+                local io = __rs_input_object("Begin", "MouseButton1", "Unknown", 10, 20, 0, 0, 0)
+                local changed = 0
+                io:GetPropertyChangedSignal("UserInputState"):Connect(function()
+                    changed += 1
+                end)
+                local uit = __raw_get(io, "UserInputType")
+                __rs_input_object("End", "MouseButton1", "Unknown", 10, 20, 0, 0, 0)
+                task.wait()
+                print("IO", typeof(io), io:IsA("Instance"), io:IsA("InputObject"), uit == Enum.UserInputType.MouseButton1, io:IsModifierKeyDown(Enum.ModifierKey.Shift), changed)
+                "#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.run_script(script);
+        for _ in 0..3 {
+            rt.step(1.0 / 60.0);
+        }
+        let w = rt.leave();
+        assert!(w.output.iter().all(|(l, _)| *l != Level::Error), "{:?}", w.output);
+        assert_eq!(line(&w.output, "IO"), "Instance true true true false 1", "{:?}", w.output);
+    }
+
 }

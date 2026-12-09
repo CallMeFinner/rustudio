@@ -3056,7 +3056,27 @@ impl Game {
             return;
         };
         if let Some(ps) = players {
+            // Skip players already kicked (whose PlayerRemoving already fired on kick).
+            let kicked_players: std::collections::HashSet<Ref> = self
+                .play
+                .as_ref()
+                .map(|s| {
+                    let mut set = std::collections::HashSet::new();
+                    if s.game.kicked.is_some() {
+                        set.insert(s.player);
+                    }
+                    for slot in s.client_slots.iter().flatten() {
+                        if slot.game.kicked.is_some() {
+                            set.insert(slot.player);
+                        }
+                    }
+                    set
+                })
+                .unwrap_or_default();
             for &player in &all_players {
+                if kicked_players.contains(&player) {
+                    continue;
+                }
                 self.with_side(Side::Server, |rt, _, _| {
                     rt.fire(ps, "PlayerRemoving", vec![rt.inst(player)]);
                     rt.dispatch();
@@ -3067,6 +3087,9 @@ impl Game {
                 let cplayers = self.play.as_ref().and_then(|s| s.map.s2c.get(&ps).copied());
                 let Some(cps) = cplayers else { continue };
                 for &player in &all_players {
+                    if kicked_players.contains(&player) {
+                        continue;
+                    }
                     let cplayer = self.play.as_ref().and_then(|s| s.map.s2c.get(&player).copied());
                     if let Some(cp) = cplayer {
                         self.with_side(Side::Client, |rt, _, _| {
@@ -3080,6 +3103,7 @@ impl Game {
     }
 
     pub fn stop_play(&mut self, host: &mut dyn GameHost) {
+        rustudio_engine::runtime::domains::players_chat::clear_kicks();
         #[cfg(target_arch = "wasm32")]
         crate::game_view::web_release_any_pointer_lock();
         // (a teleport ends this session to start the destination's)

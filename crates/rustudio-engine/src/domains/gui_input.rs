@@ -96,6 +96,8 @@ pub const METHODS: &[(&str, &str)] = &[
     ("RecenterUserHeadCFrame", "UserInputService"),
     ("SetNavigationGamepad", "UserInputService"),
     ("GetFocusedTextBox", "UserInputService"),
+    // InputObject (real Instance subclass)
+    ("IsModifierKeyDown", "InputObject"),
     // VirtualInput (also its non-Instance form from CreateVirtualInput)
     ("SendKey", "VirtualInput"),
     ("SendMouseButton", "VirtualInput"),
@@ -226,6 +228,7 @@ pub const EVENTS: &[(&str, &str)] = &[
     ("GuiVisibilityChangedSignal", "GuiService"),
     ("InspectMenuEnabledChangedSignal", "GuiService"),
     ("InspectPlayerFromHumanoidDescriptionRequest", "GuiService"),
+    ("InspectPlayerFromUserIdRequest", "GuiService"),
     ("InspectPlayerFromUserIdWithCtxRequest", "GuiService"),
     ("KeyPressed", "GuiService"),
     ("NetworkPausedEnabledChanged", "GuiService"),
@@ -285,6 +288,11 @@ pub const EVENTS: &[(&str, &str)] = &[
 /// saved and replicated like any other): class, name, type, enum, Studio's
 /// default (a Luau expression; measured, the API dump's are placeholders).
 const STORED: &[(&str, &str, VariantType, &str, &str)] = &[
+    ("InputObject", "Delta", VariantType::Vector3, "", "Vector3.zero"),
+    ("InputObject", "KeyCode", VariantType::Enum, "KeyCode", "Enum.KeyCode.Unknown"),
+    ("InputObject", "Position", VariantType::Vector3, "", "Vector3.zero"),
+    ("InputObject", "UserInputState", VariantType::Enum, "UserInputState", "Enum.UserInputState.None"),
+    ("InputObject", "UserInputType", VariantType::Enum, "UserInputType", "Enum.UserInputType.None"),
     ("UserInputService", "OverrideMouseIconBehavior", VariantType::Enum, "OverrideMouseIconBehavior", "Enum.OverrideMouseIconBehavior.None"),
     ("ScreenGui", "OnTopOfCoreBlur", VariantType::Bool, "", "false"),
     ("ScreenGui", "IgnoresTitleBarReservation", VariantType::Bool, "", "false"),

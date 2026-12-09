@@ -263,11 +263,22 @@ pub const EVENTS: &[(&str, &str)] = &[
     ("UserMessageIntentSent", "TextChatService"),
 ];
 
-/// Player:Kick requests (message), for play_game.rs to disconnect the player.
-static KICKS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Player:Kick requests `(player_ref, message)`, for play_game.rs to disconnect the player.
+static KICKS: Mutex<Vec<(Option<Ref>, String)>> = Mutex::new(Vec::new());
 
-pub fn take_kick() -> Option<String> {
-    KICKS.lock().ok()?.drain(..).next()
+pub fn take_kick() -> Option<(Option<Ref>, String)> {
+    let mut g = KICKS.lock().ok()?;
+    if g.is_empty() {
+        None
+    } else {
+        Some(g.remove(0))
+    }
+}
+
+pub fn clear_kicks() {
+    if let Ok(mut g) = KICKS.lock() {
+        g.clear();
+    }
 }
 
 fn one(v: Value) -> mlua::Result<MultiValue> {
@@ -1539,8 +1550,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     r.set(
         "kick",
         lua.create_function(|lua, (p, msg): (Value, String)| {
+            let pref = opt_inst(&p);
             if let Ok(mut k) = KICKS.lock() {
-                k.push(msg.clone());
+                k.push((pref, msg.clone()));
             }
             world(lua)?.output.push((
                 rustudio_core::log::Level::Info,

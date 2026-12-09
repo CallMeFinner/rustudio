@@ -272,9 +272,29 @@ methods["GuiService.SetMenuIsOpen"] = function(gs, open, menuName)
         fire(gs, now and "MenuOpened" or "MenuClosed")
     end
 end
-methods["GuiService.GetErrorMessage"] = function() return "" end
-methods["GuiService.GetErrorCode"] = function() return Enum.ConnectionError.OK end
-methods["GuiService.GetErrorType"] = function() return Enum.ConnectionError.OK end
+methods["InputObject.IsModifierKeyDown"] = function(_, m)
+    local uis = svc("UserInputService")
+    local n = typeof(m) == "EnumItem" and m.Name or tostring(m)
+    if n == "Shift" then return uis:IsKeyDown(Enum.KeyCode.LeftShift) or uis:IsKeyDown(Enum.KeyCode.RightShift) end
+    if n == "Ctrl" then return uis:IsKeyDown(Enum.KeyCode.LeftControl) or uis:IsKeyDown(Enum.KeyCode.RightControl) end
+    if n == "Alt" then return uis:IsKeyDown(Enum.KeyCode.LeftAlt) or uis:IsKeyDown(Enum.KeyCode.RightAlt) end
+    return false
+end
+methods["GuiService.GetErrorMessage"] = function() return gs_state.error_msg or "" end
+methods["GuiService.GetErrorCode"] = function() return gs_state.error_code or Enum.ConnectionError.OK end
+methods["GuiService.GetErrorType"] = function() return gs_state.error_type or Enum.ConnectionError.OK end
+methods["GuiService.ClearError"] = function()
+    gs_state.error_msg = ""
+    gs_state.error_code = Enum.ConnectionError.OK
+    gs_state.error_type = Enum.ConnectionError.OK
+    fire(svc("GuiService"), "ErrorMessageChanged")
+end
+function __rs_set_gui_error(code, msg)
+    gs_state.error_msg = msg ~= nil and tostring(msg) or ""
+    gs_state.error_code = code or Enum.ConnectionError.DisconnectLuaKick
+    gs_state.error_type = Enum.ConnectionError.DisconnectErrors
+    fire(svc("GuiService"), "ErrorMessageChanged")
+end
 methods["GuiService.BroadcastNotification"] = function() end
 methods["GuiService.IsMemoryTrackerEnabled"] = function() return false end
 methods["GuiService.GetAutoUIScaleHundredths"] = function() return 100 end
@@ -291,7 +311,7 @@ methods["GuiService.GetGuiIsVisible"] = function() return true end
 methods["GuiService.CloseStatsBasedOnInputString"] = function() return false end
 methods["GuiService.ShowStatsBasedOnInputString"] = function() return false end
 for _, n in {
-    "ClearError", "ForceTenFootInterface", "AddKey", "RemoveKey", "AddSpecialKey", "RemoveSpecialKey",
+    "ForceTenFootInterface", "AddKey", "RemoveKey", "AddSpecialKey", "RemoveSpecialKey",
     "SetHardwareSafeAreaInsets", "SetPurchasePromptIsShown", "SetSafeZoneOffsets", "SetUIScaleMultiplier",
     "SetUiMessage", "ToggleGuiIsVisibleForCaptures", "ToggleGuiIsVisibleIfAllowed",
     "OnNotificationDisplayed", "OnNotificationInteraction", "OpenBrowserWindow", "OpenNativeOverlay",
@@ -392,7 +412,13 @@ methods["GuiService.SetEmotesMenuOpen"] = function(self, open)
     end
 end
 LM.GetEmotesMenuOpen = function() return gs_state.emotes_open end
-methods["GuiService.SetInspectMenuEnabled"] = function(_, on) gs_state.inspect_enabled = on == true end
+methods["GuiService.SetInspectMenuEnabled"] = function(self, on)
+    local v = on == true
+    if gs_state.inspect_enabled ~= v then
+        gs_state.inspect_enabled = v
+        fire(self, "InspectMenuEnabledChangedSignal", v)
+    end
+end
 LM.GetInspectMenuEnabled = function() return gs_state.inspect_enabled end
 -- The inspect menu (drawn by game_menu.rs). Studio opens it whatever
 -- SetInspectMenuEnabled says (that only hides the player list's button):
@@ -448,13 +474,23 @@ local function open_inspect(title_fn, desc_fn)
 end
 local function open_inspect_for_user(id)
     local players = svc("Players")
+    local local_player = players:GetPlayerByUserId(id)
+    if id <= 0 and local_player then
+        open_inspect(function() return local_player.DisplayName end, function()
+            local ch = local_player.Character
+            local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+            if hum then return hum:GetAppliedDescription() end
+            return {}
+        end)
+        return
+    end
     open_inspect(function()
         local p = players:GetPlayerByUserId(id)
         if p then return p.DisplayName end
         return players:GetNameFromUserIdAsync(id)
     end, function()
         -- The worn assets, as the avatar API lists them.
-        local job = G.web_get("https://avatar.roblox.com/v1/users/" .. math.floor(id) .. "/avatar")
+        local job = G.web_get("https://avatar.roblox.com/v2/avatar/users/" .. math.floor(id) .. "/avatar")
         local status, text
         repeat
             task.wait()
@@ -469,21 +505,27 @@ local function open_inspect_for_user(id)
 end
 methods["GuiService.InspectPlayerFromUserIdWithCtx"] = function(_, id, ctx)
     id = tonumber(id)
-    if id == nil or id <= 0 then error("GuiService:InspectPlayerFromUserIdWithCtx - Got invalid userId.", 0) end
+    local local_player = id ~= nil and svc("Players"):GetPlayerByUserId(id) or nil
+    if id == nil or (id <= 0 and not local_player) then error("GuiService:InspectPlayerFromUserIdWithCtx - Got invalid userId.", 0) end
     local gs = svc("GuiService")
     local ctx_str = ctx ~= nil and tostring(ctx) or ""
-    if gs and G.has_handler(gs, "InspectPlayerFromUserIdWithCtxRequest") then
+    if id > 0 and gs and G.has_handler(gs, "InspectPlayerFromUserIdWithCtxRequest") then
         fire(gs, "InspectPlayerFromUserIdWithCtxRequest", math.floor(id), ctx_str)
+    elseif id > 0 and gs and G.has_handler(gs, "InspectPlayerFromUserIdRequest") then
+        fire(gs, "InspectPlayerFromUserIdRequest", math.floor(id))
     else
         open_inspect_for_user(id)
     end
 end
 methods["GuiService.InspectPlayerFromUserId"] = function(_, id)
     id = tonumber(id)
-    if id == nil or id <= 0 then error("GuiService:InspectPlayerFromUserId - Got invalid userId.", 0) end
+    local local_player = id ~= nil and svc("Players"):GetPlayerByUserId(id) or nil
+    if id == nil or (id <= 0 and not local_player) then error("GuiService:InspectPlayerFromUserId - Got invalid userId.", 0) end
     local gs = svc("GuiService")
-    if gs and G.has_handler(gs, "InspectPlayerFromUserIdWithCtxRequest") then
+    if id > 0 and gs and G.has_handler(gs, "InspectPlayerFromUserIdWithCtxRequest") then
         fire(gs, "InspectPlayerFromUserIdWithCtxRequest", math.floor(id), "developer")
+    elseif id > 0 and gs and G.has_handler(gs, "InspectPlayerFromUserIdRequest") then
+        fire(gs, "InspectPlayerFromUserIdRequest", math.floor(id))
     else
         open_inspect_for_user(id)
     end
@@ -1558,6 +1600,8 @@ local HANDLE_R = 0.55
 local function adornee_cf(a)
     local ad = a.Adornee
     if isa(ad, "BasePart") then return ad.CFrame, ad.Size end
+    if isa(ad, "Bone") then return ad.TransformedWorldCFrame, Vector3.zero end
+    if isa(ad, "Attachment") then return ad.WorldCFrame, Vector3.zero end
     if isa(ad, "Model") then
         local ok, cf, size = pcall(function() return ad:GetBoundingBox() end)
         if ok then return cf, size end

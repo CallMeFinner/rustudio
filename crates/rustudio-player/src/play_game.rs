@@ -757,31 +757,90 @@ impl Game {
                 }
             }
         }
-        if let Some(msg) = pc::take_kick() {
-            if let Some(s) = self.play.as_mut() {
-                if s.game.kicked.is_none() {
-                    s.game.kicked = Some(msg.clone());
-                    // The client left: the server sees the player go, as in
-                    // Studio: the kick logged, CharacterRemoving, then
-                    // PlayerRemoving(player, Enum.PlayerExitReason.CreatorKick).
-                    self.error(format!("Server Kick Message: {msg}; Metadata:"));
-                    let model = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model);
-                    if let Some(m) = model {
-                        self.fire_character_removing(m);
+        if let Some((kicked_ref, msg)) = pc::take_kick() {
+            // Match the kicked player's slot (supporting both server and client Refs).
+            let target_slot: Option<usize> = self.play.as_ref().and_then(|s| {
+                let kr = kicked_ref?;
+                if s.player == kr || s.map.c2s.get(&kr).copied() == Some(s.player) {
+                    return Some(s.active_client);
+                }
+                for (idx, slot) in s.client_slots.iter().enumerate() {
+                    if let Some(st) = slot.as_ref() {
+                        if st.player == kr || st.map.c2s.get(&kr).copied() == Some(st.player) {
+                            return Some(idx);
+                        }
                     }
-                    let players = self.doc.find_child(self.doc.dom.root_ref(), "Players");
-                    if let Some(ps) = players {
-                        self.with_side(Side::Server, |rt, _, _| {
+                }
+                None
+            });
+            let prev_slot = self.play.as_ref().map(|s| s.active_client).unwrap_or(0);
+            if let Some(slot_idx) = target_slot {
+                self.swap_client(slot_idx);
+            }
+            let already_kicked = self.play.as_ref().is_some_and(|s| s.game.kicked.is_some());
+            if !already_kicked {
+                self.release_server_tool();
+                self.release_client_tool();
+                self.end_client_tool_mouse();
+                if let Some(s) = self.play.as_mut() {
+                    s.game.kicked = Some(msg.clone());
+                    s.game.world_mouse = Default::default();
+                    let active = s.active_client;
+                    if let Some(win) = s.client_windows.get_mut(active) {
+                        win.kicked = Some(msg.clone());
+                        win.mouse_behavior = 0;
+                        win.game_grab = None;
+                    }
+                }
+                self.game_grab = None;
+                let kicked_player = self.play.as_ref().map(|s| s.player).unwrap_or(player);
+                self.error(format!("Server Kick Message: {msg}; Metadata:"));
+                // Update client GuiService error state and fire ErrorMessageChanged.
+                let msg_for_lua = msg.clone();
+                self.with_side(Side::Client, |rt, _, _| {
+                    if let Ok(f) = rt.lua.globals().get::<mlua::Function>("__rs_set_gui_error") {
+                        let code = rt
+                            .lua
+                            .load("return Enum.ConnectionError.DisconnectLuaKick")
+                            .eval::<Value>()
+                            .unwrap_or(Value::Nil);
+                        let _ = f.call::<()>((code, msg_for_lua));
+                        rt.dispatch();
+                    }
+                });
+                let model = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model);
+                if let Some(m) = model {
+                    self.fire_character_removing(m);
+                }
+                let players = self.doc.find_child(self.doc.dom.root_ref(), "Players");
+                if let Some(ps) = players {
+                    self.with_side(Side::Server, |rt, _, _| {
+                        let reason = rt
+                            .lua
+                            .load("return Enum.PlayerExitReason.CreatorKick")
+                            .eval::<Value>()
+                            .unwrap_or(Value::Nil);
+                        rt.fire(ps, "PlayerRemoving", vec![rt.inst(kicked_player), reason]);
+                        rt.dispatch();
+                    });
+                    let client_pair = self.play.as_ref().and_then(|s| {
+                        Some((s.map.s2c.get(&ps).copied()?, s.map.s2c.get(&kicked_player).copied()?))
+                    });
+                    if let Some((cps, cp)) = client_pair {
+                        self.with_side(Side::Client, |rt, _, _| {
                             let reason = rt
                                 .lua
                                 .load("return Enum.PlayerExitReason.CreatorKick")
                                 .eval::<Value>()
                                 .unwrap_or(Value::Nil);
-                            rt.fire(ps, "PlayerRemoving", vec![rt.inst(player), reason]);
+                            rt.fire(cps, "PlayerRemoving", vec![rt.inst(cp), reason]);
                             rt.dispatch();
                         });
                     }
                 }
+            }
+            if target_slot.is_some() {
+                self.swap_client(prev_slot);
             }
         }
     }
@@ -3564,7 +3623,11 @@ impl Game {
         // LegacyChat) is drawn on the engine GUI path via CoreGui (either real
         // Roblox CoreScripts or the native players_chat_ui.luau fallback).
         if let Some(s) = self.play.as_ref().and_then(|s| s.game.kicked.clone()) {
-            draw_kicked(&painter, rect, &s);
+            if draw_kicked_interactive(ui, &painter, rect, &s) {
+                if let Some(st) = self.play.as_mut() {
+                    st.game.leave_request = true;
+                }
+            }
         }
         // Handle fallback TopBar Pause Menu / Emotes requests from players_chat_ui.luau
         let (want_pause_menu, want_emotes) = {
@@ -3674,6 +3737,14 @@ impl Game {
                     };
                     for (ev, gpe) in &touch_events {
                         if *gpe {
+                            // Even if an End arrives over GUI, release any latched touch tool hold.
+                            if matches!(
+                                ev,
+                                crate::touch::TouchEvent::LongPress { state: crate::touch::GestureState::End, .. }
+                                    | crate::touch::TouchEvent::Ended { .. }
+                            ) {
+                                buttons.push((1, false));
+                            }
                             continue;
                         }
                         match ev {
@@ -3701,6 +3772,16 @@ impl Game {
                             _ => {}
                         }
                     }
+                }
+                // Safety valve: if no fingers are active (or menu opened), release any latched
+                // tool activation so a dropped touchcancel never locks swords/tools after 1 click.
+                if (menu || !self.multi_touch.has_active())
+                    && self.play.as_ref().is_some_and(|s| {
+                        s.game.active_server_tool.is_some() || s.game.active_client_tool.is_some()
+                    })
+                    && !buttons.iter().any(|(b, down)| *b == 1 && !*down)
+                {
+                    buttons.push((1, false));
                 }
             } else if let Some((centre, screen)) = self.touch_frame() {
                 let (alt, shift, down, t) = ctx.input(|i| (i.modifiers.alt, i.modifiers.shift, i.pointer.primary_down(), i.time));
@@ -3979,7 +4060,7 @@ impl Game {
     }
 }
 
-/// Studio's "Disconnected" dialog after Player:Kick.
+/// Studio's "Disconnected" dialog after Player:Kick (paint-only fallback).
 pub(crate) fn draw_kicked(painter: &egui::Painter, rect: Rect, msg: &str) {
     painter.rect_filled(rect, 0.0, Color32::from_black_alpha(110));
     let body = if msg.is_empty() {
@@ -3993,6 +4074,36 @@ pub(crate) fn draw_kicked(painter: &egui::Painter, rect: Rect, msg: &str) {
     painter.rect_filled(r, 8.0, Color32::from_rgb(35, 37, 39));
     painter.text(r.min + egui::vec2(20.0, 18.0), egui::Align2::LEFT_TOP, "Disconnected", egui::FontId::proportional(18.0), Color32::WHITE);
     painter.galley(r.min + egui::vec2(20.0, 50.0), g, Color32::WHITE);
+}
+
+/// Interactive "Disconnected" dialog after Player:Kick; returns true when the
+/// user clicks Leave to exit Play cleanly.
+pub(crate) fn draw_kicked_interactive(ui: &mut egui::Ui, painter: &egui::Painter, rect: Rect, msg: &str) -> bool {
+    painter.rect_filled(rect, 0.0, Color32::from_black_alpha(130));
+    let body = if msg.is_empty() {
+        "You have been kicked by this experience or its moderators.".to_string()
+    } else {
+        format!("You have been kicked by this experience or its moderators. Moderation message:\n\n{msg}")
+    };
+    let g = painter.layout(body, egui::FontId::proportional(15.0), Color32::from_gray(220), 310.0);
+    let size = egui::vec2(350.0, g.size().y + 124.0);
+    let r = Rect::from_center_size(rect.center(), size);
+    painter.rect_filled(r, 8.0, Color32::from_rgb(35, 37, 39));
+    painter.text(r.min + egui::vec2(20.0, 18.0), egui::Align2::LEFT_TOP, "Disconnected", egui::FontId::proportional(18.0), Color32::WHITE);
+    painter.galley(r.min + egui::vec2(20.0, 50.0), g, Color32::WHITE);
+    let btn = Rect::from_min_size(
+        egui::pos2(r.center().x - 64.0, r.max.y - 46.0),
+        egui::vec2(128.0, 32.0),
+    );
+    let resp = ui.interact(btn, ui.id().with("kicked_leave_btn"), egui::Sense::click());
+    let bg = if resp.hovered() {
+        Color32::from_rgb(80, 84, 90)
+    } else {
+        Color32::from_rgb(57, 59, 61)
+    };
+    painter.rect_filled(btn, 6.0, bg);
+    painter.text(btn.center(), egui::Align2::CENTER_CENTER, "Leave", egui::FontId::proportional(15.0), Color32::WHITE);
+    resp.clicked()
 }
 
 impl GameState {

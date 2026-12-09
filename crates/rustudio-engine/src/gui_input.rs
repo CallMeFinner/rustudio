@@ -2957,6 +2957,16 @@ impl Gui {
                 }
             }
         }
+        if touches.is_empty() && !ctx.input(|i| i.any_touches()) {
+            // Reconcile orphaned touch maps after dropped browser touchend/touchcancel
+            // so `last_over_sink` never latches `true` permanently.
+            if !self.touch_pressed.is_empty() {
+                self.touch_pressed.clear();
+                super::share().pressed = None;
+            }
+            self.touch_scroll.clear();
+            self.touch_dragging.clear();
+        }
         self.last_over_sink = any_sink
             || !self.touch_pressed.is_empty()
             || !self.touch_scroll.is_empty()
@@ -5184,16 +5194,8 @@ fn place_3d(
     };
     let base = if doc::is_a(&host_class, "BasePart") {
         part_position(host)?
-    } else if host_class == "Attachment" {
-        let pxf = xform_of(d, d.dom.get_by_ref(host)?.parent())?;
-        let cf = match d.prop(host, "CFrame") {
-            Some(Variant::CFrame(c)) => Xform::from_cframe(&c),
-            _ => Xform {
-                pos: Vec3::ZERO,
-                rot: Mat3::IDENTITY,
-            },
-        };
-        pxf.apply(cf.pos)
+    } else if doc::is_a(&host_class, "Attachment") {
+        rustudio_core::attachment::world(d, host, true)?.pos
     } else if doc::is_a(&host_class, "Model") {
         (*model_centers.entry(host).or_insert_with(|| {
             let mut lo = Vec3::splat(f32::INFINITY);

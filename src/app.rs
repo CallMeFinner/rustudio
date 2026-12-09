@@ -3236,7 +3236,11 @@ impl Editor {
                     self.start_explorer_rename(r);
                 }
             }
-            "focus" => self.focus_selection(),
+            "focus" => {
+                if !self.game.play_game_input() {
+                    self.focus_selection();
+                }
+            }
             "focus_props_filter" => self.ui.panel_requests.push((Tab::Properties, Some(true))),
             "audio_preview" => {
                 if self.game.play.is_none() && self.game.doc.selection.len() == 1 {
