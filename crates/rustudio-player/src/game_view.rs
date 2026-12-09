@@ -2836,13 +2836,15 @@ impl Game {
             let lvl = prof.map_or(cap, |p| p.level().min(cap));
             prof = Some(rustudio_render::quality::Profile::at(lvl));
         }
-        // On native iOS, cap Automatic quality at level 10 (keeps full PBR
-        // materials, per-pixel local lights, sun shadows, and bloom while
-        // preventing volumetric clouds [L11+], 6-face CPU-raycast env probes
-        // [L15+], DoF/SunRays [L16+], MSAA [L17+], and 5-pass SSAO [L20+]).
+        // On native iOS/Android, unconditionally cap quality at level 10 (keeps
+        // full PBR materials, per-pixel local lights, sun shadows, and bloom
+        // while preventing volumetric clouds [L11+], 6-face CPU-raycast env
+        // probes [L15+], DoF/SunRays [L16+], MSAA [L17+], and 5-pass SSAO [L20+]).
         #[cfg(any(target_os = "ios", target_os = "android"))]
-        if let Some(p) = prof {
-            prof = Some(rustudio_render::quality::Profile::at(p.level().min(10)));
+        {
+            const CAP: u8 = 10;
+            let lvl = prof.map_or(CAP, |p| p.level().min(CAP));
+            prof = Some(rustudio_render::quality::Profile::at(lvl));
         }
         prof
     }
@@ -4881,9 +4883,13 @@ fn sky_faces_of(bytes: &[std::sync::Arc<Vec<u8>>]) -> Option<SkyFaces> {
         imgs.push(rustudio_core::texture::decode(b).ok()?);
     }
         // All faces square at the smallest face's size.
-        // Cap on wasm32 (256px mobile = 2 MB, 512px desktop = 8 MB vs 32 MB cubemap VRAM).
+        // Cap on mobile/wasm32 to keep cubemap VRAM bounded on unified-memory devices.
         let max_sky = if cfg!(target_arch = "wasm32") {
             if rustudio_core::rustudio_settings::mobile_ui() { 256 } else { 512 }
+        } else if cfg!(target_os = "android") {
+            if rustudio_render::gpu_caps::android_is_low_ram() { 256 } else { 512 }
+        } else if cfg!(target_os = "ios") {
+            512
         } else {
             2048
         };

@@ -2941,7 +2941,9 @@ struct ViewportPipelines {
 // channels they write, so the half-float equivalents need no shader changes.
 fn post_float_formats(device: &wgpu::Device) -> (wgpu::TextureFormat, wgpu::TextureFormat) {
     use wgpu::TextureFormat::*;
-    if device.adapter_info().backend == wgpu::Backend::Gl {
+    if cfg!(any(target_os = "android", target_os = "ios"))
+        || device.adapter_info().backend == wgpu::Backend::Gl
+    {
         (R16Float, Rg16Float)
     } else {
         (R32Float, Rg32Float)
@@ -3298,7 +3300,7 @@ impl ViewportPipelines {
         bias: wgpu::DepthBiasState,
         format: wgpu::TextureFormat,
     ) -> wgpu::RenderPipeline {
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        crate::with_shader_stack(|| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(if fs.starts_with("fs_part") || fs.starts_with("fs_decal") { part_layout } else { layout }),
             vertex: wgpu::VertexState {
@@ -3332,7 +3334,7 @@ impl ViewportPipelines {
             }),
             multiview_mask: None,
             cache: crate::pipeline_cache::current(),
-        })
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3400,7 +3402,7 @@ impl ViewportPipelines {
     fn make_cutout(&self, device: &wgpu::Device, label: &str, cull: Option<wgpu::Face>) -> wgpu::RenderPipeline {
         let fs = if self.samples > 1 { "fs_part_cutout" } else { "fs_part_cutout_test" };
         let buffers = part_vertex_buffers();
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        crate::with_shader_stack(|| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(&self.part_layout),
             vertex: wgpu::VertexState {
@@ -3438,7 +3440,7 @@ impl ViewportPipelines {
             }),
             multiview_mask: None,
             cache: crate::pipeline_cache::current(),
-        })
+        }))
     }
 
     fn build_terrain_pipeline(
@@ -3449,7 +3451,7 @@ impl ViewportPipelines {
         format: wgpu::TextureFormat,
         constants: &[(&str, f64)],
     ) -> wgpu::RenderPipeline {
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        crate::with_shader_stack(|| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(&self.terrain_layout),
             vertex: wgpu::VertexState {
@@ -3486,11 +3488,11 @@ impl ViewportPipelines {
             }),
             multiview_mask: None,
             cache: crate::pipeline_cache::current(),
-        })
+        }))
     }
 
     fn build_grass_pipeline(&self, device: &wgpu::Device, constants: &[(&str, f64)]) -> wgpu::RenderPipeline {
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        crate::with_shader_stack(|| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(if constants.is_empty() { "grass" } else { "grass-low" }),
             layout: Some(&self.terrain_layout),
             vertex: wgpu::VertexState {
@@ -3524,7 +3526,7 @@ impl ViewportPipelines {
             }),
             multiview_mask: None,
             cache: crate::pipeline_cache::current(),
-        })
+        }))
     }
 
     fn build_ssao_pipe_targets(
@@ -3534,7 +3536,7 @@ impl ViewportPipelines {
         fs: &str,
         targets: &[Option<wgpu::ColorTargetState>],
     ) -> wgpu::RenderPipeline {
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        crate::with_shader_stack(|| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(&self.ssao_pl),
             vertex: wgpu::VertexState {
@@ -3554,7 +3556,7 @@ impl ViewportPipelines {
             }),
             multiview_mask: None,
             cache: crate::pipeline_cache::current(),
-        })
+        }))
     }
 
     fn build_ssao_pipe(
@@ -3693,7 +3695,7 @@ impl ViewportPipelines {
 
     fn water_pipeline(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         let buffers = part_vertex_buffers();
-        self.water.pipeline(device, &self.shader, &buffers)
+        crate::with_shader_stack(|| self.water.pipeline(device, &self.shader, &buffers))
     }
 
     fn terrain(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
@@ -3803,6 +3805,9 @@ impl ViewportPipelines {
     /// WebGL2 / single-context / wasm32 backends compile only pipelines that
     /// are actually drawn.
     fn warm_all(&self, device: &wgpu::Device) {
+        if cfg!(any(target_os = "android", target_os = "ios")) {
+            return;
+        }
         let _ = self.opaque(device);
         let _ = self.opaque_two_sided(device);
         for s in 0..2 {
@@ -4022,7 +4027,11 @@ impl ViewportPipelines {
 /// ARB_shader_texture_image_samples, which pre-Skylake Intel drivers lack),
 /// and an OpenGL device draws one sample anyway (gpu_caps::sampled_msaa).
 fn startup_samples(caps: &crate::gpu_caps::GpuCaps) -> u32 {
-    if caps.sampled_msaa() { SAMPLES } else { 1 }
+    if cfg!(any(target_os = "android", target_os = "ios")) || !caps.sampled_msaa() {
+        1
+    } else {
+        SAMPLES
+    }
 }
 
 fn sample_slot(samples: u32) -> usize {
@@ -4122,6 +4131,9 @@ pub struct Renderer {
     tight: bool,
     /// What the GPU can do (gpu_caps.rs).
     caps: crate::gpu_caps::GpuCaps,
+    /// Sticky latch set when a multisampled (>1×) viewport target fails to
+    /// allocate so subsequent frames stay at 1× instead of retrying MSAA.
+    msaa_unavailable: bool,
     /// Bumped whenever the static instances change.
     static_gen: u64,
     /// Bumped when the static scene changes in a way the shadow casters
@@ -4701,6 +4713,10 @@ impl Renderer {
         });
         let studs_view = Self::studs_texture(device, queue, 1, 1, &[128, 128, 128, 128]);
         let materials = MaterialArrays::new(device, 1, 1, full_mat);
+        let allow_aniso = !cfg!(any(target_os = "android", target_os = "ios"))
+            && caps.downlevel.contains(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING);
+        let tex_aniso = if allow_aniso { rustudio_core::mech::TEXTURE_ANISOTROPY } else { 1 };
+        let low_aniso = if allow_aniso { 2 } else { 1 };
         let studs_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("studs"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -4710,7 +4726,7 @@ impl Renderer {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             // Also the material maps' sampler: Studio's anisotropic filter
             // at the device default (mech::TEXTURE_ANISOTROPY).
-            anisotropy_clamp: rustudio_core::mech::TEXTURE_ANISOTROPY,
+            anisotropy_clamp: tex_aniso,
             ..Default::default()
         });
         let low_material_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -4720,12 +4736,14 @@ impl Renderer {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            anisotropy_clamp: 2,
+            anisotropy_clamp: low_aniso,
             ..Default::default()
         });
         let lshadow = LightShadows::new(
             device,
-            reduced || (cfg!(target_arch = "wasm32") && rustudio_core::rustudio_settings::mobile_ui()),
+            reduced
+                || cfg!(any(target_os = "ios", target_os = "android"))
+                || (cfg!(target_arch = "wasm32") && rustudio_core::rustudio_settings::mobile_ui()),
             storage_lights,
         );
         let sun = crate::sun_shadow::SunShadows::new(device, &shadow_view);
@@ -4855,7 +4873,7 @@ impl Renderer {
             // Mipmapped and anisotropic, like Studio: finely tiled textures
             // average out at a distance instead of sparkling.
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            anisotropy_clamp: rustudio_core::mech::TEXTURE_ANISOTROPY,
+            anisotropy_clamp: tex_aniso,
             ..Default::default()
         });
         let glass_entries: Vec<_> = if tight {
@@ -5209,6 +5227,7 @@ impl Renderer {
             reduced,
             tight,
             caps,
+            msaa_unavailable: false,
             static_gen: 0,
             caster_gen: 0,
             mesh_gen: 0,
@@ -5301,7 +5320,7 @@ impl Renderer {
         // shared GL context, and wgpu-hal's context lock gives up after 1 s
         // ("Could not lock adapter context").
         let start = startup_samples(&r.caps);
-        if !cfg!(target_arch = "wasm32")
+        if !cfg!(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
             && !crate::gpu_caps::single_context_backend(device)
             && start != 1
             && std::env::var_os("RUSTUDIO_NO_PIPELINE_PREBUILD").is_none()
@@ -7226,6 +7245,9 @@ impl Renderer {
         if self.try_make_target(rs, size, samples) {
             return;
         }
+        if samples > 1 {
+            self.msaa_unavailable = true;
+        }
         // Reclaim optional mip caches, inactive sample-count passes, and old
         // full-res targets so the 1× fallback allocation actually has room.
         for pass in self.world_gui.iter_mut().flatten() {
@@ -7469,8 +7491,11 @@ impl Renderer {
                 }
             }
         }
-        let pass = self.world_gui[slot]
-            .get_or_insert_with(|| crate::world_gui::WorldGuiPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, t.samples));
+        let pass = self.world_gui[slot].get_or_insert_with(|| {
+            crate::with_shader_stack(|| {
+                crate::world_gui::WorldGuiPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, t.samples)
+            })
+        });
         pass.font_texture_update = Some(font_texture_update);
         pass.sun_atlas = self.sun.atlas_view.clone();
         pass.sun_grid = self.lightgrid_view.clone();
@@ -7837,10 +7862,14 @@ impl Renderer {
         if samples == 2 && !supports_two_samples(rs) {
             samples = 1;
         }
-        // (no multisampled textures to sample on OpenGL: gpu_caps.rs; also
-        // stay at 1× once VRAM has hit OOM so Automatic quality never triggers
-        // a 4× MSAA target reallocation that fails)
-        if !self.caps.sampled_msaa() || crate::gpu_health::oom_seen() {
+        // (no multisampled textures to sample on OpenGL/mobile: gpu_caps.rs; also
+        // stay at 1× once VRAM has hit OOM or an MSAA target allocation failed so
+        // Automatic/manual quality never retries a failing MSAA reallocation)
+        if cfg!(any(target_os = "ios", target_os = "android"))
+            || !self.caps.sampled_msaa()
+            || self.msaa_unavailable
+            || crate::gpu_health::oom_seen()
+        {
             samples = 1;
         }
         self.ensure_target(rs, size, samples);
@@ -8121,7 +8150,7 @@ impl Renderer {
         };
         // Each shadowed light's position and reach (its range around the
         // whole emitting rectangle, as its shadow pass below).
-        let lit_reach: Vec<(Vec3, f32)> = if self.reduced {
+        let lit_reach: Vec<(Vec3, f32)> = if self.reduced || self.lshadow.disabled {
             Vec::new()
         } else {
             frame.lights[..frame.lights.len().min(rustudio_core::mech::MAX_LIGHTS)]
@@ -8487,15 +8516,18 @@ impl Renderer {
                     None => (&self.globals_layout, &self.globals_bg),
                 };
                 let clouds = self.clouds[cloud_slot].get_or_insert_with(|| {
-                    crate::clouds::CloudsGpu::new(
-                        device,
-                        queue,
-                        globals_layout,
-                        &shader_source(self.reduced, self.tight, self.caps.storage_buffers(), full_mat_params(&self.caps)),
-                        SCENE_FORMAT,
-                        DEPTH_FORMAT,
-                        samples,
-                    )
+                    let src = shader_source(self.reduced, self.tight, self.caps.storage_buffers(), full_mat_params(&self.caps));
+                    crate::with_shader_stack(|| {
+                        crate::clouds::CloudsGpu::new(
+                            device,
+                            queue,
+                            globals_layout,
+                            &src,
+                            SCENE_FORMAT,
+                            DEPTH_FORMAT,
+                            samples,
+                        )
+                    })
                 });
                 clouds.encode(device, queue, &mut encoder, globals_bg, look, -frame.globals.sun_dir[1], target.size);
             }
@@ -8506,6 +8538,9 @@ impl Renderer {
             }
         }
         crate::gpu_timing::mark(&mut encoder, "gpu: clouds");
+        if frame.shadows {
+            self.sun.clear_atlas_if_needed(&mut encoder);
+        }
         let r_scope = rustudio_core::bench::scope("r_sun_encode");
         for (ci, cascade) in frame.sun_cascades.iter().enumerate() {
             if !sun_due[ci] {
@@ -8704,12 +8739,12 @@ impl Renderer {
             };
             // This frame's moving parts and the grass (its blades depend on
             // the camera's distance).
-            let draw_moving = |pass: &mut wgpu::RenderPass| {
+            let draw_moving = |pass: &mut wgpu::RenderPass, include_skinned_static: bool| {
                 cast_bound.set(UNBOUND);
                 pass.set_pipeline(&self.shadow);
                 pass.set_bind_group(0, &self.shadow_globals_bg, &[]);
                 self.sun.bind(pass, ci);
-                if ci > 0 && SunCache::on() {
+                if include_skinned_static {
                     pass.set_vertex_buffer(1, self.static_buf.slice(..));
                     for r in shadow_ranges.iter().filter(|r| skinned(r.0)) {
                         cast(pass, r.0, r.1..r.2);
@@ -8719,7 +8754,7 @@ impl Renderer {
                 for r in &moving_ranges {
                     cast(pass, r.0, r.1..r.2);
                 }
-                if ci > 0 && SunCache::on() && !shadow_cutout_ranges.is_empty() {
+                if include_skinned_static && !shadow_cutout_ranges.is_empty() {
                     pass.set_vertex_buffer(1, self.static_buf.slice(..));
                     cast_cutout_list(pass, &shadow_cutout_ranges, Some(true));
                 }
@@ -8731,7 +8766,8 @@ impl Renderer {
             };
             // Cascade 0 follows the camera (redrawn every frame anyway, and
             // small); 1..3 snap and hold still.
-            if ci > 0 && SunCache::on() {
+            let mut used_cache = false;
+            if ci > 0 && self.sun_cache.enabled() {
                 let key = {
                     use std::hash::{Hash, Hasher};
                     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -8743,26 +8779,30 @@ impl Renderer {
                     cascade.centre.to_array().map(f32::to_bits).hash(&mut h);
                     h.finish()
                 };
-                let slot = self.sun_cache.slot(device, ci, side);
-                if slot.key != Some(key) {
-                    slot.key = Some(key);
-                    slot.planes = [sp[0], sp[1], sp[2], sp[3]];
-                    rustudio_core::bench::add("sun_cache_redraw", 0.0, 1);
-                    let mut pass = depth_pass(&mut encoder, &slot.view, "sun cascade static casters");
-                    draw_static(&mut pass, false);
-                    drop(pass);
-                    crate::gpu_timing::mark(&mut encoder, "gpu: sun cache redraw");
+                if let Some(slot) = self.sun_cache.slot(device, ci, side) {
+                    if slot.key != Some(key) {
+                        slot.key = Some(key);
+                        slot.planes = [sp[0], sp[1], sp[2], sp[3]];
+                        rustudio_core::bench::add("sun_cache_redraw", 0.0, 1);
+                        let mut pass = depth_pass(&mut encoder, &slot.view, "sun cascade static casters");
+                        draw_static(&mut pass, false);
+                        drop(pass);
+                        crate::gpu_timing::mark(&mut encoder, "gpu: sun cache redraw");
+                    }
+                    if let (Some(pipe), Some(slot)) = (self.sun_cache.pipe.as_ref(), self.sun_cache.slots[ci].as_ref()) {
+                        let mut pass = depth_pass(&mut encoder, &self.shadow_view, "sun shadow cascade");
+                        pass.set_pipeline(pipe);
+                        pass.set_bind_group(0, &slot.bg, &[]);
+                        pass.draw(0..3, 0..1);
+                        draw_moving(&mut pass, true);
+                        used_cache = true;
+                    }
                 }
-                let slot = self.sun_cache.slots[ci].as_ref().expect("sun cache slot");
-                let mut pass = depth_pass(&mut encoder, &self.shadow_view, "sun shadow cascade");
-                pass.set_pipeline(&self.sun_cache.pipe);
-                pass.set_bind_group(0, &slot.bg, &[]);
-                pass.draw(0..3, 0..1);
-                draw_moving(&mut pass);
-            } else {
+            }
+            if !used_cache {
                 let mut pass = depth_pass(&mut encoder, &self.shadow_view, "sun shadow cascade");
                 draw_static(&mut pass, true);
-                draw_moving(&mut pass);
+                draw_moving(&mut pass, false);
             }
             crate::gpu_timing::mark(&mut encoder, if ci == 0 { "gpu: sun cascade 0 draw" } else { "gpu: sun cascade 1-3 draw" });
             self.sun.blur(&mut encoder, cascade, ci);
@@ -10027,8 +10067,8 @@ impl Renderer {
 /// Place B redrew 1.3M static caster triangles a frame, Studio's Play drew
 /// 60-68k (stats().ShadowsTriangleCount). RUSTUDIO_SHADOW_CACHE=0: off.
 struct SunCache {
-    bgl: wgpu::BindGroupLayout,
-    pipe: wgpu::RenderPipeline,
+    bgl: Option<wgpu::BindGroupLayout>,
+    pipe: Option<wgpu::RenderPipeline>,
     slots: [Option<SunCacheSlot>; crate::sun_shadow::CASCADES],
 }
 
@@ -10043,11 +10083,28 @@ struct SunCacheSlot {
 
 impl SunCache {
     fn on() -> bool {
+        if cfg!(any(target_os = "ios", target_os = "android")) {
+            return false;
+        }
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var("RUSTUDIO_SHADOW_CACHE").ok().as_deref() != Some("0"))
     }
 
+    fn enabled(&self) -> bool {
+        self.pipe.is_some()
+    }
+
     fn new(device: &wgpu::Device) -> Self {
+        // Mobile GPUs and OpenGL/GLES backends skip the cached-depth restore
+        // pass (`@builtin(frag_depth)` breaks early-Z / TBDR depth compression
+        // and triggers validation/driver bugs on PowerVR & GLES).
+        if !Self::on() || device.adapter_info().backend == wgpu::Backend::Gl {
+            return SunCache {
+                bgl: None,
+                pipe: None,
+                slots: std::array::from_fn(|_| None),
+            };
+        }
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sun cache"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -10101,7 +10158,7 @@ fn fs(@builtin(position) p: vec4<f32>) -> @builtin(frag_depth) f32 {
             multiview_mask: None,
             cache: crate::pipeline_cache::current(),
         });
-        SunCache { bgl, pipe, slots: std::array::from_fn(|_| None) }
+        SunCache { bgl: Some(bgl), pipe: Some(pipe), slots: std::array::from_fn(|_| None) }
     }
 
     /// Drops the cached cascades that one of these changed casters reaches.
@@ -10116,8 +10173,11 @@ fn fs(@builtin(position) p: vec4<f32>) -> @builtin(frag_depth) f32 {
     }
 
     /// Cascade `ci`'s slot, at least `side` texels square.
-    fn slot(&mut self, device: &wgpu::Device, ci: usize, side: u32) -> &mut SunCacheSlot {
+    fn slot(&mut self, device: &wgpu::Device, ci: usize, side: u32) -> Option<&mut SunCacheSlot> {
+        let bgl = self.bgl.as_ref()?;
         if self.slots[ci].as_ref().is_none_or(|s| s.side < side) {
+            let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
             let tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("sun cascade cache"),
                 size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
@@ -10131,12 +10191,22 @@ fn fs(@builtin(position) p: vec4<f32>) -> @builtin(frag_depth) f32 {
             let view = tex.create_view(&Default::default());
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("sun cache"),
-                layout: &self.bgl,
+                layout: bgl,
                 entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }],
             });
+            let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+            let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+            if let Some(err) = oom_err {
+                crate::gpu_health::mark_oom("sun cascade cache", &err.to_string());
+                return None;
+            }
+            if let Some(err) = val_err {
+                log::warn!(target: "rustudio::gpu", "sun cascade cache allocation failed ({side}x{side}): {err}");
+                return None;
+            }
             self.slots[ci] = Some(SunCacheSlot { planes: [glam::Vec4::ZERO; 4], side, view, bg, key: None });
         }
-        self.slots[ci].as_mut().expect("sun cache slot")
+        self.slots[ci].as_mut()
     }
 }
 
@@ -12135,7 +12205,9 @@ mod gles_shader_tests {
             "fs_part_enc",
             "fs_part_cutout_test",
             "fs_part_opaque_low",
+            "fs_part_opaque_shadowed",
             "fs_decal_low_enc",
+            "fs_decal_low_shadowed_enc",
             "fs_terrain",
             "fs_terrain_enc",
             "fs_grass",

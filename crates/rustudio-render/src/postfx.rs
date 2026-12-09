@@ -301,11 +301,11 @@ struct PostFxDofTargets {
     bg_dof_resolve_q: [wgpu::BindGroup; 3],
     // ImageProcess bind groups for scene_idx 1 & 2 ([idx-1][bloom_slot][sr_on])
     bg_image_process: [[[wgpu::BindGroup; 2]; 3]; 2],
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    #[cfg_attr(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")), allow(dead_code))]
     owned_textures: Vec<wgpu::Texture>,
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
 impl Drop for PostFxDofTargets {
     fn drop(&mut self) {
         for t in &self.owned_textures {
@@ -345,11 +345,11 @@ pub(crate) struct PostFxTargets {
     bg_fx_comp: [[wgpu::BindGroup; 2]; 3],
     // ImageProcess bind groups for scene_idx == 0 ([bloom_slot 0..3][sr_on 0..2])
     bg_image_process_hdr: [[wgpu::BindGroup; 2]; 3],
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    #[cfg_attr(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")), allow(dead_code))]
     owned_textures: Vec<wgpu::Texture>,
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
 impl Drop for PostFxTargets {
     fn drop(&mut self) {
         for t in &self.bloom_textures {
@@ -409,7 +409,8 @@ pub struct PostFx {
     // Non-depth pipelines
     bloom_extract: wgpu::RenderPipeline,
     bloom_down: wgpu::RenderPipeline,
-    bloom_up: wgpu::RenderPipeline,
+    bloom_up: Option<wgpu::RenderPipeline>,
+    bloom_filterable: bool,
     sunrays_march: wgpu::RenderPipeline,
     sunrays_radial: wgpu::RenderPipeline,
     blur_down: wgpu::RenderPipeline,
@@ -704,7 +705,36 @@ impl PostFx {
 
         let bloom_extract = make_pipe("postfx bloom extract", "fs_bloom_extract", hdr_format, None);
         let bloom_down = make_pipe("postfx bloom down", "fs_bloom_down", hdr_format, None);
-        let bloom_up = make_pipe("postfx bloom up", "fs_bloom_up", hdr_format, additive);
+        let (bloom_blendable, bloom_filterable) = if hdr_format == wgpu::TextureFormat::Rgba16Float {
+            match crate::gpu_caps::rgba16f_format_flags() {
+                Some(flags) => (
+                    flags.contains(wgpu::TextureFormatFeatureFlags::BLENDABLE),
+                    flags.contains(wgpu::TextureFormatFeatureFlags::FILTERABLE),
+                ),
+                None => (true, true),
+            }
+        } else {
+            (true, true)
+        };
+        let bloom_up = if bloom_blendable && bloom_filterable {
+            let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let pipe = make_pipe("postfx bloom up", "fs_bloom_up", hdr_format, additive);
+            if let Some(err) = crate::gpu_caps::pop_error_scope(val_scope) {
+                log::warn!(
+                    target: "rustudio::gpu",
+                    "postfx bloom_up pipeline unsupported for {hdr_format:?}, disabling bloom: {err}"
+                );
+                None
+            } else {
+                Some(pipe)
+            }
+        } else {
+            log::info!(
+                target: "rustudio::gpu",
+                "postfx bloom disabled for {hdr_format:?} (blendable={bloom_blendable}, filterable={bloom_filterable})"
+            );
+            None
+        };
         let sunrays_march = make_pipe("postfx sunrays march", "fs_sunrays_march", hdr_format, None);
         let sunrays_radial = make_pipe("postfx sunrays radial", "fs_sunrays_radial", hdr_format, None);
         let blur_down = make_pipe("postfx blur down", "fs_blur_down", hdr_format, None);
@@ -742,6 +772,7 @@ impl PostFx {
             bloom_extract,
             bloom_down,
             bloom_up,
+            bloom_filterable,
             sunrays_march,
             sunrays_radial,
             blur_down,
@@ -1779,9 +1810,16 @@ impl PostFx {
         }
 
         // ----------------------------------------------------------- Stage 2: Bloom
-        let bloom_on = !bypass && params.bloom_allowed && params.bloom_intensity > 0.0001;
+        let bloom_on = !bypass
+            && params.bloom_allowed
+            && params.bloom_intensity > 0.0001
+            && self.bloom_filterable
+            && self.bloom_up.is_some();
         let mut bloom_slot: usize = 0; // 0 = black, 1 = bloom[0] (HQ), 2 = bloom[2] (LQ)
         if bloom_on {
+            let Some(ref bloom_up) = self.bloom_up else {
+                unreachable!("bloom_on requires bloom_up pipeline");
+            };
             let (start_level, levels, lod) =
                 studio_bloom_schedule(size, params.bloom_size, params.post_fx_tier);
             for i in start_level..levels {
@@ -1829,7 +1867,7 @@ impl PostFx {
                 draw_pass(
                     encoder,
                     "postfx bloom up",
-                    &self.bloom_up,
+                    bloom_up,
                     &t.bloom_views[i],
                     load,
                     &self.uniform_bg,

@@ -13308,9 +13308,9 @@ mod weld_offset_tests {
             assert(folder:FindFirstChild("ContentProvider") == nil, "only on DataModel")
             local ok_f = pcall(function() return folder.ContentProvider end)
             assert(not ok_f, "folder.ContentProvider errors")
-            assert(UserSettings().GameSettings.SavedQualityLevel == Enum.SavedQualitySetting.QualityLevel10, "SavedQualityLevel default")
+            assert(UserSettings().GameSettings.SavedQualityLevel == Enum.SavedQualitySetting.Automatic, "SavedQualityLevel default")
             local ok_setql, err_setql = pcall(function()
-                UserSettings().GameSettings.SavedQualityLevel = Enum.SavedQualitySetting.Automatic
+                UserSettings().GameSettings.SavedQualityLevel = Enum.SavedQualitySetting.QualityLevel10
             end)
             assert(not ok_setql and string.find(err_setql, "lacking capability RobloxScript"),
                 "SavedQualityLevel write denied from identity 2: " .. tostring(err_setql))
