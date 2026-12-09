@@ -40,7 +40,10 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
 import android.view.inputmethod.TextAttribute;
+import android.widget.Toast;
 
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -1317,6 +1320,44 @@ public class RustudioActivity extends NativeActivity {
         }
     }
 
+    private void showToast(final String message) {
+        if (message == null || message.isEmpty()) {
+            return;
+        }
+        runOnUiThread(() -> {
+            try {
+                Toast.makeText(RustudioActivity.this, message, Toast.LENGTH_LONG).show();
+            } catch (Exception e) {
+                Log.w(TAG, "showToast failed", e);
+            }
+        });
+    }
+
+    private OutputStream openSafOutputStream(Uri dstUri) throws IOException {
+        try {
+            OutputStream out = getContentResolver().openOutputStream(dstUri, "wt");
+            if (out != null) {
+                return out;
+            }
+        } catch (IllegalArgumentException | UnsupportedOperationException | IOException firstErr) {
+            Log.w(TAG, "openOutputStream(\"wt\") failed for " + dstUri + ", retrying with \"w\"", firstErr);
+            try {
+                OutputStream out = getContentResolver().openOutputStream(dstUri, "w");
+                if (out != null) {
+                    return out;
+                }
+            } catch (IllegalArgumentException | UnsupportedOperationException | IOException secondErr) {
+                Log.w(TAG, "openOutputStream(\"w\") failed for " + dstUri + ", retrying default mode", secondErr);
+                OutputStream out = getContentResolver().openOutputStream(dstUri);
+                if (out != null) {
+                    return out;
+                }
+                throw new IOException("Unable to open SAF destination stream: " + secondErr.getMessage(), secondErr);
+            }
+        }
+        throw new IOException("ContentResolver returned null OutputStream for " + dstUri);
+    }
+
     private void flushStagedExportToUri(File stageDir, File primary, String expectedStem, Uri dstUri) {
         long deadline = System.currentTimeMillis() + 300_000L;
         File ready = null;
@@ -1325,8 +1366,9 @@ public class RustudioActivity extends NativeActivity {
         int stablePolls = 0;
         while (System.currentTimeMillis() < deadline) {
             try {
-                Thread.sleep(200L);
+                Thread.sleep(150L);
             } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
                 return;
             }
             File[] files = stageDir.listFiles();
@@ -1335,18 +1377,33 @@ public class RustudioActivity extends NativeActivity {
             }
             boolean hasTmp = false;
             File candidate = primary.isFile() && primary.length() > 0 ? primary : null;
+            File fallbackCandidate = null;
+            int regularCount = 0;
             for (File f : files) {
                 if (!f.isFile()) {
                     continue;
                 }
                 String n = f.getName();
-                if (n.endsWith(".tmp")) {
+                if (n.endsWith(".tmp") || n.startsWith(".rustudio_")) {
                     hasTmp = true;
-                } else if (candidate == null && f.length() > 0 && n.startsWith(expectedStem)) {
-                    candidate = f;
+                } else if (!n.startsWith(".")) {
+                    regularCount++;
+                    if (f.length() > 0) {
+                        if (candidate == null && n.startsWith(expectedStem)) {
+                            candidate = f;
+                        }
+                        if (fallbackCandidate == null) {
+                            fallbackCandidate = f;
+                        }
+                    }
                 }
             }
+            if (candidate == null && regularCount == 1 && fallbackCandidate != null) {
+                candidate = fallbackCandidate;
+            }
             if (hasTmp || candidate == null) {
+                prevLen = -1L;
+                prevMod = -1L;
                 stablePolls = 0;
                 continue;
             }
@@ -1354,7 +1411,7 @@ public class RustudioActivity extends NativeActivity {
             long mod = candidate.lastModified();
             if (len > 0 && len == prevLen && mod == prevMod) {
                 stablePolls++;
-                if (stablePolls >= 2) {
+                if (stablePolls >= 3) {
                     ready = candidate;
                     break;
                 }
@@ -1365,35 +1422,68 @@ public class RustudioActivity extends NativeActivity {
             }
         }
         if (ready == null) {
+            Log.w(TAG, "Timed out waiting for staged export in " + stageDir);
+            File[] remaining = stageDir.listFiles();
+            if (remaining == null || remaining.length == 0) {
+                stageDir.delete();
+            }
             return;
         }
-        OutputStream out = null;
+
+        final long expectedBytes = ready.length();
+        long copiedBytes = 0L;
         try {
-            try {
-                out = getContentResolver().openOutputStream(dstUri, "wt");
-            } catch (Exception ignored) {
-                out = getContentResolver().openOutputStream(dstUri);
-            }
-            if (out == null) {
-                return;
-            }
-            try (InputStream in = new java.io.FileInputStream(ready)) {
+            try (InputStream in = new BufferedInputStream(new FileInputStream(ready), 65536);
+                 OutputStream rawOut = openSafOutputStream(dstUri);
+                 OutputStream out = new BufferedOutputStream(rawOut, 65536)) {
                 byte[] buf = new byte[65536];
                 int n;
                 while ((n = in.read(buf)) > 0) {
                     out.write(buf, 0, n);
+                    copiedBytes += n;
                 }
                 out.flush();
+                rawOut.flush();
+                if (rawOut instanceof FileOutputStream) {
+                    try {
+                        ((FileOutputStream) rawOut).getFD().sync();
+                    } catch (IOException ignored) {
+                    }
+                }
+                if (copiedBytes <= 0L || copiedBytes != expectedBytes) {
+                    throw new IOException(
+                        "Incomplete SAF write: copied " + copiedBytes + " of " + expectedBytes + " bytes"
+                    );
+                }
             }
-        } catch (Exception e) {
-            Log.e(TAG, "Failed to flush staged export to SAF URI " + dstUri, e);
-        } finally {
-            if (out != null) {
+            Log.i(TAG, "Flushed staged export (" + copiedBytes + " bytes) to " + dstUri);
+            if (!ready.delete()) {
+                Log.w(TAG, "Could not delete staged export file " + ready);
+            }
+            File[] remaining = stageDir.listFiles();
+            if (remaining == null || remaining.length == 0) {
+                stageDir.delete();
+            }
+        } catch (IOException e) {
+            Log.e(TAG, "IOException flushing staged export to SAF URI " + dstUri, e);
+            if (copiedBytes == 0L) {
                 try {
-                    out.close();
+                    DocumentsContract.deleteDocument(getContentResolver(), dstUri);
                 } catch (Exception ignored) {
                 }
             }
+            String detail = e.getMessage() != null ? e.getMessage() : "I/O error";
+            showToast("Save to File failed: " + detail);
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to flush staged export to SAF URI " + dstUri, e);
+            if (copiedBytes == 0L) {
+                try {
+                    DocumentsContract.deleteDocument(getContentResolver(), dstUri);
+                } catch (Exception ignored) {
+                }
+            }
+            String detail = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+            showToast("Save to File failed: " + detail);
         }
     }
 

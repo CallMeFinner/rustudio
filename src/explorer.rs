@@ -1688,6 +1688,12 @@ impl Editor {
             item(ui, "Show Orientation Indicator", false);
             ui.separator();
             item(ui, "Convert to Package", false);
+            if touch {
+                if item(ui, "Save to Roblox…", true) {
+                    actions.push(RowAction::SaveSelectionToRoblox);
+                    ui.close();
+                }
+            }
             ui.menu_button("Save / Export", |ui| {
                 if item(ui, "Save to Roblox…", true) {
                     actions.push(RowAction::SaveSelectionToRoblox);

@@ -554,11 +554,17 @@ impl Editor {
             }
             a if a.starts_with("character:") => self.character_action(&a["character:".len()..]),
             // "Save to File": a place from Roblox goes to a file too (Ctrl+S
-            // saves it to Roblox).
+            // saves it to Roblox). On Android and web, `doc.path` points into an
+            // ephemeral SAF staging / app-private directory, so always route to
+            // `save_as()` instead of writing into a dead `Exports/saf_*` folder.
+            #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+            "save" => self.save_as(),
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
             "save" if self.game.doc.cloud.is_some() || self.live_team_create_ids().is_some() => match self.game.doc.path.clone() {
                 Some(p) => self.save_to(p),
                 None => self.save_as(),
             },
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
             "save" => self.save(),
             "save_as" => self.save_as(),
             "save_roblox" | "save_roblox_as" | "publish" | "publish_as" => {

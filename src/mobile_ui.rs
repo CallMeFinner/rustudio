@@ -1132,6 +1132,20 @@ impl DynamicThumbstickState {
         }
     }
 
+    /// Diameter of the idle pre-first-touch `startImage` outer ring, or `0.0`
+    /// while/after dragging (`touch_moved`) so no black origin bubble ever
+    /// paints over `s_pos` or the 7 trailing white middle dots.
+    pub(crate) fn start_disc_size(&self, metrics: &DynamicThumbstickMetrics) -> f32 {
+        if self.is_first_touch {
+            metrics.outer_ring_size
+        } else if self.touch_moved {
+            0.0
+        } else {
+            let sz = metrics.outer_ring_size * (1.0 - self.first_touch_morph());
+            if sz > 0.5 { sz } else { 0.0 }
+        }
+    }
+
     /// Current activation-zone background flash alpha (`0.0..=0.35`).
     pub(crate) fn bg_flash_alpha(&self) -> f32 {
         let Some(el) = self.bg_flash_elapsed else {
@@ -2392,6 +2406,21 @@ struct LivePlayPillActions {
     toggle_editor_ui: bool,
 }
 
+fn has_hardware_keyboard() -> bool {
+    #[cfg(target_os = "ios")]
+    {
+        return rustudio_core::ios_ffi::has_hardware_keyboard();
+    }
+    #[cfg(target_os = "android")]
+    {
+        return rustudio_core::android_ffi::has_hardware_keyboard();
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        false
+    }
+}
+
 impl Editor {
     /// Resets per-frame touch fly state and draws the Edit-mode dynamic fly
     /// joystick + right-thumb Up/Down altitude buttons.
@@ -2419,6 +2448,7 @@ impl Editor {
         if self.game.play_game_input()
             || (mobile_on && self.mobile_client_playing())
             || (mobile_on && !self.mobile_ui.show_fly_pad && !customizing)
+            || (mobile_on && has_hardware_keyboard() && !customizing)
             || (desktop_on && self.ui.viewport_hidden)
         {
             self.mobile_ui.joystick_touch = None;
@@ -3251,23 +3281,27 @@ impl Editor {
                                         }
                                     }
 
-                                    // ZIndex 10: `startImage` shrinks to 0 during the 0.5s first-touch morph.
-                                    let start_sz = dyn_metrics.outer_ring_size * (1.0 - morph);
+                                    // Pre-drag first-touch idle ring smoothly fades/shrinks at `rest_center`
+                                    // without ever snapping over `s_pos` or the 7 trailing white dots while
+                                    // dragging (`ds.touch_moved == true` -> `start_disc_size == 0.0`).
+                                    let start_sz = ds.start_disc_size(&dyn_metrics);
                                     if start_sz > 0.5 && fade > 0.004 {
-                                        let a = (255.0 * fade * vis_mul)
+                                        let a = (255.0 * fade * (1.0 - morph) * vis_mul)
                                             .round()
                                             .clamp(0.0, 255.0)
                                             as u8;
-                                        let start_rect = Rect::from_center_size(
-                                            s_pos,
-                                            Vec2::splat(start_sz),
-                                        );
-                                        p.image(
-                                            disc_tex.id(),
-                                            start_rect,
-                                            uv,
-                                            Color32::from_rgba_unmultiplied(0, 0, 0, a),
-                                        );
+                                        if a > 0 {
+                                            let start_rect = Rect::from_center_size(
+                                                rest_center + j_slide,
+                                                Vec2::splat(start_sz),
+                                            );
+                                            p.image(
+                                                disc_tex.id(),
+                                                start_rect,
+                                                uv,
+                                                Color32::from_rgba_unmultiplied(0, 0, 0, a),
+                                            );
+                                        }
                                     }
 
                                     // ZIndex 10: `endImage` tracks exact finger position, morphs
@@ -9172,7 +9206,7 @@ impl Editor {
             return;
         }
         let w = 236.0;
-        let est_h = if pop.hit_part.is_some() { 200.0 } else { 196.0 };
+        let est_h = if pop.hit_part.is_some() { 236.0 } else { 196.0 };
         // Position safely ABOVE the thumb so the user's finger doesn't occlude the menu.
         let x = (pop.screen_pos.x - w * 0.5)
             .clamp(screen.min.x + insets[0].max(8.0), (screen.max.x - insets[2].max(8.0) - w).max(screen.min.x + 8.0));
@@ -9181,6 +9215,7 @@ impl Editor {
 
         let mut close = false;
         let mut run_act: Option<MobileAction> = None;
+        let mut save_sel_to_roblox = false;
         let mut insert_cls: Option<&'static str> = None;
 
         egui::Area::new(egui::Id::new("mobile_touch_context_popover"))
@@ -9277,6 +9312,20 @@ impl Editor {
                         if ui.add_sized([210.0, 30.0], comment_btn).clicked() {
                             self.part_comments.open_composer(part_ref);
                             close = true;
+                        }
+                        if !self.game.doc.selection.is_empty() {
+                            ui.add_space(6.0);
+                            let save_roblox_btn = egui::Button::new(
+                                RichText::new("Save to Roblox…")
+                                    .size(12.0)
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(glass_ink(20))
+                            .corner_radius(9.0);
+                            if ui.add_sized([210.0, 30.0], save_roblox_btn).clicked() {
+                                save_sel_to_roblox = true;
+                                close = true;
+                            }
                         }
                         ui.add_space(6.0);
                         let del_btn = egui::Button::new(
@@ -9393,6 +9442,10 @@ impl Editor {
 
         if let Some(act) = run_act {
             self.execute_mobile_action(ctx, act);
+        }
+        if save_sel_to_roblox {
+            android_bridge::haptic(HapticKind::Click);
+            self.save_selection_to_roblox();
         }
         if let Some(cls) = insert_cls {
             if cls == "__box_select__" {
@@ -12624,6 +12677,7 @@ impl Editor {
                                 let mut action: Option<&str> = None;
                                 let mut close = false;
                                 let mut enter_custom = false;
+                                let mut save_selection_to_roblox = false;
                                 let gap = 6.0;
                                 let col_w = ((inner_w - gap) / 2.0).floor().max(110.0);
 
@@ -12684,6 +12738,13 @@ impl Editor {
                                             }
                                             if menu_tile(ui, col_w, th, "upload", "Publish") {
                                                 action = Some("publish");
+                                                close = true;
+                                            }
+                                        });
+                                        let has_sel = !self.game.doc.selection.is_empty();
+                                        ui.add_enabled_ui(has_sel, |ui| {
+                                            if menu_tile(ui, inner_w, th, "cloud-upload", "Save Selection to Roblox…") {
+                                                save_selection_to_roblox = true;
                                                 close = true;
                                             }
                                         });
@@ -13343,6 +13404,10 @@ impl Editor {
                                 if enter_custom {
                                     android_bridge::haptic(HapticKind::Heavy);
                                     self.enter_customize_mode();
+                                }
+                                if save_selection_to_roblox {
+                                    android_bridge::haptic(HapticKind::Click);
+                                    self.save_selection_to_roblox();
                                 }
                                 if let Some(a) = action {
                                     self.ui_action(ctx, a);
@@ -14040,14 +14105,19 @@ mod tests {
         let mut st = DynamicThumbstickState::default();
         assert!(st.is_first_touch);
         assert_eq!(st.first_touch_morph(), 0.0);
+        assert!((st.start_disc_size(&m) - m.outer_ring_size).abs() < 1e-4);
         st.on_touch_began(Pos2::new(100.0, 200.0), false);
         assert!(!st.is_first_touch);
+        // Once the finger drags (`touch_moved`), no origin bubble may paint over the trailing dots.
         st.on_touch_moved(Pos2::new(100.0, 200.0), Pos2::new(140.0, 200.0));
         assert!(st.touch_moved);
+        assert_eq!(st.start_disc_size(&m), 0.0);
         st.step(0.25);
         assert!(st.first_touch_morph() > 0.7);
         assert!(st.fade_alpha > 0.99);
+        assert_eq!(st.start_disc_size(&m), 0.0);
         st.on_touch_ended();
+        assert_eq!(st.start_disc_size(&m), 0.0);
         st.step(0.20);
         assert!(st.fade_alpha < 0.01);
 

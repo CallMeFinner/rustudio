@@ -1569,6 +1569,18 @@ impl Editor {
         if crate::project::name_of(&path).ends_with(".project.json") {
             return self.open_project(&path);
         }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let dropped_prev_for_ram = if Document::kind_for(&path).is_some() && path.is_file() {
+            // Free the previous place's DOM and render caches before decoding
+            // the new file so low-RAM mobile devices never hold both in memory.
+            self.game.edit_audio.reset();
+            self.game.reset_place_caches();
+            self.game.doc = Document::placeholder();
+            rustudio_core::heap::trim();
+            true
+        } else {
+            false
+        };
         match Document::open(&path) {
             Ok(d) => {
                 let n = d.dom.descendants().count();
@@ -1578,9 +1590,22 @@ impl Editor {
                 self.info(format!("Opened {} ({n} instances)", path.display()));
             }
             Err(e) => {
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                if dropped_prev_for_ram {
+                    self.set_document(Document::new_place());
+                }
                 let msg = format!("Could not open {}: {e}", path.display());
                 self.start.open_error = Some(msg.clone());
                 self.error(msg);
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                self.show_mobile_toast(
+                    "alert-triangle",
+                    format!("Could not open {name}: {e}"),
+                    crate::mobile_ui::ActionToastTone::Warning,
+                );
             }
         }
     }
@@ -1828,6 +1853,11 @@ impl Editor {
                                     clean.push_str(".rbxm");
                                 } else if trimmed.starts_with(b"<roblox") {
                                     clean.push_str(".rbxmx");
+                                } else if !trimmed.is_empty()
+                                    && !trimmed.contains(&0)
+                                    && std::str::from_utf8(trimmed).is_ok()
+                                {
+                                    clean.push_str(".lua");
                                 } else {
                                     let msg = format!(
                                         "Import Local Plugin: {name} is not a .lua, .luau, .rbxm, or .rbxmx file"
@@ -1874,7 +1904,20 @@ impl Editor {
         match purpose {
             Purpose::OpenPlace => self.open_path(path),
             Purpose::OpenFolder => self.open_folder(path, true),
-            Purpose::SaveAs => self.save_to(path),
+            Purpose::SaveAs => {
+                let mut target = path;
+                if Document::kind_for(&target).is_none() {
+                    let ext = match self.game.doc.kind {
+                        rustudio_core::doc::DocKind::Place => "rbxl",
+                        rustudio_core::doc::DocKind::Model => "rbxm",
+                    };
+                    let mut os = target.into_os_string();
+                    os.push(".");
+                    os.push(ext);
+                    target = PathBuf::from(os);
+                }
+                self.save_to(target);
+            }
             Purpose::InsertModel => self.insert_model_file(path),
             Purpose::SaveSelection { selection, document } => {
                 if self.game.doc.id != document {
@@ -1978,9 +2021,9 @@ impl Editor {
         }
         // A local copy of a Team Create place saves to a file.
         if self.game.doc.cloud.as_ref().is_some_and(|o| o.local_copy) {
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(any(target_arch = "wasm32", target_os = "android"))]
             return self.save_as();
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
             return match self.game.doc.path.clone() {
                 Some(p) => self.save_to(p),
                 None => self.save_as(),
@@ -2098,12 +2141,37 @@ impl Editor {
 
     pub fn save_to(&mut self, p: PathBuf) {
         self.game.sync_camera_to_doc();
+        #[cfg(target_os = "android")]
+        let prev_path = self.game.doc.path.clone();
         match self.with_restored_anim_pose(|ed| ed.game.doc.save_to(&p)) {
             Ok(()) => {
+                #[cfg(target_os = "android")]
+                if p.to_string_lossy().contains("Exports/saf_") {
+                    // Android SAF exports stage into an ephemeral dir that
+                    // RustudioActivity deletes once flushed; don't leave
+                    // doc.path pointing at the deleted staging folder.
+                    self.game.doc.path = prev_path.filter(|old| !old.to_string_lossy().contains("Exports/saf_"));
+                }
                 self.save_camera_state_now();
                 self.system(format!("Saved to '{}'", p.display()));
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "file".into());
+                self.show_mobile_toast(
+                    "device-floppy",
+                    format!("Saved {name}"),
+                    crate::mobile_ui::ActionToastTone::Success,
+                );
             }
-            Err(e) => self.error(format!("Save failed: {e}")),
+            Err(e) => {
+                self.error(format!("Save failed: {e}"));
+                self.show_mobile_toast(
+                    "alert-triangle",
+                    format!("Save failed: {e}"),
+                    crate::mobile_ui::ActionToastTone::Warning,
+                );
+            }
         }
     }
 
@@ -2239,7 +2307,19 @@ impl Editor {
                     let label = done.path.display().to_string();
                     self.paste_imported_dom(dom, done.parent, done.drop_target, &label);
                 }
-                Err(e) => self.error(format!("Failed to insert {}: {e}", done.path.display())),
+                Err(e) => {
+                    self.error(format!("Failed to insert {}: {e}", done.path.display()));
+                    let name = done
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| done.path.display().to_string());
+                    self.show_mobile_toast(
+                        "alert-triangle",
+                        format!("Import failed ({name}): {e}"),
+                        crate::mobile_ui::ActionToastTone::Warning,
+                    );
+                }
             }
         }
     }
@@ -7250,7 +7330,12 @@ fn drain_ios_input_events(raw: &mut egui::RawInput) -> bool {
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
 fn dock_separator_contains(dock: &egui_dock::DockState<Tab>, pos: egui::Pos2) -> bool {
-    const HALF_HIT: f32 = 20.0;
+    // Matches `egui_dock::show_separator`: a narrow full-length hit strip
+    // (clear of Explorer chevrons at +5..23dp) plus a centered 32x52dp touch
+    // grab notch on each divider.
+    const HALF_HIT: f32 = 5.0;
+    const NOTCH_HALF_W: f32 = 16.0;
+    const NOTCH_HALF_LEN: f32 = 26.0;
     for surface in dock.iter_surfaces() {
         let Some(tree) = surface.node_tree() else {
             continue;
@@ -7260,11 +7345,17 @@ fn dock_separator_contains(dock: &egui_dock::DockState<Tab>, pos: egui::Pos2) ->
                 egui_dock::Node::Horizontal(sp) => {
                     if sp.rect.is_positive() {
                         let x = sp.rect.min.x + sp.rect.width() * sp.fraction;
-                        let hit = egui::Rect::from_min_max(
+                        let strip = egui::Rect::from_min_max(
                             egui::Pos2::new(x - HALF_HIT, sp.rect.min.y),
                             egui::Pos2::new(x + HALF_HIT, sp.rect.max.y),
                         );
-                        if hit.contains(pos) {
+                        let cy = sp.rect.center().y;
+                        let hl = NOTCH_HALF_LEN.min(sp.rect.height() * 0.5);
+                        let notch = egui::Rect::from_min_max(
+                            egui::Pos2::new(x - NOTCH_HALF_W, cy - hl),
+                            egui::Pos2::new(x + NOTCH_HALF_W, cy + hl),
+                        );
+                        if strip.contains(pos) || notch.contains(pos) {
                             return true;
                         }
                     }
@@ -7272,11 +7363,17 @@ fn dock_separator_contains(dock: &egui_dock::DockState<Tab>, pos: egui::Pos2) ->
                 egui_dock::Node::Vertical(sp) => {
                     if sp.rect.is_positive() {
                         let y = sp.rect.min.y + sp.rect.height() * sp.fraction;
-                        let hit = egui::Rect::from_min_max(
+                        let strip = egui::Rect::from_min_max(
                             egui::Pos2::new(sp.rect.min.x, y - HALF_HIT),
                             egui::Pos2::new(sp.rect.max.x, y + HALF_HIT),
                         );
-                        if hit.contains(pos) {
+                        let cx = sp.rect.center().x;
+                        let hl = NOTCH_HALF_LEN.min(sp.rect.width() * 0.5);
+                        let notch = egui::Rect::from_min_max(
+                            egui::Pos2::new(cx - hl, y - NOTCH_HALF_W),
+                            egui::Pos2::new(cx + hl, y + NOTCH_HALF_W),
+                        );
+                        if strip.contains(pos) || notch.contains(pos) {
                             return true;
                         }
                     }

@@ -142,11 +142,13 @@ pub enum Reader {
     ForceFields = 29,
     /// Lazy client-owned BasePart detector (crates/rustudio-physics/src/physics_client.rs).
     ClientSim = 30,
+    /// Players / Teams / TextChatService dirty gate (crates/rustudio-engine/src/domains/players_chat.rs).
+    PlayersChat = 31,
 }
 
-const JOURNAL_READERS: usize = Reader::ClientSim as usize + 1;
+const JOURNAL_READERS: usize = Reader::PlayersChat as usize + 1;
 
-const FILTERED_READERS: usize = 9;
+const FILTERED_READERS: usize = 10;
 
 /// Readers that keep only the marks they use in lists of their own
 /// (`Journal::filtered`): their slot there.
@@ -161,6 +163,7 @@ fn filtered_slot(reader: Reader) -> Option<usize> {
         Reader::ForceFields => Some(6),
         Reader::AnimatorBindings => Some(7),
         Reader::ClientSim => Some(8),
+        Reader::PlayersChat => Some(9),
         _ => None,
     }
 }
@@ -253,6 +256,9 @@ pub struct Document {
     pub id: u64,
     /// Bumped when instances are added, moved, removed or renamed.
     pub tree_revision: u64,
+    /// Bumped only on structural tree mutations (`mark_tree` / `mark_all`),
+    /// not on `Name` changes or general-journal overflows.
+    pub structure_revision: u64,
     /// Bumped when instances outside unsaved internal services (`CoreGui`,
     /// `PluginGuiService`, etc.) are added, moved, removed, or renamed.
     pub place_tree_revision: u64,
@@ -719,7 +725,7 @@ pub fn binary_serializer() -> rbx_binary::Serializer<'static> {
 }
 
 /// Returns whether `prop` on `class` (or any superclass) expects `Color3`
-/// rather than `Color3uint8` in `serialize_db()`.
+/// rather than `Color3uint8` when serialized via `serialize_db()`.
 fn expects_color3(class: &str, prop: &str) -> bool {
     let db = serialize_db();
     let mut cur = Some(class);
@@ -728,6 +734,17 @@ fn expects_color3(class: &str, prop: &str) -> bool {
             break;
         };
         if let Some(p) = desc.properties.get(prop) {
+            if let rbx_reflection::PropertyKind::Canonical {
+                serialization: rbx_reflection::PropertySerialization::SerializesAs(alt),
+            } = &p.kind
+            {
+                if let Some(ser_prop) = desc.properties.get(&**alt) {
+                    return matches!(
+                        ser_prop.data_type,
+                        rbx_reflection::DataType::Value(rbx_dom_weak::types::VariantType::Color3)
+                    );
+                }
+            }
             return matches!(
                 p.data_type,
                 rbx_reflection::DataType::Value(rbx_dom_weak::types::VariantType::Color3)
@@ -749,6 +766,56 @@ fn has_color3uint8_mismatch(dom: &WeakDom, refs: &[Ref]) -> bool {
         }
     }
     false
+}
+
+fn normalize_color3_types_for_refs(dom: &mut WeakDom, refs: &[Ref]) {
+    if !has_color3uint8_mismatch(dom, refs) {
+        return;
+    }
+    let ids: Vec<Ref> = refs
+        .iter()
+        .flat_map(|&r| dom.descendants_of(r).map(|i| i.referent()))
+        .collect();
+    for id in ids {
+        let class = match dom.get_by_ref(id) {
+            Some(i) => i.class.to_string(),
+            None => continue,
+        };
+        let fixes: Vec<(Ustr, Variant)> = dom
+            .get_by_ref(id)
+            .map(|i| {
+                i.properties
+                    .iter()
+                    .filter_map(|(k, v)| match v {
+                        Variant::Color3uint8(c) if expects_color3(&class, k.as_str()) => Some((
+                            *k,
+                            Variant::Color3(rbx_dom_weak::types::Color3::new(
+                                c.r as f32 / 255.0,
+                                c.g as f32 / 255.0,
+                                c.b as f32 / 255.0,
+                            )),
+                        )),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !fixes.is_empty() {
+            if let Some(i) = dom.get_by_ref_mut(id) {
+                for (k, v) in fixes {
+                    i.properties.insert(k, v);
+                }
+            }
+        }
+    }
+}
+
+/// Converts legacy `Color3uint8` values stored on properties whose reflection
+/// type is `Color3` (such as `BodyColors.*Color3` from older rigs) to
+/// `Variant::Color3` in place.
+pub fn normalize_color3_types_in_place(dom: &mut WeakDom) {
+    let root = dom.root_ref();
+    normalize_color3_types_for_refs(dom, &[root]);
 }
 
 /// Serializes `refs` from `dom` to `writer` in Roblox binary format using the
@@ -773,6 +840,23 @@ pub fn binary_to_writer_zstd<W: std::io::Write>(
     binary_to_writer_with_compression(writer, dom, refs, rbx_binary::CompressionType::Zstd)
 }
 
+/// Serializes `refs` from `dom` to `out` in Roblox XML format, mirroring
+/// [`binary_to_writer`]'s defense-in-depth `Color3uint8 → Color3` normalization
+/// guard so XML place/model exports never fail on legacy rigs.
+pub fn xml_to_writer<W: std::io::Write>(
+    dom: &WeakDom,
+    refs: &[Ref],
+    out: W,
+) -> Result<(), String> {
+    if has_color3uint8_mismatch(dom, refs) {
+        let mut clean = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let roots = dom.clone_multiple_into_external(refs, &mut clean);
+        normalize_color3_types_for_refs(&mut clean, &roots);
+        return rbx_xml::to_writer_default(out, &clean, &roots).map_err(|e| e.to_string());
+    }
+    rbx_xml::to_writer_default(out, dom, refs).map_err(|e| e.to_string())
+}
+
 fn binary_to_writer_with_compression<W: std::io::Write>(
     writer: W,
     dom: &WeakDom,
@@ -782,40 +866,7 @@ fn binary_to_writer_with_compression<W: std::io::Write>(
     if has_color3uint8_mismatch(dom, refs) {
         let mut clean = WeakDom::new(InstanceBuilder::new("DataModel"));
         let roots = dom.clone_multiple_into_external(refs, &mut clean);
-        let ids: Vec<Ref> = roots
-            .iter()
-            .flat_map(|&r| clean.descendants_of(r).map(|i| i.referent()))
-            .collect();
-        for id in ids {
-            let class = match clean.get_by_ref(id) {
-                Some(i) => i.class.to_string(),
-                None => continue,
-            };
-            let fixes: Vec<(Ustr, Variant)> = clean
-                .get_by_ref(id)
-                .map(|i| {
-                    i.properties
-                        .iter()
-                        .filter_map(|(k, v)| match v {
-                            Variant::Color3uint8(c) if expects_color3(&class, k.as_str()) => Some((
-                                *k,
-                                Variant::Color3(rbx_dom_weak::types::Color3::new(
-                                    c.r as f32 / 255.0,
-                                    c.g as f32 / 255.0,
-                                    c.b as f32 / 255.0,
-                                )),
-                            )),
-                            _ => None,
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            if let Some(i) = clean.get_by_ref_mut(id) {
-                for (k, v) in fixes {
-                    i.properties.insert(k, v);
-                }
-            }
-        }
+        normalize_color3_types_for_refs(&mut clean, &roots);
         return binary_serializer()
             .compression_type(compression)
             .serialize(writer, &clean, &roots);
@@ -1269,6 +1320,7 @@ impl Document {
             selection: Vec::new(),
             id: NEXT_DOC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             tree_revision: 0,
+            structure_revision: 0,
             place_tree_revision: 0,
             place_attributes_revision: 0,
             style_revision: 0,
@@ -1315,6 +1367,7 @@ impl Document {
     pub fn mark_tree(&mut self, r: Ref) {
         self.revision += 1;
         self.tree_revision += 1;
+        self.structure_revision += 1;
         if !in_unsaved_service(self, r) {
             self.place_tree_revision += 1;
             self.place_attributes_revision += 1;
@@ -1329,6 +1382,7 @@ impl Document {
         self.journal.filtered = [const { None }; FILTERED_READERS];
         self.journal.styles = None;
         self.style_revision += 1;
+        self.structure_revision += 1;
         self.reset_general_marks();
     }
 
@@ -1394,6 +1448,24 @@ impl Document {
                     && matches!(s, "Anchored" | "CanCollide")
                 {
                     push_slot(&mut j.filtered[8]);
+                }
+                if j.filtered[9].is_some()
+                    && matches!(
+                        s,
+                        "Team"
+                            | "Neutral"
+                            | "TeamColor"
+                            | "UserId"
+                            | "CreateDefaultTextChannels"
+                            | "CreateDefaultCommands"
+                            | "AddPlayersOnJoin"
+                            | "ChatVersion"
+                            | "Enabled"
+                            | "TargetTextChannel"
+                            | "Name"
+                    )
+                {
+                    push_slot(&mut j.filtered[9]);
                 }
             }
         }
@@ -2055,15 +2127,34 @@ impl Document {
         }
 
         // Collect all non-root instance refs in DFS order (keep DataModel root's
-        // tiny metadata props like PlaceId/GameId in RAM).
+        // tiny metadata props like PlaceId/GameId in RAM). Keep UNSAVED_SERVICES
+        // (PluginGuiService, RobloxPluginGuiService, CoreGui, etc.) unspilled in
+        // RAM: edit plugins and `plugin_ui_after_tick` read their live properties
+        // during Play, and clearing `DockWidgetPluginGui.Enabled = false` would
+        // make `Document::prop` fall back to the class default `Enabled = true`.
         let root = self.dom.root_ref();
         let mut refs: Vec<Ref> = Vec::new();
-        let mut stack: Vec<Ref> = self.dom.root().children().iter().copied().rev().collect();
-        while let Some(r) = stack.pop() {
+        let mut skip_spill: rustc_hash::FxHashSet<Ref> = Default::default();
+        let mut stack: Vec<(Ref, bool)> = self
+            .dom
+            .root()
+            .children()
+            .iter()
+            .copied()
+            .rev()
+            .map(|r| (r, false))
+            .collect();
+        while let Some((r, mut in_unsaved)) = stack.pop() {
             let Some(inst) = self.dom.get_by_ref(r) else { continue };
+            if inst.parent() == root && UNSAVED_SERVICES.contains(&inst.class.as_str()) {
+                in_unsaved = true;
+            }
             refs.push(r);
+            if in_unsaved {
+                skip_spill.insert(r);
+            }
             for &c in inst.children().iter().rev() {
-                stack.push(c);
+                stack.push((c, in_unsaved));
             }
         }
         let mut ref_to_idx: rustc_hash::FxHashMap<Ref, u32> =
@@ -2087,6 +2178,9 @@ impl Document {
         let mut kept_props = 0usize;
 
         for (i, &r) in refs.iter().enumerate() {
+            if skip_spill.contains(&r) {
+                continue;
+            }
             inst_buf.clear();
             keep.clear();
             let mut count: u16 = 0;
@@ -2509,26 +2603,29 @@ impl Document {
         let head = &trimmed[start..];
         let xml = (head.starts_with(b"<roblox") && !head.starts_with(b"<roblox!"))
             || head.starts_with(b"<?xml");
-        if xml {
+        let mut dom = if xml {
             let clean = strip_invalid_xml_char_refs(head);
             match rbx_xml::from_reader_default(Cursor::new(clean.as_ref())) {
-                Ok(dom) => Ok(dom),
+                Ok(dom) => dom,
                 Err(first_err) => {
                     if let Some(fixed) = normalize_xml_struct_properties(clean.as_ref()) {
                         match rbx_xml::from_reader_default(Cursor::new(&fixed)) {
-                            Ok(dom) => return Ok(dom),
+                            Ok(dom) => dom,
                             Err(retry_err) => {
                                 return Err(format!("{retry_err} (original: {first_err})"));
                             }
                         }
+                    } else {
+                        return Err(first_err.to_string());
                     }
-                    Err(first_err.to_string())
                 }
             }
         } else {
             let clean = strip_binary_signature_chunks(bytes);
-            rbx_binary::from_reader(Cursor::new(clean.as_ref())).map_err(|e| e.to_string())
-        }
+            rbx_binary::from_reader(Cursor::new(clean.as_ref())).map_err(|e| e.to_string())?
+        };
+        normalize_color3_types_in_place(&mut dom);
+        Ok(dom)
     }
 
     pub fn open(path: &Path) -> Result<Self, String> {
@@ -2538,6 +2635,11 @@ impl Document {
         crate::load_trace::mark(&format!("place read ({:.1} MB)", bytes.len() as f64 / 1e6));
         let mut dom = Self::decode(&bytes)?;
         drop(bytes);
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            dom.share_properties();
+            crate::heap::trim();
+        }
         if kind == DocKind::Place {
             Self::merge_duplicate_services(&mut dom);
         }
@@ -2577,6 +2679,11 @@ impl Document {
     pub fn from_place_bytes_owned(bytes: Vec<u8>, title: String) -> Result<Self, String> {
         let mut dom = Self::decode(&bytes)?;
         drop(bytes);
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            dom.share_properties();
+            crate::heap::trim();
+        }
         Self::merge_duplicate_services(&mut dom);
         Self::sync_lighting_time(&mut dom);
         let mut doc = Self::from_dom(dom, DocKind::Place, None, title);
@@ -2836,7 +2943,7 @@ impl Document {
         };
         let mut out = Vec::new();
         if xml {
-            rbx_xml::to_writer_default(&mut out, dom, refs).map_err(|e| e.to_string())?;
+            xml_to_writer(dom, refs, &mut out)?;
         } else {
             binary_to_writer(&mut out, dom, refs).map_err(|e| e.to_string())?;
         }
@@ -6859,6 +6966,52 @@ mod spill_tests {
     }
 
     #[test]
+    fn spill_heavy_blobs_preserves_unsaved_plugin_gui_services() {
+        let mut doc = Document::placeholder();
+        let root = doc.dom.root_ref();
+        let ws = doc.dom.insert(root, InstanceBuilder::new("Workspace"));
+        let part = doc.dom.insert(ws, InstanceBuilder::new("Part").with_property("Anchored", true));
+        let rbx_pgs = doc.dom.insert(root, InstanceBuilder::new("RobloxPluginGuiService"));
+        let bundled_widget = doc.dom.insert(
+            rbx_pgs,
+            InstanceBuilder::new("DockWidgetPluginGui")
+                .with_name("PluginGui")
+                .with_property("Title", "Style Editor")
+                .with_property("Enabled", false),
+        );
+        let user_pgs = doc.dom.insert(root, InstanceBuilder::new("PluginGuiService"));
+        let user_widget = doc.dom.insert(
+            user_pgs,
+            InstanceBuilder::new("DockWidgetPluginGui")
+                .with_name("PluginGui")
+                .with_property("Title", "User Widget")
+                .with_property("Enabled", false),
+        );
+        let core_gui = doc.dom.insert(root, InstanceBuilder::new("CoreGui"));
+        let overlay = doc.dom.insert(
+            core_gui,
+            InstanceBuilder::new("ScreenGui").with_property("Enabled", false),
+        );
+
+        let path = std::env::temp_dir().join(format!("rustudio-spill-pgs-test-{}.bin", std::process::id()));
+        let spill = doc.spill_heavy_blobs(&path).expect("spill ok");
+
+        // Place instances are spilled to disk, while UNSAVED_SERVICES stay resident
+        // in RAM so `DockWidgetPluginGui.Enabled = false` never falls back to default `true`.
+        assert!(doc.dom.get_by_ref(part).unwrap().properties.is_empty());
+        assert_eq!(doc.prop(bundled_widget, "Enabled"), Some(Variant::Bool(false)));
+        assert_eq!(doc.prop(bundled_widget, "Title"), Some(Variant::String("Style Editor".into())));
+        assert_eq!(doc.prop(user_widget, "Enabled"), Some(Variant::Bool(false)));
+        assert_eq!(doc.prop(overlay, "Enabled"), Some(Variant::Bool(false)));
+
+        doc.restore_heavy_blobs(spill);
+        assert_eq!(doc.prop(part, "Anchored"), Some(Variant::Bool(true)));
+        assert_eq!(doc.prop(bundled_widget, "Enabled"), Some(Variant::Bool(false)));
+        assert_eq!(doc.prop(user_widget, "Enabled"), Some(Variant::Bool(false)));
+        assert_eq!(doc.prop(overlay, "Enabled"), Some(Variant::Bool(false)));
+    }
+
+    #[test]
     fn binary_decode_streams_shared_templates_and_clone_shares_cow() {
         let mut src = WeakDom::new(InstanceBuilder::new("DataModel"));
         let root = src.root_ref();
@@ -7088,23 +7241,86 @@ mod spill_tests {
                 .with_property("HeadColor3", Variant::Color3uint8(rbx_dom_weak::types::Color3uint8::new(255, 204, 153)))
                 .with_property("TorsoColor3", Variant::Color3uint8(rbx_dom_weak::types::Color3uint8::new(13, 105, 172))),
         );
-        // Whole-place encode and single-model export must both succeed without Color3uint8 mismatch.
+        // Whole-place encode and single-model export must both succeed without Color3uint8 mismatch
+        // for both binary and XML serialization.
         let place_bytes = doc.encode_all(false).expect("place binary encode must succeed");
         let model_bytes = doc.encode(&[rig], false).expect("model binary encode must succeed");
+        let place_xml = doc.encode_all(true).expect("place xml encode must succeed");
+        let model_xml = doc.encode(&[rig], true).expect("model xml encode must succeed");
+        let mut direct_xml = Vec::new();
+        xml_to_writer(&doc.dom, &[rig], &mut direct_xml).expect("xml_to_writer must succeed");
         assert!(!place_bytes.is_empty());
         assert!(!model_bytes.is_empty());
-        let decoded = Document::decode(&model_bytes).expect("decode exported model");
-        let rt_bc = decoded
+        assert!(!place_xml.is_empty());
+        assert!(!model_xml.is_empty());
+        assert!(!direct_xml.is_empty());
+
+        for (label, bytes) in [("binary", model_bytes.as_slice()), ("xml", model_xml.as_slice())] {
+            let decoded = Document::decode(bytes).unwrap_or_else(|e| panic!("decode {label}: {e}"));
+            let rt_bc = decoded
+                .descendants()
+                .find(|i| i.class == "BodyColors")
+                .expect("BodyColors present");
+            match rt_bc.properties.get(&ustr("HeadColor3")) {
+                Some(Variant::Color3(c)) => {
+                    assert!(
+                        (c.r - 1.0).abs() < 1e-3 && (c.g - 204.0 / 255.0).abs() < 1e-3,
+                        "{label}: unexpected HeadColor3 {c:?}"
+                    );
+                }
+                other => panic!("{label}: expected Color3, got {other:?}"),
+            }
+        }
+        assert!(doc.exists(bc));
+    }
+
+    #[test]
+    fn decode_normalizes_legacy_body_colors_color3uint8_in_place() {
+        // Legacy XML carrying `<Color3uint8 name="HeadColor3">` (0xFFFFCC99 = rgb(255, 204, 153)).
+        let legacy_xml = br#"<roblox version="4">
+            <Item class="Model">
+                <Properties><string name="Name">LegacyRig</string></Properties>
+                <Item class="BodyColors">
+                    <Properties>
+                        <string name="Name">Body Colors</string>
+                        <Color3uint8 name="HeadColor3">4294954137</Color3uint8>
+                    </Properties>
+                </Item>
+            </Item>
+        </roblox>"#;
+        let dom = Document::decode(legacy_xml).expect("decode legacy XML");
+        assert!(
+            !has_color3uint8_mismatch(&dom, &[dom.root_ref()]),
+            "decoded DOM must have zero Color3uint8 mismatches"
+        );
+        let bc = dom
             .descendants()
             .find(|i| i.class == "BodyColors")
             .expect("BodyColors present");
-        match rt_bc.properties.get(&ustr("HeadColor3")) {
+        match bc.properties.get(&ustr("HeadColor3")) {
             Some(Variant::Color3(c)) => {
-                assert!((c.r - 1.0).abs() < 1e-3 && (c.g - 204.0 / 255.0).abs() < 1e-3);
+                assert!((c.r - 1.0).abs() < 1e-3);
+                assert!((c.g - 204.0 / 255.0).abs() < 1e-3);
+                assert!((c.b - 153.0 / 255.0).abs() < 1e-3);
             }
-            other => panic!("expected Color3, got {other:?}"),
+            other => panic!("expected Color3 after decode, got {other:?}"),
         }
-        assert!(doc.exists(bc));
+
+        // Direct in-place normalization also converts legacy BodyColors.HeadColor3 without cloning.
+        let mut raw = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = raw.root_ref();
+        let bc_ref = raw.insert(
+            root,
+            InstanceBuilder::new("BodyColors")
+                .with_property("HeadColor3", Variant::Color3uint8(Color3uint8::new(255, 204, 153))),
+        );
+        assert!(has_color3uint8_mismatch(&raw, &[root]));
+        normalize_color3_types_in_place(&mut raw);
+        assert!(!has_color3uint8_mismatch(&raw, &[root]));
+        assert!(matches!(
+            raw.get_by_ref(bc_ref).unwrap().properties.get(&ustr("HeadColor3")),
+            Some(Variant::Color3(_))
+        ));
     }
 
     #[test]

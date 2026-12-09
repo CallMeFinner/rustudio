@@ -584,10 +584,12 @@ pub fn dock_style(style: &egui::Style) -> egui_dock::Style {
     if cfg!(any(target_os = "ios", target_os = "android"))
         || rustudio_core::rustudio_settings::touch_device()
     {
-        // Wider visual divider and generous 40dp total touch grab target on
-        // Mobile Desktop UI so docked/split panel edges are easy to drag.
+        // Keep the full-height touch hit strip thin (~9dp total, ~2.5dp overhang
+        // per side) so it stays completely clear of Explorer's expand chevrons
+        // (+5..23dp); `egui_dock::show_separator` provides a centered 32×52dp
+        // touch grab notch for comfortable panel resizing.
         s.separator.width = s.separator.width.max(4.0);
-        s.separator.extra_interact_width = 36.0;
+        s.separator.extra_interact_width = 5.0;
     }
     s.separator.color_idle = divider();
     s.separator.color_hovered = accent();
@@ -682,8 +684,8 @@ mod tests {
             touch_dock.separator.width
         );
         assert!(
-            touch_dock.separator.extra_interact_width >= 36.0,
-            "touch dock separator interact width should be >= 36.0, got {}",
+            (touch_dock.separator.extra_interact_width - 5.0).abs() < 1e-3,
+            "touch dock separator interact width should be 5.0 (thin full-height strip), got {}",
             touch_dock.separator.extra_interact_width
         );
 
