@@ -3420,11 +3420,14 @@ impl Document {
                 return Some(v);
             }
         } else if inst.class == "Model" && key.as_str() == "WorldPivot" {
-            if let Some(v) = inst.properties.get(&key) {
-                return Some(v.clone());
-            }
+            // WorldPivotData is canonical (written by draggers, Properties, and
+            // mirrored by WorldPivot writes via prop_twins); check it first so a
+            // previously written WorldPivot key never shadows newer drag edits.
             if let Some(Variant::OptionalCFrame(Some(cf))) = inst.properties.get(&ustr("WorldPivotData")) {
                 return Some(Variant::CFrame(*cf));
+            }
+            if let Some(v) = inst.properties.get(&key) {
+                return Some(v.clone());
             }
         }
         if let Some(v) = inst.properties.get(&key) {

@@ -547,9 +547,11 @@ pub mod gpu_check {
         };
         let cam = Vec3::new(0.0, 20.0, 40.0);
         let view = Mat4::look_at_rh(cam, Vec3::ZERO, Vec3::Y);
+        let view_rel = Mat4::look_to_rh(Vec3::ZERO, -cam.normalize(), Vec3::Y);
         let proj = Mat4::perspective_rh(1.0, 16.0 / 9.0, 0.1, 1000.0);
         let mut globals: Globals = bytemuck::Zeroable::zeroed();
-        globals.view_proj = (proj * view).to_cols_array_2d();
+        globals.view_proj = (proj * view_rel).to_cols_array_2d();
+        globals.cam_pos = [cam.x, cam.y, cam.z, 0.0];
         let sun = Vec3::new(0.3, 0.8, 0.2).normalize();
         let cascades = crate::sun_shadow::cascades(cam, -cam.normalize(), [0.5, 0.9], sun, 0.2);
         // A projected decal can have no triangles on its chosen face.
@@ -1397,9 +1399,10 @@ mod cull_tests {
     /// One frame from `cam` looking along `dir`, the sun straight overhead.
     fn draw(r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3) -> RenderStats {
         let view = Mat4::look_to_rh(cam, dir, Vec3::Y);
+        let view_rel = Mat4::look_to_rh(Vec3::ZERO, dir, Vec3::Y);
         let proj = Mat4::perspective_rh(1.0, 16.0 / 9.0, 0.1, 1000.0);
         let mut globals: Globals = bytemuck::Zeroable::zeroed();
-        globals.view_proj = (proj * view).to_cols_array_2d();
+        globals.view_proj = (proj * view_rel).to_cols_array_2d();
         globals.cam_pos = [cam.x, cam.y, cam.z, 0.0];
         let cascades = crate::sun_shadow::cascades(cam, dir, [0.5 * 16.0 / 9.0, 0.5], Vec3::Y, 0.2);
         let frame = Frame {
@@ -1475,7 +1478,7 @@ mod cull_tests {
         cam.pitch = 0.0;
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 180.0));
         let vp_cull = cam.view_proj(rect);
-        let vp_gpu = cam.view_proj_reverse_z(rect);
+        let vp_gpu = cam.view_proj_reverse_z_rel(rect);
         let dir = cam.forward();
         let mut globals: Globals = bytemuck::Zeroable::zeroed();
         globals.view_proj = vp_gpu.to_cols_array_2d();
@@ -1933,6 +1936,15 @@ pub fn frustum(m: Mat4) -> [glam::Vec4; 5] {
     [n(r3 + r0), n(r3 - r0), n(r3 + r1), n(r3 - r1), n(r2)]
 }
 
+/// Frustum planes from a camera-relative view-projection matrix (supports both
+/// reverse-Z infinite/ortho where `r2.w > 0` and standard 0..1 projection).
+pub fn frustum_rel(m: Mat4) -> [glam::Vec4; 5] {
+    let (r0, r1, r2, r3) = (m.row(0), m.row(1), m.row(2), m.row(3));
+    let n = |p: glam::Vec4| p / p.truncate().length().max(1e-6);
+    let near = if r2.w > 0.0 { r3 - r2 } else { r2 };
+    [n(r3 + r0), n(r3 - r0), n(r3 + r1), n(r3 - r1), n(near)]
+}
+
 fn box_visible(planes: &[glam::Vec4; 5], lo: Vec3, hi: Vec3) -> bool {
     planes.iter().all(|p| {
         let v = Vec3::new(
@@ -1942,6 +1954,11 @@ fn box_visible(planes: &[glam::Vec4; 5], lo: Vec3, hi: Vec3) -> bool {
         );
         p.truncate().dot(v) + p.w >= 0.0
     })
+}
+
+#[inline]
+fn box_visible_rel(planes: &[glam::Vec4; 5], origin: Vec3, lo: Vec3, hi: Vec3) -> bool {
+    box_visible(planes, lo - origin, hi - origin)
 }
 
 /// True when the entire box `[lo, hi]` lies strictly inside all five frustum planes.
@@ -1954,6 +1971,11 @@ fn box_inside(planes: &[glam::Vec4; 5], lo: Vec3, hi: Vec3) -> bool {
         );
         p.truncate().dot(v) + p.w >= 0.0
     })
+}
+
+#[inline]
+fn box_inside_rel(planes: &[glam::Vec4; 5], origin: Vec3, lo: Vec3, hi: Vec3) -> bool {
+    box_inside(planes, lo - origin, hi - origin)
 }
 
 /// World-space AABB of an uploaded `InstanceRaw`.
@@ -1985,6 +2007,11 @@ fn raw_is_solid_occluder(raw: &InstanceRaw) -> bool {
 
 pub fn sphere_visible(planes: &[glam::Vec4; 5], c: Vec3, r: f32) -> bool {
     planes.iter().all(|p| p.truncate().dot(c) + p.w >= -r)
+}
+
+#[inline]
+pub fn sphere_visible_rel(planes: &[glam::Vec4; 5], origin: Vec3, c: Vec3, r: f32) -> bool {
+    sphere_visible(planes, c - origin, r)
 }
 
 
@@ -4093,9 +4120,11 @@ pub struct Renderer {
     forcefield: [Option<crate::forcefield::ForceFieldPass>; 3],
     /// 3D viewport adornments (collaborator camera gizmos, adorn.rs).
     adorn: [Option<crate::adorn::AdornPass>; 3],
-    /// The last frame's view-projection (Highlights draw with it).
+    /// The last frame's camera-relative view-projection (Highlights & Adorn draw with it).
     last_view_proj: Mat4,
-    /// The last frame's ordinary view-projection for Highlight frustum culling.
+    /// The last frame's world camera position matching `last_view_proj`.
+    last_cam_pos: Vec3,
+    /// The last frame's ordinary view-projection.
     last_cull_vp: Mat4,
     /// SurfaceGuis / BillboardGuis tested against the scene's depth (round 23).
     world_gui: [Option<crate::world_gui::WorldGuiPass>; 3],
@@ -5187,6 +5216,7 @@ impl Renderer {
             forcefield: [None, None, None],
             adorn: [None, None, None],
             last_view_proj: Mat4::IDENTITY,
+            last_cam_pos: Vec3::ZERO,
             last_cull_vp: Mat4::IDENTITY,
             glass_layout,
             material_epoch: Instant::now(),
@@ -7737,7 +7767,7 @@ impl Renderer {
                 crate::highlight::HighlightPass::new(&rs.device, DISPLAY_FORMAT, DEPTH_FORMAT, t.samples, std::mem::size_of::<Vertex>() as u64)
             })
         });
-        let planes = frustum(self.last_cull_vp);
+        let planes = frustum_rel(self.last_view_proj);
         pass.scratch_insts.clear();
         pass.scratch_runs.clear();
         let mut work: Vec<crate::highlight::PreparedHighlight<'_>> = Vec::with_capacity(list.len().min(crate::highlight::MAX));
@@ -7761,7 +7791,7 @@ impl Renderer {
                     let Some(m) = self.meshes.get(ms) else { continue };
                     // Frustum-cull non-skinned parts so off-screen geometry of large
                     // models isn't uploaded or rasterized into the silhouette mask.
-                    if !m.storage && !sphere_visible(&planes, d.xf.pos, radius_of(d)) {
+                    if !m.storage && !sphere_visible_rel(&planes, self.last_cam_pos, d.xf.pos, radius_of(d)) {
                         continue;
                     }
                     if all_have_bounds {
@@ -7845,6 +7875,7 @@ impl Renderer {
             &t.depth,
             &t.display_view,
             self.last_view_proj,
+            self.last_cam_pos,
             &self.meshes,
             &work,
         );
@@ -7874,7 +7905,7 @@ impl Renderer {
         let pass = self.adorn[sample_slot(t.samples)].get_or_insert_with(|| {
             crate::with_shader_stack(|| crate::adorn::AdornPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, t.samples))
         });
-        pass.draw(&rs.device, &rs.queue, &t.depth, &t.display_view, self.last_view_proj, list);
+        pass.draw(&rs.device, &rs.queue, &t.depth, &t.display_view, self.last_view_proj, self.last_cam_pos, list);
         if self.pixel_probe.is_recording() {
             let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("pixel probe tap adorn"),
@@ -7971,6 +8002,7 @@ impl Renderer {
         // continuous across scene rebuilds, independently of lighting time.
         let mut globals = frame.globals;
         self.last_view_proj = Mat4::from_cols_array_2d(&frame.globals.view_proj);
+        self.last_cam_pos = Vec3::new(frame.globals.cam_pos[0], frame.globals.cam_pos[1], frame.globals.cam_pos[2]);
         self.last_cull_vp = frame.cull_view_proj;
         if std::env::var_os("RUSTUDIO_RENDER_DIAGNOSTICS").is_some() {
             static LAST: std::sync::Mutex<Option<[f32; 4]>> = std::sync::Mutex::new(None);
@@ -8046,7 +8078,8 @@ impl Renderer {
         self.sun_cache.invalidate(&dirty);
 
         let off = CullOff::now();
-        let planes = if off.frustum { [glam::Vec4::W; 5] } else { frustum(frame.cull_view_proj) };
+        let vp_rel = self.last_view_proj;
+        let planes = if off.frustum { [glam::Vec4::W; 5] } else { frustum_rel(vp_rel) };
         let tan_half_fov = (frame.fov_y * 0.5).tan();
         let mesh_lod_view = MeshLodView::new(cam, tan_half_fov);
         let scene_lod = |key: (usize, usize), instances: &[InstanceRaw]| {
@@ -8092,7 +8125,7 @@ impl Renderer {
             }
             let st_raw = &self.st.raw;
             self.occlusion.build(
-                frame.cull_view_proj,
+                vp_rel,
                 cam,
                 &planes,
                 draw_distance,
@@ -8102,7 +8135,7 @@ impl Renderer {
                 &dyn_occluders,
             );
         } else {
-            self.occlusion.build(frame.cull_view_proj, cam, &planes, draw_distance, &[], &[], |_| false, &[]);
+            self.occlusion.build(vp_rel, cam, &planes, draw_distance, &[], &[], |_| false, &[]);
         }
 
         let r_scope = rustudio_core::bench::scope("r_static_cull");
@@ -8116,7 +8149,7 @@ impl Renderer {
             }
         };
         for b in &self.st.batches {
-            if !box_visible(&planes, b.lo, b.hi) {
+            if !box_visible_rel(&planes, cam, b.lo, b.hi) {
                 stats.culled_batches += 1;
                 continue;
             }
@@ -8137,7 +8170,7 @@ impl Renderer {
             if n == 0 {
                 continue;
             }
-            let straddles_frustum = !box_inside(&planes, b.lo, b.hi);
+            let straddles_frustum = !box_inside_rel(&planes, cam, b.lo, b.hi);
             let straddles_dist = frame.quality.is_some() && {
                 let far = (cam - b.lo).abs().max((cam - b.hi).abs());
                 far.length_squared() > draw_distance * draw_distance
@@ -8153,7 +8186,7 @@ impl Renderer {
                     if keep && (straddles_frustum || straddles_dist) {
                         let centre = Vec3::new(raw.r0[3], raw.r1[3], raw.r2[3]);
                         let rad = self.st.radii[slot as usize];
-                        if straddles_frustum && !sphere_visible(&planes, centre, rad) {
+                        if straddles_frustum && !sphere_visible_rel(&planes, cam, centre, rad) {
                             keep = false;
                         } else if straddles_dist {
                             let limit = draw_distance + rad;
@@ -8217,12 +8250,18 @@ impl Renderer {
         let shadow_opaque = &mut scratch.shadow_opaque;
         let shadow_cutout = &mut scratch.shadow_cutout;
         let shadow_cull = frame.quality.unwrap_or(crate::quality::Profile::at(21)).shadow_cull_texels();
-        // Each cascade's caster box and its smallest caster radius (studs).
-        let cascade_reach: Vec<([glam::Vec4; 5], f32)> = if frame.shadows {
+        // Each cascade's caster box (cascade-relative) and its smallest caster radius (studs).
+        let cascade_reach: Vec<([glam::Vec4; 5], Vec3, f32)> = if frame.shadows {
             frame
                 .sun_cascades
                 .iter()
-                .map(|c| (frustum(c.caster_view_proj()), shadow_cull * 2.0 * c.radius / c.tile.min(SHADOW_SIZE).max(1) as f32))
+                .map(|c| {
+                    (
+                        frustum(c.caster_view_proj_rel()),
+                        c.centre,
+                        shadow_cull * 2.0 * c.radius / c.tile.min(SHADOW_SIZE).max(1) as f32,
+                    )
+                })
                 .collect()
         } else {
             Vec::new()
@@ -8246,13 +8285,17 @@ impl Renderer {
         // 2000 studs along the light against the camera's planes].
         let sweep = frame.sun_cascades[0].travel * rustudio_core::mech::SUN_SHADOW_SWEEP;
         let shadow_in_view = |c: Vec3, r: f32| {
+            let rel = c - cam;
             planes.iter().all(|p| {
                 let n = p.truncate();
-                n.dot(c).max(n.dot(c + sweep)) + p.w >= -r
+                n.dot(rel).max(n.dot(rel + sweep)) + p.w >= -r
             })
         };
         let casts_into = |c: Vec3, r: f32| {
-            (shadow_in_view(c, r) && cascade_reach.iter().any(|(p, r_min)| r >= *r_min && sphere_visible(p, c, r)))
+            (shadow_in_view(c, r)
+                && cascade_reach
+                    .iter()
+                    .any(|(p, centre, r_min)| r >= *r_min && sphere_visible_rel(p, *centre, c, r)))
                 || lit_reach.iter().any(|(p, reach)| (c - *p).length() <= reach + r)
         };
         // Terrain water's whole box is in view (its pieces may all be culled):
@@ -8271,7 +8314,7 @@ impl Renderer {
                 if !shows(d) {
                     continue;
                 }
-                let in_view = sphere_visible(&planes, d.xf.pos, rad);
+                let in_view = sphere_visible_rel(&planes, cam, d.xf.pos, rad);
                 let dist = (d.xf.pos - cam).length();
                 if !in_view || dist - rad > draw_distance || rad < lod_k * (dist - rad).max(0.0) {
                     stats.lod_skipped += usize::from(in_view);
@@ -8293,7 +8336,7 @@ impl Renderer {
                         let c = d.xf.pos + d.xf.rot * ((lo + hi) * 0.5 * d.size);
                         let half = (hi - lo) * 0.5 * d.size;
                         let rad_p = half.length();
-                        if !sphere_visible(&planes, c, rad_p) {
+                        if !sphere_visible_rel(&planes, cam, c, rad_p) {
                             return true;
                         }
                         if self.occlusion.is_active() {
@@ -8510,8 +8553,8 @@ impl Renderer {
                 if sun_due[ci] {
                     continue;
                 }
-                if let Some((planes, r_min)) = cascade_reach.get(ci) {
-                    if dyn_dirty.iter().any(|&(c, r)| r >= *r_min && sphere_visible(planes, c, r)) {
+                if let Some((c_planes, centre, r_min)) = cascade_reach.get(ci) {
+                    if dyn_dirty.iter().any(|&(c, r)| r >= *r_min && sphere_visible_rel(c_planes, *centre, c, r)) {
                         sun_due[ci] = true;
                         self.sun.mark_drawn(ci, &frame.sun_cascades[ci], scene_gen);
                     }
@@ -8627,7 +8670,8 @@ impl Renderer {
             }
             // Casters: static opaque cells that can reach the cascade's box
             // (trimmed like the view), plus this frame's moving opaque parts.
-            let sp = frustum(cascade.caster_view_proj());
+            let sp = frustum(cascade.caster_view_proj_rel());
+            let c_origin = cascade.centre;
             // This frame's moving casters that can reach the cascade's box
             // and cover enough of its texels (a skinned mesh's vertices can
             // leave its box: kept), whether the view drew them or not. Each
@@ -8635,12 +8679,12 @@ impl Renderer {
             // (in a crowded scene twice as many shadow draws as view draws).
             // Cutout instances follow the opaque ones in instance_buf, the
             // shadow-only ones the water.
-            let r_min = cascade_reach.get(ci).map_or(0.0, |c| c.1);
+            let r_min = cascade_reach.get(ci).map_or(0.0, |c| c.2);
             let moving = |list: &[((usize, usize), InstanceRaw, f32)], base: u32| {
                 let mut ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
                 for (i, (key, raw, rad)) in list.iter().enumerate() {
                     let (centre, rad) = raw_sphere(raw, *rad);
-                    if (rad < r_min || !sphere_visible(&sp, centre, rad)) && !self.meshes.get(key.0).is_some_and(|m| m.storage) {
+                    if (rad < r_min || !sphere_visible_rel(&sp, c_origin, centre, rad)) && !self.meshes.get(key.0).is_some_and(|m| m.storage) {
                         continue;
                     }
                     let at = base + i as u32;
@@ -8665,7 +8709,7 @@ impl Renderer {
             // them; at High and Medium the camera, as before.
             let trim_from = if ci > 0 && low_detail { cascade.centre } else { cam };
             for b in self.st.batches.iter().filter(|b| b.pass == Pass::Opaque || b.pass == Pass::Cutout) {
-                if !box_visible(&sp, b.lo, b.hi) {
+                if !box_visible_rel(&sp, c_origin, b.lo, b.hi) {
                     continue;
                 }
                 let r_min = lod_k * box_distance(trim_from, b.lo, b.hi) * rustudio_core::mech::SHADOW_LOD_SCALE;
@@ -8726,7 +8770,7 @@ impl Renderer {
                     Box::new(self.terrain_grass.values())
                 };
                 for c in chunks {
-                    if !box_visible(&sp, c.lo, c.hi) {
+                    if !box_visible_rel(&sp, c_origin, c.lo, c.hi) {
                         continue;
                     }
                     if c.grass_ranges.is_empty() {
@@ -8737,7 +8781,7 @@ impl Renderer {
                     } else {
                         let mut bound = false;
                         for range in &c.grass_ranges {
-                            if !box_visible(&sp, range.lo, range.hi) {
+                            if !box_visible_rel(&sp, c_origin, range.lo, range.hi) {
                                 continue;
                             }
                             let count = range.count_scaled(cascade.centre, grass_radius_scale);
@@ -8762,7 +8806,7 @@ impl Renderer {
                 let mut clip = Vec::<[f32;4]>::new();
                 let mut chunks = Vec::new();
                 for (key,c) in &self.terrain_chunks {
-                    if box_visible(&sp,c.lo,c.hi) {
+                    if box_visible_rel(&sp, c_origin, c.lo, c.hi) {
                         chunks.push((*key,c.count));
                         clip.extend(c.diagnostic_positions.iter().map(|p| (vp * Vec3::from(*p).extend(1.0)).to_array()));
                     }
@@ -8937,7 +8981,7 @@ impl Renderer {
             let wants: Vec<(f32, f32)> = lits
                 .iter()
                 .map(|l| {
-                    let depth = (frame.cull_view_proj * l.pos.extend(1.0)).w;
+                    let depth = (vp_rel * (l.pos - cam).extend(1.0)).w;
                     let proj = if depth > 0.0 { l.reach / (depth * tan_half_fov.max(1e-3)) } else { 1.0 };
                     (self.lshadow.sizes[l.slot].update(proj), (l.pos - cam).length())
                 })
@@ -9341,7 +9385,7 @@ impl Renderer {
             .filter_map(|c| {
                 let lo = c.lo - wave_pad;
                 let hi = c.hi + wave_pad;
-                if !box_visible(&planes, lo, hi) {
+                if !box_visible_rel(&planes, cam, lo, hi) {
                     return None;
                 }
                 let dist = box_distance(cam, lo, hi);
@@ -9434,15 +9478,14 @@ impl Renderer {
                     let fov = std::f32::consts::FRAC_PI_2;
                     let reverse = Mat4::perspective_rh(fov, 1.0, env_probe_gpu::FAR, rustudio_core::mech::NEAR);
                     let ordinary = Mat4::perspective_rh(fov, 1.0, rustudio_core::mech::NEAR, env_probe_gpu::FAR);
-                    let view = Mat4::look_to_rh(centre, fwd, up);
                     let view_rel = Mat4::look_to_rh(Vec3::ZERO, fwd, up);
                     let mut pg = globals;
-                    pg.view_proj = (reverse * view).to_cols_array_2d();
+                    pg.view_proj = (reverse.as_dmat4() * view_rel.as_dmat4()).as_mat4().to_cols_array_2d();
                     pg.inv_view_proj = (ordinary.as_dmat4() * view_rel.as_dmat4()).inverse().as_mat4().to_cols_array_2d();
                     pg.cam_pos = [centre.x, centre.y, centre.z, globals.cam_pos[3]];
                     pg.env_spec[3] = 0.0;
                     queue.write_buffer(&self.probe.globals_buf, 0, bytemuck::bytes_of(&pg));
-                    let face_planes = frustum(ordinary * view);
+                    let face_planes = frustum((ordinary.as_dmat4() * view_rel.as_dmat4()).as_mat4());
                     {
                         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("env probe face"),
@@ -9461,14 +9504,14 @@ impl Renderer {
                         unbind();
                         pass.set_vertex_buffer(1, self.static_buf.slice(..));
                         for b in self.st.batches.iter().filter(|b| b.pass == Pass::Opaque) {
-                            if !box_visible(&face_planes, b.lo, b.hi) {
+                            if !box_visible_rel(&face_planes, centre, b.lo, b.hi) {
                                 continue;
                             }
                             pass.set_pipeline(if self.culls_back(b.key.0) { pv.linear_opaque(device) } else { pv.linear_opaque_two_sided(device) });
                             draw_uncounted(&mut pass, b.key, b.start..b.start + b.count, 0);
                         }
                         for b in self.st.batches.iter().filter(|b| b.pass == Pass::Cutout) {
-                            if !box_visible(&face_planes, b.lo, b.hi) {
+                            if !box_visible_rel(&face_planes, centre, b.lo, b.hi) {
                                 continue;
                             }
                             pass.set_pipeline(if self.culls_back(b.key.0) { pv.linear_cutout(device) } else { pv.linear_cutout_two_sided(device) });
@@ -9487,7 +9530,7 @@ impl Renderer {
                             pass.set_pipeline(pv.linear_terrain(device));
                             pass.set_bind_group(1, &self.terrain_bg, &[]);
                             for c in self.terrain_chunks.values().chain(self.terrain_lod_chunks.values()) {
-                                if box_visible(&face_planes, c.lo, c.hi) {
+                                if box_visible_rel(&face_planes, centre, c.lo, c.hi) {
                                     pass.set_vertex_buffer(0, c.vbuf.slice(..));
                                     pass.draw(0..c.count, 0..1);
                                 }
@@ -9733,7 +9776,7 @@ impl Renderer {
                         .values()
                         .chain(self.terrain_lod_chunks.values())
                         .filter_map(|c| {
-                            if !box_visible(&planes, c.lo, c.hi) {
+                            if !box_visible_rel(&planes, cam, c.lo, c.hi) {
                                 return None;
                             }
                             let dist = box_distance(cam, c.lo, c.hi);
@@ -9765,7 +9808,7 @@ impl Renderer {
                         .terrain_grass
                         .values()
                         .filter_map(|c| {
-                            if !box_visible(&planes, c.lo, c.hi) {
+                            if !box_visible_rel(&planes, cam, c.lo, c.hi) {
                                 return None;
                             }
                             let dist = box_distance(cam, c.lo, c.hi);
@@ -9788,7 +9831,7 @@ impl Renderer {
                         } else {
                             let mut bound = false;
                             for range in &c.grass_ranges {
-                                if !box_visible(&planes, range.lo, range.hi) {
+                                if !box_visible_rel(&planes, cam, range.lo, range.hi) {
                                     continue;
                                 }
                                 let count = range.count_scaled(camera, grass_radius_scale);

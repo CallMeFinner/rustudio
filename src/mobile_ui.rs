@@ -7730,9 +7730,14 @@ impl Editor {
                                 ui.label(RichText::new("Custom").size(11.5).color(theme::text_dim()));
                                 let dv = egui::DragValue::new(&mut self.game.move_inc)
                                     .speed(0.05)
-                                    .range(0.01..=100.0)
+                                    .range(0.01..=512.0)
+                                    .max_decimals(4)
                                     .suffix(" st");
-                                if ui.add(dv).changed() {
+                                let resp = ui.add(dv);
+                                if resp.changed() {
+                                    if resp.dragged() {
+                                        self.game.move_inc = ((self.game.move_inc as f64 * 100.0).round() / 100.0).clamp(0.01, 512.0) as f32;
+                                    }
                                     self.game.snap_move = true;
                                     self.ui.layout_dirty = true;
                                 }
@@ -7774,9 +7779,14 @@ impl Editor {
                                 ui.label(RichText::new("Custom").size(11.5).color(theme::text_dim()));
                                 let dv = egui::DragValue::new(&mut self.game.rotate_inc)
                                     .speed(1.0)
-                                    .range(1.0..=180.0)
+                                    .range(0.1..=180.0)
+                                    .max_decimals(3)
                                     .suffix("°");
-                                if ui.add(dv).changed() {
+                                let resp = ui.add(dv);
+                                if resp.changed() {
+                                    if resp.dragged() {
+                                        self.game.rotate_inc = ((self.game.rotate_inc as f64 * 10.0).round() / 10.0).clamp(0.1, 180.0) as f32;
+                                    }
                                     self.game.snap_rotate = true;
                                     self.ui.layout_dirty = true;
                                 }
@@ -11923,7 +11933,6 @@ impl Editor {
                                                 .corner_radius(CornerRadius::same(10));
                                                 if ui.add_sized([42.0, 22.0], pill).clicked() {
                                                     self.game.snap_move = !self.game.snap_move;
-                                                    self.game.snap_rotate = self.game.snap_move;
                                                     self.ui.layout_dirty = true;
                                                     android_bridge::haptic(HapticKind::Tick);
                                                 }

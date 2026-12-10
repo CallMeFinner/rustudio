@@ -2310,7 +2310,15 @@ impl Editor {
                             p
                         }
                     }
-                    None => ray_origin + ray_dir * 64.0,
+                    None => {
+                        let p = ray_origin + ray_dir * 64.0;
+                        if self.game.snap_move && self.game.move_inc > 0.0 {
+                            let s = |v: f32| rustudio_core::math::snap(v, self.game.move_inc);
+                            Vec3::new(s(p.x), s(p.y), s(p.z))
+                        } else {
+                            p
+                        }
+                    }
                 };
                 let boxes = self.world_boxes();
                 let d = crate::toolbox::insert::move_to(lo, hi, to, &boxes);
@@ -2939,26 +2947,52 @@ impl Editor {
             egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))
         };
         let ray = self.game.cam.ray(rect, rect.center());
-        let mut best: Option<f32> = None;
+        let mut best: Option<(f32, Option<f32>)> = None;
         self.game.scene.raycast_candidates(ray.origin, ray.dir, 500.0, |_idx, p, max_t| {
-            if let Some((t, _)) = self.ray_part(&ray, p) {
+            if let Some((t, n)) = self.ray_part(&ray, p) {
                 if t < max_t {
-                    best = Some(t);
+                    // When hitting a flat horizontal top/bottom face, compute
+                    // the exact face elevation from the part's CFrame/Size
+                    // instead of `ray.at(t).y` so f32 raycast error never
+                    // leaks into newly inserted parts' Y coordinate.
+                    let exact_y = if n.y.abs() > 0.999 {
+                        let half_y = (0..3)
+                            .map(|i| p.xf.rot.col(i).y.abs() * p.size[i] * 0.5)
+                            .sum::<f32>();
+                        Some(p.xf.pos.y + n.y.signum() * half_y)
+                    } else {
+                        None
+                    };
+                    best = Some((t, exact_y));
                     return t;
                 }
             }
             max_t
         });
-        let hit = match best {
-            Some(t) if t < 500.0 => ray.at(t),
-            _ => ray
-                .hit_plane(Vec3::ZERO, Vec3::Y)
-                .filter(|t| *t < 500.0)
-                .map(|t| ray.at(t))
-                .unwrap_or(self.game.cam.pos + self.game.cam.forward() * 20.0),
+        let snap_v = |v: f32| rustudio_core::math::snap(v, if self.game.snap_move { self.game.move_inc } else { 0.0 });
+        let (hit, sky_fallback) = match best {
+            Some((t, exact_y)) if t < 500.0 => {
+                let mut h = ray.at(t);
+                if let Some(y) = exact_y {
+                    h.y = y;
+                }
+                (h, false)
+            }
+            _ => match ray.hit_plane(Vec3::ZERO, Vec3::Y).filter(|t| *t < 500.0) {
+                Some(t) => {
+                    let mut h = ray.at(t);
+                    h.y = 0.0;
+                    (h, false)
+                }
+                None => (self.game.cam.pos + self.game.cam.forward() * 20.0, true),
+            },
         };
-        let snap = |v: f32| rustudio_core::math::snap(v, if self.game.snap_move { self.game.move_inc } else { 0.0 });
-        Vec3::new(snap(hit.x), hit.y + size.y / 2.0, snap(hit.z))
+        let y = if sky_fallback {
+            snap_v(hit.y) + size.y * 0.5
+        } else {
+            hit.y + size.y * 0.5
+        };
+        Vec3::new(snap_v(hit.x), y, snap_v(hit.z))
     }
 
     pub fn insert_class(&mut self, class: &str, parent: Ref) {
@@ -3727,7 +3761,11 @@ impl Editor {
             ui.label(format!("Camera {:.1}, {:.1}, {:.1}", p.x, p.y, p.z));
             ui.separator();
             ui.label(if self.game.snap_move {
-                format!("Snap {} st / {}°", self.game.move_inc, self.game.rotate_inc)
+                format!(
+                    "Snap {} st / {}°",
+                    crate::properties::fmt_num(self.game.move_inc as f64),
+                    crate::properties::fmt_num(self.game.rotate_inc as f64),
+                )
             } else {
                 "Snap off".into()
             });

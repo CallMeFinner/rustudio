@@ -460,11 +460,12 @@ impl AdornPick {
                 if t < 0.0 {
                     return None;
                 }
-                let p_ray = ray.origin + u * t;
-                let p_seg = a + v * s;
+                // Compute distance relative to `a` (`w0 = ray.origin - a`) to avoid
+                // world-space add-before-subtract cancellation far from the origin.
+                let diff = w0 + u * t - v * s;
                 let scale = (t * 0.014).clamp(1.0, 3.0);
                 let r = radius * scale;
-                ((p_ray - p_seg).length_squared() <= r * r).then_some(t)
+                (diff.length_squared() <= r * r).then_some(t)
             }
         }
     }
@@ -503,8 +504,8 @@ fn enter_obb_normal(
     size: Vec3,
 ) -> Option<(f32, Vec3)> {
     let t = ray.enter_obb(xf, size)?;
-    let p = ray.at(t);
-    let local = xf.rot.transpose() * (p - xf.pos);
+    let inv = xf.rot.transpose();
+    let local = inv * (ray.origin - xf.pos) + (inv * ray.dir) * t;
     let half = (size * 0.5).max(Vec3::splat(1e-6));
     let i = (0..3)
         .max_by(|a, b| (local[*a].abs() / half[*a]).total_cmp(&(local[*b].abs() / half[*b])))
@@ -939,8 +940,10 @@ impl Editor {
             return out;
         };
         let cam_pos = self.game.cam.pos;
+        let cam_pos_d = self.game.cam.pos_d();
         let cam_fwd = self.game.cam.forward();
-        let depth_of = |pt: Vec3| (pt - cam_pos).dot(cam_fwd);
+        let origin_rel = (origin.as_dvec3() - cam_pos_d).as_vec3();
+        let depth_of = |pt_rel: Vec3| pt_rel.dot(cam_fwd);
         let wpp = self.game.cam.world_per_px(rect, origin);
         let bbox_move = tool == Tool::Move
             && crate::studio_settings::flag("Studio", "Use Bounding Box Move Handles", false);
@@ -954,23 +957,25 @@ impl Editor {
                         } else {
                             34.0 * wpp
                         };
-                        let base = origin + dir * sign * offset;
-                        let tip = base + dir * sign * (mech::GIZMO_ARROW_PX * 0.55 * wpp);
-                        if let (Some(a), Some(b)) =
-                            (self.game.cam.project(rect, base), self.game.cam.project(rect, tip))
-                        {
-                            out.push((Handle { tool, axis, sign }, vec![a, b], depth_of(tip)));
+                        let base_rel = origin_rel + dir * sign * offset;
+                        let tip_rel = base_rel + dir * sign * (mech::GIZMO_ARROW_PX * 0.55 * wpp);
+                        if let (Some(a), Some(b)) = (
+                            self.game.cam.project_rel(rect, base_rel),
+                            self.game.cam.project_rel(rect, tip_rel),
+                        ) {
+                            out.push((Handle { tool, axis, sign }, vec![a, b], depth_of(tip_rel)));
                         }
                     }
                 }
                 Tool::Scale => {
                     for sign in [1.0f32, -1.0] {
-                        let base = origin + dir * sign * (half[axis] + 12.0 * wpp);
-                        let tip = base + dir * sign * (48.0 * wpp);
-                        if let (Some(a), Some(b)) =
-                            (self.game.cam.project(rect, base), self.game.cam.project(rect, tip))
-                        {
-                            out.push((Handle { tool, axis, sign }, vec![a, b], depth_of(tip)));
+                        let base_rel = origin_rel + dir * sign * (half[axis] + 12.0 * wpp);
+                        let tip_rel = base_rel + dir * sign * (48.0 * wpp);
+                        if let (Some(a), Some(b)) = (
+                            self.game.cam.project_rel(rect, base_rel),
+                            self.game.cam.project_rel(rect, tip_rel),
+                        ) {
+                            out.push((Handle { tool, axis, sign }, vec![a, b], depth_of(tip_rel)));
                         }
                     }
                 }
@@ -980,8 +985,7 @@ impl Editor {
                     let pts: Vec<Pos2> = (0..=96)
                         .filter_map(|i| {
                             let a = i as f32 / 96.0 * std::f32::consts::TAU;
-                            self.game.cam
-                                .project(rect, origin + (u * a.cos() + v * a.sin()) * radius)
+                            self.game.cam.project_rel(rect, origin_rel + (u * a.cos() + v * a.sin()) * radius)
                         })
                         .collect();
                     if pts.len() > 2 {
@@ -992,13 +996,14 @@ impl Editor {
                                 sign: 1.0,
                             },
                             pts,
-                            depth_of(origin),
+                            depth_of(origin_rel),
                         ));
                     }
                 }
                 Tool::Select | Tool::None | Tool::Transform | Tool::Lock => {}
             }
         }
+        let _ = cam_pos;
         out
     }
 
@@ -1111,14 +1116,15 @@ impl Editor {
         let denom = ray.dir.dot(axis);
         if denom.abs() > 1e-4 {
             let t = (origin - ray.origin).dot(axis) / denom;
-            let hit = ray.origin + ray.dir * t - origin;
+            let hit = (ray.origin - origin) + ray.dir * t;
             hit.dot(v).atan2(hit.dot(u))
         } else {
             let radius = mech::GIZMO_RING_PX * self.game.cam.world_per_px(rect, origin);
+            let origin_rel = (origin.as_dvec3() - self.game.cam.pos_d()).as_vec3();
             (0..96)
                 .filter_map(|i| {
                     let a = i as f32 / 96.0 * std::f32::consts::TAU;
-                    let pt = self.game.cam.project(rect, origin + (u * a.cos() + v * a.sin()) * radius)?;
+                    let pt = self.game.cam.project_rel(rect, origin_rel + (u * a.cos() + v * a.sin()) * radius)?;
                     Some((a, (pt - p).length_sq()))
                 })
                 .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -1515,10 +1521,12 @@ impl Editor {
         if !any_scale {
             if let (Some((_, old, _)), Some((_, new, _))) = (drag_snap.parts.first(), updates.first()) {
                 let rot = new.rot * old.rot.transpose();
-                crate::part_drag::apply_model_pivots(
+                crate::part_drag::apply_model_pivots_about(
                     &mut self.game.doc,
                     &drag_snap.pivots,
-                    Xform { pos: new.pos - rot * old.pos, rot },
+                    old.pos,
+                    new.pos,
+                    rot,
                 );
             }
         }
@@ -1532,8 +1540,7 @@ impl Editor {
             let Some((_, _, parent)) = drag_snap.attachments.iter().find(|(ar, _, _)| *ar == r) else {
                 continue;
             };
-            let inv = parent.inverse();
-            let local = Xform { pos: inv.apply(world.pos), rot: inv.rot * world.rot };
+            let local = parent.to_local(&world);
             self.game.doc.set_prop_live(r, ustr("CFrame"), Variant::CFrame(local.to_cframe()));
         }
     }
@@ -1845,7 +1852,12 @@ impl Editor {
                         cam_fov,
                     ) {
                         let clamped = clamp_min(snap_d);
-                        drag.snap_origin = clamped;
+                        // Never rebase `snap_origin` to a MIN_PART_SIZE-clamped value
+                        // (e.g. -extent + 0.001), which would poison all subsequent
+                        // grid steps with `.001` residue when pulling back out.
+                        if min_d.is_none_or(|m| snap_d >= m + 1e-4) {
+                            drag.snap_origin = clamped;
+                        }
                         clamped
                     } else {
                         grid_val
@@ -1856,6 +1868,14 @@ impl Editor {
                 }
             }
             Tool::Rotate => {
+                // Keep `center_px` synced with the live camera so flying or
+                // looking mid-rotate doesn't spin around a stale screen pixel.
+                if let Some(live_center) = self.game.cam.project(rect, drag.origin) {
+                    if (live_center - drag.center_px).length_sq() > 0.25 {
+                        drag.center_px = live_center;
+                        drag.last_angle = (p.y - live_center.y).atan2(p.x - live_center.x);
+                    }
+                }
                 let a = (p.y - drag.center_px.y).atan2(p.x - drag.center_px.x);
                 let pi = std::f32::consts::PI;
                 drag.turned += (a - drag.last_angle + pi).rem_euclid(2.0 * pi) - pi;
@@ -1917,14 +1937,27 @@ impl Editor {
                         .doc
                         .set_prop_live(*r, ustr("CFrame"), Variant::CFrame(cf.to_cframe()));
                 }
-                crate::part_drag::apply_model_pivots(&mut self.game.doc, &drag.pivots, achieved_delta);
+                if h.tool == Tool::Rotate {
+                    crate::part_drag::apply_model_pivots_about(
+                        &mut self.game.doc,
+                        &drag.pivots,
+                        drag.origin,
+                        drag.origin + achieved_delta.pos - (drag.origin - achieved_delta.rot * drag.origin),
+                        achieved_delta.rot,
+                    );
+                } else {
+                    crate::part_drag::apply_model_pivots(&mut self.game.doc, &drag.pivots, achieved_delta);
+                }
                 let achieved_amount = match h.tool {
                     Tool::Move => achieved_delta.pos.dot(dir),
                     Tool::Rotate => {
                         let q = glam::Quat::from_mat3(&achieved_delta.rot).normalize();
                         let (ax, ang) = q.to_axis_angle();
                         let sign = if ax.dot(drag.axes.col(h.axis)) >= 0.0 { 1.0 } else { -1.0 };
-                        ang.to_degrees() * sign
+                        let wrapped = ang.to_degrees() * sign;
+                        // Unwrap continuously past +/-180 deg relative to `drag.last_good`.
+                        let diff = ((wrapped - drag.last_good + 180.0).rem_euclid(360.0)) - 180.0;
+                        drag.last_good + diff
                     }
                     _ => wanted,
                 };
@@ -1932,8 +1965,7 @@ impl Editor {
                     let Some((_, _, parent)) = drag.attachments.iter().find(|(ar, _, _)| *ar == r) else {
                         continue;
                     };
-                    let inv = parent.inverse();
-                    let local = Xform { pos: inv.apply(world.pos), rot: inv.rot * world.rot };
+                    let local = parent.to_local(&world);
                     self.game.doc.set_prop_live(r, ustr("CFrame"), Variant::CFrame(local.to_cframe()));
                 }
                 let joint_highlights = if self.join_surfaces {
@@ -1968,12 +2000,45 @@ impl Editor {
         }
 
         let make = |d: f32| gizmo_updates(&drag, dir, d, symmetric, uniform);
-        // Collisions: stop short of overlapping (TransformHandlesImplementation
-        // ._safelyTransformParts / ExtrudeHandles._binarySearchForGoodPartSize).
+        // Collisions: stop cleanly flush at contact without overlapping
+        // (TransformHandlesImplementation._safelyTransformParts /
+        // ExtrudeHandles._binarySearchForGoodPartSize). When `wanted` overlaps
+        // at `COLLISION_OVERLAP`, bisect with a tight `1e-5` tolerance (if the
+        // start position isn't already penetrating) so moving/scaling into a
+        // wall lands cleanly at `6.0` instead of overshooting to `6.001`.
         let amount = if self.collisions {
             let eps = if h.tool == Tool::Rotate { mech::COLLISION_EPS.to_degrees() } else { mech::COLLISION_EPS };
-            let hits = |d: f32| self.overlaps_others(&make(d));
-            crate::part_drag::safe_amount(drag.last_good, wanted, eps, hits)
+            if !self.overlaps_others(&make(wanted)) {
+                wanted
+            } else {
+                let tight_tol = 1e-5;
+                let start = if self.overlaps_others(&make(drag.last_good)) && !self.overlaps_others(&make(0.0)) {
+                    0.0
+                } else {
+                    drag.last_good
+                };
+                let use_tight = !self.overlaps_others_tol(&make(start), tight_tol);
+                let tol = if use_tight { tight_tol } else { mech::COLLISION_OVERLAP };
+                let hits = |d: f32| self.overlaps_others_tol(&make(d), tol);
+                let res = crate::part_drag::safe_amount(start, wanted, eps.min(1e-4), hits);
+                // If snapping is on and a clean grid step sits within `eps` of
+                // the bisected contact without overlapping, land exactly on it.
+                let step = match h.tool {
+                    Tool::Move | Tool::Scale if move_inc > 0.0 => move_inc,
+                    Tool::Rotate if rotate_inc > 0.0 => rotate_inc,
+                    _ => 0.0,
+                };
+                if step > 0.0 {
+                    let cand = drag.snap_origin + snap(res - drag.snap_origin, step);
+                    if (cand - res).abs() <= 2e-3 && !hits(cand) {
+                        cand
+                    } else {
+                        res
+                    }
+                } else {
+                    res
+                }
+            }
         } else {
             wanted
         };
@@ -1990,7 +2055,7 @@ impl Editor {
         if h.tool != Tool::Scale {
             if let (Some((_, old, _)), Some((_, new, _))) = (drag.parts.first(), updates.first()) {
                 let rot = new.rot * old.rot.transpose();
-                crate::part_drag::apply_model_pivots(&mut self.game.doc, &drag.pivots, Xform { pos: new.pos - rot * old.pos, rot });
+                crate::part_drag::apply_model_pivots_about(&mut self.game.doc, &drag.pivots, old.pos, new.pos, rot);
             }
         }
         for (r, xf, size) in updates {
@@ -2007,8 +2072,7 @@ impl Editor {
             let Some((_, _, parent)) = drag.attachments.iter().find(|(ar, _, _)| *ar == r) else {
                 continue;
             };
-            let inv = parent.inverse();
-            let local = Xform { pos: inv.apply(world.pos), rot: inv.rot * world.rot };
+            let local = parent.to_local(&world);
             self.game.doc.set_prop_live(r, ustr("CFrame"), Variant::CFrame(local.to_cframe()));
         }
         let joint_highlights = if self.join_surfaces && !part_refs.is_empty() {
@@ -2044,7 +2108,25 @@ impl Editor {
         d.joint_highlights.clear();
         d.ik_originals.clear();
         d.moved = false;
-        let rebuild_ik = d.ik.is_some().then(|| (d.parts.iter().map(|(r, _, _)| *r).collect::<Vec<_>>(), d.origin));
+        let rebuild_ik = d.ik.is_some().then(|| {
+            // Rebase drag origin/param/angle onto the copies' current live
+            // transforms so the fresh IkDragger starts at zero delta instead
+            // of double-applying the offset dragged prior to Ctrl+D.
+            if d.handle.tool == Tool::Move {
+                let dir = d.axes.col(d.handle.axis) * d.handle.sign;
+                d.origin += dir * d.last_good;
+                // Keep start_param aligned with the shifted origin (line `origin + t * dir`
+                // shifted by `last_good * dir` decreases `closest_on_line` by `last_good`,
+                // so `raw_delta = t_new - start_param_new = (t_old - last_good) - start_param_old`
+                // starts at 0 without shifting start_param!).
+            } else if d.handle.tool == Tool::Rotate {
+                d.turned = 0.0;
+            }
+            d.amount_base += d.last_good;
+            d.last_good = 0.0;
+            d.snap_origin = 0.0;
+            (d.parts.iter().map(|(r, _, _)| *r).collect::<Vec<_>>(), d.origin)
+        });
         if let Some((part_refs, origin)) = rebuild_ik {
             let new_ik = crate::part_drag::IkSession::new(
                 rustudio_physics::ik::IkDragger::new(&self.game.doc, &part_refs, origin),
@@ -2106,8 +2188,7 @@ impl Editor {
         }
         // The Attachments the drag moved: their local CFrame before and now.
         for (r, world, parent) in drag.undo_attachments.as_ref().unwrap_or(&drag.attachments) {
-            let inv = parent.inverse();
-            let old_local = Xform { pos: inv.apply(world.pos), rot: inv.rot * world.rot };
+            let old_local = parent.to_local(world);
             if let Some(new_cf) = self
                 .game
                 .doc
@@ -2616,7 +2697,7 @@ impl Editor {
             && !self.clean_view
             && !immersive
         {
-            scene::grid_lines(&mut lines, self.ui.grid_size);
+            scene::grid_lines_at(&mut lines, self.ui.grid_size, [self.game.cam.pos.x, self.game.cam.pos.z]);
         }
         if !immersive {
             self.native_plugins_viewport_lines(&mut lines);
@@ -4071,8 +4152,27 @@ impl Editor {
         let show_measurement = crate::studio_settings::flag("Studio", "DraggerShowMeasurement", true);
         for mv in [moving, moving_extra].into_iter().flatten() {
             let (_, o, axis, _) = mv;
-            if let (Some(a), Some(b)) = (self.game.cam.project(rect, o - axis * 1000.0), self.game.cam.project(rect, o + axis * 1000.0)) {
-                painter.with_clip_rect(rect).line_segment([a, b], Stroke::new(1.0, passive_dragger_color));
+            // Clip the move guide segment against the camera near plane in
+            // camera-relative space so it stays visible even when one end is
+            // behind the camera or far from the world origin.
+            let o_rel = (o.as_dvec3() - self.game.cam.pos_d()).as_vec3();
+            let mut p0 = o_rel - axis * 1000.0;
+            let mut p1 = o_rel + axis * 1000.0;
+            let fwd = self.game.cam.forward();
+            let d0 = p0.dot(fwd);
+            let d1 = p1.dot(fwd);
+            let near = rustudio_core::mech::NEAR + 0.05;
+            if d0 > near || d1 > near {
+                if d0 < near {
+                    let t = (near - d0) / (d1 - d0);
+                    p0 = p0 + (p1 - p0) * t;
+                } else if d1 < near {
+                    let t = (near - d1) / (d0 - d1);
+                    p1 = p1 + (p0 - p1) * t;
+                }
+                if let (Some(a), Some(b)) = (self.game.cam.project_rel(rect, p0), self.game.cam.project_rel(rect, p1)) {
+                    painter.with_clip_rect(rect).line_segment([a, b], Stroke::new(1.0, passive_dragger_color));
+                }
             }
         }
         let is_dragged_handle = |h: Handle| {
@@ -4505,6 +4605,8 @@ impl Editor {
             return;
         }
         let vp = self.game.cam.view_proj(rect);
+        let vp_rel = self.game.cam.view_proj_rel(rect);
+        let eye_d = self.game.cam.pos_d();
         let reuse = !self.game.is_playing();
         // Nothing the per-part key reads has changed since a cached outline
         // of these parts (QuickKey): replay it without walking the parts.
@@ -4533,7 +4635,7 @@ impl Editor {
                 {
                     if prepared.inputs.vp != quick.vp || prepared.inputs.rect != quick.rect {
                         prepared.edges = visible_outline_edges(
-                            rect, vp, self.game.cam.pos, prepared, &mut cache.scratch, &mut cache.extra,
+                            rect, vp_rel, eye_d, prepared, &mut cache.scratch, &mut cache.extra,
                         );
                     }
                     prepared.inputs = quick;
@@ -4625,7 +4727,7 @@ impl Editor {
                     (e.0, e.1.clone())
                 }
             };
-            if !prepare && bounds.is_some_and(|(lo, hi)| part_outside_frustum(vp, d.xf, d.size, lo, hi)) {
+            if !prepare && bounds.is_some_and(|(lo, hi)| part_outside_frustum(vp_rel, eye_d, d.xf, d.size, lo, hi)) {
                 continue;
             }
             jobs.push((tris, d.xf, d.size));
@@ -4643,19 +4745,19 @@ impl Editor {
                     edges: Vec::new(),
                 };
                 prepared.edges = visible_outline_edges(
-                    rect, vp, self.game.cam.pos, &mut prepared, &mut cache.scratch, &mut cache.extra,
+                    rect, vp_rel, eye_d, &mut prepared, &mut cache.scratch, &mut cache.extra,
                 );
                 painter.extend(prepared.edges.iter().map(|edge| egui::Shape::line_segment(*edge, stroke)));
                 cache.prepared = Some(prepared);
                 return;
             }
             jobs.retain(|(tris, xf, size)| {
-                !tris.bounds.is_some_and(|(lo, hi)| part_outside_frustum(vp, *xf, *size, lo, hi))
+                !tris.bounds.is_some_and(|(lo, hi)| part_outside_frustum(vp_rel, eye_d, *xf, *size, lo, hi))
             });
         }
         sort_outline_jobs(self.game.cam.pos, &mut jobs);
         let threads = outline_thread_count(jobs.iter().map(|j| j.0.corners.len()).sum());
-        let edges = union_edges(rect, vp, &jobs, &mut cache.scratch, &mut cache.extra, threads);
+        let edges = union_edges(rect, vp_rel, eye_d, &jobs, &mut cache.scratch, &mut cache.extra, threads);
 
         painter.extend(edges.iter().map(|edge| egui::Shape::line_segment(*edge, stroke)));
         if reuse {
@@ -5369,8 +5471,10 @@ impl Editor {
     /// never reallocates or invalidates downstream selection caches.
     fn marquee_pick_live(&mut self, rect: Rect, area: Rect) {
         let _p = rustudio_core::bench::scope("marquee_pick");
-        let view_proj = self.game.cam.view_proj(rect);
-        self.ensure_marquee_grid(rect, view_proj);
+        let vp_rel = self.game.cam.view_proj_rel(rect);
+        let cam_pos_d = self.game.cam.pos_d();
+        let view_proj_key = self.game.cam.view_proj(rect);
+        self.ensure_marquee_grid(rect, vp_rel, cam_pos_d, view_proj_key);
         let rect_bits = [
             rect.min.x.to_bits(),
             rect.min.y.to_bits(),
@@ -5383,7 +5487,7 @@ impl Editor {
             area.max.x.to_bits(),
             area.max.y.to_bits(),
         ];
-        let vp_bits = view_proj.to_cols_array().map(f32::to_bits);
+        let vp_bits = view_proj_key.to_cols_array().map(f32::to_bits);
         let query_key = (area_bits, rect_bits, vp_bits, self.marquee_centres.generation);
         if !self.game.is_playing() && self.marquee_centres.last_live_query == Some(query_key) {
             return;
@@ -5406,8 +5510,10 @@ impl Editor {
     /// in front of the camera). Added to the base selection (Shift / Ctrl).
     fn marquee_pick(&mut self, rect: Rect, area: Rect) -> Vec<Ref> {
         let _p = rustudio_core::bench::scope("marquee_pick");
-        let view_proj = self.game.cam.view_proj(rect);
-        self.ensure_marquee_grid(rect, view_proj);
+        let vp_rel = self.game.cam.view_proj_rel(rect);
+        let cam_pos_d = self.game.cam.pos_d();
+        let view_proj_key = self.game.cam.view_proj(rect);
+        self.ensure_marquee_grid(rect, vp_rel, cam_pos_d, view_proj_key);
         let mc = &mut self.marquee_centres;
         if mc.base_set.len() != self.marquee_base.len()
             || !self.marquee_base.iter().all(|r| mc.base_set.contains(r))
@@ -5421,8 +5527,8 @@ impl Editor {
     }
 
     /// Ensures both the world-space selectable centres and the 2D screen-space
-    /// uniform grid are current for `(rect, view_proj)`.
-    fn ensure_marquee_grid(&mut self, rect: Rect, view_proj: Mat4) {
+    /// uniform grid are current for `(rect, vp_rel, cam_pos_d)`.
+    fn ensure_marquee_grid(&mut self, rect: Rect, vp_rel: Mat4, cam_pos_d: glam::DVec3, view_proj_key: Mat4) {
         let doc_id = self.game.doc.id;
         let journal = self.game.doc.journal_end();
         let show_constraints = self.show_constraint_details;
@@ -5452,7 +5558,7 @@ impl Editor {
             rect.max.x.to_bits(),
             rect.max.y.to_bits(),
         ];
-        let vp_bits = view_proj.to_cols_array().map(f32::to_bits);
+        let vp_bits = view_proj_key.to_cols_array().map(f32::to_bits);
         let grid_key = (self.marquee_centres.generation, rect_bits, vp_bits);
         if self.marquee_centres.grid.key == Some(grid_key) {
             return;
@@ -5474,7 +5580,8 @@ impl Editor {
         let half_w = 0.5 * rect.width();
         let half_h = 0.5 * rect.height();
         for &(target, centre) in &mc.targets {
-            let clip = view_proj * centre.extend(1.0);
+            let rel = (centre.as_dvec3() - cam_pos_d).as_vec3();
+            let clip = vp_rel * rel.extend(1.0);
             if clip.w <= 1e-4 {
                 continue;
             }
@@ -5859,12 +5966,13 @@ fn gizmo_attachment_updates(drag: &GizmoDrag, dir: Vec3, d: f32) -> Vec<(Ref, Xf
             .map(|(r, xf, _)| (*r, Xform { pos: xf.pos + dir * d, rot: xf.rot }))
             .collect(),
         Tool::Rotate => {
-            let rot = Mat3::from_axis_angle(drag.axes.col(h.axis), d.to_radians());
+            let rot = Xform::round_rotation_if_exact(Mat3::from_axis_angle(drag.axes.col(h.axis), d.to_radians()));
             drag.attachments
                 .iter()
                 .map(|(r, xf, _)| {
-                    let world = Xform { pos: drag.origin + rot * (xf.pos - drag.origin), rot: rot * xf.rot };
-                    (*r, world.orthonormalized())
+                    let mut world = Xform { pos: drag.origin + rot * (xf.pos - drag.origin), rot: rot * xf.rot }.orthonormalized();
+                    world.rot = Xform::round_rotation_if_exact(world.rot);
+                    (*r, world)
                 })
                 .collect()
         }
@@ -5976,16 +6084,19 @@ fn gizmo_updates_pair(
                 .collect()
         }
         (Tool::Rotate, Tool::Rotate) => {
-            let rot = Mat3::from_axis_angle(drag.axes.col(h2.axis), d2.to_radians())
-                * Mat3::from_axis_angle(drag.axes.col(h1.axis), d1.to_radians());
+            let rot = Xform::round_rotation_if_exact(
+                Mat3::from_axis_angle(drag.axes.col(h2.axis), d2.to_radians())
+                    * Mat3::from_axis_angle(drag.axes.col(h1.axis), d1.to_radians()),
+            );
             drag.parts
                 .iter()
                 .map(|(r, xf, size)| {
-                    let nx = Xform {
+                    let mut nx = Xform {
                         pos: drag.origin + rot * (xf.pos - drag.origin),
                         rot: rot * xf.rot,
                     }
                     .orthonormalized();
+                    nx.rot = Xform::round_rotation_if_exact(nx.rot);
                     (*r, nx, *size)
                 })
                 .collect()
@@ -6173,9 +6284,10 @@ fn gizmo_updates(drag: &GizmoDrag, dir: Vec3, d: f32, symmetric: bool, uniform: 
             }
         }
         Tool::Rotate => {
-            let rot = Mat3::from_axis_angle(drag.axes.col(h.axis), d.to_radians());
+            let rot = Xform::round_rotation_if_exact(Mat3::from_axis_angle(drag.axes.col(h.axis), d.to_radians()));
             for (r, xf, size) in &drag.parts {
-                let nx = Xform { pos: drag.origin + rot * (xf.pos - drag.origin), rot: rot * xf.rot }.orthonormalized();
+                let mut nx = Xform { pos: drag.origin + rot * (xf.pos - drag.origin), rot: rot * xf.rot }.orthonormalized();
+                nx.rot = Xform::round_rotation_if_exact(nx.rot);
                 updates.push((*r, nx, *size));
             }
         }
@@ -6361,20 +6473,21 @@ fn outline_thread_count(triangles: usize) -> usize {
 }
 
 fn visible_outline_edges(
-    rect: Rect, vp: Mat4, eye: Vec3, prepared: &mut PreparedOutline, main: &mut MaskScratch, extra: &mut Vec<MaskScratch>,
+    rect: Rect, vp_rel: Mat4, eye_d: glam::DVec3, prepared: &mut PreparedOutline, main: &mut MaskScratch, extra: &mut Vec<MaskScratch>,
 ) -> Vec<[Pos2; 2]> {
     let scope = rustudio_core::bench::scope("ol_prepared_cull");
+    let eye = eye_d.as_vec3();
     let eye_key = eye.to_array().map(f32::to_bits);
     if prepared.sorted_from != Some(eye_key) {
         sort_outline_jobs(eye, &mut prepared.jobs);
         prepared.sorted_from = Some(eye_key);
     }
     let jobs: Vec<_> = prepared.jobs.iter().filter(|(tris, xf, size)| {
-        !tris.bounds.is_some_and(|(lo, hi)| part_outside_frustum(vp, *xf, *size, lo, hi))
+        !tris.bounds.is_some_and(|(lo, hi)| part_outside_frustum(vp_rel, eye_d, *xf, *size, lo, hi))
     }).collect();
     let threads = outline_thread_count(jobs.iter().map(|j| j.0.corners.len()).sum());
     drop(scope);
-    union_edges(rect, vp, &jobs, main, extra, threads)
+    union_edges(rect, vp_rel, eye_d, &jobs, main, extra, threads)
 }
 
 /// A triangle list with its corners shared: each distinct point (by its
@@ -6420,18 +6533,19 @@ impl IndexedTris {
 /// outlines rasterize on `threads` threads, each into its own coverage
 /// deltas, summed after: the union (coverage > 0), and so the edges and
 /// their order, are the same as on one thread.
-fn union_edges(rect: Rect, vp: Mat4, jobs: &[impl std::borrow::Borrow<OutlineJob> + Sync], main: &mut MaskScratch, extra: &mut Vec<MaskScratch>, threads: usize) -> Vec<[Pos2; 2]> {
+fn union_edges(rect: Rect, vp_rel: Mat4, eye_d: glam::DVec3, jobs: &[impl std::borrow::Borrow<OutlineJob> + Sync], main: &mut MaskScratch, extra: &mut Vec<MaskScratch>, threads: usize) -> Vec<[Pos2; 2]> {
     let _mask_scope = rustudio_core::bench::scope("ol_raster");
     // One job: its triangles, unless every row it could touch is covered
     // already (its triangles would each skip those rows: SilhouetteMask::triangle).
     let draw = |mask: &mut SilhouetteMask<'_>, clip: &mut Vec<glam::Vec4>, (tris, xf, size): &OutlineJob| {
         if let Some((lo, hi)) = tris.bounds {
-            if mask.rows_covered(vp, *xf, *size, lo, hi) {
+            if mask.rows_covered(vp_rel, eye_d, *xf, *size, lo, hi) {
                 return;
             }
         }
+        let rel_origin = (xf.pos.as_dvec3() - eye_d).as_vec3();
         clip.clear();
-        clip.extend(tris.points.iter().map(|p| vp * (xf.pos + xf.rot * (*p * *size)).extend(1.0)));
+        clip.extend(tris.points.iter().map(|p| vp_rel * (rel_origin + xf.rot * (*p * *size)).extend(1.0)));
         for c in &tris.corners {
             mask.triangle([clip[c[0] as usize], clip[c[1] as usize], clip[c[2] as usize]]);
         }
@@ -6572,7 +6686,8 @@ fn triangle_bounds(triangles: &[[Vec3; 3]]) -> Option<(Vec3, Vec3)> {
 /// is affine in the model-space point, so all eight box corners outside a
 /// plane put every point of the box outside it; the margin keeps rounding
 /// in the per-triangle test from ever disagreeing.
-fn part_outside_frustum(vp: glam::Mat4, xf: Xform, size: Vec3, lo: Vec3, hi: Vec3) -> bool {
+fn part_outside_frustum(vp_rel: glam::Mat4, eye_d: glam::DVec3, xf: Xform, size: Vec3, lo: Vec3, hi: Vec3) -> bool {
+    let rel_origin = (xf.pos.as_dvec3() - eye_d).as_vec3();
     let mut outside = 0b11_1111;
     for i in 0..8 {
         let c = Vec3::new(
@@ -6580,7 +6695,7 @@ fn part_outside_frustum(vp: glam::Mat4, xf: Xform, size: Vec3, lo: Vec3, hi: Vec
             if i & 2 == 0 { lo.y } else { hi.y },
             if i & 4 == 0 { lo.z } else { hi.z },
         );
-        let p = vp * (xf.pos + xf.rot * (c * size)).extend(1.0);
+        let p = vp_rel * (rel_origin + xf.rot * (c * size)).extend(1.0);
         if !p.is_finite() {
             return false;
         }
@@ -6659,10 +6774,11 @@ impl<'a> SilhouetteMask<'a> {
     /// the hull of its box's projected corners, and a pixel of margin on
     /// every side keeps rounding on the safe side. Its triangles would add
     /// nothing to the union (coverage > 0) the edges come from.
-    fn rows_covered(&self, vp: Mat4, xf: Xform, size: Vec3, lo: Vec3, hi: Vec3) -> bool {
+    fn rows_covered(&self, vp_rel: Mat4, eye_d: glam::DVec3, xf: Xform, size: Vec3, lo: Vec3, hi: Vec3) -> bool {
         if self.remaining_rows == 0 {
             return true;
         }
+        let rel_origin = (xf.pos.as_dvec3() - eye_d).as_vec3();
         let (mut min, mut max) = (glam::Vec2::splat(f32::INFINITY), glam::Vec2::splat(f32::NEG_INFINITY));
         for i in 0..8 {
             let c = Vec3::new(
@@ -6670,7 +6786,7 @@ impl<'a> SilhouetteMask<'a> {
                 if i & 2 == 0 { lo.y } else { hi.y },
                 if i & 4 == 0 { lo.z } else { hi.z },
             );
-            let p = vp * (xf.pos + xf.rot * (c * size)).extend(1.0);
+            let p = vp_rel * (rel_origin + xf.rot * (c * size)).extend(1.0);
             if !p.is_finite() || p.w <= 1e-4 {
                 return false;
             }
@@ -7011,8 +7127,8 @@ mod outline_tests {
             let size = Vec3::new(rng(&mut seed) * 30.0 + 0.1, rng(&mut seed) * 30.0 + 0.1, rng(&mut seed) * 30.0 + 0.1);
             let xf = Xform { pos, rot };
             let (lo, hi) = triangle_bounds(cube).unwrap();
-            let edges = union_edges(rect, vp, &[(std::sync::Arc::new(IndexedTris::new(cube)), xf, size)], &mut scratch, &mut extra, 1);
-            if part_outside_frustum(vp, xf, size, lo, hi) {
+            let edges = union_edges(rect, vp, glam::DVec3::ZERO, &[(std::sync::Arc::new(IndexedTris::new(cube)), xf, size)], &mut scratch, &mut extra, 1);
+            if part_outside_frustum(vp, glam::DVec3::ZERO, xf, size, lo, hi) {
                 skipped += 1;
                 assert!(edges.is_empty(), "a skipped part drew {} edges", edges.len());
             } else {
@@ -7060,11 +7176,11 @@ mod outline_tests {
         }
         let (lo, hi) = ground.bounds.unwrap();
         let near_ground = Xform { pos: Vec3::new(3.0, -10.0, 20.0), rot: Mat3::IDENTITY };
-        assert!(mask.rows_covered(vp, near_ground, Vec3::ONE, lo, hi), "a small part low in the view");
+        assert!(mask.rows_covered(vp, glam::DVec3::ZERO, near_ground, Vec3::ONE, lo, hi), "a small part low in the view");
         let tower = Xform { pos: Vec3::new(3.0, 40.0, 0.0), rot: Mat3::IDENTITY };
-        assert!(!mask.rows_covered(vp, tower, Vec3::new(1.0, 100.0, 1.0), lo, hi), "a tower into the sky");
+        assert!(!mask.rows_covered(vp, glam::DVec3::ZERO, tower, Vec3::new(1.0, 100.0, 1.0), lo, hi), "a tower into the sky");
         let behind = Xform { pos: Vec3::new(0.0, 5.0, 80.0), rot: Mat3::IDENTITY };
-        assert!(!mask.rows_covered(vp, behind, Vec3::splat(4.0), lo, hi), "a part behind the camera is never judged");
+        assert!(!mask.rows_covered(vp, glam::DVec3::ZERO, behind, Vec3::splat(4.0), lo, hi), "a part behind the camera is never judged");
         let _ = mask.edges();
     }
 
@@ -7110,7 +7226,7 @@ mod outline_tests {
                     jobs.insert(0, (std::sync::Arc::new(IndexedTris::new(cube)), Xform { pos, rot: Mat3::IDENTITY }, size));
                 }
             }
-            let a = union_edges(rect, vp, &jobs, &mut one, &mut one_extra, 1);
+            let a = union_edges(rect, vp, glam::DVec3::ZERO, &jobs, &mut one, &mut one_extra, 1);
             // The way it was drawn before: each triangle's corners projected on their own.
             let mut plain = SilhouetteMask::new(rect, &mut many);
             for (tris, xf, size) in &jobs {
@@ -7121,7 +7237,7 @@ mod outline_tests {
             }
             assert_eq!(a, plain.edges(), "case {case}: shared corners");
             for threads in [2, 3, 4] {
-                let b = union_edges(rect, vp, &jobs, &mut many, &mut many_extra, threads);
+                let b = union_edges(rect, vp, glam::DVec3::ZERO, &jobs, &mut many, &mut many_extra, threads);
                 assert_eq!(a, b, "case {case}, {threads} threads");
             }
             with_edges += usize::from(!a.is_empty());
@@ -7880,6 +7996,144 @@ pub(crate) mod gizmo_tests {
         let (s1, _) = part_size_pos(ed, r);
         assert!((s1.x - 8.5).abs() < 1e-4, "expected 8.5, got {}", s1.x);
         ed.finish_drag();
+    }
+
+    #[test]
+    fn scale_with_part_snap_on_baseplate_does_not_poison_grid_with_min_part_size() {
+        // Reproduces the classic 0.001 drift bug: a 4x2x4 part resting on top of
+        // a Baseplate (top face at y = 0.0), scaled down past y = 0 with Snap to
+        // Parts + Move increment 1.0, then dragged back up. Clamping to
+        // MIN_PART_SIZE (0.001) must NEVER rebase `snap_origin` to `.001`.
+        let (mut app, r, rect) = scale_test_editor(Vec3::new(4.0, 2.0, 4.0), Vec3::new(0.0, 1.0, 0.0));
+        let ed = &mut app.ed;
+        let ws = ed.game.doc.workspace().unwrap();
+        let _base = ed.game.doc.insert(
+            ws,
+            rustudio_core::doc::new_part("Baseplate", 1, Vec3::new(0.0, -8.0, 0.0), Vec3::new(512.0, 16.0, 512.0), [99, 95, 98]),
+        );
+        ed.game.scene.sync(&mut ed.game.doc);
+        ed.game.cam.pos = Vec3::new(0.0, 4.0, 16.0);
+        ed.game.cam.focus = Vec3::new(0.0, 2.0, 0.0);
+        ed.game.snap_move = true;
+        ed.game.move_inc = 1.0;
+        ed.part_snap = true;
+        ed.collisions = false;
+        ed.tool = Tool::Scale;
+
+        let top_face = Vec3::new(0.0, 2.0, 0.0);
+        let p0 = ed.game.cam.project(rect, top_face).unwrap();
+        let p_base = ed.game.cam.project(rect, Vec3::new(0.0, 0.0, 0.0)).unwrap();
+        let p_up = ed.game.cam.project(rect, Vec3::new(0.0, 4.0, 0.0)).unwrap();
+
+        ed.start_drag(rect, Handle { tool: Tool::Scale, axis: 1, sign: 1.0 }, p0);
+        // Drag down to the baseplate top face (would collapse part to 0 -> clamped to 0.001).
+        ed.update_drag_with_modifiers(rect, p_base, false, false, false);
+        // Drag back up to y = 4.0: height must be exact integer 4.0, NOT 4.001!
+        ed.update_drag_with_modifiers(rect, p_up, false, false, false);
+        let (s, pos) = part_size_pos(ed, r);
+        assert!(
+            (s.y - s.y.round()).abs() < 1e-4 && s.y >= 3.0,
+            "scale size poisoned by MIN_PART_SIZE: got size={s:?} pos={pos:?}"
+        );
+        assert!(
+            (pos.y - s.y * 0.5).abs() < 1e-4,
+            "bottom face drifted off baseplate: size={s:?} pos={pos:?}"
+        );
+        ed.finish_drag();
+    }
+
+    #[test]
+    fn move_with_collisions_stops_flush_against_wall() {
+        let (mut app, r, rect) = scale_test_editor(Vec3::splat(2.0), Vec3::new(0.0, 4.0, 0.0));
+        let ed = &mut app.ed;
+        let ws = ed.game.doc.workspace().unwrap();
+        let _wall = ed.game.doc.insert(
+            ws,
+            rustudio_core::doc::new_part("Wall", 1, Vec3::new(10.0, 4.0, 0.0), Vec3::new(2.0, 6.0, 6.0), [140, 140, 140]),
+        );
+        ed.game.scene.sync(&mut ed.game.doc);
+        ed.game.cam.pos = Vec3::new(5.0, 4.0, 24.0);
+        ed.game.cam.focus = Vec3::new(5.0, 4.0, 0.0);
+        ed.game.snap_move = true;
+        ed.game.move_inc = 1.0;
+        ed.part_snap = false;
+        ed.collisions = true;
+        ed.tool = Tool::Move;
+
+        let p0 = ed.game.cam.project(rect, Vec3::new(0.0, 4.0, 0.0)).unwrap();
+        let p_past = ed.game.cam.project(rect, Vec3::new(11.0, 4.0, 0.0)).unwrap();
+        ed.start_drag(rect, Handle { tool: Tool::Move, axis: 0, sign: 1.0 }, p0);
+        ed.update_drag_with_modifiers(rect, p_past, false, false, false);
+        let (_, pos) = part_size_pos(ed, r);
+        // Wall's left face is at x = 9.0, moving part half-width is 1.0 -> flush contact at x = 8.0.
+        assert!(
+            (pos.x - 8.0).abs() < 1e-4,
+            "expected flush collision stop at x=8.0 (not 7.999), got pos={pos:?}"
+        );
+        ed.finish_drag();
+    }
+
+    #[test]
+    fn rotate_90_degrees_produces_exact_axis_aligned_rotation() {
+        let (mut app, r, rect) = scale_test_editor(Vec3::new(4.0, 2.0, 2.0), Vec3::new(0.0, 4.0, 0.0));
+        let ed = &mut app.ed;
+        ed.game.cam.pos = Vec3::new(0.0, 20.0, 0.01);
+        ed.game.cam.focus = Vec3::new(0.0, 4.0, 0.0);
+        ed.game.cam.yaw = 0.0;
+        ed.game.cam.pitch = -std::f32::consts::FRAC_PI_2 + 0.01;
+        ed.game.snap_rotate = true;
+        ed.game.rotate_inc = 90.0;
+        ed.collisions = false;
+        ed.tool = Tool::Rotate;
+
+        let c = Vec3::new(0.0, 4.0, 0.0);
+        let p0 = ed.game.cam.project(rect, c + Vec3::X * 4.0).unwrap();
+        let p90 = ed.game.cam.project(rect, c + Vec3::Z * 4.0).unwrap();
+        ed.start_drag(rect, Handle { tool: Tool::Rotate, axis: 1, sign: 1.0 }, p0);
+        ed.update_drag_with_modifiers(rect, p90, false, false, false);
+        ed.finish_drag();
+
+        let Variant::CFrame(cf) = ed.game.doc.dom.get_by_ref(r).unwrap().properties.get(&ustr("CFrame")).unwrap() else {
+            panic!("missing CFrame");
+        };
+        let xf = Xform::from_cframe(cf);
+        for col in [xf.rot.x_axis, xf.rot.y_axis, xf.rot.z_axis] {
+            for v in [col.x, col.y, col.z] {
+                assert!(
+                    v == 0.0 || v == 1.0 || v == -1.0,
+                    "90° rotation left trig noise {v} in matrix {:?}",
+                    xf.rot
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn move_and_rotate_handles_stay_exact_at_100k_studs() {
+        let base = Vec3::new(100_000.0, 10.0, -100_000.0);
+        let (mut app, r, rect) = scale_test_editor(Vec3::new(4.0, 2.0, 2.0), base);
+        let ed = &mut app.ed;
+        ed.game.cam.pos = base + Vec3::new(0.0, 6.0, 20.0);
+        ed.game.cam.focus = base;
+        ed.game.cam.yaw = 0.0;
+        ed.game.cam.pitch = -0.28;
+        ed.game.snap_move = true;
+        ed.game.move_inc = 1.0;
+        ed.part_snap = false;
+        ed.collisions = false;
+        ed.tool = Tool::Move;
+
+        let p0 = ed.game.cam.project(rect, base).unwrap();
+        let p1 = ed.game.cam.project(rect, base + Vec3::X * 4.0).unwrap();
+        ed.start_drag(rect, Handle { tool: Tool::Move, axis: 0, sign: 1.0 }, p0);
+        ed.update_drag_with_modifiers(rect, p1, false, false, false);
+        ed.finish_drag();
+        let (_, pos) = part_size_pos(ed, r);
+        assert!(
+            (pos - (base + Vec3::X * 4.0)).length() < 1e-3,
+            "move handle drifted at 100k studs: got {pos:?}, want {:?}",
+            base + Vec3::X * 4.0
+        );
     }
 
     #[test]
