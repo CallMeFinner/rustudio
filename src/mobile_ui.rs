@@ -3870,6 +3870,18 @@ impl Editor {
             .show(ui, |ui| {
                 if self.game.is_multi_window() {
                     if let Some(idx) = self.game.focused_play_client() {
+                        let client_rect = ui.available_rect_before_wrap();
+                        if client_rect.is_positive() {
+                            let layer = ui.layer_id();
+                            ui.ctx().data_mut(|d| {
+                                let key = egui::Id::new(crate::virtual_mouse::VM_CLIENT_ZONES_KEY);
+                                let mut zones = d
+                                    .get_temp::<Vec<(egui::Rect, egui::LayerId)>>(key)
+                                    .unwrap_or_default();
+                                zones.push((client_rect, layer));
+                                d.insert_temp(key, zones);
+                            });
+                        }
                         self.game.render_client_window_opts(
                             ui,
                             idx,

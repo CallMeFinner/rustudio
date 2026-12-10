@@ -4236,6 +4236,17 @@ impl TabViewer for Viewer<'_> {
                     }
                     os_focused && (already_focused || clicked_here || sole_tab_over_server)
                 };
+                if !in_popped_os && rect.is_positive() {
+                    let layer = ui.layer_id();
+                    vctx.data_mut(|d| {
+                        let key = egui::Id::new(crate::virtual_mouse::VM_CLIENT_ZONES_KEY);
+                        let mut zones = d
+                            .get_temp::<Vec<(egui::Rect, egui::LayerId)>>(key)
+                            .unwrap_or_default();
+                        zones.push((rect, layer));
+                        d.insert_temp(key, zones);
+                    });
+                }
                 self.ed.game.render_client_window_opts(
                     ui,
                     idx,
@@ -5919,6 +5930,11 @@ impl RustudioApp {
         }
 
         self.reset_document_tabs();
+        ctx.data_mut(|d| {
+            d.remove_temp::<Vec<(egui::Rect, egui::LayerId)>>(egui::Id::new(
+                crate::virtual_mouse::VM_CLIENT_ZONES_KEY,
+            ));
+        });
         let ed = &mut self.ed;
         let mobile_mode = rustudio_core::rustudio_settings::mobile_ui();
         if ed.ui.sync_zoom_for_mode(mobile_mode) {

@@ -27,11 +27,12 @@ use rustudio_engine::theme;
 use crate::android_bridge::{self, HapticKind};
 
 pub const VM_VIEWPORT_ZONES_KEY: &str = "rustudio_vm_viewport_zones";
+pub const VM_CLIENT_ZONES_KEY: &str = "rustudio_vm_client_zones";
 
 pub const PAD_WIDTH: f32 = 224.0;
 pub const PAD_HEIGHT: f32 = 176.0;
 pub const MIN_PAD_SIZE: Vec2 = Vec2::new(168.0, 132.0);
-pub const MAX_PAD_SIZE: Vec2 = Vec2::new(420.0, 340.0);
+pub const MAX_PAD_SIZE: Vec2 = Vec2::new(1200.0, 900.0);
 const RESIZE_HIT_SIZE: f32 = 22.0;
 const PAD_MARGIN: f32 = 8.0;
 const GRIP_HEIGHT: f32 = 26.0;
@@ -148,9 +149,10 @@ impl egui::Plugin for VirtualCursorPlugin {
     }
 }
 
-/// Returns true when `pos` lies inside an unobstructed 3D viewport (no open
-/// modal/popup, no non-Background egui overlay layer, and not inside any
-/// blocked rect published under [`VM_VIEWPORT_ZONES_KEY`]).
+/// Returns true when `pos` lies inside an unobstructed 3D viewport (either the
+/// main 3D viewport published under [`VM_VIEWPORT_ZONES_KEY`] or an in-app
+/// `PlayClient` viewport registered under [`VM_CLIENT_ZONES_KEY`], with no open
+/// modal/popup or covering egui overlay layer).
 pub fn is_over_unobstructed_viewport(ctx: &egui::Context, pos: Pos2) -> bool {
     if ctx.memory(|m| m.top_modal_layer()).is_some()
         || egui::Popup::is_any_open(ctx)
@@ -158,10 +160,19 @@ pub fn is_over_unobstructed_viewport(ctx: &egui::Context, pos: Pos2) -> bool {
     {
         return false;
     }
-    if ctx
-        .layer_id_at(pos)
-        .is_some_and(|l| l.order != Order::Background)
-    {
+    let layer = ctx.layer_id_at(pos);
+    let over_client = ctx.data(|d| {
+        d.get_temp::<Vec<(Rect, egui::LayerId)>>(Id::new(VM_CLIENT_ZONES_KEY))
+            .is_some_and(|zones| {
+                zones
+                    .iter()
+                    .any(|(r, l)| r.is_positive() && r.contains(pos) && layer == Some(*l))
+            })
+    });
+    if over_client {
+        return true;
+    }
+    if layer.is_some_and(|l| l.order != Order::Background) {
         return false;
     }
     let Some((vp_rect, blocked)) = ctx.data(|d| {
@@ -386,6 +397,7 @@ pub fn is_cursor_hidden() -> bool {
 /// Installs [`VirtualCursorPlugin`] once per `egui::Context` and drains all
 /// queued virtual mouse operations into `raw.events` on the **same frame**.
 pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    rustudio_engine::mouse_lock::clear_virtual_mouse_frame_buttons();
     rustudio_engine::mouse_lock::install_cursor_visible(|visible| set_cursor_hidden(!visible));
 
     let plugin_flag = Id::new("rustudio_vc_plugin_installed");
@@ -595,6 +607,11 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
                                     pressed: false,
                                     modifiers: current_modifiers,
                                 });
+                                rustudio_engine::mouse_lock::push_virtual_mouse_frame_button(
+                                    vm.pos,
+                                    pointer_button_id(button),
+                                    false,
+                                );
                                 continue;
                             }
                             if mask == BUTTON_SECONDARY && now {
@@ -611,6 +628,11 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
                                 pressed: now,
                                 modifiers: current_modifiers,
                             });
+                            rustudio_engine::mouse_lock::push_virtual_mouse_frame_button(
+                                event_pos,
+                                pointer_button_id(button),
+                                now,
+                            );
                         }
                     }
                     vm.buttons = new_buttons;
@@ -640,6 +662,15 @@ fn sync_mouse_lock_active() {
     );
 }
 
+fn pointer_button_id(button: PointerButton) -> u8 {
+    match button {
+        PointerButton::Primary => 1,
+        PointerButton::Secondary => 2,
+        PointerButton::Middle => 3,
+        _ => 0,
+    }
+}
+
 fn release_held_buttons(
     raw: &mut egui::RawInput,
     prev_buttons: i32,
@@ -658,6 +689,11 @@ fn release_held_buttons(
                 pressed: false,
                 modifiers,
             });
+            rustudio_engine::mouse_lock::push_virtual_mouse_frame_button(
+                release_pos,
+                pointer_button_id(button),
+                false,
+            );
         }
     }
 }
@@ -1232,6 +1268,15 @@ impl VirtualMousePad {
                 Event::PointerMoved(pos) if self.mouse_fallback_active => {
                     self.mouse_fallback_last_pos = pos;
                     intercepted.push((MOUSE_FALLBACK_TOUCH_ID, TouchPhase::Move, pos));
+                }
+                Event::PointerMoved(pos)
+                    if allow_mouse_fallback
+                        && !self.mouse_fallback_active
+                        && pad_rect.contains(pos) =>
+                {
+                    // Keep the virtual cursor's hover position intact while the
+                    // desktop pointer moves across the touchpad/button surface.
+                    self.mouse_fallback_last_pos = pos;
                 }
                 Event::PointerButton {
                     pos,
@@ -2053,6 +2098,7 @@ mod tests {
             *VIRTUAL_MOUSE.lock().unwrap_or_else(|e| e.into_inner()) = VirtualMouseState::new();
             QUEUE.lock().unwrap_or_else(|e| e.into_inner()).clear();
             rustudio_engine::mouse_lock::set_virtual_mouse_active(false);
+            rustudio_engine::mouse_lock::clear_virtual_mouse_frame_buttons();
             rs::set_virtual_mouse_enabled(false);
             rs::set_virtual_mouse_sensitivity("1.0x");
             rs::set_virtual_mouse_auto_hide(true);
@@ -2075,6 +2121,7 @@ mod tests {
         *VIRTUAL_MOUSE.lock().unwrap_or_else(|e| e.into_inner()) = VirtualMouseState::new();
         QUEUE.lock().unwrap_or_else(|e| e.into_inner()).clear();
         rustudio_engine::mouse_lock::set_virtual_mouse_active(false);
+        rustudio_engine::mouse_lock::clear_virtual_mouse_frame_buttons();
         rs::set_virtual_mouse_enabled(true);
         rs::set_virtual_mouse_sensitivity("1.0x");
         rs::set_virtual_mouse_auto_hide(true);
@@ -2785,5 +2832,147 @@ mod tests {
         assert!(!vm.is_visible(false));
         rs::set_virtual_mouse_auto_hide(false);
         assert!(vm.is_visible(false));
+    }
+
+    #[test]
+    fn resize_cap_allows_large_pad_and_clamps_to_safe_area() {
+        let _g = begin_test();
+
+        let ctx = test_ctx();
+        let big_screen = Rect::from_min_max(Pos2::ZERO, Pos2::new(1600.0, 1000.0));
+        let mut vm = VirtualMousePad::new();
+        vm.pos = Some(Pos2::new(40.0, 40.0));
+        run_show(&ctx, &mut vm, big_screen);
+
+        // Grow well past the old 420x340 cap.
+        let rz = vm.resize_rect.center();
+        let _ = pump_frame(
+            &ctx,
+            &mut vm,
+            big_screen,
+            vec![
+                touch_ev(80, TouchPhase::Start, rz),
+                touch_ev(80, TouchPhase::Move, rz + Vec2::new(500.0, 380.0)),
+                touch_ev(80, TouchPhase::End, rz + Vec2::new(500.0, 380.0)),
+            ],
+        );
+        run_show(&ctx, &mut vm, big_screen);
+        let grown = vm.pad_rect().unwrap();
+        assert!(grown.width() > 650.0, "expected width > 650, got {}", grown.width());
+        assert!(grown.height() > 500.0, "expected height > 500, got {}", grown.height());
+        assert!(grown.width() <= MAX_PAD_SIZE.x);
+        assert!(grown.height() <= MAX_PAD_SIZE.y);
+
+        // Exceeding MAX_PAD_SIZE clamps cleanly to MAX_PAD_SIZE.
+        let rz2 = vm.resize_rect.center();
+        let _ = pump_frame(
+            &ctx,
+            &mut vm,
+            big_screen,
+            vec![
+                touch_ev(81, TouchPhase::Start, rz2),
+                touch_ev(81, TouchPhase::Move, rz2 + Vec2::new(2000.0, 2000.0)),
+                touch_ev(81, TouchPhase::End, rz2 + Vec2::new(2000.0, 2000.0)),
+            ],
+        );
+        run_show(&ctx, &mut vm, big_screen);
+        let capped = vm.pad_rect().unwrap();
+        assert!((capped.width() - MAX_PAD_SIZE.x).abs() < 1.0);
+        assert!((capped.height() - MAX_PAD_SIZE.y).abs() < 1.0);
+
+        // Shrinking the viewport clamps the pad inside the smaller safe area.
+        let small_screen = Rect::from_min_max(Pos2::ZERO, Pos2::new(600.0, 360.0));
+        run_show(&ctx, &mut vm, small_screen);
+        let clamped = vm.pad_rect().unwrap();
+        assert!(clamped.width() <= small_screen.width() - PAD_MARGIN * 2.0 + 0.5);
+        assert!(clamped.height() <= small_screen.height() - PAD_MARGIN * 2.0 + 0.5);
+    }
+
+    #[test]
+    fn desktop_hover_over_pad_preserves_virtual_cursor_and_client_zones_allow_rmb_lock() {
+        let _g = begin_test();
+
+        let ctx = test_ctx();
+        let screen = Rect::from_min_max(Pos2::ZERO, Pos2::new(1000.0, 600.0));
+        let mut vm = VirtualMousePad::new();
+        run_show(&ctx, &mut vm, screen);
+        let _ = pump_frame(&ctx, &mut vm, screen, vec![]);
+
+        // Hovering the desktop mouse over the pad buttons strips PointerMoved so
+        // the virtual cursor does not lose hover over the Client viewport, while
+        // moving outside the pad still passes through normally.
+        let inside_pad = vm.lmb_rect.center();
+        let outside_pad = Pos2::new(120.0, 120.0);
+        let raw_hover = pump_frame(
+            &ctx,
+            &mut vm,
+            screen,
+            vec![Event::PointerMoved(inside_pad), Event::PointerMoved(outside_pad)],
+        );
+        assert!(
+            !raw_hover.events.iter().any(|e| matches!(e, Event::PointerMoved(p) if *p == inside_pad)),
+            "hovering inside pad must not leak PointerMoved"
+        );
+        assert!(
+            raw_hover.events.iter().any(|e| matches!(e, Event::PointerMoved(p) if *p == outside_pad)),
+            "hovering outside pad must remain intact"
+        );
+
+        // Register an in-app PlayClient viewport on Order::Middle (floating window).
+        let client_rect = Rect::from_min_size(Pos2::new(50.0, 50.0), Vec2::new(400.0, 300.0));
+        let mut client_layer = None;
+        for _ in 0..2 {
+            let _ = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    let area = egui::Area::new(Id::new("test_play_client_window"))
+                        .order(Order::Middle)
+                        .fixed_pos(client_rect.min)
+                        .interactable(true)
+                        .show(ui.ctx(), |ui| {
+                            let _ = ui.allocate_exact_size(client_rect.size(), egui::Sense::click_and_drag());
+                        });
+                    client_layer = Some(area.response.layer_id);
+                    vm.show(ui.ctx(), screen, false);
+                },
+            );
+        }
+        let client_layer = client_layer.expect("client layer");
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::new(VM_VIEWPORT_ZONES_KEY), (Rect::NOTHING, Vec::<Rect>::new()));
+            d.insert_temp(Id::new(VM_CLIENT_ZONES_KEY), vec![(client_rect, client_layer)]);
+        });
+
+        assert!(
+            is_over_unobstructed_viewport(&ctx, client_rect.center()),
+            "unobstructed in-app PlayClient viewport must allow virtual mouse RMB lock"
+        );
+        assert!(
+            !is_over_unobstructed_viewport(&ctx, vm.pad_rect().unwrap().center()),
+            "pad overlay on Order::Tooltip must still block RMB lock"
+        );
+
+        // Virtual mouse button events are recorded per frame in mouse_lock and cleared next idle frame.
+        let lmb = vm.lmb_rect.center();
+        let _ = pump_frame(&ctx, &mut vm, screen, vec![touch_ev(90, TouchPhase::Start, lmb)]);
+        let btns = rustudio_engine::mouse_lock::virtual_mouse_frame_buttons();
+        assert!(
+            btns.iter().any(|&(_, b, pressed)| b == 1 && pressed),
+            "expected recorded primary press, got {btns:?}"
+        );
+        let _ = pump_frame(&ctx, &mut vm, screen, vec![]);
+        assert!(
+            rustudio_engine::mouse_lock::virtual_mouse_frame_buttons().is_empty(),
+            "idle frame must clear virtual_mouse_frame_buttons"
+        );
+        let _ = pump_frame(&ctx, &mut vm, screen, vec![touch_ev(90, TouchPhase::End, lmb)]);
+        let btns_up = rustudio_engine::mouse_lock::virtual_mouse_frame_buttons();
+        assert!(
+            btns_up.iter().any(|&(_, b, pressed)| b == 1 && !pressed),
+            "expected recorded primary release, got {btns_up:?}"
+        );
     }
 }

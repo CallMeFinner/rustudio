@@ -218,6 +218,9 @@ pub struct Game {
     pub(crate) force_native_touch: bool,
 }
 
+#[cfg(test)]
+pub(crate) static TOUCH_VM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 impl Game {
     /// Active native safe-area insets `[left, top, right, bottom]` clamped so
     /// the safe rect stays valid inside `rect`, or `[0.0; 4]` when none are
@@ -340,6 +343,9 @@ impl Game {
             if self.input_flip == InputFlip::Key || d.flags.preferred == Preferred::Touch {
                 d.flags.preferred = Preferred::KeyboardAndMouse;
             }
+        }
+        if rustudio_engine::mouse_lock::virtual_mouse_active() {
+            d.flags.mouse = true;
         }
         // The virtual controller connects a gamepad at once; PreferredInput
         // turns Gamepad with its first key, or at once on a device that
@@ -1275,6 +1281,7 @@ mod native_safe_inset_tests {
 
     #[test]
     fn native_touch_mode_allows_keyboard_input_flip() {
+        let _touch_guard = TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut g = Game::new(None);
         g.force_native_touch = true;
         g.viewport_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));

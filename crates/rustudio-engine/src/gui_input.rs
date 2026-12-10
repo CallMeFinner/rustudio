@@ -2891,6 +2891,16 @@ impl Gui {
             })
     }
 
+    /// Whether screen point `p` lands on a GUI object that sinks pointer clicks
+    /// (`Active`, GuiButton, or TextBox).
+    pub fn sinks_pointer_at(&self, p: Pos2) -> bool {
+        let p = self.pointer_map.map_or(p, |m| m * p);
+        self.hits
+            .iter()
+            .rev()
+            .any(|h| (h.sink || h.button || h.textbox) && point_in_hit(h, p))
+    }
+
     /// A drag from elsewhere (Explorer instances) let go at `p` over this
     /// plugin GUI: nothing here was pressed, so only the top object that
     /// takes clicks hears MouseButton1Up (a button) and InputEnded

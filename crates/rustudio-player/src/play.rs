@@ -9510,6 +9510,7 @@ mod client_start_order_tests {
 
     #[test]
     fn native_touch_pointerdown_before_touchstart_rotates_camera() {
+        let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if rustudio_core::default_scripts::studio_dir().is_none() {
             return;
         }

@@ -3123,9 +3123,12 @@ impl Game {
             (None, None) => None,
         };
         self.gui.pointer_map = device.as_ref().map(|v| v.pointer_transform());
-        // (mouse-as-touch: the GUI hears the pointer's finger)
+        // (mouse-as-touch: the GUI hears the pointer's finger unless the
+        // unified virtual mouse cursor is active, which delivers real mouse
+        // hover/buttons/wheel to game GUIs alongside direct touch.)
+        let vm_active = rustudio_engine::mouse_lock::virtual_mouse_active();
         let alt = ctx.input(|i| i.modifiers.alt);
-        self.gui.touch_id = self.touch_mode().then(|| self.touch.pointer_id(alt));
+        self.gui.touch_id = (self.touch_mode() && !vm_active).then(|| self.touch.pointer_id(alt));
         let fingers = if self.touch.two_fingers() && alt { self.touch.fingers() } else { Vec::new() };
         let (gui_rect, gui_painter) = match (&device, native_safe) {
             (Some(v), _) => {
@@ -3148,7 +3151,7 @@ impl Game {
                 .map(|p| p.to_path_buf());
             let (topbar_chat, topbar_inset) = self.play_topbar();
             let hide_touch_cursor =
-                self.touch_mode() && self.input_flip != crate::game::InputFlip::Mouse;
+                self.touch_mode() && !vm_active && self.input_flip != crate::game::InputFlip::Mouse;
             let Game { doc, cam, assets, play, gui, game_grab, fixed_dt, show_core_gui, .. } = self;
             let show_core_gui = *show_core_gui;
             gui.hide_core_gui = !show_core_gui;
@@ -3265,7 +3268,9 @@ impl Game {
         // GUI buttons.
         let use_multi_touch = touch_mode
             && !menu_open
-            && (self.native_touch_mode() || !real_touches.is_empty() || self.multi_touch.has_active());
+            && ((self.native_touch_mode() && !vm_active)
+                || !real_touches.is_empty()
+                || self.multi_touch.has_active());
         self.multi_touch_active_frame = use_multi_touch;
         self.multi_touch_frame_events.clear();
         // (The open legacy egui menu covers the game's GUIs: they get no input.
@@ -3384,6 +3389,18 @@ impl Game {
                 for (id, e) in self.multi_touch.tick(t) {
                     let gpe = self.touch_gpe.get(&id).copied().unwrap_or(false);
                     self.multi_touch_frame_events.push((e, gpe));
+                }
+                let has_touch_edge = real_touches.iter().any(|(_, ph, _)| {
+                    matches!(
+                        ph,
+                        egui::TouchPhase::Start | egui::TouchPhase::End | egui::TouchPhase::Cancel
+                    )
+                });
+                if vm_active
+                    && !has_touch_edge
+                    && !rustudio_engine::mouse_lock::virtual_mouse_frame_buttons().is_empty()
+                {
+                    any_took |= self.gui.input(&ctx, &resp, gui_rect);
                 }
                 any_took
             } else {
@@ -5301,6 +5318,7 @@ impl Game {
                     }
                 }
                 if std::mem::take(&mut win.cursor_hidden) {
+                    rustudio_engine::mouse_lock::set_cursor_visible(true);
                     #[cfg(not(target_arch = "wasm32"))]
                     ctx.send_viewport_cmd(V::CursorVisible(true));
                     #[cfg(target_arch = "wasm32")]
@@ -5379,6 +5397,7 @@ impl Game {
                 let hidden = !icon || (grabbed && behavior == 1);
                 if hidden != win.cursor_hidden {
                     win.cursor_hidden = hidden;
+                    rustudio_engine::mouse_lock::set_cursor_visible(!hidden);
                     #[cfg(not(target_arch = "wasm32"))]
                     ctx.send_viewport_cmd(V::CursorVisible(!hidden));
                     #[cfg(target_arch = "wasm32")]
