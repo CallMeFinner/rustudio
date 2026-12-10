@@ -1348,13 +1348,18 @@ local h = rig:WaitForChild("Humanoid")
 local anim = h:WaitForChild("Animator")
 local bf = rig:WaitForChild("Animate"):WaitForChild("PlayEmote")
 
+local emote_seq = Instance.new("KeyframeSequence")
+local emote_kf = Instance.new("Keyframe", emote_seq)
+emote_kf.Time = 0
+local emote_anim_id = game:GetService("KeyframeSequenceProvider"):RegisterKeyframeSequence(emote_seq)
+
 local orig_load = __rs_avatar_load
 __rs_avatar_load = function(id)
     if id == 123456 then
         local m = Instance.new("Model")
         local a = Instance.new("Animation", m)
         a.Name = "EmoteAnim"
-        a.AnimationId = "rbxassetid://999888"
+        a.AnimationId = emote_anim_id
         return m
     end
     return nil
@@ -1373,7 +1378,7 @@ end
 
 local didPlay, track = h:PlayEmoteAndGetAnimTrackById(123456)
 assert(didPlay == true, "expected didPlay == true, got " .. tostring(didPlay))
-assert(seen_anim and seen_anim:IsA("Animation") and seen_anim.AnimationId == "rbxassetid://999888")
+assert(seen_anim and seen_anim:IsA("Animation") and seen_anim.AnimationId == emote_anim_id)
 assert(track and track:IsA("AnimationTrack") and track.IsPlaying == true)
 
 local badPlay, badTrack = h:PlayEmoteAndGetAnimTrackById(0)
