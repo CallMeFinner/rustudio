@@ -1802,8 +1802,14 @@ fn mip_dirty_rect(rect: [u32; 4], source: [u32; 2], target: [u32; 2]) -> [u32; 4
 }
 
 impl WorldGuiPass {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, target: wgpu::TextureFormat, samples: u32) -> Self {
-        let storage_buffers = device.limits().max_storage_buffers_per_shader_stage > 0;
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: wgpu::TextureFormat,
+        samples: u32,
+        storage_buffers: bool,
+    ) -> Self {
+        let storage_buffers = storage_buffers && device.limits().max_storage_buffers_per_shader_stage >= 4;
         let mut source = if samples == 1 { SHADER.replace("texture_depth_multisampled_2d", "texture_depth_2d") } else { SHADER.to_owned() };
         if !storage_buffers {
             source = source

@@ -239,8 +239,28 @@ impl Game {
         if std::env::var_os("RUSTUDIO_CURSOR_LOG").is_some() {
             eprintln!("[cursor] {label} {cmd:?}");
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        ctx.send_viewport_cmd(cmd);
+        #[cfg(target_os = "android")]
+        {
+            let _ = ctx;
+            match cmd {
+                egui::ViewportCommand::CursorGrab(mode) => {
+                    let want = !matches!(mode, egui::viewport::CursorGrab::None);
+                    rustudio_engine::mouse_lock::set_captured(want);
+                }
+                egui::ViewportCommand::CursorVisible(visible) => {
+                    rustudio_engine::mouse_lock::set_cursor_visible(visible);
+                }
+                _ => {}
+            }
+            return;
+        }
+        #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+        {
+            if let egui::ViewportCommand::CursorVisible(visible) = cmd {
+                rustudio_engine::mouse_lock::set_cursor_visible(visible);
+            }
+            ctx.send_viewport_cmd(cmd);
+        }
         #[cfg(target_arch = "wasm32")]
         {
             let _ = ctx;
@@ -253,6 +273,7 @@ impl Game {
                     web_set_pointer_lock(0, want);
                 }
                 egui::ViewportCommand::CursorVisible(vis) => {
+                    rustudio_engine::mouse_lock::set_cursor_visible(vis);
                     if vis || rustudio_core::rustudio_settings::pointer_lock() || label.starts_with("game-cursor:") {
                         rustudio_core::studio_vfs::set_cursor_visible(vis);
                     }
@@ -289,30 +310,52 @@ impl Game {
     ) -> Option<Vec2> {
         use egui::viewport::CursorGrab;
         use egui::ViewportCommand as V;
-        let (secondary_down, secondary_pressed, primary_down, interact_pos) = ctx.input(|i| {
+        self.look_grab_ended = false;
+        let modal_open = ctx.memory(|m| m.top_modal_layer()).is_some()
+            || egui::Popup::is_any_open(ctx)
+            || ctx.data(|d| d.get_temp::<bool>(egui::Id::new("rustudio_modal_open")).unwrap_or(false));
+        let (secondary_down, secondary_pressed, primary_down, interact_pos, press_origin) = ctx.input(|i| {
             (
                 i.pointer.secondary_down(),
                 i.pointer.secondary_pressed(),
                 i.pointer.primary_down(),
                 i.pointer.interact_pos(),
+                i.pointer.press_origin(),
             )
         });
+        let origin_on_overlay = press_origin
+            .is_some_and(|p| ctx.layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background));
+        let raw_delta = raw_mouse_delta(ctx);
+        // When the virtual cursor locks RMB position over the viewport and emits only
+        // Event::MouseMoved(delta), egui would otherwise wait for `max_click_duration`
+        // before firing `drag_started_by`. Start look_grab immediately on first motion.
+        let raw_drag_started = !modal_open
+            && !origin_on_overlay
+            && secondary_down
+            && raw_delta.is_some_and(|d| d.length_sq() > 0.0)
+            && press_origin.is_some_and(|p| resp.rect.contains(p));
         // Start look-grab on a normal secondary drag, OR immediately when RMB is
         // pressed while LMB is already dragging a gizmo/part (egui only tracks one
         // dragged pointer button per widget, so `drag_started_by(Secondary)` never
         // fires while LMB owns the widget drag).
-        let chord_start = secondary_pressed
+        let chord_start = !modal_open
+            && !origin_on_overlay
+            && secondary_pressed
             && primary_down
             && (resp.hovered()
                 || resp.is_pointer_button_down_on()
                 || interact_pos.is_some_and(|p| resp.rect.contains(p)));
-        if (resp.drag_started_by(PointerButton::Secondary) || chord_start) && self.look_grab.is_none() {
+        if !modal_open
+            && !origin_on_overlay
+            && (resp.drag_started_by(PointerButton::Secondary) || chord_start || raw_drag_started)
+            && self.look_grab.is_none()
+        {
             let start = if chord_start {
                 interact_pos
                     .or(resp.hover_pos())
                     .unwrap_or(resp.rect.center())
             } else {
-                ctx.input(|i| i.pointer.press_origin())
+                press_origin
                     .or(resp.hover_pos())
                     .unwrap_or(resp.rect.center())
             };
@@ -342,9 +385,10 @@ impl Game {
         let Some(grab) = self.look_grab.as_mut() else {
             return None;
         };
-        if !secondary_down {
+        if !secondary_down || modal_open {
             let (start, confined) = (grab.start, grab.confined);
             self.look_grab = None;
+            self.look_grab_ended = true;
             // (a Locked cursor never moved; a Confined one goes back after
             // the release: mouse_lock::release)
             self.cursor_cmd(ctx, V::CursorGrab(CursorGrab::None), "grab:none");
@@ -371,7 +415,7 @@ impl Game {
                 );
             }
         }
-        Some(raw_mouse_delta(ctx).unwrap_or(pointer_delta))
+        Some(raw_delta.unwrap_or(pointer_delta))
     }
 
     /// Mouse over the game view while playing: motion and wheel go to the
@@ -439,7 +483,9 @@ impl Game {
         // A simulated touch device never takes the cursor (the bar and the
         // frame stay reachable): touch has no mouse lock.
         let touch = self.touch_mode();
-        let behavior = if touch { 0 } else { behavior };
+        let vm_active = rustudio_engine::mouse_lock::virtual_mouse_active();
+        let allow_mouse = !touch || vm_active;
+        let behavior = if !allow_mouse { 0 } else { behavior };
         // A shown GuiButton.Modal lets go of the cursor too, unless the
         // right button is down (gui_modal.rs; asked only while the game
         // wants a lock).
@@ -583,7 +629,7 @@ impl Game {
         let hover_pos = resp.hover_pos();
         let wheel_sunk = menu || hover_pos.is_some_and(|p| self.gui.sinks_wheel_at(p));
         let move_sunk = menu || self.gui.pointer_over_sink();
-        if let Some(s) = self.play.as_mut().filter(|_| !touch) {
+        if let Some(s) = self.play.as_mut().filter(|_| allow_mouse) {
             if !menu {
                 let scale = rustudio_core::rustudio_settings::play_mouse_sensitivity();
                 s.mouse_delta += glam::Vec2::new(d.x * scale, d.y * scale);

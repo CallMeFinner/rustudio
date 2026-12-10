@@ -24,18 +24,57 @@ pub fn platform_locks() -> bool {
 }
 
 static LOCKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static CAPTURE_FN: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
+static CURSOR_VISIBLE_FN: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
+static VIRTUAL_MOUSE_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Installs the platform pointer-capture callback (Android API 26+ View.requestPointerCapture).
+pub fn install_capture(f: fn(bool)) {
+    let _ = CAPTURE_FN.set(f);
+}
+
+/// Engages or releases platform pointer capture when a capture hook is installed.
+pub fn set_captured(on: bool) {
+    if let Some(f) = CAPTURE_FN.get() {
+        f(on);
+    }
+}
+
+/// Installs the platform cursor-visibility callback (virtual cursor hide/show).
+pub fn install_cursor_visible(f: fn(bool)) {
+    let _ = CURSOR_VISIBLE_FN.set(f);
+}
+
+/// Updates virtual cursor visibility when a hook is installed.
+pub fn set_cursor_visible(visible: bool) {
+    if let Some(f) = CURSOR_VISIBLE_FN.get() {
+        f(visible);
+    }
+}
+
+/// Tracks whether the unified virtual cursor (on-screen touchpad or Android
+/// captured hardware mouse) is currently active so Playtest accepts its mouse
+/// input alongside direct touch outside the pad.
+pub fn set_virtual_mouse_active(active: bool) {
+    VIRTUAL_MOUSE_ACTIVE.store(active, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// True while the unified virtual cursor is active.
+pub fn virtual_mouse_active() -> bool {
+    VIRTUAL_MOUSE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// The window's real backend, once it exists (app.rs, from its raw window
 /// handle): Some(true) on Wayland. Better than the environment guess (a
 /// failed Wayland connection falls back to X11).
 pub fn note_window(wayland: Option<bool>) {
     if let Some(w) = wayland {
-        let _ = LOCKS.set(w || cfg!(target_os = "macos"));
+        let _ = LOCKS.set(w || cfg!(target_os = "macos") || cfg!(target_os = "android"));
     }
 }
 
 fn detect_locks() -> bool {
-    if cfg!(target_os = "macos") || cfg!(target_arch = "wasm32") {
+    if cfg!(target_os = "macos") || cfg!(target_os = "android") || cfg!(target_arch = "wasm32") {
         return true;
     }
     if cfg!(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))) {

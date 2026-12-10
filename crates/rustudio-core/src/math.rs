@@ -64,7 +64,8 @@ impl Xform {
     /// Orientation in degrees, Roblox order (applied Y, then X, then Z).
     pub fn orientation_deg(&self) -> Vec3 {
         let (y, x, z) = self.rot.to_euler(EulerRot::YXZ);
-        Vec3::new(x.to_degrees(), y.to_degrees(), z.to_degrees())
+        let clean = |a: f32| if a == 0.0 { 0.0 } else { a };
+        Vec3::new(clean(x.to_degrees()), clean(y.to_degrees()), clean(z.to_degrees()))
     }
 
     pub fn from_orientation_deg(pos: Vec3, deg: Vec3) -> Self {
@@ -80,7 +81,8 @@ impl Xform {
     /// Rotation in degrees, Roblox XYZ Euler order (`BasePart.Rotation`, `Attachment.Rotation`).
     pub fn rotation_deg(&self) -> Vec3 {
         let (x, y, z) = self.rot.to_euler(EulerRot::XYZ);
-        Vec3::new(x.to_degrees(), y.to_degrees(), z.to_degrees())
+        let clean = |a: f32| if a == 0.0 { 0.0 } else { a };
+        Vec3::new(clean(x.to_degrees()), clean(y.to_degrees()), clean(z.to_degrees()))
     }
 
     pub fn from_rotation_deg(pos: Vec3, deg: Vec3) -> Self {

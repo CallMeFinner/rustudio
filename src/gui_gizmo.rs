@@ -40,6 +40,11 @@ const SNAP_THRESHOLD_PX: f32 = 5.0;
 const ROTATE_SNAP_90_DEG: f32 = 4.5;
 const ANCHOR_SNAP_EPS: f32 = 0.05;
 
+fn gui_precise_pointer() -> bool {
+    rustudio_core::rustudio_settings::virtual_mouse_enabled()
+        || crate::virtual_mouse::is_physical_mouse_active()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuiHandle {
     Resize { hx: i8, hy: i8 },
@@ -1120,7 +1125,11 @@ impl Editor {
         }
         let (_, rot_pos) = rotate_handle_screen_pos(gb, mapper);
         r = r.union(Rect::from_center_size(rot_pos, Vec2::ZERO));
-        let pad = if cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui() {
+        let pad = if !gui_precise_pointer()
+            && (cfg!(any(target_os = "android", target_os = "ios"))
+                || rustudio_core::rustudio_settings::mobile_ui()
+                || rustudio_core::rustudio_settings::touch_device())
+        {
             HANDLE_HIT_TOUCH
         } else {
             HANDLE_HIT_DESKTOP
@@ -1129,16 +1138,23 @@ impl Editor {
     }
 
     /// True if screen point `p` lands on an active GUI gizmo handle (resize,
-    /// rotate, anchor), inside a selected `ScreenGui` `GuiObject`, or on any
-    /// painted `ScreenGui` `GuiObject` — used so mobile touch look-around,
-    /// long-press, and the fly joystick yield to UI editing.
+    /// rotate, anchor) or inside an already-selected `ScreenGui` `GuiObject`
+    /// (or while a GUI drag / inline text edit is active) — used so mobile
+    /// touch look-around, long-press, and the fly pad yield to UI editing
+    /// without letting unselected full-screen `StarterGui` frames block camera
+    /// movement or altitude controls.
     pub(crate) fn gui_gizmo_wants_pointer(&self, rect: Rect, p: Pos2) -> bool {
         if !self.native_ui_editor_active() {
             return false;
         }
+        if self.gui_gizmo.is_dragging() || self.gui_gizmo.is_editing_text() {
+            return true;
+        }
         let mapper = CanvasMapper::from_editor(self, rect);
-        let touch = cfg!(any(target_os = "android", target_os = "ios"))
-            || rustudio_core::rustudio_settings::mobile_ui();
+        let touch = !gui_precise_pointer()
+            && (cfg!(any(target_os = "android", target_os = "ios"))
+                || rustudio_core::rustudio_settings::mobile_ui()
+                || rustudio_core::rustudio_settings::touch_device());
         let hit_px = if touch { HANDLE_HIT_TOUCH } else { HANDLE_HIT_DESKTOP };
         let anchor_hit_px = if touch { ANCHOR_HIT_TOUCH } else { ANCHOR_HIT_DESKTOP };
         let selected = selected_screen_guis(self);
@@ -1167,16 +1183,13 @@ impl Editor {
             return true;
         }
         let canvas_p = mapper.to_canvas(p);
-        if selected.iter().any(|&r| {
+        selected.iter().any(|&r| {
             self.game
                 .gui
                 .layout
                 .get(&r)
                 .is_some_and(|gb| point_in_box_canvas(*gb, canvas_p))
-        }) {
-            return true;
-        }
-        self.screen_gui_at(p).is_some()
+        })
     }
 
     pub(crate) fn clear_mobile_touch_nav(&mut self) {
@@ -1448,8 +1461,9 @@ impl Editor {
         }
 
         let mapper = CanvasMapper::from_editor(self, rect);
-        let touch = cfg!(any(target_os = "android", target_os = "ios"))
-            || rustudio_core::rustudio_settings::mobile_ui();
+        let touch = !gui_precise_pointer()
+            && (cfg!(any(target_os = "android", target_os = "ios"))
+                || rustudio_core::rustudio_settings::mobile_ui());
         let hit_px = if touch { HANDLE_HIT_TOUCH } else { HANDLE_HIT_DESKTOP };
         let anchor_hit_px = if touch { ANCHOR_HIT_TOUCH } else { ANCHOR_HIT_DESKTOP };
         let (shift, ctrl, alt, esc, primary_down, primary_pressed) = ctx.input(|i| {
@@ -1711,13 +1725,28 @@ impl Editor {
                         .get(&r)
                         .is_some_and(|gb| point_in_box_canvas(*gb, start_canvas))
                 });
+                // On touchscreens, require tapping to select a `ScreenGui` object before
+                // dragging it (matching 3D part drag behavior) so dragging across an
+                // unselected HUD/overlay still rotates the camera.
+                #[cfg(test)]
+                let mobile_on = crate::viewport::gizmo_tests::test_mobile_ui_override()
+                    .unwrap_or_else(rustudio_core::rustudio_settings::mobile_ui);
+                #[cfg(not(test))]
+                let mobile_on = rustudio_core::rustudio_settings::mobile_ui();
+                let touch_drag_nav = cfg!(any(target_os = "android", target_os = "ios"))
+                    || mobile_on
+                    || rustudio_core::rustudio_settings::touch_device();
                 let move_refs = if hit_selected.is_some() {
                     selected
-                } else if let Some(hit) = self.screen_gui_at(p_screen) {
-                    if !self.game.doc.selection.contains(&hit) {
-                        self.select(vec![hit]);
+                } else if !touch_drag_nav {
+                    if let Some(hit) = self.screen_gui_at(p_screen) {
+                        if !self.game.doc.selection.contains(&hit) {
+                            self.select(vec![hit]);
+                        }
+                        vec![hit]
+                    } else {
+                        Vec::new()
                     }
-                    vec![hit]
                 } else {
                     Vec::new()
                 };
@@ -2232,8 +2261,9 @@ impl Editor {
 
         let mapper = CanvasMapper::from_editor(self, rect);
         let clip_painter = painter.with_clip_rect(rect);
-        let touch = cfg!(any(target_os = "android", target_os = "ios"))
-            || rustudio_core::rustudio_settings::mobile_ui();
+        let touch = !gui_precise_pointer()
+            && (cfg!(any(target_os = "android", target_os = "ios"))
+                || rustudio_core::rustudio_settings::mobile_ui());
         let handle_r = if touch { HANDLE_RADIUS_TOUCH } else { HANDLE_RADIUS_DESKTOP };
         let hit_px = if touch { HANDLE_HIT_TOUCH } else { HANDLE_HIT_DESKTOP };
         let anchor_hit_px = if touch { ANCHOR_HIT_TOUCH } else { ANCHOR_HIT_DESKTOP };

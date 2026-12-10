@@ -705,7 +705,8 @@ pub mod gpu_check {
         // (a device that cannot sample multisampled textures never builds 4x)
         let sample_counts: &[u32] = if caps.sampled_msaa() { &[1, SAMPLES] } else { &[1] };
         for &samples in sample_counts {
-            drop(crate::world_gui::WorldGuiPass::new(&device, &queue, DISPLAY_FORMAT, samples));
+            drop(crate::world_gui::WorldGuiPass::new(&device, &queue, DISPLAY_FORMAT, samples, caps.storage_buffers()));
+            drop(crate::world_gui::WorldGuiPass::new(&device, &queue, DISPLAY_FORMAT, samples, false));
             drop(crate::forcefield::ForceFieldPass::new(&device, &queue, SCENE_FORMAT, samples));
             drop(crate::highlight::HighlightPass::new(&device, DISPLAY_FORMAT, DEPTH_FORMAT, samples, std::mem::size_of::<Vertex>() as u64));
         }
@@ -7260,9 +7261,15 @@ impl Renderer {
             if self.try_make_target(rs, size, 1) {
                 return;
             }
+        } else if self.try_make_target(rs, size, 1) {
+            return;
         }
         // Keep any existing valid target instead of overwriting it with invalid
-        // textures (which would turn the viewport permanently black).
+        // textures (which would turn the viewport permanently black), and
+        // restore its postfx targets/fallback bind group after `drop_targets()`.
+        if let Some(t) = self.target.as_ref() {
+            self.postfx.rebuild_targets(&rs.device, t.size, t.samples, &t.hdr_view, &t.depth);
+        }
     }
 
     fn try_make_target(&mut self, rs: &egui_wgpu::RenderState, size: [u32; 2], samples: u32) -> bool {
@@ -7471,18 +7478,16 @@ impl Renderer {
         tone_curve: Option<[f32; 5]>,
     ) {
         let Some(t) = self.target.as_ref().filter(|_| self.post_due) else { return };
-        // WorldGuiPass binds read-only storage buffers in the vertex stage
-        // (local lights + glass list). WebGL2 lacks VERTEX_STORAGE, so skip
-        // creating the pipeline there to avoid validation errors.
-        if !rs
+        // WorldGuiPass supports both storage-buffer and uniform-buffer paths
+        // (for WebGL2 / GLES3 without VERTEX_STORAGE), so ropes, beams, trails,
+        // particles, and world GUIs render everywhere.
+        let use_storage = rs
             .adapter
             .get_downlevel_capabilities()
             .flags
             .contains(wgpu::DownlevelFlags::VERTEX_STORAGE)
-            || rs.device.limits().max_storage_buffers_per_shader_stage < 3
-        {
-            return;
-        }
+            && rs.device.limits().max_storage_buffers_per_shader_stage >= 4
+            && self.caps.storage_buffers();
         let slot = sample_slot(t.samples);
         if self.extra_viewports.is_empty() {
             for (i, other) in self.world_gui.iter_mut().enumerate() {
@@ -7493,7 +7498,7 @@ impl Renderer {
         }
         let pass = self.world_gui[slot].get_or_insert_with(|| {
             crate::with_shader_stack(|| {
-                crate::world_gui::WorldGuiPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, t.samples)
+                crate::world_gui::WorldGuiPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, t.samples, use_storage)
             })
         });
         pass.font_texture_update = Some(font_texture_update);
@@ -7502,9 +7507,14 @@ impl Renderer {
         pass.lightgrid = self.gui_lightgrid;
         pass.sun_params = self.gui_sun_params;
         pass.sun_cascades = self.gui_sun;
-        // (effects light themselves from the frame's local lights)
-        pass.lights = self.lights_buf.clone();
-        pass.n_lights = self.gui_n_lights;
+        // (effects light themselves from the frame's local lights when the
+        // lights buffer binding kind matches WorldGuiPass's storage/uniform mode)
+        if use_storage == self.caps.storage_buffers() {
+            pass.lights = self.lights_buf.clone();
+            pass.n_lights = self.gui_n_lights;
+        } else {
+            pass.n_lights = 0;
+        }
         let encoder = self
             .post_encoder
             .get_or_insert_with(|| rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport post") }));
@@ -12206,7 +12216,7 @@ mod gles_shader_tests {
     use super::*;
     use wgpu::naga;
 
-    fn compile_gles300(wgsl: &str, stage: naga::ShaderStage, entry: &str) -> String {
+    fn compile_gles(wgsl: &str, stage: naga::ShaderStage, entry: &str, version: u16) -> String {
         let module = naga::front::wgsl::parse_str(wgsl)
             .unwrap_or_else(|e| panic!("WGSL parse failed for {entry}: {}", e.emit_to_string(wgsl)));
         let info = naga::valid::Validator::new(
@@ -12224,7 +12234,7 @@ mod gles_shader_tests {
         .unwrap_or_else(|e| panic!("override resolution failed for {entry}: {e:?}"));
         let mut glsl = String::new();
         let opts = naga::back::glsl::Options {
-            version: naga::back::glsl::Version::new_gles(300),
+            version: naga::back::glsl::Version::new_gles(version),
             ..Default::default()
         };
         let pipe = naga::back::glsl::PipelineOptions {
@@ -12240,10 +12250,10 @@ mod gles_shader_tests {
             &pipe,
             naga::proc::BoundsCheckPolicies::default(),
         )
-        .unwrap_or_else(|e| panic!("GLSL writer init failed for {entry}: {e:?}"));
+        .unwrap_or_else(|e| panic!("GLSL ES {version} writer init failed for {entry}: {e:?}"));
         writer
             .write()
-            .unwrap_or_else(|e| panic!("GLSL write failed for {entry}: {e:?}"));
+            .unwrap_or_else(|e| panic!("GLSL ES {version} write failed for {entry}: {e:?}"));
         glsl
     }
 
@@ -12258,89 +12268,239 @@ mod gles_shader_tests {
 
     #[test]
     fn tight_bindings_fragment_shaders_fit_powervr_13_units() {
-        let src = shader_source(true, true, false, false)
-            .replace("const VIEWPORT_SAMPLES: i32 = 4;", "const VIEWPORT_SAMPLES: i32 = 1;");
-        let gl_src = crate::gpu_caps::gl_shader(&single_sample_shader(src))
-            .replace(
-                "f32(textureNumLevels(sky_tex))",
-                "(floor(log2(max(f32(textureDimensions(sky_tex).x), 1.0))) + 1.0)",
-            )
-            .replace(
-                "f32(textureNumLevels(indoor_tex))",
-                "(floor(log2(max(f32(textureDimensions(indoor_tex).x), 1.0))) + 1.0)",
-            );
-        for entry in [
-            "fs_part",
-            "fs_part_enc",
-            "fs_part_cutout_test",
-            "fs_part_opaque_low",
-            "fs_part_opaque_shadowed",
-            "fs_decal_low_enc",
-            "fs_decal_low_shadowed_enc",
-            "fs_terrain",
-            "fs_terrain_enc",
-            "fs_grass",
-            "fs_water",
-            "fs_sky",
-            "fs_post",
-            "fs_ssao_down",
-            "fs_ssao",
-            "fs_ssao_blur_x",
-            "fs_ssao_blur_y",
-            "fs_ssao_apply",
-        ] {
-            let glsl = compile_gles300(&gl_src, naga::ShaderStage::Fragment, entry);
-            let n = count_samplers(&glsl);
-            assert!(
-                n <= 13,
-                "tight GLES fragment shader `{entry}` uses {n} texture image units (> 13 PowerVR limit)"
-            );
-            // Guard against ARM Mali GLSL ES 3.00 `S0032: no default precision defined for variable 'vec4[4]'`
-            // on non-const local vector arrays (top-level `const` tables compile cleanly on Mali).
-            for line in glsl.lines() {
-                let t = line.trim();
-                if t.starts_with("const ") {
-                    continue;
-                }
+        // Test both GLES 3.00 (no SSBOs) and GLES 3.20 (SSBOs enabled, e.g.
+        // PowerVR Rogue GE8320 OpenGL ES 3.2) using `gl_shader` directly so
+        // any missing GLES rewrite (such as `textureNumLevels`) fails here.
+        for (storage_lights, gles_ver) in [(false, 300u16), (true, 320u16)] {
+            let src = shader_source(true, true, storage_lights, false)
+                .replace("const VIEWPORT_SAMPLES: i32 = 4;", "const VIEWPORT_SAMPLES: i32 = 1;");
+            let gl_src = crate::gpu_caps::gl_shader(&single_sample_shader(src));
+            for entry in [
+                "fs_part",
+                "fs_part_enc",
+                "fs_part_cutout_test",
+                "fs_part_opaque_low",
+                "fs_part_opaque_shadowed",
+                "fs_decal_low_enc",
+                "fs_decal_low_shadowed_enc",
+                "fs_terrain",
+                "fs_terrain_enc",
+                "fs_grass",
+                "fs_water",
+                "fs_sky",
+                "fs_post",
+                "fs_ssao_down",
+                "fs_ssao",
+                "fs_ssao_blur_x",
+                "fs_ssao_blur_y",
+                "fs_ssao_apply",
+            ] {
+                let glsl = compile_gles(&gl_src, naga::ShaderStage::Fragment, entry, gles_ver);
+                let n = count_samplers(&glsl);
                 assert!(
-                    !t.contains("vec4[") && !t.contains("vec3[") && !t.contains("vec2["),
-                    "fragment shader `{entry}` emitted non-const GLES vec array that triggers Mali S0032: {t}"
+                    n <= 13,
+                    "tight GLES {gles_ver} fragment shader `{entry}` (storage={storage_lights}) uses {n} texture image units (> 13 PowerVR limit)"
                 );
+                // Guard against ARM Mali GLSL ES 3.00 `S0032: no default precision defined for variable 'vec4[4]'`
+                // on non-const local vector arrays (top-level `const` tables compile cleanly on Mali).
+                for line in glsl.lines() {
+                    let t = line.trim();
+                    if t.starts_with("const ") {
+                        continue;
+                    }
+                    assert!(
+                        !t.contains("vec4[") && !t.contains("vec3[") && !t.contains("vec2["),
+                        "fragment shader `{entry}` emitted non-const GLES vec array that triggers Mali S0032: {t}"
+                    );
+                    assert!(
+                        !t.starts_with("invariant "),
+                        "fragment shader `{entry}` emitted illegal GLES `invariant` input qualifier: {t}"
+                    );
+                }
+            }
+            for entry in [
+                "vs_part",
+                "vs_terrain",
+                "vs_grass",
+                "vs_water",
+                "vs_sky",
+                "vs_post",
+                "vs_line",
+            ] {
+                let glsl = compile_gles(&gl_src, naga::ShaderStage::Vertex, entry, gles_ver);
+                assert!(!glsl.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn gles320_shaders_pass_glslang_validator() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        if Command::new("glslangValidator").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_err() {
+            return;
+        }
+        let check = |label: &str, stage: naga::ShaderStage, glsl: &str| {
+            let ext = match stage {
+                naga::ShaderStage::Vertex => "vert",
+                naga::ShaderStage::Fragment => "frag",
+                naga::ShaderStage::Compute => "comp",
+                _ => unreachable!(),
+            };
+            let mut child = Command::new("glslangValidator")
+                .args(["--stdin", "-S", ext])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn glslangValidator");
+            child.stdin.as_mut().unwrap().write_all(glsl.as_bytes()).unwrap();
+            let out = child.wait_with_output().unwrap();
+            if !out.status.success() {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                panic!("glslangValidator failed for {label} ({ext}):\n{stdout}\n{stderr}\n--- GLSL ---\n{glsl}");
+            }
+        };
+        for (storage_lights, gles_ver) in [(false, 300u16), (true, 320u16)] {
+            let src = shader_source(true, true, storage_lights, false)
+                .replace("const VIEWPORT_SAMPLES: i32 = 4;", "const VIEWPORT_SAMPLES: i32 = 1;");
+            let gl_src = crate::gpu_caps::gl_shader(&single_sample_shader(src));
+            for entry in ["vs_part", "vs_terrain", "vs_grass", "vs_water", "vs_sky", "vs_post", "vs_line"] {
+                let glsl = compile_gles(&gl_src, naga::ShaderStage::Vertex, entry, gles_ver);
+                check(&format!("shader.wgsl:{entry} (ES {gles_ver}, ssbo={storage_lights})"), naga::ShaderStage::Vertex, &glsl);
+            }
+            for entry in [
+                "fs_part",
+                "fs_part_enc",
+                "fs_part_cutout_test",
+                "fs_part_opaque_low",
+                "fs_part_opaque_shadowed",
+                "fs_decal_low_enc",
+                "fs_decal_low_shadowed_enc",
+                "fs_terrain",
+                "fs_terrain_enc",
+                "fs_grass",
+                "fs_water",
+                "fs_sky",
+                "fs_post",
+                "fs_line",
+                "fs_ssao_down",
+                "fs_ssao",
+                "fs_ssao_blur_x",
+                "fs_ssao_blur_y",
+                "fs_ssao_apply",
+            ] {
+                let glsl = compile_gles(&gl_src, naga::ShaderStage::Fragment, entry, gles_ver);
+                check(&format!("shader.wgsl:{entry} (ES {gles_ver}, ssbo={storage_lights})"), naga::ShaderStage::Fragment, &glsl);
+            }
+        }
+        let postfx_src = crate::gpu_caps::gl_shader(include_str!("postfx.wgsl"));
+        for gles_ver in [300u16, 320u16] {
+            check(&format!("postfx:vs_post (ES {gles_ver})"), naga::ShaderStage::Vertex, &compile_gles(&postfx_src, naga::ShaderStage::Vertex, "vs_post", gles_ver));
+            for entry in ["fs_bloom_extract", "fs_bloom_down", "fs_bloom_up", "fs_sunrays_march", "fs_sunrays_radial", "fs_blur_down", "fs_fx_composite", "fs_blur_1d", "fs_dof_cheap", "fs_dof_down_v", "fs_dof_coc_filter", "fs_dof_edge_fatten", "fs_dof_fixup_coc", "fs_dof_bokeh_far", "fs_dof_bokeh_near", "fs_dof_tent", "fs_image_process"] {
+                check(&format!("postfx:{entry} (ES {gles_ver})"), naga::ShaderStage::Fragment, &compile_gles(&postfx_src, naga::ShaderStage::Fragment, entry, gles_ver));
+            }
+            let combined = format!("{}\n{}", include_str!("postfx.wgsl"), include_str!("postfx_depth.wgsl"))
+                .replace("texture_depth_multisampled_2d", "texture_depth_2d");
+            let depth_src = crate::gpu_caps::gl_shader(&combined);
+            for entry in ["fs_sunrays_depth", "fs_dof_cheap_prep", "fs_dof_far_down_h", "fs_dof_near_down_h", "fs_dof_resolve_far", "fs_dof_resolve_near"] {
+                check(&format!("postfx_depth:{entry} (ES {gles_ver})"), naga::ShaderStage::Fragment, &compile_gles(&depth_src, naga::ShaderStage::Fragment, entry, gles_ver));
+            }
+            let base = single_sample_shader(
+                shader_source(true, true, gles_ver >= 320, false)
+                    .replace("const VIEWPORT_SAMPLES: i32 = 4;", "const VIEWPORT_SAMPLES: i32 = 1;"),
+            );
+            let clouds_src = crate::gpu_caps::gl_shader(
+                &format!("{base}\n{}", include_str!("clouds.wgsl"))
+                    .replace("texture_depth_multisampled_2d", "texture_depth_2d"),
+            );
+            for (stage, entry) in [
+                (naga::ShaderStage::Vertex, "vs_clouds"),
+                (naga::ShaderStage::Fragment, "fs_clouds_bsm"),
+                (naga::ShaderStage::Fragment, "fs_clouds_cover"),
+                (naga::ShaderStage::Fragment, "fs_clouds_wind"),
+                (naga::ShaderStage::Fragment, "fs_clouds_up"),
+                (naga::ShaderStage::Fragment, "fs_clouds_sky"),
+            ] {
+                check(&format!("clouds:{entry} (ES {gles_ver})"), stage, &compile_gles(&clouds_src, stage, entry, gles_ver));
+            }
+            let ff_src = crate::gpu_caps::gl_shader(&crate::forcefield::shader_source(1));
+            for (stage, entry) in [
+                (naga::ShaderStage::Vertex, "vs_shell"),
+                (naga::ShaderStage::Fragment, "fs_shell"),
+                (naga::ShaderStage::Vertex, "vs_vortex"),
+                (naga::ShaderStage::Fragment, "fs_vortex"),
+                (naga::ShaderStage::Vertex, "vs_sparkle"),
+                (naga::ShaderStage::Fragment, "fs_sparkle"),
+            ] {
+                check(&format!("forcefield:{entry} (ES {gles_ver})"), stage, &compile_gles(&ff_src, stage, entry, gles_ver));
             }
         }
     }
 
     #[test]
     fn postfx_gles300_no_mali_s0032_vec_arrays() {
-        let src = include_str!("postfx.wgsl");
-        for entry in [
-            "fs_bloom_extract",
-            "fs_bloom_down",
-            "fs_bloom_up",
-            "fs_sunrays_march",
-            "fs_sunrays_radial",
-            "fs_blur_down",
-            "fs_fx_composite",
-            "fs_blur_1d",
-            "fs_dof_cheap",
-            "fs_dof_down_v",
-            "fs_dof_coc_filter",
-            "fs_dof_edge_fatten",
-            "fs_dof_fixup_coc",
-            "fs_dof_bokeh_far",
-            "fs_dof_bokeh_near",
-            "fs_dof_tent",
-            "fs_image_process",
-        ] {
-            let glsl = compile_gles300(src, naga::ShaderStage::Fragment, entry);
-            assert!(!glsl.is_empty());
-            if entry == "fs_dof_fixup_coc" {
-                for line in glsl.lines() {
-                    assert!(
-                        !line.contains("vec2[4]"),
-                        "fs_dof_fixup_coc still emitted vec2[4]: {line}"
-                    );
+        let src = crate::gpu_caps::gl_shader(include_str!("postfx.wgsl"));
+        for gles_ver in [300u16, 320u16] {
+            let vs = compile_gles(&src, naga::ShaderStage::Vertex, "vs_post", gles_ver);
+            for line in vs.lines() {
+                let t = line.trim();
+                if t.starts_with("const ") {
+                    continue;
                 }
+                assert!(
+                    !t.contains("vec2["),
+                    "vs_post emitted non-const vec2 array on GLES {gles_ver}: {t}"
+                );
+            }
+            for entry in [
+                "fs_bloom_extract",
+                "fs_bloom_down",
+                "fs_bloom_up",
+                "fs_sunrays_march",
+                "fs_sunrays_radial",
+                "fs_blur_down",
+                "fs_fx_composite",
+                "fs_blur_1d",
+                "fs_dof_cheap",
+                "fs_dof_down_v",
+                "fs_dof_coc_filter",
+                "fs_dof_edge_fatten",
+                "fs_dof_fixup_coc",
+                "fs_dof_bokeh_far",
+                "fs_dof_bokeh_near",
+                "fs_dof_tent",
+                "fs_image_process",
+            ] {
+                let glsl = compile_gles(&src, naga::ShaderStage::Fragment, entry, gles_ver);
+                assert!(!glsl.is_empty());
+                if entry == "fs_dof_fixup_coc" {
+                    for line in glsl.lines() {
+                        assert!(
+                            !line.contains("vec2[4]"),
+                            "fs_dof_fixup_coc still emitted vec2[4]: {line}"
+                        );
+                    }
+                }
+            }
+            let combined = format!(
+                "{}\n{}",
+                include_str!("postfx.wgsl"),
+                include_str!("postfx_depth.wgsl")
+            )
+            .replace("texture_depth_multisampled_2d", "texture_depth_2d");
+            let depth_src = crate::gpu_caps::gl_shader(&combined);
+            for entry in [
+                "fs_sunrays_depth",
+                "fs_dof_cheap_prep",
+                "fs_dof_far_down_h",
+                "fs_dof_near_down_h",
+                "fs_dof_resolve_far",
+                "fs_dof_resolve_near",
+            ] {
+                let glsl = compile_gles(&depth_src, naga::ShaderStage::Fragment, entry, gles_ver);
+                assert!(!glsl.is_empty());
             }
         }
     }

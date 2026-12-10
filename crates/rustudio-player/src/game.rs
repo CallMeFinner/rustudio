@@ -113,6 +113,8 @@ pub struct Game {
     pub game_grab: Option<crate::game_view::LookGrab>,
     /// Active right-drag camera look with the cursor grabbed.
     pub look_grab: Option<crate::game_view::LookGrab>,
+    /// True on the frame a right-drag `look_grab` ended (suppresses context menu on release).
+    pub look_grab_ended: bool,
     /// Locked grab failed once (e.g. X11): use Confined from then on.
     pub grab_use_confined: bool,
     /// The engine's right-mouse pan is on: a right press the GUI didn't
@@ -468,6 +470,7 @@ impl Game {
             gui: Default::default(),
             game_grab: None,
             look_grab: None,
+            look_grab_ended: false,
             grab_use_confined: !rustudio_engine::mouse_lock::platform_locks(),
             right_pan: false,
             render_state,
@@ -595,7 +598,11 @@ impl Game {
             // toggling the Roblox in-game menu.
             let textbox_focused = self.gui.focus.is_some();
             if esc && !core_scripts && !textbox_focused && self.show_core_gui {
-                self.toggle_game_menu();
+                if crate::emote_wheel::is_open() {
+                    crate::emote_wheel::close();
+                } else {
+                    self.toggle_game_menu();
+                }
             }
             // Presses this frame: a tap pressed and released within one frame
             // never shows in keys_down, yet scripts must see it. The key
