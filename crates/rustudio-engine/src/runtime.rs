@@ -47,6 +47,11 @@ pub mod security;
 mod routes;
 #[path = "sim_access.rs"]
 pub mod sim_access;
+#[path = "remote_xfer.rs"]
+pub mod remote_xfer;
+pub use remote_xfer::{
+    Xfer, XferContent, export, export_args, import, wire_tuple_bytes, wire_xfer_bytes,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunMode {
@@ -94,28 +99,6 @@ pub enum RepOp {
     /// DestroyInstance item); the client destroys its copy.
     Destroy(Ref),
     Persistence(Ref, Ref, bool),
-}
-
-/// A Lua value that can cross between the server and client VMs (functions
-/// and coroutines can't, as in Roblox).
-#[derive(Debug, Clone)]
-pub enum Xfer {
-    Nil,
-    Bool(bool),
-    Num(f64),
-    Str(Vec<u8>),
-    Table(Vec<(Xfer, Xfer)>),
-    Inst(Ref),
-    V3(Vec3),
-    V2(glam::Vec2),
-    CF(Xform),
-    C3([f32; 3]),
-    Brick(rbx_dom_weak::types::BrickColor),
-    UDim(LUDim),
-    UDim2(LUDim2),
-    EnumItem(LEnumItem),
-    /// A Luau buffer (copied, as Roblox copies buffers across remotes).
-    Buffer(Vec<u8>),
 }
 
 #[derive(Debug, Clone)]
@@ -196,6 +179,8 @@ pub struct World {
     pub persistent_players: HashMap<Ref, HashSet<Ref>>,
     /// Remote calls waiting to cross to the other side.
     pub outbox: Vec<RemoteMsg>,
+    /// Per-peer `UnreliableRemoteEvent` rate limiter (6000 events / 10 s).
+    pub(crate) unreliable_rate: remote_xfer::UnreliableRateTracker,
     pub time: f64,
     /// Waits and delays also come due by wall time, as Roblox's scheduler
     /// counts them: Roblox caps the game's frame step at 1/15 s (time(),
@@ -955,6 +940,7 @@ impl World {
             stream_requests: Vec::new(),
             persistent_players: HashMap::new(),
             outbox: Vec::new(),
+            unreliable_rate: remote_xfer::UnreliableRateTracker::default(),
             time: 0.0,
             realtime: false,
             network_ping: 0.0,
@@ -6946,10 +6932,13 @@ fn call_method_routed(
             if world(lua)?.side != Side::Client {
                 return Err(rt_err("FireServer can only be called from the client"));
             }
-            let payload: Vec<Xfer> = args.iter().skip(1).map(|v| export(v, 0)).collect();
+            let payload = export_args(args.iter().skip(1))?;
             let mut w = world(lua)?;
             if w.has_peer {
                 let kind = if w.d().class_of(this).is_some_and(|k| k == "UnreliableRemoteEvent") {
+                    if !remote_xfer::check_unreliable_send(&mut w, None, &payload) {
+                        return none();
+                    }
                     RemoteKind::UnreliableEvent
                 } else {
                     RemoteKind::Event
@@ -6969,10 +6958,10 @@ fn call_method_routed(
             }
             let target = if name == "FireClient" {
                 let p = opt_inst(&arg(&args, 1))
-                    .ok_or_else(|| rt_err("FireClient: player argument must be a Player"))?;
+                    .ok_or_else(|| rt_err("FireClient: player argument must be a Player object"))?;
                 let is_player = world(lua)?.d().class_of(p).is_some_and(|k| k == "Player");
                 if !is_player {
-                    return Err(rt_err("FireClient: player argument must be a Player"));
+                    return Err(rt_err("FireClient: player argument must be a Player object"));
                 }
                 Some(p)
             } else {
@@ -6981,7 +6970,7 @@ fn call_method_routed(
             // FireAllClients before any Player has joined has no recipients
             // (Roblox does not replay pre-join FireAllClients to future players).
             let skip = if name == "FireClient" { 2 } else { 1 };
-            let payload: Vec<Xfer> = args.iter().skip(skip).map(|v| export(v, 0)).collect();
+            let payload = export_args(args.iter().skip(skip))?;
             let mut w = world(lua)?;
             let has_recipient = if name == "FireAllClients" {
                 let d = w.d();
@@ -6997,6 +6986,9 @@ fn call_method_routed(
             };
             if w.has_peer && has_recipient {
                 let kind = if w.d().class_of(this).is_some_and(|k| k == "UnreliableRemoteEvent") {
+                    if !remote_xfer::check_unreliable_send(&mut w, target, &payload) {
+                        return none();
+                    }
                     RemoteKind::UnreliableEvent
                 } else {
                     RemoteKind::Event
@@ -10239,84 +10231,6 @@ fn clone_bindable_args(lua: &Lua, args: MultiValue) -> mlua::Result<MultiValue> 
         .collect()
 }
 
-pub fn export(v: &Value, depth: usize) -> Xfer {
-    match v {
-        Value::Nil => Xfer::Nil,
-        Value::Boolean(b) => Xfer::Bool(*b),
-        Value::Number(n) => Xfer::Num(*n),
-        Value::Integer(i) => Xfer::Num(*i as f64),
-        Value::String(s) => Xfer::Str(s.as_bytes().to_vec()),
-        Value::Buffer(b) => Xfer::Buffer(b.to_vec()),
-        Value::Vector(_) => Xfer::V3(crate::ltypes::v3_opt(v).map(|x| x.0).unwrap_or_default()),
-        Value::Table(t) if depth < 32 => {
-            let mut out = Vec::new();
-            for (k, v) in t.pairs::<Value, Value>().flatten() {
-                out.push((export(&k, depth + 1), export(&v, depth + 1)));
-            }
-            Xfer::Table(out)
-        }
-        Value::UserData(_) => {
-            if let Some(r) = opt_inst(v) {
-                Xfer::Inst(r)
-            } else if let Some(x) = opt_ud::<LVector3>(v) {
-                Xfer::V3(x.0)
-            } else if let Some(x) = opt_ud::<LVector2>(v) {
-                Xfer::V2(x.0)
-            } else if let Some(x) = opt_ud::<LCFrame>(v) {
-                Xfer::CF(x.0)
-            } else if let Some(x) = opt_ud::<LColor3>(v) {
-                Xfer::C3(x.0)
-            } else if let Some(x) = opt_ud::<LBrickColor>(v) {
-                Xfer::Brick(x.0)
-            } else if let Some(x) = opt_ud::<LUDim>(v) {
-                Xfer::UDim(x)
-            } else if let Some(x) = opt_ud::<LUDim2>(v) {
-                Xfer::UDim2(x)
-            } else if let Some(x) = opt_ud::<LEnumItem>(v) {
-                Xfer::EnumItem(x)
-            } else {
-                Xfer::Nil
-            }
-        }
-        _ => Xfer::Nil,
-    }
-}
-
-/// Rebuilds a transferred value in this VM; `map` turns the sender's
-/// instance refs into ours (unknown instances arrive as nil).
-pub fn import(lua: &Lua, x: &Xfer, map: &dyn Fn(Ref) -> Option<Ref>) -> mlua::Result<Value> {
-    let ud = |u: AnyUserData| Value::UserData(u);
-    Ok(match x {
-        Xfer::Nil => Value::Nil,
-        Xfer::Bool(b) => Value::Boolean(*b),
-        Xfer::Num(n) => Value::Number(*n),
-        Xfer::Str(s) => Value::String(lua.create_string(s)?),
-        Xfer::Buffer(b) => Value::Buffer(lua.create_buffer(b)?),
-        Xfer::Table(items) => {
-            let t = lua.create_table()?;
-            for (k, v) in items {
-                let k = import(lua, k, map)?;
-                if !k.is_nil() {
-                    t.raw_set(k, import(lua, v, map)?)?;
-                }
-            }
-            Value::Table(t)
-        }
-        Xfer::Inst(r) => match map(*r) {
-            Some(m) => inst_value(lua, m)?,
-            None => Value::Nil,
-        },
-        Xfer::V3(v) => LVector3(*v).into_value(),
-        Xfer::V2(v) => ud(lua.create_userdata(LVector2(*v))?),
-        Xfer::CF(c) => LCFrame(*c).into_lua(lua)?,
-        Xfer::C3(c) => ud(lua.create_userdata(LColor3(*c))?),
-        Xfer::Brick(b) => ud(lua.create_userdata(LBrickColor(*b))?),
-        Xfer::UDim(u) => ud(lua.create_userdata(*u)?),
-        Xfer::UDim2(u) => ud(lua.create_userdata(*u)?),
-        Xfer::EnumItem(e) => ud(lua.create_userdata(e.clone())?),
-    })
-}
-
 /// Coroutines waiting in InvokeServer / InvokeClient, by request id.
 #[derive(Default)]
 struct Invokes {
@@ -10413,7 +10327,8 @@ impl Runtime {
                 if target.is_some() && world(lua)?.side != Side::Server {
                     return Err(rt_err("InvokeClient can only be called from the server"));
                 }
-                let payload: Vec<Xfer> = it.map(|v| export(&v, 0)).collect();
+                let rest: Vec<Value> = it.collect();
+                let payload = export_args(rest.iter())?;
                 let id = {
                     let mut inv = lua
                         .app_data_mut::<Invokes>()
@@ -10442,11 +10357,15 @@ impl Runtime {
                 let id = it.next().and_then(|v| num(&v)).unwrap_or(0.0) as u64;
                 let ok = matches!(it.next(), Some(Value::Boolean(true)));
                 let target = it.next().and_then(|v| opt_inst(&v));
-                let payload: Vec<Xfer> = it.map(|v| export(&v, 0)).collect();
+                let rest: Vec<Value> = it.collect();
+                let (reply_ok, payload) = match export_args(rest.iter()) {
+                    Ok(p) => (ok, p),
+                    Err(e) => (false, vec![Xfer::Str(error_message(&e).into_bytes().into_boxed_slice())]),
+                };
                 world(lua)?.outbox.push(RemoteMsg {
                     inst: Ref::none(),
                     target,
-                    kind: RemoteKind::Reply(id, ok),
+                    kind: RemoteKind::Reply(id, reply_ok),
                     args: payload,
                 });
                 Ok(())
@@ -10641,7 +10560,7 @@ impl Runtime {
         if ids.is_empty() {
             return;
         }
-        let err_args = [Xfer::Str(reason.as_bytes().to_vec())];
+        let err_args = [Xfer::Str(reason.as_bytes().into())];
         for id in ids {
             self.finish_invoke(id, false, &err_args, &|_| None);
         }
@@ -13826,7 +13745,7 @@ mod weld_offset_tests {
         let req_id = rt.lua.app_data_ref::<Invokes>().and_then(|i| i.waiting.keys().next().copied());
         assert!(req_id.is_some(), "InvokeServer should register a pending invoke");
         rt.apply_destroy(holder);
-        rt.finish_invoke(req_id.unwrap(), true, &[Xfer::Str(b"ok".to_vec())], &|r| Some(r));
+        rt.finish_invoke(req_id.unwrap(), true, &[Xfer::Str(b"ok".as_slice().into())], &|r| Some(r));
         let out = rt.leave().output;
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert!(!out.iter().any(|(_, s)| s.contains("RESUMED")), "destroyed script should not resume after invoke: {out:?}");
